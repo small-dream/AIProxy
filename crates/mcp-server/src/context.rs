@@ -13,6 +13,7 @@ use crate::config::{
     DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MAX_SESSIONS,
 };
 use crate::control_client::{request_capability_grant, CapabilityGrantRequest, ControlCaller};
+use crate::plan_handles::PlanHandleCache;
 use crate::protocol::ToolError;
 use crate::status::read_capture_status;
 use aiproxy_agent_control::{AgentCapability, AgentGrantRequestPolicy, AgentGrantScope};
@@ -38,6 +39,7 @@ pub struct AppContext {
     pub paths: AppPaths,
     pub body_store: BodyStore,
     pub audit: Arc<AuditLog>,
+    pub plan_handles: Arc<PlanHandleCache>,
     schema: Arc<Mutex<SchemaProbe>>,
     pub sidecar_version: String,
 }
@@ -98,6 +100,7 @@ impl AppContext {
         Self {
             body_store: BodyStore::new(paths.body_dir.clone()),
             audit: Arc::new(AuditLog::new(paths.audit_path.clone())),
+            plan_handles: Arc::new(PlanHandleCache::new()),
             paths,
             schema,
             sidecar_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -430,9 +433,8 @@ pub fn available_tools() -> Vec<&'static str> {
         "get_automation_resource",
         "validate_automation_plan",
         "apply_automation_plan",
-        "create_session_json_rewrite",
-        "extend_session_json_rewrite",
-        "wait_for_session_json_rewrite",
+        "extend_session_patch",
+        "wait_for_session_patch",
         "verify_automation_change",
         "get_automation_change",
         "rollback_automation_change",
@@ -440,6 +442,7 @@ pub fn available_tools() -> Vec<&'static str> {
         "create_agent_rule",
         "list_agent_rules",
         "remove_agent_rules",
+        "create_session_patch",
     ]
 }
 

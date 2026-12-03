@@ -27,7 +27,9 @@ pub(crate) use types::{
 };
 
 // Re-export pub(crate) functions used outside this module
-pub use json_path::{read_json_field, set_json_path_from_str, validate_json_field_path};
+pub use json_path::{
+    json_field_paths_overlap, read_json_field, set_json_path_from_str, validate_json_field_path,
+};
 pub use patterns::{session_rewrite_url_matches, SESSION_REWRITE_MATCH_TYPE};
 pub use preview::{
     evaluate_offline, OfflineEvaluationInput, OfflineEvaluationResult, OfflineHeader,

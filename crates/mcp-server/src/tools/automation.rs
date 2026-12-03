@@ -1,14 +1,17 @@
 use aiproxy_agent_control::{
-    ApplyAutomationPlanParams, ClearAgentAutomationParams, ControlOperation,
+    ApplyAutomationPlanParams, ClearAgentAutomationParams, ControlOperation, ControlPermission,
     GetAutomationChangeParams, GetAutomationResourceParams, ListAutomationResourcesParams,
     RollbackAutomationChangeParams, ValidateAutomationPlanParams, VerifyAutomationChangeParams,
 };
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{json, Value};
 
 use crate::context::AppContext;
 use crate::control_client::{call_control, ControlCaller};
 use crate::protocol::{ToolError, ToolMeta};
 use crate::redaction::Redactor;
-use crate::tools::control::{ensure_audit, ensure_permission, ToolResult};
+use crate::tools::control::{ensure_audit, ensure_permission, ensure_permissions, ToolResult};
 
 pub async fn list_automation_resources(
     state: &AppContext,
@@ -43,20 +46,87 @@ pub async fn validate_automation_plan(
     params: ValidateAutomationPlanParams,
     caller: ControlCaller<'_>,
 ) -> ToolResult {
-    run_control(
+    let plan = params.plan.clone();
+    let (mut value, meta) = run_control(
         state,
         ControlOperation::ValidateAutomationPlan(params),
         caller,
         false,
     )
-    .await
+    .await?;
+    // Hashes are desktop IPC preconditions. MCP callers only need the handle.
+    let result = value.as_object_mut().ok_or_else(|| {
+        ToolError::new(
+            "INTERNAL_ERROR",
+            "Desktop plan validation returned an invalid result.",
+        )
+    })?;
+    let plan_hash = result.remove("planHash");
+    let scope_hash = result.remove("scopeHash");
+    if value.get("canApply").and_then(Value::as_bool) == Some(true) {
+        if let (Some(Value::String(plan_hash)), Some(Value::String(scope_hash))) =
+            (plan_hash, scope_hash)
+        {
+            let (plan_id, expires_at) =
+                state
+                    .plan_handles
+                    .insert(plan, plan_hash, scope_hash, caller.name, caller.version);
+            value["planId"] = json!(plan_id);
+            value["expiresAt"] = json!(expires_at);
+        } else {
+            return Err(ToolError::new(
+                "INTERNAL_ERROR",
+                "Desktop plan validation returned incomplete apply preconditions.",
+            ));
+        }
+    }
+    Ok((value, meta))
+}
+
+/// v4.0 `apply_automation_plan` input: only the handle returned by
+/// `validate_automation_plan`. The complete plan and both hashes stay in the
+/// validation sidecar cache.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApplyAutomationPlanRequest {
+    /// Opaque handle returned by validate_automation_plan.
+    pub plan_id: String,
+}
+
+impl ApplyAutomationPlanRequest {
+    fn resolve(
+        self,
+        handles: &crate::plan_handles::PlanHandleCache,
+        caller: ControlCaller<'_>,
+    ) -> Result<ApplyAutomationPlanParams, ToolError> {
+        if self.plan_id.is_empty()
+            || self.plan_id.len() > 64
+            || !self
+                .plan_id
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
+            return Err(ToolError::invalid("planId is not a valid handle."));
+        }
+        let resolved = handles.resolve(&self.plan_id, caller.name, caller.version)?;
+        Ok(ApplyAutomationPlanParams {
+            plan: resolved.plan,
+            expected_plan_hash: resolved.plan_hash,
+            expected_scope_hash: resolved.scope_hash,
+        })
+    }
 }
 
 pub async fn apply_automation_plan(
     state: &AppContext,
-    params: ApplyAutomationPlanParams,
+    request: ApplyAutomationPlanRequest,
     caller: ControlCaller<'_>,
 ) -> ToolResult {
+    // Permission is checked before the handle so a disabled permission reports
+    // CONTROL_PERMISSION_DENIED rather than leaking handle state.
+    let config = state.config()?;
+    ensure_permissions(&config, &[ControlPermission::ManageAutomation])?;
+    let params = request.resolve(&state.plan_handles, caller)?;
     run_control(
         state,
         ControlOperation::ApplyAutomationPlan(params),
@@ -88,6 +158,9 @@ pub async fn get_automation_change(
     params: GetAutomationChangeParams,
     caller: ControlCaller<'_>,
 ) -> ToolResult {
+    if params.include_body_values && !state.config()?.permissions.read_sessions {
+        return Err(ToolError::permission_denied("Session reading is disabled."));
+    }
     run_control(
         state,
         ControlOperation::GetAutomationChange(params),
@@ -136,12 +209,18 @@ async fn run_control(
     if requires_audit {
         ensure_audit(state)?;
     }
+    // Validation hashes must reach the handle cache exactly as the desktop
+    // issued them, even when the user has a custom field redaction policy.
+    let reference_fields: &[&str] = match &operation {
+        ControlOperation::ValidateAutomationPlan(_) => &["planHash", "scopeHash", "changeId"],
+        _ => &["changeId"],
+    };
     let value = call_control(&state.paths, operation, true, caller).await?;
-    let redactor = Redactor::from_config(&config, &state.paths.data_dir)
+    let redactor = Redactor::from_config(&state.config()?, &state.paths.data_dir)
         .map_err(|error| ToolError::new("INVALID_REDACTION_CONFIG", error))?;
     let mut records = Vec::new();
     let mut value = value;
-    redact_automation_value(&mut value, "$", &redactor, &mut records);
+    redact_automation_fields(&mut value, "$", &redactor, &mut records, reference_fields);
     Ok((value, ToolMeta::new(false, !records.is_empty(), None)))
 }
 
@@ -159,6 +238,18 @@ pub(super) fn redact_automation_value(
     path: &str,
     redactor: &Redactor,
     records: &mut Vec<crate::redaction::RedactionRecord>,
+) {
+    redact_automation_fields(value, path, redactor, records, &[]);
+}
+
+/// The named fields belong to the desktop result, not to the captured payload.
+/// Nested objects always pass through the standard field and value redactor.
+pub(super) fn redact_automation_fields(
+    value: &mut serde_json::Value,
+    path: &str,
+    redactor: &Redactor,
+    records: &mut Vec<crate::redaction::RedactionRecord>,
+    reference_fields: &[&str],
 ) {
     match value {
         serde_json::Value::String(text) => {
@@ -209,6 +300,9 @@ pub(super) fn redact_automation_value(
                 }
             }
             for (key, item) in object.iter_mut() {
+                if reference_fields.contains(&key.as_str()) {
+                    continue;
+                }
                 let next = format!("{path}.{key}");
                 if matches!(
                     key.as_str(),
@@ -276,6 +370,99 @@ fn assertion_sensitive_field_name(
 mod tests {
     use super::*;
     use crate::config::AgentAccessConfig;
+    use aiproxy_agent_control::AutomationPlan;
+
+    fn plan(key: &str) -> AutomationPlan {
+        AutomationPlan {
+            scope: "workspace".to_string(),
+            workspace_id: Some("ws-1".to_string()),
+            lifecycle: "ephemeral".to_string(),
+            ttl_seconds: Some(600),
+            idempotency_key: key.to_string(),
+            ..AutomationPlan::default()
+        }
+    }
+
+    #[test]
+    fn apply_rejects_a_malformed_or_unknown_handle() {
+        let cache = crate::plan_handles::PlanHandleCache::new();
+        let caller = ControlCaller {
+            name: "client",
+            version: "1.0",
+        };
+        let error = ApplyAutomationPlanRequest {
+            plan_id: "not-a-handle!".to_string(),
+        }
+        .resolve(&cache, caller)
+        .unwrap_err();
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+
+        let error = ApplyAutomationPlanRequest {
+            plan_id: "ph_missing".to_string(),
+        }
+        .resolve(&cache, caller)
+        .unwrap_err();
+        assert_eq!(error.code, "PLAN_HANDLE_EXPIRED");
+    }
+
+    #[test]
+    fn apply_only_accepts_a_plan_id_field() {
+        assert!(
+            serde_json::from_value::<ApplyAutomationPlanRequest>(serde_json::json!({
+                "planId": "ph_example",
+            }))
+            .is_ok()
+        );
+        // The retired v3.4 shape and any extra field are rejected before any
+        // control call, so a legacy apply writes nothing.
+        for value in [
+            serde_json::json!({
+                "planId": "ph_example", "expectedPlanHash": "ph", "expectedScopeHash": "sh"
+            }),
+            serde_json::json!({
+                "plan": {}, "expectedPlanHash": "ph", "expectedScopeHash": "sh"
+            }),
+            serde_json::json!({ "planId": "ph_example", "extra": true }),
+        ] {
+            assert!(serde_json::from_value::<ApplyAutomationPlanRequest>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn apply_by_handle_recovers_the_original_plan_hashes_and_idempotency_key() {
+        let cache = crate::plan_handles::PlanHandleCache::new();
+        let caller = ControlCaller {
+            name: "client",
+            version: "1.0",
+        };
+        let (plan_id, _) = cache.insert(
+            plan("key-000000000001"),
+            "ph".to_string(),
+            "sh".to_string(),
+            caller.name,
+            caller.version,
+        );
+        let params = ApplyAutomationPlanRequest { plan_id }
+            .resolve(&cache, caller)
+            .unwrap();
+        assert_eq!(params.plan.idempotency_key, "key-000000000001");
+        assert_eq!(params.expected_plan_hash, "ph");
+        assert_eq!(params.expected_scope_hash, "sh");
+    }
+
+    #[test]
+    fn patch_session_reference_survives_redaction_only_at_the_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let redactor =
+            Redactor::from_config(&AgentAccessConfig::default(), directory.path()).unwrap();
+        let mut value =
+            json!({"sessionId": "external-session", "body": {"sessionId": "external-session"}});
+        let mut records = Vec::new();
+        redact_automation_fields(&mut value, "$", &redactor, &mut records, &["sessionId"]);
+        assert_eq!(value["sessionId"], "external-session");
+        assert_ne!(value["body"]["sessionId"], "external-session");
+        assert!(!records.is_empty());
+    }
 
     #[test]
     fn automation_output_redacts_header_and_body_secrets() {

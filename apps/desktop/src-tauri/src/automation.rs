@@ -49,7 +49,7 @@ pub struct AutomationError {
 }
 
 impl AutomationError {
-    fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
@@ -137,6 +137,14 @@ pub struct AutomationValidationResult {
     pub warnings: Vec<String>,
     pub resources: Vec<AutomationPlanResource>,
     pub summary: String,
+    /// True when this exact idempotency key and plan already produced an active
+    /// change. The client can stop without calling apply again.
+    pub already_applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
+    /// Existing change status when recovery found an idempotent match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -238,6 +246,40 @@ pub struct AutomationChangeView {
     pub experiment: Option<Value>,
     pub verifications: Vec<Value>,
     pub rollback_scope_hash: String,
+}
+
+impl AutomationChangeView {
+    /// Historical results also include records produced by older desktop versions.
+    pub(crate) fn omit_captured_assertion_values(&mut self) {
+        for verification in &mut self.verifications {
+            for request in verification
+                .get_mut("result")
+                .and_then(|result| result.get_mut("requests"))
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                for assertion in request
+                    .get_mut("assertions")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(fields) = assertion.as_object_mut() {
+                        if fields.get("subject").and_then(Value::as_str) != Some("responseBody") {
+                            continue;
+                        }
+                        fields.remove("actual");
+                        // Older assertion messages may include the observed value.
+                        fields.insert(
+                            "message".into(),
+                            json!("Captured body value omitted by access policy."),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -393,6 +435,72 @@ impl AppState {
         permissions: AutomationPermissions,
     ) -> Result<AutomationValidationResult, AutomationError> {
         let _guard = self.automation_mutation_lock().lock().await;
+        validate_plan_shape(&params.plan)?;
+        let scope_key =
+            automation_scope_key(&params.plan.scope, params.plan.workspace_id.as_deref())?;
+        let plan_hash = hash_json(&serde_json::to_value(&params.plan).map_err(|error| {
+            AutomationError::internal(format!("serialize automation plan: {error}"))
+        })?)?;
+        // v4.0 recovery: a lost validate/apply response is resolved here. Only a
+        // plan that was never committed proceeds to a fresh handle.
+        if let Some(existing) = {
+            let conn = self.lock_db_for_ipc().map_err(AutomationError::internal)?;
+            automation::load_automation_change_by_idempotency(
+                &conn,
+                &scope_key,
+                &params.plan.idempotency_key,
+            )
+            .map_err(|error| AutomationError::internal(format!("load idempotency: {error}")))?
+        } {
+            if existing.plan_hash != plan_hash {
+                return Err(AutomationError::new(
+                    "IDEMPOTENCY_CONFLICT",
+                    "idempotencyKey was already used for a different automation plan",
+                )
+                .with_details(json!({ "changeId": existing.id })));
+            }
+            match existing.status.as_str() {
+                "active" => {
+                    return Ok(AutomationValidationResult {
+                        plan_hash,
+                        scope_hash: existing.scope_hash_before.clone(),
+                        can_apply: false,
+                        warnings: Vec::new(),
+                        resources: Vec::new(),
+                        summary: plan_summary(&params.plan),
+                        already_applied: true,
+                        change_id: Some(existing.id),
+                        change_status: Some(existing.status),
+                    });
+                }
+                "reverted" | "aborted" => {
+                    return Err(AutomationError::new(
+                        "CHANGE_NOT_APPLICABLE",
+                        "this idempotencyKey belongs to a change that was rolled back or cleared; use a new idempotencyKey to apply the plan again",
+                    )
+                    .with_details(json!({
+                        "changeId": existing.id,
+                        "status": existing.status,
+                    })));
+                }
+                _ => {
+                    // committed / publish_failed: hand apply a handle so its
+                    // existing idempotency branch can finish recovery without
+                    // re-preparing resources that were already written.
+                    return Ok(AutomationValidationResult {
+                        plan_hash,
+                        scope_hash: existing.scope_hash_before.clone(),
+                        can_apply: true,
+                        warnings: Vec::new(),
+                        resources: Vec::new(),
+                        summary: plan_summary(&params.plan),
+                        already_applied: false,
+                        change_id: Some(existing.id.clone()),
+                        change_status: Some(existing.status),
+                    });
+                }
+            }
+        }
         let prepared = self.prepare_automation_plan(&params.plan, caller, permissions)?;
         Ok(AutomationValidationResult {
             plan_hash: prepared.plan_hash,
@@ -401,6 +509,9 @@ impl AppState {
             warnings: prepared.warnings,
             resources: prepared.plan_resources,
             summary: plan_summary(&params.plan),
+            already_applied: false,
+            change_id: None,
+            change_status: None,
         })
     }
 
@@ -738,7 +849,10 @@ impl AppState {
             std::slice::from_ref(&change_id),
             generation,
         );
-        self.get_automation_change(GetAutomationChangeParams { change_id })
+        self.get_automation_change(GetAutomationChangeParams {
+            include_body_values: false,
+            change_id,
+        })
     }
 
     pub async fn rollback_automation_change(
@@ -2852,7 +2966,15 @@ impl AppState {
         let _guard = self.automation_mutation_lock().lock().await;
         self.ensure_change_still_active(change)?;
         self.ensure_verification_targets_current(change)?;
-        self.persist_verification(change, params, &request_results, &evidence, &limitations)
+        let generation = self.read_rewrite_manager().runtime_generation();
+        self.persist_verification(
+            change,
+            params,
+            generation,
+            &request_results,
+            &evidence,
+            &limitations,
+        )
     }
 
     async fn verify_external(
@@ -2963,7 +3085,15 @@ impl AppState {
         let _guard = self.automation_mutation_lock().lock().await;
         self.ensure_change_still_active(change)?;
         self.ensure_verification_targets_current(change)?;
-        self.persist_verification(change, params, &request_results, &evidence, &limitations)
+        let generation = self.read_rewrite_manager().runtime_generation();
+        self.persist_verification(
+            change,
+            params,
+            generation,
+            &request_results,
+            &evidence,
+            &limitations,
+        )
     }
 
     async fn verify_proxy(
@@ -3252,7 +3382,15 @@ impl AppState {
         let _guard = self.automation_mutation_lock().lock().await;
         self.ensure_change_still_active(change)?;
         self.ensure_verification_targets_current(change)?;
-        self.persist_verification(change, params, &request_results, &evidence, &limitations)
+        let generation = self.read_rewrite_manager().runtime_generation();
+        self.persist_verification(
+            change,
+            params,
+            generation,
+            &request_results,
+            &evidence,
+            &limitations,
+        )
     }
 
     fn proxy_verification_client(
@@ -3490,6 +3628,7 @@ impl AppState {
         &self,
         change: &AutomationChangeSetRow,
         params: &VerifyAutomationChangeParams,
+        runtime_generation: u64,
         requests: &[AutomationVerificationRequestResult],
         evidence: &[String],
         limitations: &[String],
@@ -3559,7 +3698,7 @@ impl AppState {
             experiment_id: experiment.id.clone(),
             mode: params.mode.clone(),
             evidence_level: evidence_level.to_string(),
-            runtime_generation: self.read_rewrite_manager().runtime_generation(),
+            runtime_generation,
             status: overall_status.to_string(),
             requests: requests.to_vec(),
             baseline_session_ids: params.baseline_session_ids.clone(),
@@ -5513,7 +5652,7 @@ fn remove_staged_assets(root: &Path, change_id: &str) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use aiproxy_agent_control::{
         AgentRuleAction, AutomationDelete, AutomationRewriteMatch, AutomationUpsert,
@@ -5527,8 +5666,8 @@ mod tests {
 
     pub(super) const WORKSPACE_ID: &str = "workspace-test";
 
-    pub(super) struct TestHarness {
-        pub(super) state: AppState,
+    pub(crate) struct TestHarness {
+        pub(crate) state: AppState,
         body_store: Arc<BodyStore>,
         _directory: TempDir,
     }
@@ -5536,6 +5675,13 @@ mod tests {
     pub(super) fn test_harness() -> TestHarness {
         let directory = tempfile::tempdir().unwrap();
         let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+        test_harness_with_connection(directory, conn)
+    }
+
+    pub(crate) fn test_harness_with_connection(
+        directory: TempDir,
+        conn: aiproxy_db::rusqlite::Connection,
+    ) -> TestHarness {
         aiproxy_db::schema::run_migrations(&conn).unwrap();
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         let now = chrono::Utc::now().to_rfc3339();
@@ -5668,6 +5814,7 @@ mod tests {
         let change = harness
             .state
             .get_automation_change(GetAutomationChangeParams {
+                include_body_values: false,
                 change_id: change_id.to_string(),
             })
             .unwrap();
@@ -6081,21 +6228,42 @@ mod tests {
             "persistent",
             rewrite_resource("Idempotent", "api.example.com", true),
         );
-        let first = apply_validated(&harness, &plan, &permissions).unwrap();
-        let second = apply_validated(&harness, &plan, &permissions).unwrap();
+        let validation = validate(&harness, &plan, &permissions).unwrap();
+        assert!(validation.can_apply);
+        let apply_with_hashes = |plan: &AutomationPlan, hashes: &AutomationValidationResult| {
+            tauri::async_runtime::block_on(harness.state.apply_automation_plan(
+                ApplyAutomationPlanParams {
+                    plan: plan.clone(),
+                    expected_plan_hash: hashes.plan_hash.clone(),
+                    expected_scope_hash: hashes.scope_hash.clone(),
+                },
+                ("test-agent", "1.0"),
+                permissions.clone(),
+            ))
+        };
+        let first = apply_with_hashes(&plan, &validation).unwrap();
+        // The v4.0 validate call after a lost response reports the completed
+        // change instead of issuing a new handle.
+        let replay = validate(&harness, &plan, &permissions).unwrap();
+        assert!(!replay.can_apply);
+        assert!(replay.already_applied);
+        assert_eq!(replay.change_id.as_deref(), Some(first.change_id.as_str()));
+        // Retrying the lost apply with the same plan and validation snapshot is
+        // still idempotent.
+        let second = apply_with_hashes(&plan, &validation).unwrap();
         assert!(second.idempotent);
         assert_eq!(second.status, "active");
         assert_eq!(first.change_id, second.change_id);
 
         rollback(&harness, &first.change_id, Some(permissions.clone())).unwrap();
-        let after_rollback = apply_validated(&harness, &plan, &permissions).unwrap_err();
+        let after_rollback = validate(&harness, &plan, &permissions).unwrap_err();
         assert_eq!(after_rollback.code, "CHANGE_NOT_APPLICABLE");
         assert!(harness.state.read_rewrite_manager().list_rules().is_empty());
 
         let mut conflicting = plan.clone();
         conflicting.upserts.rewrite[0].resource.name = "Different plan".to_string();
         assert_eq!(
-            apply_validated(&harness, &conflicting, &permissions)
+            validate(&harness, &conflicting, &permissions)
                 .unwrap_err()
                 .code,
             "IDEMPOTENCY_CONFLICT"
@@ -6800,6 +6968,7 @@ mod tests {
         let change = harness
             .state
             .get_automation_change(GetAutomationChangeParams {
+                include_body_values: false,
                 change_id: result.change_id.clone(),
             })
             .unwrap();
@@ -6866,7 +7035,39 @@ mod tests {
         aiproxy_db::sessions::upsert_session(&conn, &summary_row, &detail_row).unwrap();
     }
 
-    pub(super) fn session_fixture(
+    pub(crate) async fn request_through_proxy(port: u16, method: &str, target: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(Duration::from_secs(5), async {
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let url = url::Url::parse(target).unwrap();
+        let host = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
+        client.write_all(format!(
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ).as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+        body.to_owned()
+    }).await.unwrap()
+    }
+
+    pub(crate) async fn completed_session(
+        proxy: &mut aiproxy_proxy_core::StartedProxyServer,
+    ) -> aiproxy_proxy_core::ProxySessionDetail {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let session = proxy.session_receiver.recv().await.unwrap();
+                if session.summary.status_code > 0 {
+                    return session;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    pub(crate) fn session_fixture(
         id: &str,
         started_at: &str,
         timing_source: Option<&str>,

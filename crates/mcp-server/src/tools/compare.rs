@@ -19,6 +19,7 @@ use super::sessions::{parse_timing_json, require_session_id, RedactionMode};
 const COMPARE_BODY_SCAN_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DIFF_CHANGES: usize = 200;
 const MAX_DIFF_VALUE_BYTES: usize = 2 * 1024;
+const MAX_IGNORE_HEADERS: usize = 30;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +54,10 @@ pub struct CompareSessionsRequest {
     /// Diff strategy. Defaults to auto.
     #[serde(default)]
     pub diff_mode: DiffMode,
+    /// Request/response header names to omit from headerDiff, matched by full
+    /// name case-insensitively. At most 30. Bodies are never filtered.
+    #[serde(default)]
+    pub ignore_headers: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -113,6 +118,7 @@ pub async fn compare_sessions(
             "jsonPaths cannot be combined with diffMode=text.",
         ));
     }
+    let ignore_headers = validate_ignore_headers(&request.ignore_headers)?;
     let json_paths = parse_json_paths(&request.json_paths)?;
     let raw = request.redaction_mode == RedactionMode::Raw;
     if raw {
@@ -148,13 +154,25 @@ pub async fn compare_sessions(
     let left_id_for_query = left_id.clone();
     let right_id_for_query = right_id.clone();
     let redactor_for_query = redactor.clone();
-    let (left, right) = state
+    let (mut left, mut right) = state
         .with_db(move |connection| {
             let left = load_snapshot(connection, &left_id_for_query, raw, &redactor_for_query)?;
             let right = load_snapshot(connection, &right_id_for_query, raw, &redactor_for_query)?;
             Ok((left, right))
         })
         .await?;
+    if !ignore_headers.is_empty() {
+        left.request_headers
+            .retain(|name, _| !ignore_headers.contains(name));
+        left.response_headers
+            .retain(|name, _| !ignore_headers.contains(name));
+        right
+            .request_headers
+            .retain(|name, _| !ignore_headers.contains(name));
+        right
+            .response_headers
+            .retain(|name, _| !ignore_headers.contains(name));
+    }
 
     let mut data = json!({
         "leftSessionId": left.summary.id,
@@ -215,6 +233,25 @@ pub async fn compare_sessions(
         object.insert("truncatedReasons".to_string(), json!(truncated_reasons));
     }
     Ok((data, ToolMeta::new(truncated, !raw, None)))
+}
+
+fn validate_ignore_headers(headers: &[String]) -> Result<BTreeSet<String>, ToolError> {
+    if headers.len() > MAX_IGNORE_HEADERS {
+        return Err(ToolError::invalid(format!(
+            "ignoreHeaders accepts at most {MAX_IGNORE_HEADERS} names."
+        )));
+    }
+    let mut names = BTreeSet::new();
+    for header in headers {
+        let name = header.trim();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err(ToolError::invalid(
+                "ignoreHeaders requires non-empty header names without control characters.",
+            ));
+        }
+        names.insert(name.to_ascii_lowercase());
+    }
+    Ok(names)
 }
 
 fn load_snapshot(
@@ -744,6 +781,35 @@ mod tests {
         assert_eq!(changes[0]["path"], "$.ab.ab_test");
         assert_eq!(changes[0]["left"], "A");
         assert_eq!(changes[0]["right"], "B");
+    }
+
+    #[test]
+    fn ignore_headers_match_full_names_case_insensitively() {
+        let names = validate_ignore_headers(&[
+            "X-Request-Id".to_string(),
+            "  ETag ".to_string(),
+            "X-Request-Id".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains("x-request-id"));
+        assert!(names.contains("etag"));
+        assert!(!names.contains("content-length"));
+    }
+
+    #[test]
+    fn ignore_headers_rejects_oversize_and_empty_names() {
+        let too_many = vec!["x".to_string(); MAX_IGNORE_HEADERS + 1];
+        assert_eq!(
+            validate_ignore_headers(&too_many).unwrap_err().code,
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(
+            validate_ignore_headers(&["   ".to_string()])
+                .unwrap_err()
+                .code,
+            "INVALID_ARGUMENT"
+        );
     }
 
     #[test]

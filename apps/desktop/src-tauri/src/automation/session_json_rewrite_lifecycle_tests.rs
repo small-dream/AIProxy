@@ -1,4 +1,4 @@
-use aiproxy_agent_control::{ExtendSessionJsonRewriteParams, WaitForSessionJsonRewriteParams};
+use aiproxy_agent_control::{ExtendSessionPatchParams, WaitForSessionPatchParams};
 use aiproxy_proxy_core::{
     ProxyBodyReference, ProxyHeaderEntry, ProxySessionDetail, RewriteTrace, RewriteTraceEntry,
     AUTOMATION_VERIFICATION_HEADER,
@@ -37,36 +37,40 @@ async fn create(state: &AppState) -> Value {
         .await;
     state.start_proxy(8888, true, false, WORKSPACE_ID.to_owned());
     state
-        .create_session_json_rewrite(
-            CreateSessionJsonRewriteParams {
-                mode: SessionJsonRewriteMode::Create,
+        .session_patches()
+        .create(
+            CreateSessionPatchParams {
+                mode: SessionPatchMode::Create,
                 session_id: SOURCE.into(),
-                json_path: PATH.into(),
-                value: json!(1),
+                ops: vec![aiproxy_agent_control::SessionPatchOp {
+                    json_path: PATH.into(),
+                    value: json!(1),
+                    existing_type: SessionPatchTargetType::Scalar,
+                }],
                 match_query_keys: None,
                 ttl_seconds: 600,
                 idempotency_key: Some("second-phase-creation-1".into()),
             },
             CLIENT,
             automation_permissions(),
+            |_| Ok(()),
         )
         .await
         .unwrap()
 }
 
-fn extension(created: &Value, key: &str) -> ExtendSessionJsonRewriteParams {
-    ExtendSessionJsonRewriteParams {
+fn extension(created: &Value, key: &str) -> ExtendSessionPatchParams {
+    ExtendSessionPatchParams {
         rule_id: created["ruleId"].as_str().unwrap().into(),
         additional_seconds: 600,
         idempotency_key: key.into(),
     }
 }
 
-fn wait(created: &Value, after_watermark: Option<String>) -> WaitForSessionJsonRewriteParams {
-    WaitForSessionJsonRewriteParams {
+fn wait(created: &Value, after_watermark: Option<String>) -> WaitForSessionPatchParams {
+    WaitForSessionPatchParams {
         change_id: created["changeId"].as_str().unwrap().into(),
         after_watermark,
-        after_rowid: None,
         timeout_ms: 1000,
     }
 }
@@ -136,8 +140,12 @@ async fn active_renewal_extends_the_original_deadline_once_under_concurrent_retr
     let created = create(state).await;
     let request = extension(&created, "active-renewal-test-1");
     let (a, b) = tokio::join!(
-        state.extend_session_json_rewrite(request.clone(), CLIENT, automation_permissions()),
-        state.extend_session_json_rewrite(request.clone(), CLIENT, automation_permissions()),
+        state
+            .session_patches()
+            .extend(request.clone(), CLIENT, automation_permissions()),
+        state
+            .session_patches()
+            .extend(request.clone(), CLIENT, automation_permissions()),
     );
     let (a, b) = (a.unwrap(), b.unwrap());
 
@@ -162,30 +170,33 @@ async fn renewal_rejects_conflicting_retry_and_remaining_lifetime_over_an_hour()
     let created = create(state).await;
     let request = extension(&created, "renewal-conflict-test");
     state
-        .extend_session_json_rewrite(request.clone(), CLIENT, automation_permissions())
+        .session_patches()
+        .extend(request.clone(), CLIENT, automation_permissions())
         .await
         .unwrap();
 
-    let changed = ExtendSessionJsonRewriteParams {
+    let changed = ExtendSessionPatchParams {
         additional_seconds: 120,
         ..request
     };
     assert_eq!(
         state
-            .extend_session_json_rewrite(changed, CLIENT, automation_permissions())
+            .session_patches()
+            .extend(changed, CLIENT, automation_permissions())
             .await
             .unwrap_err()
             .code,
         "IDEMPOTENCY_CONFLICT"
     );
 
-    let long = ExtendSessionJsonRewriteParams {
+    let long = ExtendSessionPatchParams {
         additional_seconds: 3600,
         ..extension(&created, "renewal-too-long-test")
     };
     assert_eq!(
         state
-            .extend_session_json_rewrite(long, CLIENT, automation_permissions())
+            .session_patches()
+            .extend(long, CLIENT, automation_permissions())
             .await
             .unwrap_err()
             .code,
@@ -205,11 +216,13 @@ async fn expired_and_cleaned_rule_reactivates_once_from_the_new_activation() {
     let request = extension(&created, "expired-renewal-test-1");
 
     let restored = state
-        .extend_session_json_rewrite(request.clone(), CLIENT, automation_permissions())
+        .session_patches()
+        .extend(request.clone(), CLIENT, automation_permissions())
         .await
         .unwrap();
     let repeat = state
-        .extend_session_json_rewrite(request, CLIENT, automation_permissions())
+        .session_patches()
+        .extend(request, CLIENT, automation_permissions())
         .await
         .unwrap();
 
@@ -246,7 +259,8 @@ async fn expired_rule_reactivation_checks_current_http2_before_writing() {
         .await;
 
     let result = state
-        .extend_session_json_rewrite(
+        .session_patches()
+        .extend(
             extension(&created, "blocked-expired-test1"),
             CLIENT,
             automation_permissions(),
@@ -279,7 +293,8 @@ async fn renewal_database_failure_keeps_the_original_deadline_and_snapshot() {
         .unwrap();
 
     let result = state
-        .extend_session_json_rewrite(
+        .session_patches()
+        .extend(
             extension(&created, "renewal-write-failure"),
             CLIENT,
             automation_permissions(),
@@ -319,14 +334,15 @@ async fn matching_http2_skip_is_not_verified_even_when_the_body_has_the_expected
     state.upsert_session_async(session).await;
 
     let result = state
-        .wait_for_session_json_rewrite(wait(&created, None), automation_permissions())
+        .session_patches()
+        .wait(wait(&created, None), automation_permissions(), |_| Ok(()))
         .await
         .unwrap();
 
     assert_eq!(result["status"], "skipped");
     assert_eq!(result["code"], "HTTP2_BODY_REWRITE_UNSUPPORTED");
     assert_eq!(result["ruleTrace"]["outcome"], "skipped");
-    assert_eq!(result["assertion"]["actual"], 1);
+    assert_eq!(result["assertions"][0]["actual"], 1);
     assert_eq!(result["evidenceLevel"], "external");
 }
 
@@ -345,17 +361,19 @@ async fn verification_compares_json_types_and_persists_the_failed_assertion() {
     state.upsert_session_async(session).await;
 
     let result = state
-        .wait_for_session_json_rewrite(wait(&created, None), automation_permissions())
+        .session_patches()
+        .wait(wait(&created, None), automation_permissions(), |_| Ok(()))
         .await
         .unwrap();
 
     assert_eq!(result["status"], "mismatch");
     assert_eq!(result["code"], "VALUE_MISMATCH");
-    assert_eq!(result["assertion"]["actual"], "1");
-    assert_eq!(result["assertion"]["expected"], 1);
-    assert_eq!(result["assertion"]["passed"], false);
+    assert_eq!(result["assertions"][0]["actual"], "1");
+    assert_eq!(result["assertions"][0]["expected"], 1);
+    assert_eq!(result["assertions"][0]["passed"], false);
     let change = state
         .get_automation_change(GetAutomationChangeParams {
+            include_body_values: false,
             change_id: created["changeId"].as_str().unwrap().into(),
         })
         .unwrap();
@@ -394,7 +412,8 @@ async fn waiting_ignores_stale_replayed_controlled_and_other_route_captures() {
     }
 
     let result = state
-        .wait_for_session_json_rewrite(wait(&created, None), automation_permissions())
+        .session_patches()
+        .wait(wait(&created, None), automation_permissions(), |_| Ok(()))
         .await
         .unwrap();
 
@@ -431,9 +450,11 @@ async fn verification_cursor_ignores_preceding_captures() {
     state.upsert_session_async(second).await;
 
     let result = state
-        .wait_for_session_json_rewrite(
+        .session_patches()
+        .wait(
             wait(&created, Some(cursor.clone())),
             automation_permissions(),
+            |_| Ok(()),
         )
         .await
         .unwrap();
@@ -441,20 +462,6 @@ async fn verification_cursor_ignores_preceding_captures() {
     assert_eq!(result["status"], "verified");
     assert_eq!(result["sessionId"], "second-matching");
     assert_ne!(result["watermark"], cursor);
-
-    let legacy = serde_json::from_value(json!({
-        "changeId": created["changeId"],
-        "afterRowid": 1000,
-        "timeoutMs": 1000,
-    }))
-    .unwrap();
-    let replay = state
-        .wait_for_session_json_rewrite(legacy, automation_permissions())
-        .await
-        .unwrap();
-    assert_eq!(replay["cursorCompatibility"], "legacyReplay");
-    assert_eq!(replay["sessionId"], "first-matching");
-    assert!(replay["watermark"].as_str().unwrap().starts_with("w2:"));
 }
 
 #[tokio::test]
@@ -469,7 +476,8 @@ async fn waiting_returns_expired_when_the_rule_reaches_its_deadline() {
     );
 
     let result = state
-        .wait_for_session_json_rewrite(wait(&created, None), automation_permissions())
+        .session_patches()
+        .wait(wait(&created, None), automation_permissions(), |_| Ok(()))
         .await
         .unwrap();
 
@@ -493,7 +501,8 @@ async fn reactivation_verifies_only_logs_from_the_new_activation() {
     force_deadline(state, &created, Utc::now() - chrono::Duration::seconds(1));
     assert_eq!(state.cleanup_expired_automation().await.unwrap(), 1);
     let restored = state
-        .extend_session_json_rewrite(
+        .session_patches()
+        .extend(
             extension(&created, "verification-after-renewal"),
             CLIENT,
             automation_permissions(),
@@ -510,7 +519,8 @@ async fn reactivation_verifies_only_logs_from_the_new_activation() {
     state.upsert_session_async(fresh).await;
 
     let result = state
-        .wait_for_session_json_rewrite(wait(&restored, None), automation_permissions())
+        .session_patches()
+        .wait(wait(&restored, None), automation_permissions(), |_| Ok(()))
         .await
         .unwrap();
 
@@ -528,10 +538,13 @@ async fn renewed_deadline_allows_an_existing_wait_to_receive_later_evidence() {
         &created,
         Utc::now() + chrono::Duration::milliseconds(150),
     );
-    let wait = state.wait_for_session_json_rewrite(wait(&created, None), automation_permissions());
+    let wait = state
+        .session_patches()
+        .wait(wait(&created, None), automation_permissions(), |_| Ok(()));
     let live_traffic = async {
         let restored = state
-            .extend_session_json_rewrite(
+            .session_patches()
+            .extend(
                 extension(&created, "renew-while-waiting"),
                 CLIENT,
                 automation_permissions(),
@@ -552,4 +565,48 @@ async fn renewed_deadline_allows_an_existing_wait_to_receive_later_evidence() {
     let (result, ()) = tokio::join!(wait, live_traffic);
 
     assert_eq!(result.unwrap()["status"], "verified");
+}
+
+#[tokio::test]
+async fn wait_revocation_before_new_evidence_leaves_no_verification() {
+    let harness = test_harness();
+    let state = &harness.state;
+    let created = create(state).await;
+    let directory = tempfile::tempdir().unwrap();
+    let config_path = directory.path().join("agent-access.json");
+    let mut config = aiproxy_mcp::config::AgentAccessConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    config.permissions.read_sessions = true;
+    config.permissions.read_bodies = true;
+    config.permissions.manage_automation = true;
+    aiproxy_mcp::config::write_config(&config_path, &config).unwrap();
+    let started = tokio::sync::Notify::new();
+    let pending =
+        state
+            .session_patches()
+            .wait(wait(&created, None), automation_permissions(), |record| {
+                let result =
+                    crate::agent_control::recheck_patch_access(directory.path(), &[], record);
+                started.notify_one();
+                result
+            });
+    let revoke_then_capture = async {
+        started.notified().await;
+        config.permissions.read_bodies = false;
+        aiproxy_mcp::config::write_config(&config_path, &config).unwrap();
+        let mut captured = capture("after-revocation", URL, &Utc::now().to_rfc3339(), "1.1");
+        trace(&mut captured, &created, "success");
+        state.upsert_session_async(captured).await;
+    };
+    let (result, ()) = tokio::join!(pending, revoke_then_capture);
+    assert_eq!(result.unwrap_err().code, "PERMISSION_DENIED");
+    let history = state
+        .get_automation_change(GetAutomationChangeParams {
+            change_id: created["changeId"].as_str().unwrap().into(),
+            include_body_values: false,
+        })
+        .unwrap();
+    assert!(history.verifications.is_empty());
 }

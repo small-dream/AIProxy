@@ -385,10 +385,11 @@ TLS 证书缓存机制：
 
 职责：
 
-- 通过 `aiproxy-mcp` stdio sidecar 向 Codex、Claude Code、Cursor 暴露 36 个工具（schema `3.3`）：10 个读取工具、2 个只读诊断工具、1 个 legacy 临时规则读取工具、12 个控制工具与 11 个自动化工具
+- 通过 `aiproxy-mcp` stdio sidecar 向 Codex、Claude Code、Cursor 暴露 37 个工具（schema `4.0`）：11 个读取工具、2 个只读诊断工具、1 个 legacy 临时规则读取工具、12 个控制工具与 11 个自动化工具
 - 复用 `aiproxy-db` 的会话检索、详情、Body、WebSocket、Insights 与规则 trace 查询
 - 在 sidecar 内强制执行 Agent Access 权限、统一脱敏、字段提取、返回上限、cursor 分页与审计
-- 新增共享 crate `aiproxy-agent-control`，定义控制协议 v2、请求/响应信封、操作 DTO、临时授权模型、权限、错误码和描述文件格式
+- 新增共享 crate `aiproxy-agent-control`，定义本地控制协议 v4、请求/响应信封、操作 DTO、临时授权模型、权限、错误码和描述文件格式
+- Patch 的创建、续期、等待验证由桌面进程内的 `SessionPatchService` 执行，共用现有数据库、运行时快照及自动化变更锁。MCP 负责参数解析、按权限定位可见字段与输出脱敏。已发布的 Patch 及其证据以桌面端保存的 `changeId` 为索引，MCP 重连后可以继续验证。尚未应用的计划句柄仅保存在当前 sidecar 内存中。
 - 桌面端 `agent_control` 模块启动本地控制服务，复用现有代理、证书、工作区与 Session 内部实现；不复制业务逻辑
 - sidecar 与桌面端双重校验 Agent Access 启用状态、权限分组、token、参数、短期授权与审计可写性；写操作串行执行并设置 60 秒超时
 - 控制权限分为旧控制组（抓包、系统代理、证书、Session 删除、重放、legacy 临时规则）与默认关闭的自动化组（`manageAutomation`、`manageUserAutomation`、`manageScripts`、`manageCrossHostMappings`、`manageProxiedVerification`、`manageGlobalAutomation`）；旧 `manageRules` 不推导任何新权限
@@ -406,7 +407,7 @@ TLS 证书缓存机制：
 - `diagnose_ai_proxy_issue` 汇总状态、受限应用日志和元数据审计错误，返回 `findings[]`、`nextActions[]` 与 `evidence.evidenceStatus`；用于 AIProxy 自身故障，不替代会话读取工具
 - `replay_session` 通过 `aiproxy-agent-control` 调用桌面端现有的 `send_direct_request_bytes`，从已持久化会话恢复方法、URL、Headers 与二进制请求 Body；严格锁定原始 host，不经过代理监听端口、用户规则或 Agent 规则。为控制外部副作用，桌面端串行执行并限制为每分钟 10 次
 - 自动化写入由 `apps/desktop/src-tauri/src/automation.rs` 的 `AutomationService`（以 `AppState` 方法暴露）协调：先 validate，再准备托管资产与目标规则，最后在同一 SQLite 事务写入业务数据、ownership、change items 与 change set，随后发布统一运行时并记录 `active`
-- 会话临时 JSON 改写由 MCP sidecar 在 `readBodies` 授权下定位字段并脱敏。桌面端使用现有自动化写协调器，并持有代理生命周期锁完成 HTTP/2 预检与发布。代理核心按来源会话的 origin、路径和选定查询参数匹配，响应阶段检查过期时间并只改写目标已存在的字段。
+- 会话临时 JSON 改写由 MCP sidecar 在 `readBodies` 授权下定位字段并脱敏。桌面端在审批前从来源会话解析目标工作区及匹配范围，使用现有自动化写协调器，并在代理生命周期锁内复核授权、匹配范围及 HTTP/2 预检。临时正文授权按本次读取预留一次额度，字段发现和发布共用该额度。代理核心按来源会话的 origin、路径和选定查询参数匹配，响应阶段检查过期时间并只改写目标已存在的字段。
 - 续期在同一个 SQLite 事务写入到期时间和幂等回执，再替换运行时快照中的该条改写。已过期的规则恢复时更新激活时间。等待验证在锁外查询完成会话，且在写入现有外部验证记录之前复核激活时间和资源版本。证据使用持久化的响应字段及目标 Rewrite 追踪。
 - `crates/db/src/automation.rs` 维护 `automation_resources`、`automation_change_sets`、`automation_change_items`、`automation_experiments`、`automation_verifications`；数据库是资源所有权、change 状态、实验、验证与清理状态的权威来源
 - `AppState::automation_mutation_lock` 串行化所有 workspace 的自动化写入；Rules 页 Rewrite / Map 保存与删除、legacy 临时规则发布、TTL 清理、回滚、提升和 clear 都获取同一把锁。`AgentRuleRegistry::mutation_lock` 保护 legacy 临时规则注册表
@@ -433,9 +434,9 @@ TLS 证书缓存机制：
 - Unix：`<data-dir>/agent-control.sock`，权限 `0600`；Windows：仅当前用户 ACL 的 Named Pipe。两种平台均不开放 TCP 端口。
 - 描述文件：`<data-dir>/agent-control.json`，包含协议版本、端点、随机 token、PID、应用版本与启动时间；Unix `0600`，应用退出时删除。
 - 只读 `get_app_status` 不自动启动应用；写工具在控制通道不可用时自动拉起桌面端。控制通道不可用时，只读工具仍按原有数据库/心跳路径工作。
-- 控制协议 v2 在 `ControlRequest` additive 增加 `clientName`、`clientVersion`、`agentInstanceId`、`grantIds` 与 `actionFingerprint`，并新增 `RequestAgentGrant` / `ConsumeAgentGrant`。桌面端与 sidecar 必须同步升级；未知操作和版本不一致返回带升级/重启提示的 `CONTROL_UNAVAILABLE`。
-- additive 操作 `readDiagnosticLogs` 复用控制协议 v2，不新增权限。桌面端只读取当前日志前缀下最近 15 个日滚动文件与 `agent-audit.jsonl`，单次最多 120 行 / 64 KiB / 40 条审计；sidecar 再执行脱敏与单行截断，不开放任意路径。
-- additive 写操作 `replaySession`、`createAgentRule`、`listAgentRules`、`removeAgentRules` 同样复用协议 v2，分别要求 `sendRequests` 与 `manageRules`；自动化操作 `listAutomationResources`、`getAutomationResource`、`validateAutomationPlan`、`applyAutomationPlan`、`verifyAutomationChange`、`getAutomationChange`、`rollbackAutomationChange`、`clearAgentAutomation` 复用协议 v2 并要求 `manageAutomation`，目标资源与代理验证在桌面端继续做细粒度权限检查。
+- 控制协议 v4 的 `ControlRequest` 包含 `clientName`、`clientVersion`、`agentInstanceId`、`grantIds` 与 `actionFingerprint`，并新增 `RequestAgentGrant` / `ConsumeAgentGrant`。桌面端与 sidecar 必须同步升级；未知操作和版本不一致返回带升级/重启提示的 `CONTROL_UNAVAILABLE`。
+- 操作 `readDiagnosticLogs` 复用本地控制协议，不新增权限。桌面端只读取当前日志前缀下最近 15 个日滚动文件与 `agent-audit.jsonl`，单次最多 120 行 / 64 KiB / 40 条审计；sidecar 再执行脱敏与单行截断，不开放任意路径。
+- additive 写操作 `replaySession`、`createAgentRule`、`listAgentRules`、`removeAgentRules` 同样复用本地控制协议 v4，分别要求 `sendRequests` 与 `manageRules`；自动化操作 `listAutomationResources`、`getAutomationResource`、`validateAutomationPlan`、`applyAutomationPlan`、`verifyAutomationChange`、`getAutomationChange`、`rollbackAutomationChange`、`clearAgentAutomation` 复用本地控制协议 v4 并要求 `manageAutomation`，目标资源与代理验证在桌面端继续做细粒度权限检查。
 - 审计日志在动作前确认可写，失败返回 `AUDIT_UNAVAILABLE` 且不执行；控制动作由桌面端作为权威写入点，成功与失败都记录工具、动作摘要、真实客户端身份、耗时和错误码，不记录凭据或 Body。sidecar 不重复记录已由桌面端执行的控制动作。
 - 撤回权限或授权只停止后续调用，不撤销已经执行的副作用。抓包、系统代理、证书信任、legacy Agent 规则和 Agent 自动化资源必须分别停止、恢复或清理；15 分钟授权到期也不会自动删除已经创建的持久资源。
 

@@ -1043,9 +1043,12 @@ mod tests {
         assert!(headers.value[2].value.starts_with("[EMAIL:"));
 
         let body = redactor.redact_text(
-            r#"{"token":"abc","nested":{"password":"pwd"},"email":"alice@example.com","deviceId":"device-123","ok":true}"#,
+            r#"{"token":"test-token-marker","nested":{"password":"pwd"},"email":"alice@example.com","deviceId":"device-123","ok":true}"#,
         );
-        assert!(!body.value.contains("abc"));
+        let parsed: Value = serde_json::from_str(&body.value).unwrap();
+        assert_eq!(parsed["token"], REDACTED_VALUE);
+        assert_eq!(parsed["nested"]["password"], REDACTED_VALUE);
+        assert!(!body.value.contains("test-token-marker"));
         assert!(!body.value.contains("pwd"));
         assert!(!body.value.contains("alice@example.com"));
         assert!(!body.value.contains("device-123"));

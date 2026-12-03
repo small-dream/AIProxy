@@ -43,7 +43,10 @@ pub async fn get_automation_change(
     let state = Arc::clone(state.inner());
     run_blocking_command("get_automation_change", move || {
         state
-            .get_automation_change(GetAutomationChangeParams { change_id })
+            .get_automation_change(GetAutomationChangeParams {
+                include_body_values: false,
+                change_id,
+            })
             .map_err(automation_error)
     })
     .await

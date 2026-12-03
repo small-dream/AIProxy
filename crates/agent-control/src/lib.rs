@@ -11,7 +11,7 @@ mod grant;
 pub use automation::*;
 pub use grant::*;
 
-pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
+pub const CONTROL_PROTOCOL_VERSION: u16 = 4;
 pub const CONTROL_DESCRIPTOR_FILE: &str = "agent-control.json";
 // A configure_workspace request may legitimately carry 500 include rules and
 // 500 exclude rules, each up to 1 KiB. Keep a hard bound without rejecting a
@@ -80,9 +80,10 @@ pub enum ControlOperation {
     GetAutomationResource(GetAutomationResourceParams),
     ValidateAutomationPlan(ValidateAutomationPlanParams),
     ApplyAutomationPlan(ApplyAutomationPlanParams),
-    CreateSessionJsonRewrite(CreateSessionJsonRewriteParams),
-    ExtendSessionJsonRewrite(ExtendSessionJsonRewriteParams),
-    WaitForSessionJsonRewrite(WaitForSessionJsonRewriteParams),
+    ResolvePatchScope(PatchSource),
+    CreateSessionPatch(ScopedSessionPatch),
+    ExtendSessionPatch(ExtendSessionPatchParams),
+    WaitForSessionPatch(WaitForSessionPatchParams),
     VerifyAutomationChange(VerifyAutomationChangeParams),
     GetAutomationChange(GetAutomationChangeParams),
     RollbackAutomationChange(RollbackAutomationChangeParams),
@@ -92,9 +93,15 @@ pub enum ControlOperation {
 }
 
 impl ControlOperation {
+    pub fn has_reserved_patch_read(&self, permission: ControlPermission) -> bool {
+        permission == ControlPermission::ReadBodies
+            && matches!(self, Self::CreateSessionPatch(p) if p.read_use_id.is_some())
+    }
+
     pub fn required_permissions(&self) -> Vec<ControlPermission> {
         match self {
             Self::GetStatus
+            | Self::ResolvePatchScope(_)
             | Self::ReadDiagnosticLogs(_)
             | Self::RequestAgentGrant(_)
             | Self::ConsumeAgentGrant(_) => Vec::new(),
@@ -112,6 +119,14 @@ impl ControlOperation {
             Self::CreateAgentRule(_) | Self::ListAgentRules | Self::RemoveAgentRules(_) => {
                 vec![ControlPermission::ManageRules]
             }
+            Self::WaitForSessionPatch(_) | Self::CreateSessionPatch(_) => vec![
+                ControlPermission::ManageAutomation,
+                ControlPermission::ReadBodies,
+            ],
+            Self::GetAutomationChange(params) if params.include_body_values => vec![
+                ControlPermission::ManageAutomation,
+                ControlPermission::ReadBodies,
+            ],
             Self::VerifyAutomationChange(params) => {
                 let mut permissions = vec![ControlPermission::ManageAutomation];
                 if params.mode == "proxy" {
@@ -123,9 +138,7 @@ impl ControlOperation {
             | Self::GetAutomationResource(_)
             | Self::ValidateAutomationPlan(_)
             | Self::ApplyAutomationPlan(_)
-            | Self::CreateSessionJsonRewrite(_)
-            | Self::ExtendSessionJsonRewrite(_)
-            | Self::WaitForSessionJsonRewrite(_)
+            | Self::ExtendSessionPatch(_)
             | Self::GetAutomationChange(_)
             | Self::RollbackAutomationChange(_)
             | Self::ClearAgentAutomation(_) => vec![ControlPermission::ManageAutomation],
@@ -145,8 +158,12 @@ impl ControlOperation {
                 | Self::ListAutomationResources(_)
                 | Self::GetAutomationResource(_)
                 | Self::ValidateAutomationPlan(_)
-                | Self::CreateSessionJsonRewrite(CreateSessionJsonRewriteParams {
-                    mode: SessionJsonRewriteMode::Preview,
+                | Self::ResolvePatchScope(_)
+                | Self::CreateSessionPatch(ScopedSessionPatch {
+                    patch: CreateSessionPatchParams {
+                        mode: SessionPatchMode::Preview,
+                        ..
+                    },
                     ..
                 })
                 | Self::GetAutomationChange(_)
@@ -176,9 +193,10 @@ impl ControlOperation {
             Self::GetAutomationResource(_) => "getAutomationResource",
             Self::ValidateAutomationPlan(_) => "validateAutomationPlan",
             Self::ApplyAutomationPlan(_) => "applyAutomationPlan",
-            Self::CreateSessionJsonRewrite(_) => "createSessionJsonRewrite",
-            Self::ExtendSessionJsonRewrite(_) => "extendSessionJsonRewrite",
-            Self::WaitForSessionJsonRewrite(_) => "waitForSessionJsonRewrite",
+            Self::ResolvePatchScope(_) => "resolvePatchScope",
+            Self::CreateSessionPatch(_) => "createSessionPatch",
+            Self::ExtendSessionPatch(_) => "extendSessionPatch",
+            Self::WaitForSessionPatch(_) => "waitForSessionPatch",
             Self::VerifyAutomationChange(_) => "verifyAutomationChange",
             Self::GetAutomationChange(_) => "getAutomationChange",
             Self::RollbackAutomationChange(_) => "rollbackAutomationChange",
@@ -212,9 +230,9 @@ impl ControlOperation {
             Self::GetAutomationResource(_) => "get_automation_resource",
             Self::ValidateAutomationPlan(_) => "validate_automation_plan",
             Self::ApplyAutomationPlan(_) => "apply_automation_plan",
-            Self::CreateSessionJsonRewrite(_) => "create_session_json_rewrite",
-            Self::ExtendSessionJsonRewrite(_) => "extend_session_json_rewrite",
-            Self::WaitForSessionJsonRewrite(_) => "wait_for_session_json_rewrite",
+            Self::ResolvePatchScope(_) | Self::CreateSessionPatch(_) => "create_session_patch",
+            Self::ExtendSessionPatch(_) => "extend_session_patch",
+            Self::WaitForSessionPatch(_) => "wait_for_session_patch",
             Self::VerifyAutomationChange(_) => "verify_automation_change",
             Self::GetAutomationChange(_) => "get_automation_change",
             Self::RollbackAutomationChange(_) => "rollback_automation_change",
@@ -296,19 +314,22 @@ impl ControlOperation {
                 params.plan.lifecycle,
                 params.plan.upserts.resource_count() + params.plan.deletes.len()
             ),
-            Self::CreateSessionJsonRewrite(params) => match params.mode {
-                SessionJsonRewriteMode::Preview => "Preview a session JSON response rewrite".into(),
-                SessionJsonRewriteMode::Create => {
-                    "Create a temporary session JSON response rewrite".into()
-                }
+            Self::ResolvePatchScope(_) => "Resolve the captured patch match scope".into(),
+            Self::CreateSessionPatch(params) => match params.patch.mode {
+                SessionPatchMode::Preview => format!(
+                    "Preview a temporary session JSON response patch with {} fields",
+                    params.patch.ops.len()
+                ),
+                SessionPatchMode::Create => format!(
+                    "Create a temporary session JSON response patch with {} fields",
+                    params.patch.ops.len()
+                ),
             },
-            Self::ExtendSessionJsonRewrite(params) => format!(
-                "Extend a temporary session JSON response rewrite by {} seconds",
+            Self::ExtendSessionPatch(params) => format!(
+                "Extend a temporary session JSON response patch by {} seconds",
                 params.additional_seconds
             ),
-            Self::WaitForSessionJsonRewrite(_) => {
-                "Wait for captured response rewrite evidence".into()
-            }
+            Self::WaitForSessionPatch(_) => "Wait for captured response patch evidence".into(),
             Self::ApplyAutomationPlan(params) => format!(
                 "Apply {} automation plan to {}",
                 params.plan.lifecycle,
@@ -345,6 +366,7 @@ impl ControlOperation {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ControlPermission {
+    ReadBodies,
     ControlCapture,
     ControlSystemProxy,
     ManageCertificates,
@@ -357,6 +379,15 @@ pub enum ControlPermission {
     ManageCrossHostMappings,
     ManageProxiedVerification,
     ManageGlobalAutomation,
+}
+
+impl ControlPermission {
+    pub fn denied_code(self) -> &'static str {
+        match self {
+            Self::ReadBodies => "PERMISSION_DENIED",
+            _ => "CONTROL_PERMISSION_DENIED",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

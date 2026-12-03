@@ -314,7 +314,7 @@ Agent 应使用以下闭环验证自动化改写：
 1. `validate_automation_plan` 检查匹配条件、优先级、冲突与 `planHash`。
 2. `apply_automation_plan` 应用计划，并确认 change 为 `active`、运行时版本已发布。
 3. `verify_automation_change` 选择 `offline`、`proxy` 或 `external` 记录断言。
-4. `get_automation_change` 查看资源前后版本、证据、限制与清理状态。
+4. `get_automation_change` 查看资源前后版本、证据、限制与清理状态。历史正文实测值还需当前会话和正文读取权限；按需传 `includeBodyValues:true` 申请。
 5. 任务结束调用 `rollback_automation_change` 或 `clear_agent_automation`。
 
 `offline` 只证明离线匹配与变换；`proxy` 证明受控请求经过 AIProxy 后得到预期 HTTP 结果；`external` 证明真实客户端在 change 激活后产生了匹配会话。三者都不能单独证明页面已正确渲染。Agent 的 `replay_session` **不会经过改写规则**，不能作为规则生效证据；使用 `external` 时，必须先让真实客户端或其他测试工具重新发起请求，再把新会话交给验证工具。

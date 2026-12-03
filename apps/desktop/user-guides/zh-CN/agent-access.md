@@ -104,6 +104,8 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 - 需要继续下钻时，根据 `valueSummary.keys[].name` 拼接更具体的 `jsonPaths`，不要为了发现或读取已知字段而分页完整消息体。
 - `textQuery` 对 JSON 消息体使用流式脱敏与分块搜索，上限为 16 MiB；超过上限时会明确提示改用 `jsonPaths` 读取目标字段。大消息体的文本搜索应与字段提取拆成不同调用。
 - 单路径最多返回 256 个匹配；超限时保留已有结果并标记 `resultLimit`。单次字段载荷超过 960 KiB 时，未保存的路径带 `omittedByResultLimit=true`，应拆成更小的 `jsonPaths` 调用。`decodedSizeBytes` 是完整消息体大小，`returnedBytes` 与 `viewSizeBytes` 只描述本次提取结果。
+- 只知道键名、不知道路径时，用 `findKeys` 传 1-5 个大小写精确的键名。结果按 `jsonPath` 与 `valueType` 列出所有可见同名字段，最多 20 项；敏感字段及其子树不参与发现，超出上限时 `resultLimit=true`。
+- 需要同时读取请求和响应时，用 `part="both"` 并分别提供 `requestJsonPaths` 与 `responseJsonPaths`（各最多 20 条）。两侧独立返回字段或结构化错误，一次调用即可拿到上下文。`findKeys` 与 `part="both"` 都是只读且默认脱敏，不能与 `jsonPaths`、文本搜索、分页、表单或 raw/base64/metadata 混用。
 
 ## 按 JSON 字段搜索会话
 
@@ -202,21 +204,31 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 - 改写重定向只能指向规则匹配主机上的 HTTP/S URL。跨主机重定向返回 `FEATURE_NOT_AVAILABLE`；即使开启“映射到其他主机”也不能绕过。
 - 首版 `Map Remote`、DNS、脚本、弱网预设 / 规则、断点、弱网 activation、global scope、跨主机重定向和跨主机映射写入均返回 `FEATURE_NOT_AVAILABLE`。
 
-#### 从抓包创建临时 JSON 改写
+#### 从抓包创建临时 JSON 响应 Patch
 
-有包含目标字段的抓包时，可以让 Agent 使用 `create_session_json_rewrite`。例如，指定会话 ID、字段 `hide_user_name` 和数字 `1`。这个工具需要 **读取响应体**（`readBodies`）和 **管理自动化**（`manageAutomation`）权限。默认只预览，创建时指定 `mode=create` 并提供重试可复用的 `idempotencyKey`。规则默认生效 10 分钟。
+有包含目标字段的抓包时，可以让 Agent 使用 `create_session_patch`。单字段改写就是 `jsonOps` 中只有一个元素；多字段改写一次可提交 1-30 个 `set`。工具需要 **读取会话**、**读取响应体**（`readBodies`）和 **管理自动化**（`manageAutomation`）权限。默认只预览，创建时指定 `mode=create` 并提供重试可复用的 `idempotencyKey`。规则默认生效 10 分钟。
 
-匹配范围来自抓包请求，包含主机、端口、路径、HTTP 方法及可识别的路由参数。字段同名或匹配范围有歧义时，Agent 会收到候选路径或待选参数。若当前匹配流量走 HTTP/2，工具会提示响应体改写会被跳过，并报告工作区保存值和运行值。需要切换时，在工作区设置中关闭 HTTP/2 并重新启动抓包，再申请创建。
+目标必须在响应中已存在且可见：标量只能替换为 JSON 标量，已有数组只能清空为 `[]`。重复路径、父子重叠、敏感目标以及命中脱敏规则的原值或替换值都会被拒绝。匹配范围来自抓包请求，包含主机、端口、路径、HTTP 方法及可识别的路由参数。字段同名或匹配范围有歧义时，Agent 会收到候选路径或待选参数。若当前匹配流量走 HTTP/2，工具会提示响应体改写会被跳过，并报告工作区保存值和运行值。需要切换时，在工作区设置中关闭 HTTP/2 并重新启动抓包，再申请创建。
 
-`active` 表示规则已加载。让 Agent 使用 `wait_for_session_json_rewrite`，传入本次创建返回的 `changeId`，然后在真实客户端重新打开对应页面。工具要求读取会话、读取响应体和管理自动化权限。它会在最多 30 秒内检查目标规则追踪和响应字段，返回已验证、跳过、值或追踪不符、超时或规则过期。证据记录可通过 `get_automation_change` 查看。要继续检查后续请求，可以传回验证结果中的 `watermark`。
+`active` 表示规则已加载。让 Agent 使用 `wait_for_session_patch`，传入本次创建返回的 `changeId`，然后在真实客户端重新打开对应页面。工具要求读取会话、读取响应体和管理自动化权限。它会在最多 30 秒内检查目标规则追踪和每项预期，返回已验证、跳过、值或追踪不符、证据不足、超时或规则过期；有会话证据时，`assertions[]` 为每个字段给出路径、脱敏的期望和实际值、`valueAvailable` 与 `passed`。超时或过期时数组为空。证据记录可通过 `get_automation_change` 查看。要继续检查后续请求，可以传回验证结果中的 `watermark`。
 
-需要继续调试时，使用 `extend_session_json_rewrite`，传入 `ruleId`、增加的秒数和重试时复用的 `idempotencyKey`。工具要求管理自动化权限。有效规则从原到期时间向后延长，剩余有效期最多一小时。到期的规则重新通过预检后，从新的激活时间计时，并继续使用原规则 ID。
+**MCP 断开后继续验证。** 保持 AIProxy 桌面端运行。重新连接后，把原 `changeId` 传给 `wait_for_session_patch`，无需再次创建规则。把上次返回的 `watermark` 作为 `afterWatermark` 即可从上次检查的位置继续。省略它会从本次激活开始查找，也能找到断线期间完成的请求。新连接按当前权限执行，「请求时询问」可能需要再次批准。
+
+审批窗口显示工作区、方法和包含所选查询参数的匹配地址。审批期间切换工作区或匹配条件改变时，创建会返回 `SCOPE_CONFLICT`。请切回目标工作区重新预览。选择一次性正文授权时，本次字段读取和创建共用一次额度。
+
+断线期间可以用桌面 Compose 调试同一地址。恢复等待后，工具会跳过这些直发请求，用经过代理的真实客户端会话作为证据。等待期间撤回读取权限会终止取证。同一验证的即时结果和历史记录使用等待开始时绑定的 Patch 运行时版本（`runtimeGeneration`）。
+
+历史查询保留验证 ID、证据会话 ID 和断言结论。关闭会话或正文读取时，历史记录省略从正文得到的实际值。正文权限为「请求时询问」时，确实需要这些值可以让 Agent 用 `includeBodyValues:true` 请求本次授权。
+
+工具结果中的 `ok` 表示调用是否成功。调用成功后读 `data.status` 判断是否已验证，失败时读 `error.code`。两种结果都带有 `meta.schemaVersion` 和耗时 `meta.tookMs`。
+
+需要继续调试时，使用 `extend_session_patch`，传入 `ruleId`、增加的秒数和重试时复用的 `idempotencyKey`。工具要求管理自动化权限。有效规则从原到期时间向后延长，剩余有效期最多一小时。到期的规则重新通过预检后，从新的激活时间计时，并继续使用原规则 ID。
 
 其他自动化计划按以下顺序执行：
 
 1. `list_automation_resources` / `get_automation_resource` 读取资源、所有权与当前版本。
-2. `validate_automation_plan` 生成 `planHash`、`scopeHash`、冲突摘要与 warning，不写库、不改运行时。
-3. `apply_automation_plan` 使用上一步的哈希和稳定的 `idempotencyKey` 应用计划；只有变更集进入 `active` 且统一运行时发布成功才视为成功。
+2. `validate_automation_plan` 接收完整计划并返回冲突摘要与警告，不写库、不改运行时。校验通过时返回 10 分钟有效的 `planId`，下一步只需传它。若同一 `idempotencyKey` 与计划已经生效，则返回 `alreadyApplied=true` 和原 `changeId`，可直接结束。
+3. `apply_automation_plan` 只接受 `{"planId":"..."}`，完整计划与两个哈希不回传客户端；首次写入仍由桌面端复核权限、指纹、所有权与作用域。只有变更集进入 `active` 且统一运行时发布成功才视为成功。句柄过期、被淘汰、跨客户端或 sidecar 重启时返回 `PLAN_HANDLE_EXPIRED`，需把原计划和原 `idempotencyKey` 重新交给 validate。
 4. `verify_automation_change` 执行断言并记录证据。验证前必须确认 change 仍为 `active`，目标资源版本仍等于 `versionAfter`。
 5. `get_automation_change` 读取 change、资源前后快照、实验状态、验证记录、清理状态和 `runtimeGeneration`。
 6. 结束时按任务要求调用 `rollback_automation_change` 或 `clear_agent_automation`，并再次确认没有可见残留资源。
@@ -306,6 +318,7 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 | `FEATURE_NOT_AVAILABLE` | 首版尚未开放该资源类型或操作，例如远程映射、DNS、脚本、弱网、断点、global scope 或 activation。不要通过开启预留权限绕过。 |
 | `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT` | 计划或作用域已经变化。重新读取资源、执行 `validate_automation_plan`，不要手工沿用旧哈希。 |
 | `IDEMPOTENCY_CONFLICT` | 同一 `idempotencyKey` 已用于另一份计划。读取返回的 `changeId`，使用新的 key 或复用原计划。 |
+| `PLAN_HANDLE_EXPIRED` | `planId` 已过期、被淘汰、来自其他 sidecar/客户端，或 sidecar 已重启。把原计划和原 `idempotencyKey` 重新交给 validate；已生效会返回 `alreadyApplied=true`。 |
 | `RESOURCE_VERSION_MISMATCH` | 目标资源版本已变化。重新 `get_automation_resource`、校验并生成新计划，不能把旧证据套到新资源。 |
 | `PATH_NOT_APPROVED` | 本地映射路径不在批准根目录、文件不存在、不是普通文件或存在符号链接逃逸。检查批准根目录与文件路径。 |
 | `ORIGIN_NOT_ALLOWED` | 代理验证目标不在独立站点来源白名单中。先在设置中添加精确站点来源。 |

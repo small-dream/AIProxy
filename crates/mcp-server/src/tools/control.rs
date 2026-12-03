@@ -1,7 +1,7 @@
 use aiproxy_agent_control::{
-    ConfigureWorkspaceParams, ControlOperation, DeleteSessionsParams, GenerateCertificateParams,
-    SetSystemProxyParams, SslProxyEntryDto, SslProxyingSettingsDto, WorkspaceParams,
-    CONTROL_PROTOCOL_VERSION,
+    ConfigureWorkspaceParams, ControlOperation, ControlPermission, DeleteSessionsParams,
+    GenerateCertificateParams, SetSystemProxyParams, SslProxyEntryDto, SslProxyingSettingsDto,
+    WorkspaceParams, CONTROL_PROTOCOL_VERSION,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -291,17 +291,24 @@ pub(crate) fn ensure_permission(
     config: &AgentAccessConfig,
     operation: &ControlOperation,
 ) -> Result<(), ToolError> {
-    for permission in operation.required_permissions() {
+    ensure_permissions(config, &operation.required_permissions())
+}
+
+pub(crate) fn ensure_permissions(
+    config: &AgentAccessConfig,
+    permissions: &[ControlPermission],
+) -> Result<(), ToolError> {
+    for permission in permissions {
         let can_request = config
             .grant_request_policy
-            .get(&capability_for_permission(permission))
+            .get(&capability_for_permission(*permission))
             == Some(&aiproxy_agent_control::AgentGrantRequestPolicy::Ask);
-        if !operation_has_permission(config, permission) && !can_request {
+        if !operation_has_permission(config, *permission) && !can_request {
             return Err(ToolError::new(
-                "CONTROL_PERMISSION_DENIED",
+                permission.denied_code(),
                 format!(
                     "Agent control permission {} is disabled and is not allowed to request temporary approval. Enable it or allow requests in AIProxy Settings > Agent Access.",
-                    permission_label(permission)
+                    permission_label(*permission)
                 ),
             ));
         }

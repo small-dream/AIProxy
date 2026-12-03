@@ -100,6 +100,9 @@ After `search_sessions`, pass its `meta.watermark` as `afterWatermark` to `wait_
 
 When the Agent already knows the target field, use `get_session_body` with `jsonPaths` (for example `$.preferences.local_premade_wizard_config_rc`) instead of paging the full body. JSON extraction is streamed: one body may be scanned up to 64 MiB and a batch field request has a 256 MiB scan budget, while only the requested fields are returned.
 
+- When only the key name is known, pass `findKeys` with 1-5 case-sensitive names. Results list every visible match as `jsonPath` plus `valueType`, up to 20 entries; sensitive fields and subtrees are excluded and overflow sets `resultLimit=true`.
+- To read both sides at once, use `part="both"` with `requestJsonPaths` and `responseJsonPaths` (up to 20 each). Each side returns fields or a structured error independently. `findKeys` and `part="both"` are read-only and redacted by default, and cannot be combined with `jsonPaths`, text search, pagination, forms, or raw/base64/metadata.
+
 - A single target value is limited to 64 KiB. When an object or array is larger, the result has `truncated=true` and a one-level `valueSummary` with at most 32 direct keys or 16 array items.
 - To drill down, append a child key from `valueSummary.keys[].name` to `jsonPaths`; do not page the full body to discover or retrieve a known field.
 - `textQuery` uses streaming redaction and chunked search for JSON bodies, with a 16 MiB limit. Above that limit the error points you to `jsonPaths` for the target field. Split text search from field extraction for large bodies.
@@ -202,21 +205,31 @@ This release supports:
 - Rewrite Redirect targets must be HTTP/S URLs on the host matched by the rule. A cross-host Redirect returns `FEATURE_NOT_AVAILABLE`; enabling **Map to other hosts** does not bypass it.
 - In this release, Map Remote, DNS, Script, Throttle Profile / Rule, Breakpoint, Throttle activation, global scope, cross-host Redirects, and cross-host mapping writes all return `FEATURE_NOT_AVAILABLE`.
 
-#### Create a temporary JSON rewrite from a capture
+#### Create a temporary JSON response patch from a capture
 
-Ask the Agent to use `create_session_json_rewrite` when a capture contains the target field. For example, supply a session ID, the field `hide_user_name`, and the number `1`. The tool requires **Read bodies** (`readBodies`) and **Manage automation** (`manageAutomation`). It previews by default. To create a rule, specify `mode=create` and provide an `idempotencyKey` to reuse on retries. The default lifetime is 10 minutes.
+Ask the Agent to use `create_session_patch` when a capture contains the target fields. A single-field rewrite is just one `jsonOps` element; one call may submit 1-30 `set` operations. The tool requires **Read sessions**, **Read bodies** (`readBodies`), and **Manage automation** (`manageAutomation`). It previews by default. To create a rule, specify `mode=create` and provide an `idempotencyKey` to reuse on retries. The default lifetime is 10 minutes.
 
-The matching scope comes from the captured request and includes its host, port, path, HTTP method, and any inferred routing parameter. The tool returns choices when the field or scope is ambiguous. When current matching traffic uses HTTP/2, the tool reports that body rewriting would be skipped and shows both the saved and running settings. If needed, turn off HTTP/2 for the workspace, restart capture, and retry creation.
+Each target must already exist and be visible: a scalar can only receive a JSON scalar, and an existing array can only be cleared to `[]`. Duplicate paths, parent/child overlap, sensitive targets, and original or replacement values matching redaction rules are rejected. The matching scope comes from the captured request and includes its host, port, path, HTTP method, and any inferred routing parameter. The tool returns choices when a field or the scope is ambiguous. When current matching traffic uses HTTP/2, the tool reports that body rewriting would be skipped and shows both the saved and running settings. If needed, turn off HTTP/2 for the workspace, restart capture, and retry creation.
 
-`active` means the rule is loaded. Ask the Agent to call `wait_for_session_json_rewrite` with the returned `changeId`, then reopen the relevant screen in the real client. The tool requires Read sessions, Read bodies, and Manage automation. It checks the rule trace and captured response value within 30 seconds and reports verified, skipped, mismatch, timeout, or expiry. Read the evidence record with `get_automation_change`. Pass the returned `watermark` to check a later request.
+`active` means the rule is loaded. Ask the Agent to call `wait_for_session_patch` with the returned `changeId`, then reopen the relevant screen in the real client. The tool requires Read sessions, Read bodies, and Manage automation. It checks the rule trace and every saved expectation within 30 seconds and reports verified, skipped, mismatch, insufficient evidence, timeout, or expiry. With session evidence, `assertions[]` contains each field’s path, redacted expected and actual values, `valueAvailable`, and `passed`. It is empty on timeout or expiry. Read the evidence record with `get_automation_change`. Pass the returned `watermark` to check a later request.
 
-To continue debugging, call `extend_session_json_rewrite` with the `ruleId`, the number of seconds to add, and an `idempotencyKey` for retries. The tool requires Manage automation. An active rule is extended from its original expiry, with at most one hour remaining. An expired rule retains its ID and gets a new activation time after passing preflight.
+**Resume verification after an MCP disconnect.** Keep AIProxy Desktop running. Reconnect and call `wait_for_session_patch` with the original `changeId`. Reuse the last `watermark` as `afterWatermark` to continue from the last check. Omit it to search from the current activation, including requests captured while disconnected. The new connection checks the current permissions and may ask for approval again. You can resume without recreating the rule.
+
+The approval shows the workspace, HTTP method, and matching URL with the selected query parameters. If the workspace or match changes during approval, creation returns `SCOPE_CONFLICT`. Preview again in the intended workspace. A one-time body approval covers field discovery and creation in the same call.
+
+You can use Compose on the same URL while MCP is disconnected. On reconnect, verification skips direct Compose requests and uses the real client session captured through the proxy. Revoking read access during a wait stops evidence collection. The immediate result and its history record both use the Patch’s `runtimeGeneration` from the start of the wait.
+
+History retains the verification ID, evidence session ID, and assertion outcome. Disabling session or body access hides observed body values. When body access is set to **Ask**, the Agent can pass `includeBodyValues:true` to request those values for this change.
+
+Read `ok` to see if the tool call succeeded. On success, read `data.status` for the verification outcome. On failure, read `error.code`. Both results include `meta.schemaVersion` and the elapsed time in `meta.tookMs`.
+
+To continue debugging, call `extend_session_patch` with the `ruleId`, the number of seconds to add, and an `idempotencyKey` for retries. The tool requires Manage automation. An active rule is extended from its original expiry, with at most one hour remaining. An expired rule retains its ID and gets a new activation time after passing preflight.
 
 For other automation plans, use this sequence:
 
 1. `list_automation_resources` / `get_automation_resource` to read resources, ownership, and current versions.
-2. `validate_automation_plan` to obtain `planHash`, `scopeHash`, conflicts, and warnings without writing the database or publishing the runtime.
-3. `apply_automation_plan` with those hashes and a stable `idempotencyKey`. Success requires the change set to become `active` and the unified runtime snapshot to publish successfully.
+2. `validate_automation_plan` with the complete plan to obtain conflicts and warnings without writing the database or publishing the runtime. A successful validation returns a `planId` valid for 10 minutes; apply takes only that handle. If the same `idempotencyKey` and plan are already active, validation returns `alreadyApplied=true` and the original `changeId` instead.
+3. `apply_automation_plan` with exactly `{"planId":"..."}`; the complete plan and both hashes stay in the sidecar cache. The desktop still rechecks permissions, fingerprints, ownership, and scope before the first write. Success requires the change set to become `active` and the unified runtime snapshot to publish successfully. An expired, evicted, cross-client, or post-restart handle returns `PLAN_HANDLE_EXPIRED`; re-run validation with the original plan and `idempotencyKey`.
 4. `verify_automation_change` to evaluate assertions and record evidence. Before verification, the change must still be `active` and target versions must still equal `versionAfter`.
 5. `get_automation_change` to read the change, before/after resource snapshots, experiment state, verification records, cleanup state, and `runtimeGeneration`.
 6. When the task ends, call `rollback_automation_change` or `clear_agent_automation` as appropriate and confirm there are no visible residual resources.
@@ -305,6 +318,7 @@ If the Agent says it cannot see response bodies, confirm that you connected with
 | `AUDIT_UNAVAILABLE` | The audit log is not writable, so the sensitive action was rejected. Fix data-directory permissions; do not retry in a loop. |
 | `FEATURE_NOT_AVAILABLE` | This resource or operation is not enabled in the first release, including Map Remote, DNS, Script, Throttle, Breakpoint, global scope, and activation. Enabling a reserved permission does not bypass it. |
 | `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT` | The plan or scope changed. Re-read resources and run `validate_automation_plan` again instead of reusing stale hashes. |
+| `PLAN_HANDLE_EXPIRED` | The `planId` expired, was evicted, came from another sidecar/client, or the sidecar restarted. Re-validate with the original plan and `idempotencyKey`; an already-applied change returns `alreadyApplied=true`. |
 | `IDEMPOTENCY_CONFLICT` | The same `idempotencyKey` was used for a different plan. Inspect the returned `changeId`, then use a new key or the original plan. |
 | `RESOURCE_VERSION_MISMATCH` | A target resource changed. Re-read it with `get_automation_resource`, validate again, and generate a new plan; never attach old evidence to the new version. |
 | `PATH_NOT_APPROVED` | A Map Local path is outside the approved roots, missing, not a regular file, or escapes through a symlink. Check the approved roots and file path. |

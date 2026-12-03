@@ -314,7 +314,7 @@ Use this closed loop to verify an automation Rewrite:
 1. `validate_automation_plan` checks match conditions, priority, conflicts, and returns `planHash`.
 2. `apply_automation_plan` applies the plan; confirm the change is `active` and a runtime generation was published.
 3. `verify_automation_change` records assertions with `offline`, `proxy`, or `external` evidence.
-4. `get_automation_change` shows before/after versions, evidence, limitations, and cleanup state.
+4. `get_automation_change` shows before/after versions, evidence, limitations, and cleanup state. Historical body values require current session and body access. Pass `includeBodyValues:true` to request them explicitly.
 5. Call `rollback_automation_change` or `clear_agent_automation` when the task ends.
 
 `offline` proves only offline matching and transformation. `proxy` proves the expected HTTP result for a controlled request through AIProxy. `external` proves that a real client produced a matching session after activation. None proves correct visual rendering on its own. Agent `replay_session` **does not pass through Rewrite rules** and is never evidence that the rule worked. For `external`, have the real client or another test tool resend first, then pass the new session to the verifier.

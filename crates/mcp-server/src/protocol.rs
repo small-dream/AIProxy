@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::context::Freshness;
 
-pub const MCP_TOOL_SCHEMA_VERSION: &str = "3.3";
+pub const MCP_TOOL_SCHEMA_VERSION: &str = "4.0";
 
 /// Stable envelope shared by every AIProxy MCP tool. Tool-specific payloads
 /// live under `data`; this schema only promises the top-level result shape.
@@ -17,7 +17,14 @@ pub fn envelope_output_schema() -> Arc<JsonObject> {
         "properties": {
             "ok": { "type": "boolean" },
             "data": { "type": "object" },
-            "meta": { "type": "object" },
+            "meta": {
+                "type": "object",
+                "properties": {
+                    "schemaVersion": { "const": MCP_TOOL_SCHEMA_VERSION },
+                    "tookMs": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["schemaVersion", "tookMs"]
+            },
             "error": {
                 "type": "object",
                 "properties": {
@@ -30,8 +37,12 @@ pub fn envelope_output_schema() -> Arc<JsonObject> {
                 "additionalProperties": true
             }
         },
-        "required": ["ok"],
-        "additionalProperties": true
+        "required": ["ok", "meta"],
+        "oneOf": [
+            { "properties": { "ok": { "const": true } }, "required": ["data"], "not": { "required": ["error"] } },
+            { "properties": { "ok": { "const": false } }, "required": ["error"], "not": { "required": ["data"] } }
+        ],
+        "additionalProperties": false
     });
     Arc::new(schema.as_object().cloned().unwrap_or_default())
 }
@@ -163,7 +174,7 @@ pub fn success_result(data: Value, meta: ToolMeta, started: std::time::Instant) 
     }))
 }
 
-pub fn error_result(error: ToolError) -> CallToolResult {
+pub fn error_result(error: ToolError, started: std::time::Instant) -> CallToolResult {
     let mut error_json = json!({
         "code": error.code,
         "message": error.message,
@@ -175,6 +186,7 @@ pub fn error_result(error: ToolError) -> CallToolResult {
     CallToolResult::structured_error(json!({
         "ok": false,
         "error": error_json,
+        "meta": { "schemaVersion": MCP_TOOL_SCHEMA_VERSION, "tookMs": started.elapsed().as_millis() as u64 },
     }))
 }
 

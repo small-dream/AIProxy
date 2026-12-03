@@ -2335,7 +2335,7 @@ type ShowLogFileOutput = string; // 日志文件的绝对路径
 - 调用时先确保日志目录与文件存在（不存在则创建），再通过 `tauri-plugin-opener` 的 `reveal_item_in_dir` 在文件管理器中定位该文件（macOS Finder / Windows Explorer / Linux 文件管理器）
 - 目录创建、文件准备或 reveal 失败时返回错误字符串，前端以 Snackbar 提示
 
-## 6.14 Agent Access / MCP Commands — `已实现（读取 + 受控操作 + 限时授权 + 受控诊断 + 自动化实验，工具契约 3.3）`
+## 6.14 Agent Access / MCP Commands — `已实现（读取 + 受控操作 + 限时授权 + 受控诊断 + 自动化实验，工具契约 4.0）`
 
 Agent Access 让 Codex、Claude Code、Cursor 等本地 Agent 通过 `aiproxy-mcp` stdio sidecar 读取已持久化流量，并按权限分组执行桌面控制。配置和审计文件位于 `aiproxy_db::connection::resolve_db_dir()`：
 
@@ -2343,7 +2343,7 @@ Agent Access 让 Codex、Claude Code、Cursor 等本地 Agent 通过 `aiproxy-mc
 - `agent-audit.jsonl`：仅记录工具名、动作摘要、Agent 控制标记、客户端、耗时、字节数、脱敏/截断状态和错误码；不记录载荷。
 - `agent-grants.json`：进程级临时授权存储；Unix `0600`，Windows 仅当前用户 ACL。应用启动时清空，授权不跨重启恢复。
 - `agent-status.json`：桌面端心跳（`appRunning`、`capturing`、`proxyPort`、`workspaceId`、`captureStartedAt`、`updatedAt`），每 30 秒刷新，不含流量数据；sidecar 用它生成 `meta.captureStatus`。
-- `agent-control.json`：桌面端 Agent 控制描述文件，包含控制协议版本 v2、本地端点、随机 token、PID、应用版本与启动时间；Unix `0600`，Windows 仅当前用户 ACL，应用退出时删除。
+- `agent-control.json`：桌面端 Agent 控制描述文件，包含控制协议版本 v4（桌面端与 sidecar 须匹配）、本地端点、随机 token、PID、应用版本与启动时间；Unix `0600`，Windows 仅当前用户 ACL，应用退出时删除。
 - Unix 控制端点为 `<data-dir>/agent-control.sock`（`0600`）；Windows 使用当前用户 ACL 的 Named Pipe。两种平台都不开放 TCP 端口。
 
 ### `get_agent_access_settings`
@@ -2806,13 +2806,15 @@ type AgentAuditLog = {
 
 ### MCP stdio tool contract
 
-`aiproxy-mcp` 当前工具契约版本为 `3.3`，共 37 个工具：
+`aiproxy-mcp` 当前工具契约版本为 `4.0`，共 37 个工具：
 
 - 11 个读取工具：`list_workspaces`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`get_insights`、`compare_sessions`、`export_session_as_curl`。
 - 2 个只读诊断工具：`get_app_status`、`diagnose_ai_proxy_issue`。
 - 1 个受 `manageRules` 保护的 legacy 临时规则只读工具：`list_agent_rules`。
 - 12 个受权限保护的控制工具：`configure_workspace`、`start_capture`、`stop_capture`、`set_system_proxy`、`generate_certificate`、`open_certificate_installer`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`replay_session`、`create_agent_rule`、`remove_agent_rules`。
-- 11 个自动化工具（4 个只读、6 个写工具及 1 个支持预览与写入的工具）：`list_automation_resources`、`get_automation_resource`、`validate_automation_plan`、`apply_automation_plan`、`verify_automation_change`、`get_automation_change`、`rollback_automation_change`、`clear_agent_automation`、`create_session_json_rewrite`、`extend_session_json_rewrite`、`wait_for_session_json_rewrite`。
+- 11 个自动化工具（4 个只读、6 个写工具及 1 个支持预览与写入的工具）：`list_automation_resources`、`get_automation_resource`、`validate_automation_plan`、`apply_automation_plan`、`verify_automation_change`、`get_automation_change`、`rollback_automation_change`、`clear_agent_automation`、`create_session_patch`、`extend_session_patch`、`wait_for_session_patch`。
+
+`v4.0` 是同步升级的破坏性工具合约：`apply_automation_plan` 只接受 `{planId}`，`create_session_patch` 同时承担单字段与多字段改写，`extend_session_patch` 与 `wait_for_session_patch` 取代旧续期 / 等待工具，退役的三个旧工具名不再注册。`get_session_body` 的 `findKeys` / `part="both"` 与 `compare_sessions.ignoreHeaders` 保持 v3.4 形态。
 
 所有工具都声明 `title`、`description` 与 MCP annotations。读取工具为只读；配置、抓包、系统代理、证书和自动化写入关闭 `openWorldHint`；`generate_certificate`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`remove_agent_rules`、`rollback_automation_change` 与 `clear_agent_automation` 标记为破坏性；`replay_session` 标记为 `openWorldHint=true` 且非幂等，客户端应据此提示用户确认。`apply_automation_plan` 为幂等写操作，`verify_automation_change` 为非幂等写操作（代理模式会发起真实受控请求），但它不是破坏性操作。
 
@@ -2823,7 +2825,7 @@ type AgentAuditLog = {
 - 旧控制组：`controlCapture`、`controlSystemProxy`、`manageCertificates`、`deleteSessions`、`sendRequests`、`manageRules`。
 - 自动化组：`manageAutomation`、`manageUserAutomation`、`manageScripts`、`manageCrossHostMappings`、`manageProxiedVerification`、`manageGlobalAutomation`。首版只启用 `manageAutomation`、`manageUserAutomation` 与 `manageProxiedVerification` 的实际写路径；其余三个保留为后续能力的独立授权位，不因开启而开放额外写入口。
 
-所有成功结果返回 `{ ok: true, data, meta }`，错误返回 `{ ok: false, error: { code, message, retryable } }`。`meta` 包含 `schemaVersion`、`dataFreshness`、`latestSessionAt`、`captureStatus`、`captureUpdatedAt`、`truncated`、`redacted`、`nextCursor`、`tookMs`、`readAt`、`auditDegraded`；会话是全局的，不再返回恒为 `null` 的 `workspaceId`。稳定排序：
+所有工具成功时返回 `{ok:true,data,meta}`，业务失败时返回 `{ok:false,error,meta}`。`error` 包含 `code`、`message`、`retryable` 和可选的 `details`。两者的 `meta` 均包含 `schemaVersion="4.0"` 和非负耗时 `tookMs`。已注册工具的参数不符合 Schema 时返回工具错误 `INVALID_ARGUMENT`；未知工具名返回 JSON-RPC 错误。成功响应的 `meta` 包含 `schemaVersion`、`dataFreshness`、`latestSessionAt`、`captureStatus`、`captureUpdatedAt`、`truncated`、`redacted`、`nextCursor`、`tookMs`、`readAt`、`auditDegraded`；会话是全局的，不再返回恒为 `null` 的 `workspaceId`。稳定排序：
 
 - `latestSessionAt`：最新持久化会话的 `startedAt`，无会话时为 `null`；Agent 应据此说明数据截止时间。
 - `captureStatus`：`running` | `stopped` | `unknown`。来自 `agent-status.json` 心跳；文件缺失、解析失败或超过 120 秒未刷新时为 `unknown`，不得据此声称正在实时抓包。
@@ -2926,7 +2928,7 @@ type DiagnoseAiProxyIssueOutput = {
 
 行为与边界：
 
-- 先通过控制通道执行 `getStatus`，再执行新增的 `readDiagnosticLogs`。控制协议保持 `v1`；`readDiagnosticLogs` 是 additive 操作，不需要新增控制权限。旧桌面端不识别该操作时返回 `CONTROL_UNAVAILABLE`，提示桌面端与 sidecar 一起升级。
+- 先通过控制通道执行 `getStatus`，再执行新增的 `readDiagnosticLogs`。控制协议当前为 `v4`；`readDiagnosticLogs` 是 additive 操作，不需要新增控制权限。旧桌面端不识别该操作时返回 `CONTROL_UNAVAILABLE`，提示桌面端与 sidecar 一起升级。
 - 应用日志只读取 AIProxy 日志前缀下最近 15 个日滚动文件；不接受路径参数，不读取任意文件。审计只读取 `<data-dir>/agent-audit.jsonl`，只返回已有元数据字段。
 - 单次最多返回 120 行、64 KiB 应用日志和 40 条审计条目；默认最多 40 行。`maxLines=0` 或超过 120 返回 `INVALID_ARGUMENT`，不会静默钳制。单行证据超过 2000 字符时截断并标记。
 - 默认只返回 WARN/ERROR/panic 行；`errorsOnly=false` 才包含普通行。`query` 只做不区分大小写的文本匹配，不能作为任意 SQL 或路径读取入口。
@@ -2947,8 +2949,11 @@ type DiagnoseAiProxyIssueOutput = {
 
 Body 与字段提取：
 
-- `get_session_body` 与 `get_session_fields` 必须提供 `part`（`request` | `response`）；缺少时 MCP 客户端会收到参数反序列化错误。
+- `get_session_fields` 必须提供单侧 `part`（`request` | `response`）；`get_session_body` 额外接受 `part="both"`。缺少 `part` 时 MCP 客户端会收到参数反序列化错误。
 - `get_session_body` 支持 `metadata`、`redacted-text`、`base64`、`raw`；`jsonPaths` 支持 `$`、点号 key、方括号 key、数组索引和 `*` 通配符，不支持过滤表达式、递归下降或脚本。
+- `get_session_body` 的 `findKeys`（1-5 个大小写精确键名）在单侧 JSON 中定位所有可见同名字段，返回 `data.matches[]`（`jsonPath`、`valueType`，必要时 `value`），最多 20 项，超出置 `resultLimit=true`；敏感字段与敏感子树不参与发现，规则与 `search_session_fields` 一致。单 Body 扫描上限 `64 MiB`。
+- `part="both"` 只接受 `requestJsonPaths` 与 `responseJsonPaths`（各 1-20 条），一次返回 `data.request` / `data.response` 的字段与完整性；单侧为空、非 JSON 或超限时该项返回结构化 `error`，另一侧照常返回。每侧扫描上限 `64 MiB`，根路径 `$` 仍为 `8 MiB`，两侧共享单次响应预算。
+- `findKeys`、`part="both"` 与 `jsonPaths`、`textQuery`、分页（`offset` / `maxBytes`）、表单参数、`raw` / `base64` / `metadata` 互斥，混用时返回 `INVALID_ARGUMENT`；`findKeys` 与 `jsonPaths` 也互斥。
 - 所有 `jsonPaths` 请求统一使用流式提取：完整遍历并校验文档，只构建命中的目标节点或有界结构摘要，不把 8 MiB 以上的完整 Body 反序列化为 `Value`。单 Body 扫描上限为 `64 MiB`；路径 `$` 的完整根值上限仍为 `8 MiB`，超过时返回 `BODY_TOO_LARGE` 且 `details.reason="rootPathTooLarge"`。
 - 流式提取必须完整消费文档并成功调用结尾校验后才返回。非 JSON 返回 `BODY_NOT_JSON`；非 UTF-8 的 `details.reason="invalidUtf8"`；JSON 嵌套超过 `128` 层返回 `JSON_TOO_DEEP` 且 `details.maxDepth=128`；非法 path 返回 `JSON_PATH_INVALID`。`$local_x` 不会被自动修正，错误提示给出 `$.local_x` 或 `$['local_x']` 示例。
 - `jsonPaths` 的对象 `[*]` 按源文件中的 key 顺序返回；同一对象内重复 key 以最后一个值为准。所有 `jsonPaths` 请求共享这一语义，不按 Body 大小切换实现。
@@ -2970,6 +2975,7 @@ Body 与字段提取：
 
 - `get_insights` 支持 `since`（相对时长，例如 `2h`）或 `startedAfter` / `startedBefore`；两者互斥。另支持 `pathContains`、`queryParams` 和 `groupBy=host|path|queryParam`；`queryParam` 需提供 `groupQueryParam`。每组返回 `key`、`requestCount`、`errorCount`、`errorRate`、`avgDurationMs`、`p50DurationMs`、`p95DurationMs`、`totalBytes`。
 - `compare_sessions` 支持 `jsonPaths` 与 `diffMode=auto|json|text`。`diffMode=json` 对非 JSON 返回 `BODY_NOT_JSON`；任一侧 Body 扫描超过 8 MiB 返回 `BODY_TOO_LARGE`，不比较不完整内容。比较路径仍沿用 8 MiB 完整解析上限，错误提示不得建议改用 `jsonPaths` 绕过该上限。
+- `compare_sessions` 可选 `ignoreHeaders`（最多 30 项，大小写不敏感的完整 Header 名称）只过滤请求/响应 Header 差异；未传或传 `[]` 时保持原结果（包含 `ETag`、`Content-Length`、`Date` 与追踪头）。Body 比较仍由 `includeBody` / `bodyPart` / `jsonPaths` / `diffMode` 控制。
 - `list_workspaces` 是可选工具，不是检索入口：会话全局存储、不能按 workspace 过滤。它额外返回全局 `sessionCount`、`latestSessionAt`、`latestSessionId`、`sessionScope="global"`；控制通道可用时，当前激活工作区返回真实 `runtimeStatus`，否则为 `unknown`。数据库缺少工作区列时返回 `SCHEMA_INCOMPATIBLE`。
 #### 按 JSON 字段搜索会话
 
@@ -3027,58 +3033,70 @@ Body 与字段提取：
 |---|---|---|
 | `list_automation_resources` | `manageAutomation` | 分页列出当前安装实例可见的 Rewrite / Map 资源摘要，含 `scope`、`owner`、`lifecycle`、`expiresAt`、`changeId`、`version`；首版只返回 `rewrite` 与 `map`，`limit` 默认 50、最大 100 |
 | `get_automation_resource` | `manageAutomation` | 按 `kind` + `id` 返回完整资源与当前版本；首版只支持 `rewrite` / `map`，不返回 Script 源码 |
-| `validate_automation_plan` | `manageAutomation`；如涉及用户资源还需 `manageUserAutomation` | 只校验不写库、不改规则、不发布运行时；返回 `planHash`、`scopeHash`、`canApply`、`warnings`、资源所有权与冲突摘要。首版只接受 Rewrite、Map Local 与常驻资源删除 |
-| `apply_automation_plan` | `manageAutomation`；更新 / 删除用户资源还需 `manageUserAutomation` | 校验 `expectedPlanHash` / `expectedScopeHash`，在共享写协调器内提交数据库并发布统一运行时；只有 change set 进入 `active` 才返回成功。安装实例级 `idempotencyKey` 长 16-128 字节，重试丢失响应的同一计划会返回 `idempotent=true`；对已 `reverted` / `aborted` 的 change 重放返回 `CHANGE_NOT_APPLICABLE`，需要换新的 key |
-| `create_session_json_rewrite` | `readBodies`、`manageAutomation` | 从抓包解析一个 JSON 响应字段，推导目标接口并预检 HTTP/2；`preview` 返回预览，`create` 在预检通过后发布当前工作区的临时改写 |
-| `extend_session_json_rewrite` | `manageAutomation` | 从规则原到期时间续期，或通过 HTTP/2 预检后重新激活已过期的会话改写 |
-| `wait_for_session_json_rewrite` | `readSessions`、`readBodies`、`manageAutomation` | 等待匹配的真实客户端完成会话，核对目标规则追踪及实际 JSON 字段，并持久化外部验证记录 |
+| `validate_automation_plan` | `manageAutomation`；如涉及用户资源还需 `manageUserAutomation` | 唯一接受完整计划的工具。只校验不写库、不改规则、不发布运行时；返回 `canApply`、`warnings`、资源所有权与冲突摘要。`canApply=true` 时额外返回 10 分钟有效的 `planId` 与 `expiresAt`，sidecar 内存最多保留 32 个句柄 / 16 MiB，进程退出即释放。若同一 `idempotencyKey` 与计划已有 `active` change（例如响应丢失后重试），返回 `alreadyApplied=true` 与原 `changeId`，不发放新句柄；已撤销返回 `CHANGE_NOT_APPLICABLE`。首版只接受 Rewrite、Map Local 与常驻资源删除 |
+| `apply_automation_plan` | `manageAutomation`；更新 / 删除用户资源还需 `manageUserAutomation` | 输入 Schema 只有必填 `planId`，拒绝额外属性。sidecar 取回校验快照中的完整计划、`planHash`、`scopeHash` 与原 `idempotencyKey` 并交给桌面端；句柄绑定 sidecar 实例、客户端名称/版本，无效、过期、被淘汰、重启或跨客户端统一返回 `PLAN_HANDLE_EXPIRED`。首次写入遇到作用域变化返回 `SCOPE_CONFLICT`；只有 change set 进入 `active` 才返回成功。同一工作区、同键、同计划的并发或重试只产生一个 change；同键不同计划返回 `IDEMPOTENCY_CONFLICT`；已撤销的 change 返回 `CHANGE_NOT_APPLICABLE` |
+| `create_session_patch` | `readSessions`、`readBodies`、`manageAutomation` | 从抓包解析 1-30 个已有响应标量或数组，`preview` 返回匹配范围、逐项规范路径与 HTTP/2 预检，`create` 发布一条原子临时规则；单项改写就是长度为 1 的 `jsonOps`。任一项非法时整次创建失败，后续真实响应缺少任一目标或类型不适用时跳过整组并保留原响应 |
+| `extend_session_patch` | `manageAutomation` | 从规则原到期时间续期，或通过 HTTP/2 预检后重新激活已过期的 Patch；沿用同一 TTL 上限、幂等去重与激活时间语义 |
+| `wait_for_session_patch` | `readSessions`、`readBodies`、`manageAutomation` | 等待匹配的真实客户端完成会话，按 change 保存的逐项预期核对规则追踪与响应值，并持久化外部验证记录；始终返回 `assertions[]` |
 | `verify_automation_change` | `manageAutomation`；`mode=proxy` 还需 `manageProxiedVerification` | 对 `active` change 执行 `offline` / `proxy` / `external` 验证。返回 `evidenceLevel`、`runtimeGeneration`、断言结果、证据会话、规则 trace 引用、冲突诊断和 `limitations`；目标版本或 generation 已变化时不得复用旧证据 |
-| `get_automation_change` | `manageAutomation` | 返回 change set、资源 before/after 快照、实验状态、清理状态、验证记录、`runtimeGeneration` 与 `rollbackScopeHash`；回滚必须原样传回该哈希 |
+| `get_automation_change` | `manageAutomation`；历史正文实测值还需 `readSessions` 和 `readBodies`。可选 `includeBodyValues:true` 显式请求正文授权 | 返回 change set、资源 before/after 快照、实验状态、清理状态、验证记录、`runtimeGeneration` 与 `rollbackScopeHash`；回滚必须原样传回该哈希 |
 | `rollback_automation_change` | `manageAutomation`；涉及用户资源还需 `manageUserAutomation` | 只回滚常驻（`persistent`）且处于 `active` 的 change；按 change items 的资源版本与依赖检查，目标或依赖已变化返回 `ROLLBACK_CONFLICT`。无关资源的其他变化不应阻断回滚；临时资源通过 TTL / clear 处理 |
-| `clear_agent_automation` | `manageAutomation` | 只清理当前安装实例中 Agent 自有资源，`lifecycle=ephemeral|persistent|all`；首版仅支持 `workspace` scope。按所有权删除资源并终止其完整 change 历史，不恢复更早的 Agent 版本；不会删除或恢复用户资源，也不是特定 change 回滚的替代品 |
+| `clear_agent_automation` | `manageAutomation` | 只清理当前安装实例中 Agent 自有资源，`lifecycle=ephemeral\|persistent\|all`；首版仅支持 `workspace` scope。按所有权删除资源并终止其完整 change 历史，不恢复更早的 Agent 版本；不会删除或恢复用户资源，也不是特定 change 回滚的替代品 |
 
-#### 从抓包创建临时 JSON 改写
+#### 从抓包创建 JSON 响应 Patch
+
+单字段改写就是只含一个 `jsonOps` 元素的 Patch；不再有独立的单字段创建工具。
 
 ```ts
-type CreateSessionJsonRewriteRequest = {
-  mode?: "preview" | "create";  // 默认 preview
-  sessionId: string;           // 完整 ID 或至少 8 字符的唯一前缀
-  target: { key: string } | { jsonPath: string };
-  value: string | number | boolean | null;
+type CreateSessionPatchRequest = {
+  mode?: "preview" | "create";      // 默认 preview
+  sessionId: string;
+  responsePatch: {
+    jsonOps: Array<{
+      op: "set";                    // 首版只支持 set，1-30 项
+      target: { key: string } | { jsonPath: string };
+      value: unknown;               // JSON 标量、显式 null，或用于清空数组的 []
+    }>;
+  };
   matchQueryKeys?: string[];
-  ttlSeconds?: number;         // 60–3600，默认 600
-  idempotencyKey?: string;     // create 必填，16–128 字节
+  ttlSeconds?: number;              // 60-3600，默认 600
+  idempotencyKey?: string;          // create 必填，16-128 字节
 };
 ```
 
-工具读取最多 8 MiB 的完整响应 JSON。字段路径必须指向一个已有标量，支持点号、数组索引和带引号的属性名。多处同名字段返回最多 10 条脱敏候选和 `hasMore`。创建的规则匹配当前工作区、协议、主机、有效端口、路径、方法及选定的查询参数。默认选取唯一的 `_method`，没有查询参数时按路径匹配。含查询参数但无法推导路由时返回 `QUERY_MATCH_REQUIRED`，可用 `matchQueryKeys` 选择参数，或显式传 `[]` 确认忽略查询参数。敏感查询参数不能参与匹配，所选参数在请求中必须各出现一次。
+工具读取最多 8 MiB 的完整响应 JSON。创建的规则匹配当前工作区、协议、主机、有效端口、路径、方法及选定的查询参数。默认选取唯一的 `_method`，没有查询参数时按路径匹配。含查询参数但无法推导路由时返回 `QUERY_MATCH_REQUIRED`，可用 `matchQueryKeys` 选择参数，或显式传 `[]` 确认忽略查询参数。敏感查询参数不能参与匹配，所选参数在请求中必须各出现一次。
 
-- `data.status=ready` 返回 `match`、解析后的 `jsonPath`、脱敏的 `baseline` 和 `preflight`。
-- `data.status=needs_input` 返回 `JSON_FIELD_AMBIGUOUS` 及候选路径，或 `QUERY_MATCH_REQUIRED` 及可选查询参数。
+- 目标必须指向响应中已有且可见的标量或数组；标量只能替换为 JSON 标量，数组只能用 `[]` 清空。重复规范路径、父子重叠路径、敏感目标，以及命中脱敏规则的原值或替换值均拒绝创建。完整基线响应须在 8 MiB 内。
+- `preview` 返回 `status=ready`、推导出的 `match`、每项规范 `jsonPath`、`existingType`、脱敏 `original` / `value` 摘要和 `preflight`；字段名有歧义返回 `needs_input` / `JSON_FIELD_AMBIGUOUS` 及候选路径。预览不产生规则或运行时变更。
 - `data.status=blocked` 返回可操作的 `preflight`。当当前监听实例的匹配会话使用 HTTP/2 且引擎会跳过响应体改写时，给出 `HTTP2_BODY_REWRITE_UNSUPPORTED`、`savedHttp2Enabled`、`runtimeHttp2Enabled`、`observedProtocol` 和 `evidenceSessionId`。已启用 HTTP/2 且暂无匹配 HTTP/2 证据时，返回 `HTTP2_MAY_SKIP_BODY_REWRITE` 警告。控制通道不可达时独立报告 `appRunning` 和 `controlAvailable`。
-- `data.status=active` 返回 `ruleId`、`changeId`、`activatedAt`、`expiresAt`、`runtimeGeneration` 和 `verification.status=pending`。同一工作区内用相同 key 重试相同操作会返回原规则和到期时间。不同参数复用该 key 返回 `IDEMPOTENCY_CONFLICT`。
-- 权限不足、参数无效、会话或字段不存在以及创建失败均由外层 `error` 返回。响应后续缺少该字段时，规则保留原响应并在追踪中记录跳过。
+- `create` 发布一条当前工作区的 Agent 自有临时规则，返回 `active`、`changeId`、`ruleId`、`activatedAt`、`expiresAt`、`runtimeGeneration` 和 `fieldCount`。同键同参数重试返回原结果，同键不同参数返回 `IDEMPOTENCY_CONFLICT`；任一项非法时整次创建失败。
+- 运行时按整组处理：后续真实响应缺少任一目标，或其值类别（标量/数组）与创建时不一致时，规则跳过整组并保留原响应，trace 记录具体原因。
+- 桌面端保持运行时，新的 MCP 连接可以用原 `changeId` 再次调用 `wait_for_session_patch`。可将上次结果的 `watermark` 作为 `afterWatermark` 续查，省略时从当前激活周期查起。会话体的临时读取授权绑定此变更，重连后按当前权限重新授权。超时和过期返回 `assertions:[]`；已取得证据时按操作顺序返回断言。
+- 创建审批固定源会话、规范字段操作、TTL、工作区、方法和完整匹配 URL（含选定 Query）。桌面取得写锁后发现工作区或范围变化，返回 `SCOPE_CONFLICT`，新增规则与 change 均为零。一次性正文批准覆盖本次发现与创建，扣减一次。
+- 验证跳过 Compose 直发、Agent 重放和内部验证请求。读取候选与保存证据时复核会话、正文和自动化权限，撤回后终止等待。即时响应与同一 `verificationId` 的历史记录都使用等待开始时从目标 change 读取的 Patch 发布版本。
+- 默认历史查询保留验证 ID、会话 ID 和断言结论；缺少当前会话或正文授权时省略正文断言的 `actual` 并替换可能含实测值的消息。显式请求 `includeBodyValues:true` 时按当前权限批准或拒绝整次调用。
+- 等待验证使用 `wait_for_session_patch`。`verified` 要求同一会话的目标规则 trace 成功且每项值与 JSON 类型均匹配；有会话证据时逐项返回 `assertions[]`（单项改写长度为 1），每项含 `path`、脱敏 `expected` / `actual`、`valueAvailable`、`passed`。只有 `valueAvailable=true` 时 `actual=null` 才代表实测 JSON `null`。
 
 #### 续期与等待验证
 
 ```ts
-type ExtendSessionJsonRewriteRequest = {
+type ExtendSessionPatchRequest = {
   ruleId: string;
   additionalSeconds: number;  // 60–3600
   idempotencyKey: string;     // 16–128 字节，同一规则内复用
 };
 
-type WaitForSessionJsonRewriteRequest = {
+type WaitForSessionPatchRequest = {
   changeId: string;
-  afterWatermark?: string;    // 完成水位 w2，兼容 w1，默认考虑本次激活后的抓包
+  afterWatermark?: string;    // 完成水位 w2，默认考虑本次激活后的抓包
   timeoutMs?: number;         // 1000–30000，默认 15000
 };
 ```
 
-- 续期仅处理由 `create_session_json_rewrite` 创建的 Agent 临时规则，使用该规则所属的当前工作区。有效规则从原到期时间向后延长，保留规则 ID、change ID 和激活时间。到期或应用重启清理过的规则先执行 HTTP/2 预检，通过后保留两个 ID，并从新的 `activatedAt` 计时。
+- 续期仅处理由 `create_session_patch` 创建的 Agent 临时规则，使用该规则所属的当前工作区。有效规则从原到期时间向后延长，保留规则 ID、change ID 和激活时间。到期或应用重启清理过的规则先执行 HTTP/2 预检，通过后保留两个 ID，并从新的 `activatedAt` 计时。
 - 返回 `ruleId`、`changeId`、`previousExpiresAt`、`expiresAt`、`activatedAt`、`reactivated` 和 `idempotent`。同一规则上同键同参数重试返回原续期结果。同键不同参数返回 `IDEMPOTENCY_CONFLICT`。剩余有效期超过一小时返回 `TTL_LIMIT_EXCEEDED`。预检拦截时返回 `blocked` 和原因。
 - 验证只读取本次激活之后的匹配抓包。指定游标时还要求会话完成序号在其之后。Agent 直连重放与带有 AIProxy 内部验证标记的受控请求会被排除。有效规则在等待期间续期，当前等待会采用新的到期时间。
-- `verified` 要求目标改写追踪为成功，且响应字段的 JSON 值和类型均匹配。追踪跳过返回 `skipped`，其他证据不符返回 `mismatch`。三者返回 `sessionId`、`responseStatus`、`evidenceLevel=external`、`verificationId`、脱敏的 `assertion`、`ruleTrace` 和会话水位。未捕获可用响应字段时，`assertion.valueAvailable=false`。
+- `verified` 要求目标改写追踪为成功，且所有响应字段的 JSON 值和类型均匹配。追踪跳过返回 `skipped`，其他证据不符返回 `mismatch`，规则追踪成功但响应体不可读返回 `insufficient_evidence`。三者返回 `sessionId`、`responseStatus`、`evidenceLevel=external`、`verificationId`、`ruleTrace`、`assertions[]` 和会话水位。未捕获可用响应字段时，`valueAvailable=false`。
 - 等待超时返回 `timed_out`。规则到期、被清理或重新激活时，针对旧激活的等待返回 `expired`。超时与失效均不写验证记录，返回本次等待的起始完成水位。
 
 自动化计划请求形态：
@@ -3104,6 +3122,15 @@ type AutomationPlan = {
   assets?: Array<{ ref: string; fileName: string; contentBase64: string; contentType?: string }>;
 };
 ```
+
+计划提交：
+
+```ts
+type ValidateAutomationPlanRequest = { plan: AutomationPlan };
+type ApplyAutomationPlanRequest = { planId: string }; // 只有这一个字段
+```
+
+`apply_automation_plan` 拒绝 `plan`、`expectedPlanHash`、`expectedScopeHash` 等额外属性；带旧参数的调用在进入控制通道前返回 `INVALID_ARGUMENT`，写入数为零。句柄失效后，客户端把原计划和原 `idempotencyKey` 再次交给 `validate_automation_plan`：同计划已生效返回 `alreadyApplied=true` 与原 `changeId`；已撤销返回 `CHANGE_NOT_APPLICABLE`；尚未提交才获得新句柄。历史 change 与验证记录不受升级影响，`get_automation_change` 仍可读取。
 
 自动化计划与资源规则：
 
@@ -3144,7 +3171,7 @@ type AutomationPlan = {
 控制调用规则：
 
 - sidecar 仅在描述文件缺失或连接阶段失败且心跳表明桌面端未运行时自动拉起；若 AIProxy 已在运行但控制通道不可用（例如旧版本或控制服务启动失败），返回带升级/重启提示的 `CONTROL_UNAVAILABLE`，避免单实例插件只聚焦旧实例后无意义等待。通道已建立后若写请求超时或连接中断，不会自动重试，避免非幂等操作重复执行。读取状态不会启动应用。自动拉起参数为 `--agent-launched`，单实例插件聚焦已有窗口；`launchSource=agent` 时前端跳过旧配置自动启抓。
-- 控制协议为 v2。`ControlRequest` additive 携带 `clientName`、`clientVersion`、`agentInstanceId`、`grantIds` 与 `actionFingerprint`；新增 `RequestAgentGrant` / `ConsumeAgentGrant` 操作。桌面端与 sidecar 必须同步升级，协议不一致返回 `CONTROL_UNAVAILABLE`。
+- 本地控制协议为 v4。`ControlRequest` 携带 `clientName`、`clientVersion`、`agentInstanceId`、`grantIds` 与 `actionFingerprint`。临时授权使用 `RequestAgentGrant` / `ConsumeAgentGrant`。桌面端与 sidecar 必须同步升级，协议不一致返回 `CONTROL_UNAVAILABLE`。
 - sidecar 与桌面端都校验 Agent Access 启用、权限分组、token、参数和审计可写性；直接连接 IPC 不能绕过 sidecar 权限。sidecar 请求控制操作时，如缺少静态权限但对应能力策略为 `ask`，会先创建 pending grant 并等待桌面审批；批准后继续原调用。
 - sidecar 只为缺失的静态权限申请 grant；已由静态权限覆盖的能力不附带审批。一个动作缺少多个能力时，按能力分别申请和绑定 grant；桌面端逐能力精确匹配，不能因为请求中同时存在其他能力的 grant 而使校验整体失败。
 - 桌面端再次验证授权绑定：`agentInstanceId`、客户端名称与版本、能力、动作指纹、状态和剩余次数必须全部匹配。控制动作指纹由完整操作 DTO 计算，任何参数变化都会返回 `APPROVAL_FINGERPRINT_MISMATCH` 或要求重新审批。
@@ -3159,7 +3186,7 @@ type AutomationPlan = {
 - 3.2 错误码仍保留：`RATE_LIMITED`（重放并发/频率超限，`retryable=true`）、`RULE_LIMIT_EXCEEDED`（临时规则达到 20 条）、`RULE_READ_ONLY`（从规则页修改 Agent 规则）、`REPLAY_FAILED`（未形成新会话的重放失败）。
 - 3.3 自动化新增错误码：
   - `FEATURE_NOT_AVAILABLE`：首版未开放的资源类型、Map Remote、Script、DNS、Throttle、Breakpoint、global scope 或 activation。
-  - `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT`：apply 携带的 `expectedPlanHash` 或 `expectedScopeHash` 与 validate 结果或当前作用域不一致。
+  - `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT`：桌面端复核句柄内的计划与作用域快照时发现差异。
   - `IDEMPOTENCY_CONFLICT`：同一安装实例的 `idempotencyKey` 已用于另一个计划；`details.changeId` 指向原 change。
   - `RESOURCE_VERSION_MISMATCH`：目标资源版本已经变化，必须重新读取、校验并生成新计划。
   - `PATH_NOT_APPROVED`：Map Local 路径不在批准根目录、文件不存在、目标不是普通文件或存在符号链接逃逸。
@@ -3174,6 +3201,12 @@ type AutomationPlan = {
   - `STATE_CONFLICT` / `CHANGE_NOT_APPLICABLE`：change 当前状态不允许 rollback、promote、verify 或 clear。
   - `CONTROL_PERMISSION_DENIED`：缺少 `manageAutomation`、`manageUserAutomation`、`manageProxiedVerification` 等细粒度权限。
   - `RATE_LIMITED` / `RESULT_TOO_LARGE`：代理验证超过 10 请求/分钟，或响应超过 256 KiB。
+- 4.0 新增错误码与状态：
+  - `PLAN_HANDLE_EXPIRED`：`planId` 已过期、被淘汰、sidecar 重启或来自其他实例/客户端；调用方应把原计划和原 `idempotencyKey` 重新交给 validate（已生效会返回 `alreadyApplied=true`）。
+  - `JSON_FIELD_AMBIGUOUS`（`create_session_patch` 的 `status=needs_input`）：同一键名命中多个可见路径，返回候选 `jsonPath`。
+  - `UNSUPPORTED_FIELD_TYPE`：Patch 目标不是已有标量或数组。
+  - `RESPONSE_BODY_UNAVAILABLE`（`wait_for_session_patch` 的 `status=insufficient_evidence`）：规则追踪成功但响应体不可读，不能据此判定值或差异。
+  - 带 `plan`、`expectedPlanHash` 或 `expectedScopeHash` 的 `apply_automation_plan` 调用返回 `INVALID_ARGUMENT`，且不进入控制通道。
 - 限时授权新增错误码：
   - `GRANT_POLICY_DENIED`：能力既未开启静态权限，也不允许请求临时授权。
   - `GRANT_REQUEST_FAILED`：创建或解析授权请求失败。

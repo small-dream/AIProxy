@@ -1,3 +1,5 @@
+use std::io::Cursor;
+
 use aiproxy_db::body_store::BodyStore;
 use aiproxy_db::rusqlite::OptionalExtension;
 use base64::engine::general_purpose::STANDARD;
@@ -14,6 +16,7 @@ use crate::protocol::{ToolError, ToolMeta};
 use crate::redaction::Redactor;
 
 use super::body_stream::{extract_json_paths, MAX_JSON_PATH_SCAN_BYTES};
+use super::field_search_stream::{scan_json, FieldCondition, FieldTarget};
 use super::sessions::{lookup_session_id, require_session_id, SessionIdLookup};
 use super::text_search::{search_text, text_query_scan_limit_error, MAX_TEXT_QUERY_SCAN_BYTES};
 
@@ -39,6 +42,38 @@ pub enum BodyPart {
     Response,
 }
 
+impl BodyPart {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Response => "response",
+        }
+    }
+}
+
+/// `get_session_body` part selector. `Both` is only valid with explicit
+/// requestJsonPaths and responseJsonPaths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionBodyPart {
+    /// The captured request body.
+    Request,
+    /// The captured response body.
+    Response,
+    /// Read selected fields from both sides in one call.
+    Both,
+}
+
+impl SessionBodyPart {
+    fn single(self) -> Option<BodyPart> {
+        match self {
+            Self::Request => Some(BodyPart::Request),
+            Self::Response => Some(BodyPart::Response),
+            Self::Both => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum BodyRedactionMode {
@@ -58,8 +93,19 @@ pub enum BodyRedactionMode {
 pub struct GetSessionBodyRequest {
     /// Exact session id or a unique prefix of at least 8 characters.
     pub session_id: String,
-    /// Which captured body to read: request or response.
-    pub part: BodyPart,
+    /// Which captured body to read: request, response, or both. `both` is only
+    /// valid with requestJsonPaths and responseJsonPaths.
+    pub part: SessionBodyPart,
+    /// When set, locate 1-5 exact keys in the selected single-side JSON body
+    /// instead of extracting jsonPaths. Returns jsonPath and valueType per hit.
+    #[serde(default)]
+    pub find_keys: Vec<String>,
+    /// JSON fields to read from the request body; requires part=both.
+    #[serde(default)]
+    pub request_json_paths: Vec<String>,
+    /// JSON fields to read from the response body; requires part=both.
+    #[serde(default)]
+    pub response_json_paths: Vec<String>,
     /// Output representation. Defaults to redactedText.
     #[serde(default)]
     pub redaction_mode: BodyRedactionMode,
@@ -140,17 +186,40 @@ pub async fn get_session_body(
     request: GetSessionBodyRequest,
     caller: ControlCaller<'_>,
 ) -> Result<(Value, ToolMeta), ToolError> {
+    let mode = parse_body_read_mode(&request)?;
+    let fields_only = matches!(
+        mode,
+        BodyReadMode::Both { .. } | BodyReadMode::FindKeys { .. }
+    );
+    if fields_only && !state.config()?.permissions.read_sessions {
+        return Err(ToolError::permission_denied("Session reading is disabled."));
+    }
     require_session_details(state)?;
+    let resolved_id = if fields_only {
+        Some(require_session_id(state, &request.session_id).await?)
+    } else {
+        None
+    };
     let scope = aiproxy_agent_control::AgentGrantScope {
-        session_ids: vec![request.session_id.clone()],
-        ..aiproxy_agent_control::AgentGrantScope::default()
+        session_ids: vec![resolved_id.as_ref().unwrap_or(&request.session_id).clone()],
+        ..Default::default()
+    };
+    let (part_label_text, raw) = match &mode {
+        BodyReadMode::Single { part, .. } => (
+            part.label().to_string(),
+            matches!(
+                request.redaction_mode,
+                BodyRedactionMode::Raw | BodyRedactionMode::Base64
+            ),
+        ),
+        BodyReadMode::FindKeys { part, .. } => (part.label().to_string(), false),
+        BodyReadMode::Both { .. } => ("request and response".to_string(), false),
     };
     let config = state
         .ensure_capability(
             aiproxy_agent_control::AgentCapability::ReadBodies,
             format!(
-                "Read the {} body for session {}",
-                part_label(request.part),
+                "Read the {part_label_text} body for session {}",
                 request.session_id
             ),
             scope.clone(),
@@ -158,16 +227,12 @@ pub async fn get_session_body(
             caller,
         )
         .await?;
-    if matches!(
-        request.redaction_mode,
-        BodyRedactionMode::Raw | BodyRedactionMode::Base64
-    ) {
+    if raw {
         state
             .ensure_capability(
                 aiproxy_agent_control::AgentCapability::ReadRawBodies,
                 format!(
-                    "Read the unredacted {} body for session {}",
-                    part_label(request.part),
+                    "Read the unredacted {part_label_text} body for session {}",
                     request.session_id
                 ),
                 scope,
@@ -176,50 +241,74 @@ pub async fn get_session_body(
             )
             .await?;
     }
-    let form_requested = request.include_form_params || !request.form_param_names.is_empty();
-    if request.redaction_mode == BodyRedactionMode::Metadata
-        && (!request.json_paths.is_empty() || request.text_query.is_some() || form_requested)
-    {
-        return Err(ToolError::invalid(
-            "metadata mode cannot be combined with jsonPaths, textQuery, or form parameters.",
-        ));
-    }
-    if matches!(
-        request.redaction_mode,
-        BodyRedactionMode::Metadata | BodyRedactionMode::Base64
-    ) && !request.json_paths.is_empty()
-    {
-        return Err(ToolError::invalid(
-            "jsonPaths is supported only in redacted-text or raw mode.",
-        ));
-    }
-    let json_paths = parse_json_paths(&request.json_paths)?;
-    let form_param_names = validate_form_param_names(&request.form_param_names)?;
-    if request.include_form_params && !form_param_names.is_empty() {
-        return Err(ToolError::invalid(
-            "includeFormParams cannot be combined with formParamNames.",
-        ));
-    }
-    let text_query = validate_text_query(request.text_query.as_deref())?.map(str::to_string);
-    if form_requested && (!json_paths.is_empty() || text_query.is_some()) {
-        return Err(ToolError::invalid(
-            "Form parameter extraction cannot be combined with jsonPaths or textQuery.",
-        ));
-    }
-    if form_requested
-        && !matches!(
-            request.redaction_mode,
-            BodyRedactionMode::RedactedText | BodyRedactionMode::Raw
-        )
-    {
-        return Err(ToolError::invalid(
-            "Form parameter extraction supports redacted-text or raw mode.",
-        ));
-    }
+    let (session_id, config) = match resolved_id {
+        Some(id) => {
+            let live = state.config()?;
+            let temporarily_approved = !config.permissions.read_bodies
+                && live
+                    .grant_request_policy
+                    .get(&aiproxy_agent_control::AgentCapability::ReadBodies)
+                    == Some(&aiproxy_agent_control::AgentGrantRequestPolicy::Ask);
+            if !live.permissions.read_sessions
+                || !(live.permissions.read_bodies || temporarily_approved)
+            {
+                return Err(ToolError::permission_denied(
+                    "Session or body access was revoked.",
+                ));
+            }
+            (id, live)
+        }
+        None => (
+            require_session_id(state, &request.session_id).await?,
+            config,
+        ),
+    };
     let redactor = Redactor::from_config(&config, &state.paths.data_dir)
         .map_err(|message| ToolError::new("INVALID_REDACTION_CONFIG", message))?;
-    let session_id = require_session_id(state, &request.session_id).await?;
-    let part = request.part;
+
+    let (part, json_paths, text_query, form_param_names, form_requested) = match mode {
+        BodyReadMode::Both {
+            request_paths,
+            response_paths,
+        } => {
+            return read_both_sides(state, &session_id, request_paths, response_paths, &redactor)
+                .await;
+        }
+        BodyReadMode::FindKeys { part, keys } => {
+            let reference = load_required_body_reference(state, &session_id, part).await?;
+            let sizes = body_sizes(&state.body_store, &reference)?;
+            let store = state.body_store.clone();
+            let task_session_id = session_id.clone();
+            let task_reference = reference.clone();
+            let task_redactor = redactor.clone();
+            return run_blocking(move || {
+                find_keys_in_body(
+                    &store,
+                    &task_session_id,
+                    part,
+                    &task_reference,
+                    &sizes,
+                    &keys,
+                    &task_redactor,
+                )
+            })
+            .await;
+        }
+        BodyReadMode::Single {
+            part,
+            json_paths,
+            text_query,
+            form_param_names,
+            form_requested,
+        } => (
+            part,
+            json_paths,
+            text_query,
+            form_param_names,
+            form_requested,
+        ),
+    };
+
     let reference = load_required_body_reference(state, &session_id, part).await?;
     let sizes = body_sizes(&state.body_store, &reference)?;
 
@@ -331,6 +420,397 @@ pub async fn get_session_body(
         )
     })
     .await
+}
+
+const MAX_FIND_KEYS: usize = 5;
+const MAX_FIND_KEY_BYTES: usize = 256;
+const MAX_BOTH_SIDE_PATHS: usize = 20;
+
+enum BodyReadMode {
+    Single {
+        part: BodyPart,
+        json_paths: Vec<Vec<JsonPathSegment>>,
+        text_query: Option<String>,
+        form_param_names: Vec<String>,
+        form_requested: bool,
+    },
+    FindKeys {
+        part: BodyPart,
+        keys: Vec<String>,
+    },
+    Both {
+        request_paths: Vec<Vec<JsonPathSegment>>,
+        response_paths: Vec<Vec<JsonPathSegment>>,
+    },
+}
+
+fn parse_body_read_mode(request: &GetSessionBodyRequest) -> Result<BodyReadMode, ToolError> {
+    let new_usage_only = request.redaction_mode == BodyRedactionMode::RedactedText;
+    let paginated = request.offset.is_some() || request.max_bytes.is_some();
+    let form_requested = request.include_form_params || !request.form_param_names.is_empty();
+    let both_paths =
+        !request.request_json_paths.is_empty() || !request.response_json_paths.is_empty();
+    let incompatible_new_usage = || {
+        ToolError::invalid(
+            "findKeys and part=both support only the default redacted-text output with no pagination, form, or textQuery parameters.",
+        )
+    };
+
+    if request.part == SessionBodyPart::Both {
+        if !request.find_keys.is_empty() || !request.json_paths.is_empty() {
+            return Err(ToolError::invalid(
+                "part=both cannot be combined with findKeys or jsonPaths.",
+            ));
+        }
+        if request.request_json_paths.is_empty() || request.response_json_paths.is_empty() {
+            return Err(ToolError::invalid(
+                "part=both requires non-empty requestJsonPaths and responseJsonPaths.",
+            ));
+        }
+        if request.request_json_paths.len() > MAX_BOTH_SIDE_PATHS
+            || request.response_json_paths.len() > MAX_BOTH_SIDE_PATHS
+        {
+            return Err(ToolError::invalid(
+                "requestJsonPaths and responseJsonPaths accept at most 20 paths each.",
+            ));
+        }
+        if !new_usage_only
+            || paginated
+            || form_requested
+            || request.text_query.is_some()
+            || request.context_bytes.is_some()
+        {
+            return Err(incompatible_new_usage());
+        }
+        return Ok(BodyReadMode::Both {
+            request_paths: parse_json_paths(&request.request_json_paths)?,
+            response_paths: parse_json_paths(&request.response_json_paths)?,
+        });
+    }
+
+    let part = request
+        .part
+        .single()
+        .expect("the both variant returned above");
+    if both_paths {
+        return Err(ToolError::invalid(
+            "requestJsonPaths and responseJsonPaths require part=both.",
+        ));
+    }
+    if !request.find_keys.is_empty() {
+        if !request.json_paths.is_empty()
+            || !new_usage_only
+            || paginated
+            || form_requested
+            || request.text_query.is_some()
+            || request.context_bytes.is_some()
+        {
+            return Err(incompatible_new_usage());
+        }
+        return Ok(BodyReadMode::FindKeys {
+            part,
+            keys: validate_find_keys(&request.find_keys)?,
+        });
+    }
+
+    if request.redaction_mode == BodyRedactionMode::Metadata
+        && (!request.json_paths.is_empty() || request.text_query.is_some() || form_requested)
+    {
+        return Err(ToolError::invalid(
+            "metadata mode cannot be combined with jsonPaths, textQuery, or form parameters.",
+        ));
+    }
+    if matches!(
+        request.redaction_mode,
+        BodyRedactionMode::Metadata | BodyRedactionMode::Base64
+    ) && !request.json_paths.is_empty()
+    {
+        return Err(ToolError::invalid(
+            "jsonPaths is supported only in redacted-text or raw mode.",
+        ));
+    }
+    let json_paths = parse_json_paths(&request.json_paths)?;
+    let form_param_names = validate_form_param_names(&request.form_param_names)?;
+    if request.include_form_params && !form_param_names.is_empty() {
+        return Err(ToolError::invalid(
+            "includeFormParams cannot be combined with formParamNames.",
+        ));
+    }
+    let text_query = validate_text_query(request.text_query.as_deref())?.map(str::to_string);
+    if form_requested && (!json_paths.is_empty() || text_query.is_some()) {
+        return Err(ToolError::invalid(
+            "Form parameter extraction cannot be combined with jsonPaths or textQuery.",
+        ));
+    }
+    if form_requested
+        && !matches!(
+            request.redaction_mode,
+            BodyRedactionMode::RedactedText | BodyRedactionMode::Raw
+        )
+    {
+        return Err(ToolError::invalid(
+            "Form parameter extraction supports redacted-text or raw mode.",
+        ));
+    }
+    Ok(BodyReadMode::Single {
+        part,
+        json_paths,
+        text_query,
+        form_param_names,
+        form_requested,
+    })
+}
+
+fn validate_find_keys(keys: &[String]) -> Result<Vec<String>, ToolError> {
+    if keys.is_empty() || keys.len() > MAX_FIND_KEYS {
+        return Err(ToolError::invalid(
+            "findKeys requires between 1 and 5 exact key names.",
+        ));
+    }
+    let mut unique = Vec::new();
+    for key in keys {
+        if key.is_empty() || key.len() > MAX_FIND_KEY_BYTES || key.chars().any(char::is_control) {
+            return Err(ToolError::invalid(
+                "Each findKeys entry must be 1-256 bytes without control characters.",
+            ));
+        }
+        if !unique.contains(key) {
+            unique.push(key.clone());
+        }
+    }
+    Ok(unique)
+}
+
+fn find_keys_in_body(
+    store: &BodyStore,
+    session_id: &str,
+    part: BodyPart,
+    reference: &StoredBodyReference,
+    sizes: &BodySizes,
+    keys: &[String],
+    redactor: &Redactor,
+) -> Result<(Value, ToolMeta), ToolError> {
+    if sizes.decoded_size_bytes > MAX_JSON_PATH_SCAN_BYTES as u64 {
+        return Err(ToolError::new(
+            "BODY_TOO_LARGE",
+            format!(
+                "Key discovery requires scanning the complete body, but it exceeds {} bytes.",
+                MAX_JSON_PATH_SCAN_BYTES
+            ),
+        )
+        .with_details(json!({
+            "reason": "scanLimit",
+            "decodedSizeBytes": sizes.decoded_size_bytes,
+            "scanLimitBytes": MAX_JSON_PATH_SCAN_BYTES,
+        })));
+    }
+    let target = FieldTarget::Keys(keys.to_vec());
+    let matches = if let Some(path) = &reference.file_path {
+        let reader = store.open_body_reader(path).map_err(|error| {
+            ToolError::new(
+                "BODY_NOT_FOUND",
+                format!("The stored body file is unavailable: {error}"),
+            )
+            .with_details(json!({ "reason": "fileMissing", "part": part.label() }))
+        })?;
+        scan_json(reader, &target, &FieldCondition::Exists, redactor)
+    } else {
+        let bytes = decode_inline_reference(reference)?;
+        scan_json(
+            Cursor::new(bytes),
+            &target,
+            &FieldCondition::Exists,
+            redactor,
+        )
+    }
+    .map_err(|error| json_scan_error(error, part))?;
+
+    let mut reasons = Vec::new();
+    if sizes.capture_truncated {
+        reasons.push("captureLimit");
+    }
+    if matches.limited {
+        reasons.push("resultLimit");
+    }
+    let truncated = !reasons.is_empty();
+    let mut meta = ToolMeta::new(truncated, true, None);
+    if let Some(reason) = reasons.first() {
+        meta = meta.with_truncated_reason(*reason);
+    }
+    Ok((
+        json!({
+            "sessionId": session_id,
+            "part": part.label(),
+            "matches": matches.items,
+            "resultLimit": matches.limited,
+            "decodedSizeBytes": sizes.decoded_size_bytes,
+            "captureTruncated": sizes.capture_truncated,
+            "truncatedReasons": reasons,
+        }),
+        meta,
+    ))
+}
+
+fn json_scan_error(error: serde_json::Error, part: BodyPart) -> ToolError {
+    let message = error.to_string();
+    let code = if error.is_io() {
+        "BODY_NOT_FOUND"
+    } else if message.contains("recursion limit exceeded") {
+        "JSON_TOO_DEEP"
+    } else {
+        "BODY_NOT_JSON"
+    };
+    ToolError::new(
+        code,
+        if code == "BODY_NOT_JSON" {
+            "The captured body is not valid JSON.".to_string()
+        } else if code == "JSON_TOO_DEEP" {
+            "The captured JSON body exceeds the supported nesting depth.".to_string()
+        } else {
+            "The captured body could not be read.".to_string()
+        },
+    )
+    .with_details(json!({ "part": part.label() }))
+}
+
+async fn read_both_sides(
+    state: &AppContext,
+    session_id: &str,
+    request_paths: Vec<Vec<JsonPathSegment>>,
+    response_paths: Vec<Vec<JsonPathSegment>>,
+    redactor: &Redactor,
+) -> Result<(Value, ToolMeta), ToolError> {
+    let query_id = session_id.to_string();
+    let (request_reference, response_reference) = state
+        .with_db(move |connection| {
+            Ok((
+                load_body_reference(connection, &query_id, BodyPart::Request)?,
+                load_body_reference(connection, &query_id, BodyPart::Response)?,
+            ))
+        })
+        .await?;
+    let store = state.body_store.clone();
+    let task_id = session_id.to_string();
+    let task_redactor = redactor.clone();
+    let (request_side, response_side) = run_blocking(move || {
+        Ok((
+            side_fields(
+                &store,
+                &task_id,
+                BodyPart::Request,
+                request_reference.as_ref(),
+                &request_paths,
+                &task_redactor,
+            ),
+            side_fields(
+                &store,
+                &task_id,
+                BodyPart::Response,
+                response_reference.as_ref(),
+                &response_paths,
+                &task_redactor,
+            ),
+        ))
+    })
+    .await?;
+    let truncated = side_is_truncated(&request_side) || side_is_truncated(&response_side);
+    Ok((
+        json!({
+            "sessionId": session_id,
+            "part": "both",
+            "request": request_side,
+            "response": response_side,
+        }),
+        ToolMeta::new(truncated, true, None),
+    ))
+}
+
+fn side_fields(
+    store: &BodyStore,
+    session_id: &str,
+    part: BodyPart,
+    reference: Option<&StoredBodyReference>,
+    paths: &[Vec<JsonPathSegment>],
+    redactor: &Redactor,
+) -> Value {
+    let Some(reference) = reference else {
+        return side_error(
+            part,
+            "BODY_NOT_FOUND",
+            "The requested body was not captured for this session.",
+            json!({ "reason": "notCaptured" }),
+        );
+    };
+    let sizes = match body_sizes(store, reference) {
+        Ok(sizes) => sizes,
+        Err(error) => return side_tool_error(part, &error),
+    };
+    if sizes.decoded_size_bytes == 0 {
+        return side_error(
+            part,
+            "BODY_NOT_FOUND",
+            "The requested body is empty.",
+            json!({ "reason": "empty" }),
+        );
+    }
+    match extract_json_paths(
+        store,
+        reference,
+        sizes.decoded_size_bytes,
+        paths,
+        false,
+        redactor,
+    ) {
+        Ok(extraction) => {
+            let mut reasons = Vec::new();
+            if sizes.capture_truncated {
+                reasons.push("captureLimit");
+            }
+            if extraction.truncated {
+                reasons.push("resultLimit");
+            }
+            json!({
+                "sessionId": session_id,
+                "part": part.label(),
+                "fields": extraction.values,
+                "structureParsed": true,
+                "decodedSizeBytes": sizes.decoded_size_bytes,
+                "captureTruncated": sizes.capture_truncated,
+                "truncated": extraction.truncated,
+                "truncatedReasons": reasons,
+                "redactedFields": extraction.redacted_fields,
+            })
+        }
+        Err(error) => side_tool_error(part, &error),
+    }
+}
+
+fn side_is_truncated(side: &Value) -> bool {
+    side.get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || side
+            .get("captureTruncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+fn side_error(part: BodyPart, code: &str, message: &str, details: Value) -> Value {
+    json!({
+        "part": part.label(),
+        "error": { "code": code, "message": message, "details": details },
+    })
+}
+
+fn side_tool_error(part: BodyPart, error: &ToolError) -> Value {
+    let mut value = json!({
+        "part": part.label(),
+        "error": { "code": error.code, "message": error.message },
+    });
+    if let Some(details) = &error.details {
+        value["error"]["details"] = details.clone();
+    }
+    value
 }
 
 pub async fn get_session_fields(

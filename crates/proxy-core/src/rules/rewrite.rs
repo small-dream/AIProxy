@@ -444,6 +444,7 @@ fn apply_body_field_rewrite(
     content_encoding: Option<&HeaderValue>,
     fields: &[RewriteBodyFieldPayload],
     existing_only: bool,
+    require_all_existing: bool,
 ) -> Result<(Vec<u8>, Vec<RewriteTraceEntry>), String> {
     // Upstream bodies keep their wire encoding, so parse the decoded form: a
     // gzip/br JSON response is otherwise unparseable and a Fields rule would fail
@@ -462,6 +463,48 @@ fn apply_body_field_rewrite(
     let mut entries = Vec::new();
     let mut patches: Vec<(Vec<JsonPathSegment>, Value)> = Vec::new();
     let mut can_patch = true;
+
+    // Session patches are all-or-nothing: if any target disappeared or changed
+    // its value category, leave the response untouched and mark every field as
+    // skipped so the caller reports a skipped rule.
+    if existing_only && require_all_existing {
+        let mut incompatible = None;
+        for field in fields {
+            let segments = parse_json_field_path(&field.path)?;
+            let Some(value) = get_json_path_value(&json_body, &segments) else {
+                incompatible = Some("JSON field is absent from the response");
+                break;
+            };
+            if let Some(expected) = field.existing_type.as_deref() {
+                let compatible = match expected {
+                    "array" => value.is_array(),
+                    "scalar" => !value.is_array() && !value.is_object(),
+                    _ => true,
+                };
+                if !compatible {
+                    incompatible = Some("JSON field type changed since the patch was created");
+                    break;
+                }
+            }
+        }
+        if let Some(message) = incompatible {
+            let entries = fields
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    trace_entry(
+                        index as u32,
+                        "skip",
+                        Some(field.path.clone()),
+                        None,
+                        None,
+                        Some(message.to_string()),
+                    )
+                })
+                .collect();
+            return Ok((decoded, entries));
+        }
+    }
 
     for (index, field) in fields.iter().enumerate() {
         let segments = parse_json_field_path(&field.path)?;
@@ -794,6 +837,7 @@ fn apply_request_action(
                     request.headers.get(CONTENT_ENCODING),
                     &fields,
                     false,
+                    payload.require_all_existing.unwrap_or(false),
                 )?;
                 request.body = rewritten_body;
                 entries.extend(field_entries);
@@ -1067,6 +1111,7 @@ fn apply_response_action(
                     response.response_headers.get(CONTENT_ENCODING),
                     &fields,
                     existing_only,
+                    payload.require_all_existing.unwrap_or(false),
                 )?;
                 if existing_only && field_entries.iter().all(|entry| entry.kind == "skip") {
                     entries.extend(field_entries);
@@ -1122,6 +1167,61 @@ fn apply_response_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn patch_field(path: &str, value: &str, existing_type: &str) -> RewriteBodyFieldPayload {
+        RewriteBodyFieldPayload {
+            operation: Some("set".to_string()),
+            path: path.to_string(),
+            value: Some(value.to_string()),
+            value_type: Some("json".to_string()),
+            existing_type: Some(existing_type.to_string()),
+        }
+    }
+
+    #[test]
+    fn atomic_existing_fields_skip_everything_when_one_target_is_missing() {
+        let fields = vec![
+            patch_field("$.ab.new_checkout", "true", "scalar"),
+            patch_field("$.ab.new_receipt", "true", "scalar"),
+        ];
+        let source = br#"{"ab":{"new_checkout":false}}"#;
+        let (body, entries) = apply_body_field_rewrite(source, None, &fields, true, true).unwrap();
+        assert_eq!(body, source, "an incomplete group must not be rewritten");
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.kind == "skip"));
+    }
+
+    #[test]
+    fn atomic_existing_fields_skip_when_a_value_category_changed() {
+        let fields = vec![
+            patch_field("$.ab.flag", "true", "scalar"),
+            patch_field("$.ui.banners", "[]", "array"),
+        ];
+        let source = br#"{"ab":{"flag":false},"ui":{"banners":{}}}"#;
+        let (body, entries) = apply_body_field_rewrite(source, None, &fields, true, true).unwrap();
+        assert_eq!(body, source);
+        assert!(entries.iter().all(|entry| entry.kind == "skip"));
+    }
+
+    #[test]
+    fn atomic_existing_fields_apply_all_targets_together() {
+        let fields = vec![
+            patch_field("$.ab.flag", "true", "scalar"),
+            patch_field("$.ui.banners", "[]", "array"),
+        ];
+        let (body, entries) = apply_body_field_rewrite(
+            br#"{"ab":{"flag":false},"ui":{"banners":["x"]}}"#,
+            None,
+            &fields,
+            true,
+            true,
+        )
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["ab"]["flag"], true);
+        assert_eq!(body["ui"]["banners"], serde_json::json!([]));
+        assert!(entries.iter().all(|entry| entry.kind != "skip"));
+    }
 
     fn response_header_rule(value: Option<&str>) -> RewriteRule {
         RewriteRule {

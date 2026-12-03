@@ -417,23 +417,23 @@ flowchart LR
 
 范围：
 
-- 工具契约 `3.3`，共 37 个工具：11 个读取工具、2 个只读诊断工具、1 个受 `manageRules` 保护的 legacy 临时规则读取工具、12 个受权限保护的控制工具、11 个自动化工具
+- 工具契约 `4.0`，共 37 个工具：11 个读取工具、2 个只读诊断工具、1 个受 `manageRules` 保护的 legacy 临时规则读取工具、12 个受权限保护的控制工具、11 个自动化工具
 - 11 个读取工具：`list_workspaces`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`get_insights`、`compare_sessions`、`export_session_as_curl`
 - 2 个只读诊断工具：`get_app_status` 返回应用/控制通道、抓包、证书、工作区与系统代理状态；`diagnose_ai_proxy_issue` 返回状态、受限应用日志摘要、元数据审计错误、`findings[]` 与 `nextActions[]`
 - 1 个 legacy 只读工具：`list_agent_rules` 只列内存临时 Agent 规则，不返回用户规则；与 `create_agent_rule`、`remove_agent_rules` 继续只使用旧 `manageRules` 权限
 - 12 个控制工具：`configure_workspace`、`start_capture`、`stop_capture`、`set_system_proxy`、`generate_certificate`、`open_certificate_installer`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`replay_session`、`create_agent_rule`、`remove_agent_rules`
-- 11 个自动化工具：`list_automation_resources`、`get_automation_resource`、`validate_automation_plan`、`apply_automation_plan`、`verify_automation_change`、`get_automation_change`、`rollback_automation_change`、`clear_agent_automation`、`create_session_json_rewrite`、`extend_session_json_rewrite`、`wait_for_session_json_rewrite`
+- 11 个自动化工具：`list_automation_resources`、`get_automation_resource`、`validate_automation_plan`、`apply_automation_plan`、`verify_automation_change`、`get_automation_change`、`rollback_automation_change`、`clear_agent_automation`、`create_session_patch`、`extend_session_patch`、`wait_for_session_patch`
 - 会话 JSON 字段搜索支持按字段名发现路径、按 JSONPath 精确筛选及按类型比较标量；返回可见字段和扫描统计，并支持在固定完成水位内分页续查。
 - 会话等待按完成顺序交付，支持限量续查和超时后继续等待。历史搜索与改写验证共享完成水位，旧水位可通过补查保留会话过渡。
 - 支持从已有会话预览或创建临时 JSON 响应改写。字段查找、匹配范围推导和 HTTP/2 预检在写入前完成，结果包含规则到期时间及运行时证据。
-- 会话临时改写支持按规则 ID 幂等续期，或在到期后通过预检恢复。可等待真实客户端会话，并结合改写追踪和响应 JSON 字段自动保存外部证据。
+- 桌面端集中管理 Patch 的创建、续期与验证。MCP 断开后，保持桌面端运行，重连即可凭原 `changeId` 检查断线期间的会话或从上次水位继续。会话临时改写支持按规则 ID 幂等续期，或在到期后通过预检恢复。可等待真实客户端会话，并结合改写追踪和响应 JSON 字段自动保存外部证据。
 - 权限分为旧控制权限 `controlCapture`、`controlSystemProxy`、`manageCertificates`、`deleteSessions`、`sendRequests`、`manageRules`，以及新增自动化权限 `manageAutomation`、`manageUserAutomation`、`manageScripts`、`manageCrossHostMappings`、`manageProxiedVerification`、`manageGlobalAutomation`；全部默认关闭
 - 新权限与旧授权隔离：升级不会把 `manageRules` 推导为任何新权限；配置内存契约版本为 `5`，磁盘兼容信封仍为 `2`，缺失字段按 `false` 归一化
 - 可请求临时授权的能力使用 `禁止 / 请求时询问 / 始终允许` 三态；`readSessions` 没有独立 grant 消费链路，只提供 `禁止 / 始终允许`，旧配置中的 `ask` 会归一化为 `deny`。高风险能力默认禁止；`请求时询问` 只在具体动作上申请限时授权，不能绕过静态权限、根目录、origin、TTL 或频率限制
 - 限时授权绑定 sidecar 实例、客户端名称/版本、能力与动作指纹；一次性授权 60 秒内允许 1 次，可重复授权 15 分钟内最多 50 次，非幂等与高风险动作只允许一次。应用重启后临时授权全部失效
 - 支持全局审批对话框与系统通知、待审批/有效授权列表、单条撤销；多能力动作按缺失能力分别绑定授权，重放审批展示解析后的实际 host、path 和最终方法；立即收回控制会关闭全部控制与自动化权限、清除临时授权并返回仍在生效的抓包、系统代理、证书和 Agent 资源
 - `replay_session` 直连原始上游 host，严格锁定 host，串行发送且每分钟最多 10 次；它不经过抓包端口，也不执行用户或 Agent 规则。重放结果作为 `timingSource=agentReplay` 的新会话持久化，失败时返回结构化原因
-- 自动化计划先 `validate` 再 `apply`，使用 `expectedPlanHash`、`expectedScopeHash` 与安装实例级幂等键；计划最多 100 项、序列化不超过 3 MiB、scope 首版仅支持 workspace
+- 自动化计划先 `validate` 再 `apply`。客户端仅提交 `planId`，sidecar 展开计划与校验快照并保留原幂等键；计划最多 100 项、序列化不超过 3 MiB、scope 首版仅支持 workspace
 - 首版写能力仅覆盖 Rewrite 与 Map Local：可创建、更新、删除常驻资源，也可创建只读临时资源；Map Remote、DNS、Script、Throttle、Breakpoint 与 Throttle 激活返回 `FEATURE_NOT_AVAILABLE`
 - 常驻 Agent 资源写入 SQLite，临时资源进入运行时并由 TTL 自动清理；临时 TTL 范围 60-3600 秒、默认 600 秒，且首版只能新建，不能修改或删除既有资源
 - 所有 Agent 自动化写入口、Rules 页 Rewrite / Map 保存、过期清理、回滚、提升与清理共享同一把 `automation_mutation_lock`；`AgentRuleRegistry` 另有内部锁，legacy 临时规则在发布时与自动化 Rewrite + Map 快照合并

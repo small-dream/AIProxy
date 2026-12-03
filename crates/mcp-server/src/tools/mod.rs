@@ -100,10 +100,13 @@ pub fn finish_success_with_summary(
             },
         );
     if sensitive && !audit_ok {
-        return error_result(ToolError::new(
-            "AUDIT_UNAVAILABLE",
-            "The audit log is not writable. Sensitive Agent Access tools are disabled.",
-        ));
+        return error_result(
+            ToolError::new(
+                "AUDIT_UNAVAILABLE",
+                "The audit log is not writable. Sensitive Agent Access tools are disabled.",
+            ),
+            started,
+        );
     }
     success_result(data, meta.with_audit_degraded(!audit_ok), started)
 }
@@ -143,5 +146,5 @@ pub fn finish_error_with_summary(
             },
         );
     }
-    error_result(error)
+    error_result(error, started)
 }

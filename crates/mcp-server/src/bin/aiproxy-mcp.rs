@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use aiproxy_mcp::{AiProxyMcpServer, AppContext, AppPaths};
 use clap::Parser;
-use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -39,11 +38,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
-    let service = AiProxyMcpServer::new(context)
-        .serve(rmcp::transport::stdio())
-        .await?;
-    service.waiting().await?;
-    Ok(())
+    let (reader, writer) = rmcp::transport::stdio();
+    AiProxyMcpServer::new(context)
+        .serve_io(reader, writer)
+        .await
 }
 
 fn init_logging(level: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

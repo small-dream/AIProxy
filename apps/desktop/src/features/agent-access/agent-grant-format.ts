@@ -14,8 +14,12 @@ export function grantCapabilityLabel(
 export function grantScopeSummary(scope: AgentGrantScope, t: ReturnType<typeof useI18n>["t"]) {
   const parts: string[] = [];
   if (scope.methods?.length) parts.push(scope.methods.join(" / "));
+  if (scope.matchUrl) parts.push(scope.matchUrl);
   if (scope.host) parts.push(scope.host);
   if (scope.pathPrefix) parts.push(scope.pathPrefix);
+  if (scope.changeId) {
+    parts.push(t("settingsPage.agentAccess.grantScopeChange", { change: scope.changeId }));
+  }
   if (scope.workspaceId) {
     parts.push(t("settingsPage.agentAccess.grantScopeWorkspace", { workspace: scope.workspaceId }));
   }

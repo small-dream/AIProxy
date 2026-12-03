@@ -652,6 +652,7 @@ export const enMessages = {
       grantScopeRoots: "{{count}} roots",
       grantScopeSessions: "{{count}} sessions",
       grantScopeUnspecified: "No additional scope",
+      grantScopeChange: "Change {{change}}",
       grantScopeWorkspace: "Workspace {{workspace}}",
       grantsDescription:
         "Pending requests and unexpired temporary grants appear here. Approval prompts are global and do not require opening this page.",

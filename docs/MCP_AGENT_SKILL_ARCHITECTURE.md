@@ -3,7 +3,7 @@
 ## 1. 文档信息
 
 - 文档类型：技术方案与总体架构
-- 文档状态：`Current v3.3（读取 + 受控操作 + 复现闭环 + 自动化实验；v1 只读基线保留为历史背景）`
+- 文档状态：`Current v4.0（读取 + 受控操作 + 复现闭环 + 自动化实验 + 仅句柄的计划应用与统一 Patch；v1 只读基线保留为历史背景）`
 
 > 历史说明：本文最初记录 v1 只读架构。v3.0 通过 ADR-007 引入受权限约束的本地 IPC 控制，v3.1 通过 ADR-008 引入受限诊断，v3.2 通过 ADR-009 引入直连重放、结构化失败原因与内存临时 Agent 规则，v3.3 通过 ADR-010 引入数据库权威自动化状态、统一运行时快照、资源级回滚与三级证据。当前工具契约、权限与错误码以 `docs/API_SPEC.md`、ADR-007、ADR-008、ADR-009 与 `docs/DECISIONS/ADR-010-automation-runtime-and-evidence.md` 为准；下文的“只读”“写操作后置”等描述仅保留为历史基线。
 > 实现说明：2026-10-18 已落地 schema 2.1、字段提取、批量字段读取、结构化比较与可配置脱敏；2026-10-29 已落地 schema 3.1、受控诊断工具与白名单日志读取；2026-10-30 已落地 schema 3.2、`wait_for_sessions`、cURL 导出、失败原因、请求重放、临时 Agent 规则，以及 Skill 3.3 的大 JSON 流式按需提取；2026-11-04 已落地 schema 3.3、8 个自动化工具、Rewrite + Map Local 实验闭环、资源级回滚，以及加入三态权限与限时授权语义的 Skill 3.5；2026-11-05 已将 `textQuery` 升级为 16 MiB 流式脱敏搜索并发布 Skill 3.6。实际模块、命令、客户端路径与验证结果见文末「实现状态」。
@@ -256,7 +256,7 @@ crates/mcp-server/
 - 每个工具提供 JSON Schema，`additionalProperties: false`。
 - 工具描述必须包含：什么时候使用、什么时候不要使用、返回什么、是否会截断。
 - 工具列表按领域稳定排序，避免 Agent 每次看到不同顺序。
-- `meta.schemaVersion` 使用工具契约版本；当前为 `3.3`。MCP 协议版本由 SDK 协商，不硬编码日期。
+- `meta.schemaVersion` 使用工具契约版本；当前为 `4.0`。MCP 协议版本由 SDK 协商，不硬编码日期。
 - MVP 只声明 tools；Resources 与 Prompts 在 Phase 2 评估，避免过早扩大协议面。
 - 工具列表按能力裁剪：缺少某个可选表时，不向 Agent 宣告依赖它的工具；直接调用未宣告工具返回 `SCHEMA_INCOMPATIBLE`。
 - 权限状态不改变工具 schema：权限关闭的工具仍然出现在工具列表中，调用时返回 `PERMISSION_DENIED`，便于 Agent 告诉用户开启哪个开关。
@@ -485,7 +485,8 @@ MVP 不新增表。启动时做一次 `PRAGMA table_info` / 必要列探测：
 MCP `tools/call` 的结果映射：
 
 - 成功：`content` 返回一个 `type=text` 的 JSON 字符串，内容为本文定义的 `{ok:true,data,meta}` 信封；`isError=false`。
-- 工具级失败：仍返回可解析的信封 `{ok:false,error}`，并设置 `isError=true`；不要只返回自然语言错误。
+- 工具级失败：仍返回可解析的信封 `{ok:false,error,meta}`，并设置 `isError=true`；不要只返回自然语言错误。
+- 已注册工具的参数不符合输入 Schema 时，返回带有 `INVALID_ARGUMENT` 的工具错误信封。
 - 协议级失败：未知工具、JSON-RPC 解析失败、初始化失败使用 MCP/JSON-RPC 错误，不伪造业务信封。
 - 若客户端支持 `structuredContent`，可以镜像同一信封；MVP 以 text JSON 为准，保证兼容性。
 
@@ -496,7 +497,7 @@ MCP `tools/call` 的结果映射：
   "ok": true,
   "data": {},
   "meta": {
-    "schemaVersion": "3.3",
+    "schemaVersion": "4.0",
     "dataFreshness": "persisted",
     "latestSessionAt": "2026-10-17T10:12:00Z",
     "captureStatus": "running",
@@ -519,7 +520,8 @@ MCP `tools/call` 的结果映射：
     "code": "PERMISSION_DENIED",
     "message": "Body reading is disabled. Enable readBodies in AIProxy Settings > Agent Access.",
     "retryable": false
-  }
+  },
+  "meta": {"schemaVersion": "4.0", "tookMs": 2}
 }
 ```
 
@@ -602,7 +604,7 @@ Agent 规则只存在于桌面进程内存，应用重启即失效；它们不�
     ]
   },
   "meta": {
-    "schemaVersion": "3.3",
+    "schemaVersion": "4.0",
     "dataFreshness": "persisted",
     "truncated": false,
     "redacted": true,
@@ -663,7 +665,7 @@ Agent 规则只存在于桌面进程内存，应用重启即失效；它们不�
     "hash": { "algorithm": "sha256", "value": "…", "scope": "decodedBody" }
   },
   "meta": {
-    "schemaVersion": "3.3",
+    "schemaVersion": "4.0",
     "dataFreshness": "persisted",
     "redacted": true,
     "truncated": false,
@@ -752,7 +754,7 @@ Agent 规则只存在于桌面进程内存，应用重启即失效；它们不�
 | `create_agent_rule`、`remove_agent_rules` | 否 | `manageRules` | 仅管理内存临时规则；TTL 最长 3600 秒 |
 | `list_agent_rules` | 否 | `manageRules` | 工具本身只读，但只有启用规则管理权限后才可见可用 |
 | `list_automation_resources`、`get_automation_resource`、`get_automation_change` | 是/自动化读取 | `manageAutomation` | 读取 Rewrite / Map 资源、change、实验与证据；不写运行时 |
-| `validate_automation_plan` | 是/自动化校验 | `manageAutomation`；用户资源另需 `manageUserAutomation` | 只校验计划，返回 planHash / scopeHash / ownership / warning |
+| `validate_automation_plan` | 是/自动化校验 | `manageAutomation`；用户资源另需 `manageUserAutomation` | 只校验计划，返回 planId、有效期、所有权与警告 |
 | `apply_automation_plan` | 否 | `manageAutomation`；用户资源另需 `manageUserAutomation` | 数据库事务 + 统一运行时发布；幂等键安装实例级；首版仅 Rewrite / Map Local |
 | `verify_automation_change` | 部分只读 | `manageAutomation`；`proxy` 另需 `manageProxiedVerification` | 返回 offline / proxy / external 证据、断言、trace、冲突与 limitations；replay 会话不能作为证据 |
 | `rollback_automation_change` | 否 | `manageAutomation`；用户资源另需 `manageUserAutomation` | 仅 active persistent change；按资源版本与依赖检查，冲突返回 `ROLLBACK_CONFLICT` |
@@ -934,7 +936,7 @@ Skill 不存放用户数据、API key 或抓包样本；示例只使用合成的
 name: aiproxy
 description: Analyze captured HTTP/WebSocket traffic and diagnose AIProxy failures through MCP. Use when the user mentions AIProxy, packet capture, proxy traffic, failing requests, latency regressions, header/body differences, Timing, WebSocket, AB experiment cohorts, setup/certificate/control-channel failures, or asks for evidence by sessionId. 当用户提到 AIProxy、抓包、网络请求、接口调试、Timing、WebSocket、AB 实验分组，或需要以 sessionId 为证据分析流量、排查 AIProxy 设置与连接故障时使用。
 version: 3.6
-mcpSchemaMin: 3.3
+mcpSchemaMin: 4.0
 ---
 
 # AIProxy traffic analysis
@@ -1383,7 +1385,7 @@ sequenceDiagram
 
 - [ ] `aiproxy-mcp` 在三端可启动并完成 MCP 握手。
 - [ ] 只读连接不会创建数据库、写表或执行迁移。
-- [ ] 33 个工具（10 个读取、2 个只读诊断、1 个 legacy 临时规则只读工具、12 个控制、8 个自动化）契约稳定，schemaVersion 可验证。
+- [ ] 37 个工具（11 个读取、2 个只读诊断、1 个 legacy 临时规则只读工具、12 个控制、11 个自动化）契约稳定，schemaVersion 可验证。
 - [ ] `automation-changed`、三级验证、运行时 generation、资源级回滚和权限迁移有集成与 UI 回归。
 - [ ] `wait_for_sessions` watermark、失败筛选、cURL 导出、直连重放与临时 Agent 规则的权限、预算和清理语义有回归测试。
 - [ ] 诊断日志只来自白名单、受预算约束并二次脱敏；日志不可信，工具不导出完整日志包。
@@ -1514,7 +1516,7 @@ MVP 预计修改：
 
 已落地模块：
 
-- `crates/mcp-server`：33 个工具（10 个读取、2 个只读诊断、1 个 legacy 临时规则只读工具、12 个控制、8 个自动化）、schema 3.3、`config`、`context`、`protocol`、`redaction`、`audit`、`server`、`tools/*`。
+- `crates/mcp-server`：37 个工具（11 个读取、2 个只读诊断、1 个 legacy 临时规则只读工具、12 个控制、11 个自动化）、schema 4.0、`config`、`context`、`protocol`、`redaction`、`audit`、`server`、`tools/*`。
 - `crates/db`：`connection::open_read_only_database`、`inspect_schema`（含 session detail / WebSocket / workspace 列级检查）、`body_store::read_body_range`、session v2 cursor 搜索、Insights path/query 分组、`sessions::search_ws_messages_page`。
 - `apps/desktop/src-tauri/src/commands/agent_access.rs`：设置读取/保存（含脱敏策略）、doctor 诊断、真实 MCP 握手验证、Skill 安装、断开连接（配置备份 + 受管 Skill 清理）、审计读取。
 - `apps/desktop/src/pages/settings/sections/AgentAccessSection.tsx` 与 `apps/desktop/src/features/agent-access/*`。
@@ -1547,6 +1549,11 @@ MVP 预计修改：
 - Skill 3.3 大 JSON 按需读取：`body_stream` 使用 serde token 流只物化目标节点；`BodyStore::open_body_reader` 提供安全流式 reader；新增 64 MiB 单 Body、256 MiB 批量、64 KiB 单值、256 匹配、960 KiB 字段载荷和 4 KiB 摘要预算。`get_session_body` / `get_session_fields`、内置 Skill、中英文 Agent Access 帮助文档和 `docs/API_SPEC.md` 已同步。
 - 真实 `pb.photoaffections.com` `app.launch` 会话 `43ffa42e-3525-49a7-8463-51c7a1fb8bc2` 验证通过：`decodedSizeBytes=9084082`，目标为 `$.preferences.local_premade_wizard_config_rc`，返回对象 `7` 个 key、`viewSizeBytes=2448`，未返回其余约 9 MB Body。方案中的示例路径缺少 `preferences` 层级，实际路径以会话验证为准。
 - Skill 3.3 验证：`cargo test -p aiproxy-mcp -p aiproxy-db`（MCP 89 + 17、DB 133 通过）、`cargo clippy -p aiproxy-mcp -p aiproxy-db --tests -- -D warnings`、`pnpm --filter @aiproxy/desktop typecheck`、`pnpm --filter @aiproxy/desktop test`（107 个文件 / 823 个测试）、文档导航测试与真实 MCP stdio 调用均通过；桌面端 lint 仅有仓库既有 2 条 React Hook warning 和既有 dependency-cruiser warning，无新增错误。
+- 4.0 计划句柄：`validate_automation_plan` 是唯一接收完整计划的工具，成功返回 10 分钟有效的 `planId` / `expiresAt`；sidecar 内存缓存最多 32 个句柄 / 16 MiB，先清过期再按最早写入淘汰。`apply_automation_plan` 的 Schema 只有必填 `planId`，拒绝额外属性；完整计划、`planHash`、`scopeHash` 与幂等键留在缓存。句柄绑定实例、客户端名称/版本，不可取回统一返回 `PLAN_HANDLE_EXPIRED`。validate 发现同一 `idempotencyKey` 与计划已 `active` 时返回 `alreadyApplied=true` 与原 `changeId`。
+- 4.0 会话字段读取：`get_session_body.findKeys` 单次扫描定位 1-5 个大小写精确键名，`part="both"` 一次返回请求与响应选定字段；两者只读、默认脱敏，并与 `jsonPaths`、文本搜索、分页、表单、raw/base64/metadata 互斥。
+- 4.0 连接恢复：Patch 的创建、续期及验证共用桌面端应用服务，MCP 重连后以原 `changeId` 继续验证。传入 `afterWatermark` 从上次检查的位置继续，省略时从本次激活开始。Compose 直发、Agent 重放及内部验证会话不参与。读取和保存证据时复核权限，即时与历史结果采用等待开始时绑定的同一 Patch 发布版本。
+- 4.0 统一 Patch：`create_session_patch` 同时承担单字段和多字段（1-30 个已有标量/数组目标），发布一条原子 Agent 临时规则；规则引擎新增 `requireAllExisting` 与 `existingType`，后续响应缺少任一目标或类型变化时整组跳过。`extend_session_patch` / `wait_for_session_patch` 取代旧续期与等待工具，等待结果始终返回 `assertions[]`（有证据时每个字段一项，超时或过期时为空），仅当同一会话规则 trace 成功且全部值与类型匹配时返回 `verified`。退役的 `create_session_json_rewrite`、`extend_session_json_rewrite`、`wait_for_session_json_rewrite` 不再注册。
+- 4.0 Diff 降噪：`compare_sessions.ignoreHeaders`（最多 30 项，大小写不敏感完整名称）只过滤请求/响应 Header 差异，默认结果不变。
 - Skill 3.6 textQuery 流式扩展：新增 `crates/mcp-server/src/tools/text_search.rs`，JSON Body 使用 serde token 流式脱敏与分块搜索（16 MiB），非 JSON 文本走有界行级脱敏；超过上限返回 `BODY_TOO_LARGE`，并通过 `recommendedAction="useJsonPaths"`、`recommendedTool="get_session_body"` 明确建议改用 `jsonPaths`。验证：`cargo test -p aiproxy-mcp`、`cargo clippy -p aiproxy-mcp --all-targets -- -D warnings`、桌面端 typecheck / lint、文档导航测试与 `cargo test -p aiproxy-desktop skill_version_is_read_from_frontmatter` 均通过。
 - macOS `.app` 已生成，`Contents/MacOS/aiproxy-mcp` 与 `Contents/Resources/resources/agent-skill/aiproxy/SKILL.md` 均存在；当前 headless 环境下 DMG 的 `bundle_dmg.sh` 失败，需在原生桌面会话复验。
 

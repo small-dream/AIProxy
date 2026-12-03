@@ -1,4 +1,4 @@
-use aiproxy_agent_control::ExtendSessionJsonRewriteParams;
+use aiproxy_agent_control::ExtendSessionPatchParams;
 use serde::Deserialize;
 
 use super::*;
@@ -32,10 +32,10 @@ impl RenewalReceipt {
     }
 }
 
-impl AppState {
-    pub(crate) async fn extend_session_json_rewrite(
-        &self,
-        params: ExtendSessionJsonRewriteParams,
+impl SessionPatchService<'_> {
+    pub(crate) async fn extend(
+        self,
+        params: ExtendSessionPatchParams,
         caller: (&str, &str),
         permissions: AutomationPermissions,
     ) -> Result<Value, AutomationError> {
@@ -56,8 +56,8 @@ impl AppState {
                 "ruleId is required, additionalSeconds must be 60–3600, and idempotencyKey must be 16–128 bytes.",
             ));
         }
-        let _proxy = self.proxy_op_lock().lock().await;
-        let _automation = self.automation_mutation_lock().lock().await;
+        let _proxy = self.state.proxy_op_lock().lock().await;
+        let _automation = self.state.automation_mutation_lock().lock().await;
         let (mut target, metadata) = self.load_renewal_target(&params.rule_id)?;
         let mut summary: Value =
             serde_json::from_str(&target.change.summary_json).map_err(|error| {
@@ -104,7 +104,7 @@ impl AppState {
         }
 
         let workspace_id = target.rule.workspace_id.as_str();
-        let status = self.read_status();
+        let status = self.state.read_status();
         if status.active_workspace_id.as_deref() != Some(workspace_id) {
             return Err(AutomationError::new(
                 "SCOPE_CONFLICT",
@@ -112,7 +112,8 @@ impl AppState {
             ));
         }
         let preflight = if was_active {
-            self.ensure_verification_targets_current(&target.change)?;
+            self.state
+                .ensure_verification_targets_current(&target.change)?;
             None
         } else {
             if !status.running {
@@ -153,7 +154,7 @@ impl AppState {
             now.to_rfc3339()
         };
         let host_lock = exact_pattern_host(target.pattern.as_str(), "session rewrite URL")?;
-        let manager = self.read_rewrite_manager();
+        let manager = self.state.read_rewrite_manager();
         let generation = manager.runtime_generation().saturating_add(1);
         let receipt = RenewalReceipt {
             additional_seconds: params.additional_seconds,
@@ -204,8 +205,8 @@ impl AppState {
 
         self.persist_session_rewrite_renewal(&target.change, &metadata, !was_active)?;
         let generation = manager.publish_temporary_rule(target.rule.clone(), host_lock, expires_at);
-        self.emit_automation_changed(
-            "extend_session_json_rewrite",
+        self.state.emit_automation_changed(
+            "extend_session_patch",
             std::slice::from_ref(&target.change.id),
             generation,
         );
@@ -220,7 +221,10 @@ impl AppState {
         &self,
         rule_id: &str,
     ) -> Result<(SessionRewriteTarget, Option<AutomationResourceRow>), AutomationError> {
-        let conn = self.lock_db_for_ipc().map_err(AutomationError::internal)?;
+        let conn = self
+            .state
+            .lock_db_for_ipc()
+            .map_err(AutomationError::internal)?;
         let db_error =
             |error| AutomationError::internal(format!("load temporary rewrite history: {error}"));
         let metadata =
@@ -270,7 +274,10 @@ impl AppState {
         resource: &AutomationResourceRow,
         reactivated: bool,
     ) -> Result<(), AutomationError> {
-        let mut conn = self.lock_db_for_ipc().map_err(AutomationError::internal)?;
+        let mut conn = self
+            .state
+            .lock_db_for_ipc()
+            .map_err(AutomationError::internal)?;
         let tx = conn.transaction().map_err(|error| {
             AutomationError::internal(format!("begin temporary rewrite renewal: {error}"))
         })?;

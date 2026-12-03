@@ -37,6 +37,39 @@ function list(grants: AgentGrant[]): AgentAccessGrantList {
 }
 
 describe("AgentGrantList", () => {
+  it("shows the change covered by a patch verification grant", () => {
+    render(
+      <AppProviders>
+        <AgentGrantList
+          data={list([grant({ scope: { changeId: "change-1" } })])}
+          onRefresh={vi.fn()}
+          onRevoke={vi.fn()}
+        />
+      </AppProviders>,
+    );
+
+    expect(screen.getByText(/Change change-1/)).toBeInTheDocument();
+  });
+
+  it("shows the approved workspace, method and matching URL for a patch", () => {
+    const matchUrl = "https://api.example.test:8443/items?view=full";
+    render(
+      <AppProviders>
+        <AgentGrantList
+          data={list([
+            grant({ scope: { workspaceId: "workspace-a", methods: ["GET"], matchUrl } }),
+          ])}
+          onRefresh={vi.fn()}
+          onRevoke={vi.fn()}
+        />
+      </AppProviders>,
+    );
+
+    const scope = screen.getByText(/workspace-a/);
+    expect(scope).toHaveTextContent(matchUrl);
+    expect(scope).toHaveTextContent("GET");
+  });
+
   it("shows unknown and denied history states with warnings", () => {
     render(
       <AppProviders>

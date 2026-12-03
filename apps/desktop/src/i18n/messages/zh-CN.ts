@@ -634,6 +634,7 @@ export const zhCNMessages: Messages = {
       grantScopeRoots: "{{count}} 个根目录",
       grantScopeSessions: "{{count}} 个会话",
       grantScopeUnspecified: "未指定额外范围",
+      grantScopeChange: "变更 {{change}}",
       grantScopeWorkspace: "工作区 {{workspace}}",
       grantsDescription: "这里显示待审批和尚未过期的限时授权。审批卡会全局出现，不要求先打开本页。",
       grantsEmpty: "当前没有待审批或有效的临时授权。",

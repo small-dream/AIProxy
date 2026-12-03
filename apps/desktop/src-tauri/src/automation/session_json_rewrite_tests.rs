@@ -1,14 +1,16 @@
 use std::sync::Arc;
 
-use aiproxy_agent_control::WaitForSessionJsonRewriteParams;
+use aiproxy_agent_control::WaitForSessionPatchParams;
 
 use aiproxy_db::workspaces;
 use aiproxy_proxy_core::{start_proxy_server, ProxyConfig, ProxyManagers, ProxyRuntimeConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::net::TcpListener;
 
-use super::super::tests::{automation_permissions, session_fixture, test_harness, WORKSPACE_ID};
+use super::super::tests::{
+    automation_permissions, completed_session, request_through_proxy, session_fixture,
+    test_harness, WORKSPACE_ID,
+};
 use super::*;
 
 const CLIENT: (&str, &str) = ("test-agent", "1.0");
@@ -19,15 +21,22 @@ const EXAMPLE_URL: &str =
 const BODY: &str =
     r#"{ "mydeals_bc_v3": {"mydeals_theme_info": {"hide_user_name":0}}, "amount":12.00 }"#;
 
-fn params(mode: SessionJsonRewriteMode) -> CreateSessionJsonRewriteParams {
-    CreateSessionJsonRewriteParams {
+fn one_op(path: &str, value: Value) -> aiproxy_agent_control::SessionPatchOp {
+    aiproxy_agent_control::SessionPatchOp {
+        json_path: path.to_owned(),
+        value,
+        existing_type: SessionPatchTargetType::Scalar,
+    }
+}
+
+fn params(mode: SessionPatchMode) -> CreateSessionPatchParams {
+    CreateSessionPatchParams {
         mode,
         session_id: SOURCE.to_owned(),
-        json_path: PATH.to_owned(),
-        value: json!(1),
+        ops: vec![one_op(PATH, json!(1))],
         match_query_keys: None,
         ttl_seconds: 600,
-        idempotency_key: Some("session-rewrite-test-0001".to_owned()),
+        idempotency_key: Some("session-patch-test-0001".to_owned()),
     }
 }
 
@@ -76,10 +85,12 @@ async fn current_http2_blocks_publication_and_reports_saved_runtime_drift() {
     .await;
 
     let result = state
-        .create_session_json_rewrite(
-            params(SessionJsonRewriteMode::Create),
+        .session_patches()
+        .create(
+            params(SessionPatchMode::Create),
             CLIENT,
             automation_permissions(),
+            |_| Ok(()),
         )
         .await
         .unwrap();
@@ -128,10 +139,12 @@ async fn prior_listener_http2_and_replay_are_excluded_from_current_evidence() {
     )
     .await;
     let result = state
-        .create_session_json_rewrite(
-            params(SessionJsonRewriteMode::Preview),
+        .session_patches()
+        .create(
+            params(SessionPatchMode::Preview),
             CLIENT,
             automation_permissions(),
+            |_| Ok(()),
         )
         .await
         .unwrap();
@@ -158,10 +171,12 @@ async fn http2_enabled_without_current_evidence_warns_and_preview_is_read_only()
     state.start_proxy(8888, true, true, WORKSPACE_ID.to_owned());
 
     let result = state
-        .create_session_json_rewrite(
-            params(SessionJsonRewriteMode::Preview),
+        .session_patches()
+        .create(
+            params(SessionPatchMode::Preview),
             CLIENT,
             automation_permissions(),
+            |_| Ok(()),
         )
         .await
         .unwrap();
@@ -189,13 +204,25 @@ async fn create_then_repeat_preserves_the_rule_and_deadline() {
     .await;
     state.start_proxy(8888, true, false, WORKSPACE_ID.to_owned());
 
-    let request = params(SessionJsonRewriteMode::Create);
+    let request = params(SessionPatchMode::Create);
     let first = state
-        .create_session_json_rewrite(request.clone(), CLIENT, automation_permissions())
+        .session_patches()
+        .create(
+            request.clone(),
+            CLIENT,
+            automation_permissions(),
+            |_| Ok(()),
+        )
         .await
         .unwrap();
     let repeated = state
-        .create_session_json_rewrite(request.clone(), CLIENT, automation_permissions())
+        .session_patches()
+        .create(
+            request.clone(),
+            CLIENT,
+            automation_permissions(),
+            |_| Ok(()),
+        )
         .await
         .unwrap();
     assert_eq!(first["status"], "active");
@@ -212,12 +239,13 @@ async fn create_then_repeat_preserves_the_rule_and_deadline() {
     assert_eq!(expiry - activated, chrono::Duration::seconds(600));
     assert_eq!(state.read_rewrite_manager().list_rules().len(), 1);
 
-    let changed = CreateSessionJsonRewriteParams {
-        value: json!("1"),
+    let changed = CreateSessionPatchParams {
+        ops: vec![one_op(PATH, json!("1"))],
         ..request
     };
     let error = state
-        .create_session_json_rewrite(changed, CLIENT, automation_permissions())
+        .session_patches()
+        .create(changed, CLIENT, automation_permissions(), |_| Ok(()))
         .await
         .unwrap_err();
     assert_eq!(error.code, "IDEMPOTENCY_CONFLICT");
@@ -247,10 +275,12 @@ async fn failed_activation_removes_the_unpublished_resource() {
         .unwrap();
 
     let error = state
-        .create_session_json_rewrite(
-            params(SessionJsonRewriteMode::Create),
+        .session_patches()
+        .create(
+            params(SessionPatchMode::Create),
             CLIENT,
             automation_permissions(),
+            |_| Ok(()),
         )
         .await
         .unwrap_err();
@@ -280,10 +310,12 @@ async fn temporary_rewrite_requires_manage_automation_permission() {
     let harness = test_harness();
     let error = harness
         .state
-        .create_session_json_rewrite(
-            params(SessionJsonRewriteMode::Create),
+        .session_patches()
+        .create(
+            params(SessionPatchMode::Create),
             CLIENT,
             AutomationPermissions::default(),
+            |_| Ok(()),
         )
         .await
         .unwrap_err();
@@ -337,10 +369,12 @@ async fn live_http1_rewrites_only_the_matching_field_until_expiry() {
     drop(listener);
     state.start_proxy(proxy_port, false, false, WORKSPACE_ID.to_owned());
     let changed = state
-        .create_session_json_rewrite(
-            params(SessionJsonRewriteMode::Create),
+        .session_patches()
+        .create(
+            params(SessionPatchMode::Create),
             CLIENT,
             automation_permissions(),
+            |_| Ok(()),
         )
         .await
         .unwrap();
@@ -409,14 +443,14 @@ async fn live_http1_rewrites_only_the_matching_field_until_expiry() {
 
     let target =
         format!("{origin}/api/?_timestamp=after&_method=site.get_mydeals_drawer&first_launch=0");
-    let wait = state.wait_for_session_json_rewrite(
-        WaitForSessionJsonRewriteParams {
+    let wait = state.session_patches().wait(
+        WaitForSessionPatchParams {
             change_id: changed["changeId"].as_str().unwrap().to_owned(),
             after_watermark: None,
-            after_rowid: None,
             timeout_ms: 2000,
         },
         automation_permissions(),
+        |_| Ok(()),
     );
     let client = async {
         let body = request_through_proxy(proxy_port, "POST", &target).await;
@@ -432,8 +466,8 @@ async fn live_http1_rewrites_only_the_matching_field_until_expiry() {
     let verified = verified.unwrap();
     assert_eq!(verified["status"], "verified");
     assert_eq!(verified["sessionId"], completed.id);
-    assert_eq!(verified["assertion"]["actual"], 1);
-    assert_eq!(verified["assertion"]["expected"], 1);
+    assert_eq!(verified["assertions"][0]["actual"], 1);
+    assert_eq!(verified["assertions"][0]["expected"], 1);
     assert_eq!(verified["ruleTrace"]["outcome"], "success");
     assert_eq!(completed.summary.http_version, "1.1");
     assert_eq!(
@@ -501,33 +535,235 @@ async fn live_http1_rewrites_only_the_matching_field_until_expiry() {
     upstream_task.await.unwrap();
 }
 
-async fn request_through_proxy(port: u16, method: &str, target: &str) -> String {
-    timeout(Duration::from_secs(5), async {
-        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let url = Url::parse(target).unwrap();
-        let host = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
-        client.write_all(format!(
-            "{method} {target} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        ).as_bytes()).await.unwrap();
-        let mut response = String::new();
-        client.read_to_string(&mut response).await.unwrap();
-        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-        assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
-        body.to_owned()
-    }).await.unwrap()
+const PATCH_URL: &str =
+    "https://api.example.test/api/?_method=site.get_mydeals_drawer&_timestamp=gone";
+const PATCH_BODY: &str = r#"{ "ab": {"new_checkout":false,"new_receipt":false}, "ui": {"promo_banners":["a"]}, "other":1 }"#;
+
+fn patch_params(mode: SessionPatchMode) -> CreateSessionPatchParams {
+    let op = |json_path: &str, value: Value, existing_type: SessionPatchTargetType| {
+        aiproxy_agent_control::SessionPatchOp {
+            json_path: json_path.to_owned(),
+            value,
+            existing_type,
+        }
+    };
+    CreateSessionPatchParams {
+        mode,
+        session_id: SOURCE.to_owned(),
+        ops: vec![
+            op(
+                "$.ab.new_checkout",
+                json!(true),
+                SessionPatchTargetType::Scalar,
+            ),
+            op(
+                "$.ab.new_receipt",
+                json!(true),
+                SessionPatchTargetType::Scalar,
+            ),
+            op(
+                "$.ui.promo_banners",
+                json!([]),
+                SessionPatchTargetType::Array,
+            ),
+        ],
+        match_query_keys: None,
+        ttl_seconds: 600,
+        idempotency_key: Some("session-patch-test-0001".to_owned()),
+    }
 }
 
-async fn completed_session(
-    proxy: &mut aiproxy_proxy_core::StartedProxyServer,
-) -> aiproxy_proxy_core::ProxySessionDetail {
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let session = proxy.session_receiver.recv().await.unwrap();
-            if session.summary.status_code > 0 {
-                return session;
+#[tokio::test]
+async fn patch_preview_and_invalid_operations_do_not_publish() {
+    let harness = test_harness();
+    let state = &harness.state;
+    capture(
+        state,
+        SOURCE,
+        PATCH_URL,
+        "1.1",
+        "2020-01-01T00:00:00Z",
+        "proxy",
+    )
+    .await;
+    state.start_proxy(8888, true, false, WORKSPACE_ID.to_owned());
+
+    let preview = state
+        .session_patches()
+        .create(
+            patch_params(SessionPatchMode::Preview),
+            CLIENT,
+            automation_permissions(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["status"], "ready");
+    assert_eq!(preview["ops"].as_array().unwrap().len(), 3);
+    assert!(state.read_rewrite_manager().list_rules().is_empty());
+
+    let mut overlapping = patch_params(SessionPatchMode::Create);
+    overlapping.ops[1].json_path = "$.ab.new_checkout.child".to_string();
+    assert_eq!(
+        state
+            .session_patches()
+            .create(overlapping, CLIENT, automation_permissions(), |_| Ok(()))
+            .await
+            .unwrap_err()
+            .code,
+        "INVALID_ARGUMENT"
+    );
+    let mut mistyped = patch_params(SessionPatchMode::Create);
+    mistyped.ops[2].value = json!(1);
+    assert_eq!(
+        state
+            .session_patches()
+            .create(mistyped, CLIENT, automation_permissions(), |_| Ok(()))
+            .await
+            .unwrap_err()
+            .code,
+        "INVALID_ARGUMENT"
+    );
+    assert!(state.read_rewrite_manager().list_rules().is_empty());
+}
+
+#[tokio::test]
+async fn live_patch_verifies_three_fields_and_skips_atomically() {
+    let harness = test_harness();
+    let state = &harness.state;
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin = format!("http://{}", upstream.local_addr().unwrap());
+    let captured_url = PATCH_URL.replace("https://api.example.test", &origin);
+    capture(
+        state,
+        SOURCE,
+        &captured_url,
+        "1.1",
+        "2020-01-01T00:00:00Z",
+        "proxy",
+    )
+    .await;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    state.start_proxy(proxy_port, false, false, WORKSPACE_ID.to_owned());
+    let changed = state
+        .session_patches()
+        .create(
+            patch_params(SessionPatchMode::Create),
+            CLIENT,
+            automation_permissions(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed["status"], "active");
+    assert_eq!(changed["fieldCount"], 3);
+
+    let body_without_banners = r#"{ "ab": {"new_checkout":false,"new_receipt":false}, "other":1 }"#;
+    let upstream_task = tokio::spawn(async move {
+        for body in [PATCH_BODY, body_without_banners] {
+            let (mut client, _) = upstream.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(client.read_u8().await.unwrap());
             }
+            client.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).await.unwrap();
         }
-    })
+    });
+    let mut proxy = start_proxy_server(
+        ProxyConfig {
+            runtime: ProxyRuntimeConfig {
+                port: proxy_port,
+                ssl_enabled: false,
+                http2_enabled: Some(false),
+                verify_upstream_tls: false,
+                tls_verify_hosts: Arc::from([]),
+                ssl_blind_hosts: Arc::from([]),
+                upstream_proxy: None,
+                ssl_proxying: None,
+            },
+            workspace_id: Some(WORKSPACE_ID.to_owned()),
+            event_emitter: None,
+        },
+        ProxyManagers {
+            tls: None,
+            breakpoint: None,
+            rewrite: Some(state.read_rewrite_manager()),
+            map: Some(state.read_map_manager()),
+            script: None,
+            throttle: None,
+            dns: None,
+        },
+    )
     .await
-    .unwrap()
+    .unwrap();
+
+    let target = format!("{origin}/api/?_method=site.get_mydeals_drawer&_timestamp=after");
+    let wait = state.session_patches().wait(
+        WaitForSessionPatchParams {
+            change_id: changed["changeId"].as_str().unwrap().to_owned(),
+            after_watermark: None,
+            timeout_ms: 2000,
+        },
+        automation_permissions(),
+        |_| Ok(()),
+    );
+    let client = async {
+        let body = request_through_proxy(proxy_port, "POST", &target).await;
+        let completed = completed_session(&mut proxy).await;
+        state.upsert_session_async(completed.clone()).await;
+        (body, completed)
+    };
+    let (verified, (body, _)) = tokio::join!(wait, client);
+    let rewritten: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rewritten["ab"]["new_checkout"], true);
+    assert_eq!(rewritten["ab"]["new_receipt"], true);
+    assert_eq!(rewritten["ui"]["promo_banners"], json!([]));
+    let verified = verified.unwrap();
+    assert_eq!(verified["status"], "verified");
+    assert_eq!(verified["evidenceLevel"], "external");
+    let assertions = verified["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 3);
+    assert!(assertions
+        .iter()
+        .all(|assertion| assertion["passed"] == true));
+    assert_eq!(assertions[2]["valueAvailable"], true);
+
+    // The next response lacks one target: the whole group must be skipped.
+    let skip_wait = state.session_patches().wait(
+        WaitForSessionPatchParams {
+            change_id: changed["changeId"].as_str().unwrap().to_owned(),
+            after_watermark: verified["watermark"].as_str().map(str::to_owned),
+            timeout_ms: 2000,
+        },
+        automation_permissions(),
+        |_| Ok(()),
+    );
+    let skipped_client = async {
+        let body = request_through_proxy(proxy_port, "POST", &target).await;
+        let completed = completed_session(&mut proxy).await;
+        state.upsert_session_async(completed.clone()).await;
+        (body, completed)
+    };
+    let (skipped, (body, completed)) = tokio::join!(skip_wait, skipped_client);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        serde_json::from_str::<Value>(body_without_banners).unwrap()
+    );
+    assert_eq!(completed.rewrite_traces[0].outcome, "skipped");
+    let skipped = skipped.unwrap();
+    assert_eq!(skipped["status"], "skipped");
+    assert_eq!(skipped["assertions"].as_array().unwrap().len(), 3);
+    assert!(skipped["assertions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|assertion| assertion["passed"] == false));
+
+    proxy.server_handle.shutdown().await;
+    upstream_task.await.unwrap();
 }

@@ -290,8 +290,8 @@ fn handle_connection(
     let client_version = audit_identity(request.client_version.as_deref());
 
     let started = Instant::now();
-    let grant_ids = request.grant_ids.clone();
     let execution = execute_request(&app, &token, &data_dir, request, &write_lock);
+    let grant_ids = execution.reserved_grants;
     let action_succeeded = execution.result.is_ok();
     let mut response = match execution.result {
         Ok(data) => ControlResponse::success(request_id, data),
@@ -412,6 +412,7 @@ fn append_control_audit(
 }
 
 struct ControlExecution {
+    reserved_grants: Vec<String>,
     result: Result<Value, ControlError>,
     notify_ui: bool,
 }
@@ -500,6 +501,7 @@ fn execute_request(
             return ControlExecution {
                 result: Err(error),
                 notify_ui: false,
+                reserved_grants: Vec::new(),
             };
         }
         let agent_instance_id = request
@@ -522,6 +524,7 @@ fn execute_request(
         return ControlExecution {
             result,
             notify_ui: false,
+            reserved_grants: Vec::new(),
         };
     }
     if let ControlOperation::ConsumeAgentGrant(params) = &request.operation {
@@ -529,6 +532,7 @@ fn execute_request(
             return ControlExecution {
                 result: Err(error),
                 notify_ui: false,
+                reserved_grants: Vec::new(),
             };
         }
         let agent_instance_id = request
@@ -550,22 +554,23 @@ fn execute_request(
         return ControlExecution {
             result,
             notify_ui: false,
+            reserved_grants: Vec::new(),
         };
     }
     let extra_permissions = conditional_permissions(app, &request.operation);
     // Waiting for a captured request only acquires the automation lock when
     // recording evidence. Keep control writes available during the wait.
+    let mut reserved_grants = Vec::new();
     let result = if request.operation.is_write()
-        && !matches!(
-            &request.operation,
-            ControlOperation::WaitForSessionJsonRewrite(_)
-        ) {
+        && !matches!(&request.operation, ControlOperation::WaitForSessionPatch(_))
+    {
         if let Err(error) =
             preflight_request_with_extra(token, data_dir, &request, &extra_permissions)
         {
             return ControlExecution {
                 result: Err(error),
                 notify_ui: false,
+                reserved_grants: Vec::new(),
             };
         }
         let guard = tauri::async_runtime::block_on(write_lock.lock());
@@ -574,20 +579,29 @@ fn execute_request(
         // revocation that happened while queued still stops this action.
         let result =
             match preflight_request_with_extra(token, data_dir, &request, &extra_permissions) {
-                Ok(preflight) => execute_authorized_request(app, data_dir, request, preflight),
+                Ok(preflight) => execute_authorized_request(
+                    app,
+                    data_dir,
+                    request,
+                    preflight,
+                    &mut reserved_grants,
+                ),
                 Err(error) => Err(error),
             };
         drop(guard);
         result
     } else {
         match preflight_request_with_extra(token, data_dir, &request, &extra_permissions) {
-            Ok(preflight) => execute_authorized_request(app, data_dir, request, preflight),
+            Ok(preflight) => {
+                execute_authorized_request(app, data_dir, request, preflight, &mut reserved_grants)
+            }
             Err(error) => Err(error),
         }
     };
     ControlExecution {
         result,
         notify_ui: true,
+        reserved_grants,
     }
 }
 
@@ -596,20 +610,29 @@ fn execute_authorized_request(
     data_dir: &Path,
     request: ControlRequest,
     preflight: Preflight,
+    reserved_grants: &mut Vec<String>,
 ) -> Result<Value, ControlError> {
     if !preflight.grants.grant_ids.is_empty() {
         agent_grants::mark_executing(&preflight.grants.grant_ids)
             .map_err(|error| ControlError::new("APPROVAL_INVALID", error))?;
+        reserved_grants.clone_from(&preflight.grants.grant_ids);
     }
     let created_by = audit_identity(request.client_name.as_deref());
     let client_version = audit_identity(request.client_version.as_deref());
     let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    let requester = GrantRequester {
+        client_name: created_by.clone(),
+        client_version: client_version.clone(),
+        agent_instance_id: request.agent_instance_id.clone().unwrap_or_default(),
+    };
     tauri::async_runtime::block_on(dispatch(
         state,
         data_dir.to_path_buf(),
         request.operation,
         (&created_by, &client_version),
         automation_permissions(&preflight.config, &preflight.grants.capabilities),
+        &requester,
+        &preflight.grants.grant_ids,
     ))
 }
 
@@ -633,7 +656,9 @@ fn operation_requires_user_automation(app: &AppHandle, operation: &ControlOperat
     // free of the global DB lock.
     if !matches!(
         operation,
-        ControlOperation::ApplyAutomationPlan(_) | ControlOperation::RollbackAutomationChange(_)
+        ControlOperation::ValidateAutomationPlan(_)
+            | ControlOperation::ApplyAutomationPlan(_)
+            | ControlOperation::RollbackAutomationChange(_)
     ) {
         return false;
     }
@@ -649,8 +674,12 @@ fn operation_requires_user_automation(app: &AppHandle, operation: &ControlOperat
         return true;
     };
     match operation {
-        ControlOperation::ApplyAutomationPlan(params) => {
-            let plan = &params.plan;
+        ControlOperation::ApplyAutomationPlan(
+            aiproxy_agent_control::ApplyAutomationPlanParams { plan, .. },
+        )
+        | ControlOperation::ValidateAutomationPlan(
+            aiproxy_agent_control::ValidateAutomationPlanParams { plan },
+        ) => {
             let mut targets: Vec<(&str, &str)> = Vec::new();
             for upsert in &plan.upserts.rewrite {
                 if let Some(id) = upsert.id.as_deref() {
@@ -745,7 +774,8 @@ fn preflight_request_with_extra(
             format!("Agent Access is not available: {}", error.message()),
         )
     })?;
-    if !config.enabled {
+    let finishing_read = matches!(&request.operation, ControlOperation::ConsumeAgentGrant(p) if matches!(p.patch_read, Some(aiproxy_agent_control::PatchReadUse::Finish(_))));
+    if !config.enabled && !finishing_read {
         return Err(ControlError::new(
             "CONTROL_PERMISSION_DENIED",
             "Agent Access is disabled. Enable it in AIProxy Settings > Agent Access.",
@@ -759,11 +789,28 @@ fn preflight_request_with_extra(
         });
     }
     if let ControlOperation::ConsumeAgentGrant(params) = &request.operation {
-        ensure_grant_request_allowed(&config, params.capability)?;
+        if !finishing_read {
+            ensure_grant_request_allowed(&config, params.capability)?;
+        }
         return Ok(Preflight {
             config,
             grants: AuthorizedGrants::default(),
         });
+    }
+    let history_values = matches!(&request.operation, ControlOperation::GetAutomationChange(p) if p.include_body_values);
+    if (history_values
+        || matches!(
+            &request.operation,
+            ControlOperation::ResolvePatchScope(_)
+                | ControlOperation::CreateSessionPatch(_)
+                | ControlOperation::WaitForSessionPatch(_)
+        ))
+        && !config.permissions.read_sessions
+    {
+        return Err(ControlError::new(
+            "PERMISSION_DENIED",
+            "Session reading is disabled.",
+        ));
     }
     ensure_permission(&config, &request.operation, extra_permissions)?;
     let grants = ensure_approved_grants(&config, request, extra_permissions)?;
@@ -807,7 +854,10 @@ fn ensure_approved_grants(
 ) -> Result<AuthorizedGrants, ControlError> {
     let missing = required_permissions_for(&request.operation, extra_permissions)
         .into_iter()
-        .filter(|permission| !control_permission_enabled(config, *permission))
+        .filter(|permission| {
+            !control_permission_enabled(config, *permission)
+                && !request.operation.has_reserved_patch_read(*permission)
+        })
         .collect::<Vec<_>>();
     if missing.is_empty() {
         return Ok(AuthorizedGrants::default());
@@ -906,12 +956,60 @@ fn automation_permissions(
     }
 }
 
+fn live_agent_config(data_dir: &Path) -> Result<AgentAccessConfig, AutomationError> {
+    read_config(&data_dir.join("agent-access.json"))
+        .ok()
+        .filter(|config| config.enabled)
+        .ok_or_else(|| {
+            AutomationError::new(
+                "CONTROL_PERMISSION_DENIED",
+                "Agent Access is disabled or unavailable.",
+            )
+        })
+}
+
+fn capability_is_live(config: &AgentAccessConfig, grants: &[String], cap: AgentCapability) -> bool {
+    config.permissions.allows(cap)
+        || (config.grant_request_policy.get(&cap) == Some(&AgentGrantRequestPolicy::Ask)
+            && agent_grants::active_capability(grants, cap))
+}
+
+pub(crate) fn recheck_patch_access(
+    data_dir: &Path,
+    grants: &[String],
+    write: bool,
+) -> Result<(), AutomationError> {
+    let live = live_agent_config(data_dir)?;
+    if !capability_is_live(&live, grants, AgentCapability::ManageAutomation) {
+        return Err(AutomationError::new(
+            "CONTROL_PERMISSION_DENIED",
+            "Automation access was revoked.",
+        ));
+    }
+    if !live.permissions.read_sessions
+        || !capability_is_live(&live, grants, AgentCapability::ReadBodies)
+    {
+        return Err(AutomationError::new(
+            "PERMISSION_DENIED",
+            "Patch evidence requires current session and body access.",
+        ));
+    }
+    if write {
+        AuditLog::new(data_dir.join("agent-audit.jsonl"))
+            .check_writable()
+            .map_err(|error| AutomationError::new("AUDIT_UNAVAILABLE", error.to_string()))?;
+    }
+    Ok(())
+}
+
 async fn dispatch(
     state: Arc<AppState>,
     data_dir: PathBuf,
     operation: ControlOperation,
     caller: (&str, &str),
     automation_permissions: AutomationPermissions,
+    requester: &GrantRequester,
+    grant_ids: &[String],
 ) -> Result<Value, ControlError> {
     match operation {
         ControlOperation::GetStatus => get_status(state).await,
@@ -1059,16 +1157,53 @@ async fn dispatch(
             .await
             .and_then(to_control_value)
             .map_err(automation_control_error),
-        ControlOperation::CreateSessionJsonRewrite(params) => state
-            .create_session_json_rewrite(params, caller, automation_permissions)
+        ControlOperation::ResolvePatchScope(source) => state
+            .session_patches()
+            .resolve_scope(&source)
+            .map_err(automation_control_error),
+        ControlOperation::CreateSessionPatch(scoped) => {
+            let mut grants = grant_ids.to_vec();
+            if let Some(id) = &scoped.read_use_id {
+                let body_grant =
+                    agent_grants::claim_patch_read(id, &scoped.patch.session_id, requester)
+                        .ok_or_else(|| {
+                            ControlError::new(
+                                "PERMISSION_DENIED",
+                                "The patch body approval is no longer valid.",
+                            )
+                        })?;
+                grants.push(body_grant);
+            }
+            let write = scoped.patch.mode == aiproxy_agent_control::SessionPatchMode::Create;
+            state
+                .session_patches()
+                .create(
+                    scoped.patch,
+                    caller,
+                    automation_permissions,
+                    |current_scope| {
+                        if &scoped.match_scope != current_scope {
+                            return Err(AutomationError::new(
+                                "SCOPE_CONFLICT",
+                                "The approved workspace or captured match scope has changed.",
+                            ));
+                        }
+                        recheck_patch_access(&data_dir, &grants, write)
+                    },
+                )
+                .await
+                .map_err(automation_control_error)
+        }
+        ControlOperation::ExtendSessionPatch(params) => state
+            .session_patches()
+            .extend(params, caller, automation_permissions)
             .await
             .map_err(automation_control_error),
-        ControlOperation::ExtendSessionJsonRewrite(params) => state
-            .extend_session_json_rewrite(params, caller, automation_permissions)
-            .await
-            .map_err(automation_control_error),
-        ControlOperation::WaitForSessionJsonRewrite(params) => state
-            .wait_for_session_json_rewrite(params, automation_permissions)
+        ControlOperation::WaitForSessionPatch(params) => state
+            .session_patches()
+            .wait(params, automation_permissions, |record| {
+                recheck_patch_access(&data_dir, grant_ids, record)
+            })
             .await
             .map_err(automation_control_error),
         ControlOperation::VerifyAutomationChange(params) => state
@@ -1076,10 +1211,31 @@ async fn dispatch(
             .await
             .and_then(to_control_value)
             .map_err(automation_control_error),
-        ControlOperation::GetAutomationChange(params) => state
-            .get_automation_change(params)
-            .and_then(to_control_value)
-            .map_err(automation_control_error),
+        ControlOperation::GetAutomationChange(params) => {
+            let require_values = params.include_body_values;
+            let mut change = state
+                .get_automation_change(params)
+                .map_err(automation_control_error)?;
+            let live = live_agent_config(&data_dir).map_err(automation_control_error)?;
+            if !capability_is_live(&live, grant_ids, AgentCapability::ManageAutomation) {
+                return Err(ControlError::new(
+                    "CONTROL_PERMISSION_DENIED",
+                    "Automation access was revoked.",
+                ));
+            }
+            if !live.permissions.read_sessions
+                || !capability_is_live(&live, grant_ids, AgentCapability::ReadBodies)
+            {
+                if require_values {
+                    return Err(ControlError::new(
+                        "PERMISSION_DENIED",
+                        "Historical body access was revoked.",
+                    ));
+                }
+                change.omit_captured_assertion_values();
+            }
+            to_control_value(change).map_err(automation_control_error)
+        }
         ControlOperation::RollbackAutomationChange(params) => state
             .rollback_automation_change(params, Some(automation_permissions))
             .await
@@ -1643,7 +1799,7 @@ fn ensure_permission(
         let capability = capability_for_control_permission(permission);
         if config.grant_request_policy.get(&capability) != Some(&AgentGrantRequestPolicy::Ask) {
             return Err(ControlError::new(
-                "CONTROL_PERMISSION_DENIED",
+                permission.denied_code(),
                 format!(
                     "Agent control permission {} is disabled in AIProxy Settings > Agent Access.",
                     permission_name(permission)
@@ -1669,6 +1825,7 @@ fn required_permissions_for(
 
 fn control_permission_enabled(config: &AgentAccessConfig, permission: ControlPermission) -> bool {
     match permission {
+        ControlPermission::ReadBodies => config.permissions.read_bodies,
         ControlPermission::ControlCapture => config.permissions.control_capture,
         ControlPermission::ControlSystemProxy => config.permissions.control_system_proxy,
         ControlPermission::ManageCertificates => config.permissions.manage_certificates,
@@ -1688,6 +1845,7 @@ fn control_permission_enabled(config: &AgentAccessConfig, permission: ControlPer
 
 fn capability_for_control_permission(permission: ControlPermission) -> AgentCapability {
     match permission {
+        ControlPermission::ReadBodies => AgentCapability::ReadBodies,
         ControlPermission::ControlCapture => AgentCapability::ControlCapture,
         ControlPermission::ControlSystemProxy => AgentCapability::ControlSystemProxy,
         ControlPermission::ManageCertificates => AgentCapability::ManageCertificates,
@@ -1705,6 +1863,7 @@ fn capability_for_control_permission(permission: ControlPermission) -> AgentCapa
 
 fn permission_name(permission: ControlPermission) -> &'static str {
     match permission {
+        ControlPermission::ReadBodies => "readBodies",
         ControlPermission::ControlCapture => "controlCapture",
         ControlPermission::ControlSystemProxy => "controlSystemProxy",
         ControlPermission::ManageCertificates => "manageCertificates",
@@ -1896,6 +2055,10 @@ fn control_endpoint(data_dir: &Path) -> String {
 }
 
 #[cfg(test)]
+#[path = "agent_control_patch_reconnect_tests.rs"]
+mod patch_reconnect_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use aiproxy_mcp::config::{write_config, AgentAccessConfig, AgentAccessPermissions};
@@ -1939,6 +2102,83 @@ mod tests {
     }
 
     #[test]
+    fn patch_wait_rechecks_read_permissions_on_desktop() {
+        let directory = tempfile::tempdir().unwrap();
+        let request = control_request(ControlOperation::WaitForSessionPatch(
+            aiproxy_agent_control::WaitForSessionPatchParams {
+                change_id: "change-1".into(),
+                timeout_ms: 1000,
+                after_watermark: None,
+            },
+        ));
+        let mut config = AgentAccessConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.permissions.manage_automation = true;
+        config
+            .grant_request_policy
+            .insert(AgentCapability::ReadBodies, AgentGrantRequestPolicy::Deny);
+        for (sessions, bodies, code) in [
+            (false, true, "PERMISSION_DENIED"),
+            (true, false, "PERMISSION_DENIED"),
+        ] {
+            config.permissions.read_sessions = sessions;
+            config.permissions.read_bodies = bodies;
+            write_config(&directory.path().join("agent-access.json"), &config).unwrap();
+            assert_eq!(
+                preflight_request(TOKEN, directory.path(), &request)
+                    .unwrap_err()
+                    .code,
+                code
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_history_body_values_require_both_read_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = |required| {
+            control_request(ControlOperation::GetAutomationChange(
+                aiproxy_agent_control::GetAutomationChangeParams {
+                    change_id: "change".into(),
+                    include_body_values: required,
+                },
+            ))
+        };
+        let mut config = AgentAccessConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.permissions.manage_automation = true;
+        config
+            .grant_request_policy
+            .insert(AgentCapability::ReadBodies, AgentGrantRequestPolicy::Deny);
+        for (sessions, bodies) in [(false, true), (true, false)] {
+            config.permissions.read_sessions = sessions;
+            config.permissions.read_bodies = bodies;
+            write_config(&dir.path().join("agent-access.json"), &config).unwrap();
+            assert_eq!(
+                preflight_request(TOKEN, dir.path(), &history(true))
+                    .unwrap_err()
+                    .code,
+                "PERMISSION_DENIED"
+            );
+            preflight_request(TOKEN, dir.path(), &history(false)).unwrap();
+        }
+        config
+            .grant_request_policy
+            .insert(AgentCapability::ReadBodies, AgentGrantRequestPolicy::Ask);
+        write_config(&dir.path().join("agent-access.json"), &config).unwrap();
+        assert_eq!(
+            preflight_request(TOKEN, dir.path(), &history(true))
+                .unwrap_err()
+                .code,
+            "APPROVAL_REQUIRED"
+        );
+    }
+
+    #[test]
     fn preflight_accepts_an_authorized_control_request() {
         let directory = tempfile::tempdir().unwrap();
         write_agent_config(directory.path(), true, all_control_permissions());
@@ -1977,6 +2217,7 @@ mod tests {
         write_config(&directory.path().join("agent-access.json"), &config).unwrap();
         let mut request = control_request(ControlOperation::ConsumeAgentGrant(
             aiproxy_agent_control::ConsumeAgentGrantParams {
+                patch_read: None,
                 grant_id: "grant_1".to_string(),
                 capability: AgentCapability::ReadBodies,
                 action_fingerprint: "sha256:a".to_string(),
@@ -1997,13 +2238,15 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         write_agent_config(directory.path(), true, all_control_permissions());
         let mut request = control_request(ControlOperation::ClearSessions);
-        request.protocol_version = CONTROL_PROTOCOL_VERSION + 1;
-        assert_eq!(
-            preflight_request(TOKEN, directory.path(), &request)
-                .unwrap_err()
-                .code,
-            "CONTROL_UNAVAILABLE"
-        );
+        for version in [CONTROL_PROTOCOL_VERSION - 1, CONTROL_PROTOCOL_VERSION + 1] {
+            request.protocol_version = version;
+            assert_eq!(
+                preflight_request(TOKEN, directory.path(), &request)
+                    .unwrap_err()
+                    .code,
+                "CONTROL_UNAVAILABLE"
+            );
+        }
 
         request.protocol_version = CONTROL_PROTOCOL_VERSION;
         request.token = "fedcba9876543210fedcba9876543210".to_string();

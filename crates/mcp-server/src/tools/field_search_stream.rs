@@ -17,6 +17,8 @@ const MAX_SESSION_MATCH_BYTES: usize = 6 * 1024;
 
 pub(super) enum FieldTarget {
     Key(String),
+    /// Match any of several exact key names in one scan.
+    Keys(Vec<String>),
     Path(Vec<JsonPathSegment>),
 }
 
@@ -67,6 +69,10 @@ impl SearchVisitor<'_> {
             FieldTarget::Key(name) => {
                 matches!(self.path.last(), Some(JsonPathSegment::Key(key)) if key == name)
             }
+            FieldTarget::Keys(names) => matches!(
+                self.path.last(),
+                Some(JsonPathSegment::Key(key)) if names.iter().any(|name| name == key)
+            ),
             // Children outside the path are consumed by the ignored seed.
             FieldTarget::Path(segments) => segments.len() == self.path.len(),
         }

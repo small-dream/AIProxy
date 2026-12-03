@@ -213,7 +213,7 @@ pub struct ApplyAutomationPlanParams {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub enum SessionJsonRewriteMode {
+pub enum SessionPatchMode {
     /// Resolve and preflight the rule without writing.
     #[default]
     Preview,
@@ -221,13 +221,50 @@ pub enum SessionJsonRewriteMode {
     Create,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionPatchTargetType {
+    Scalar,
+    Array,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CreateSessionJsonRewriteParams {
-    pub mode: SessionJsonRewriteMode,
-    pub session_id: String,
+pub struct SessionPatchOp {
+    /// Canonical JSONPath resolved from the captured response. Must select an
+    /// existing, visible field.
     pub json_path: String,
+    /// Replacement JSON value. Scalars replace scalars; an empty array clears
+    /// an existing array.
     pub value: Value,
+    /// Observed category of the captured value ("scalar" or "array"). The
+    /// runtime skips the whole rule when a later response does not match.
+    pub existing_type: SessionPatchTargetType,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PatchSource {
+    pub session_id: String,
+    pub match_query_keys: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScopedSessionPatch {
+    pub patch: CreateSessionPatchParams,
+    pub match_scope: Value,
+    /// One reserved session-body read, shared by field discovery and execution.
+    pub read_use_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateSessionPatchParams {
+    pub mode: SessionPatchMode,
+    pub session_id: String,
+    /// One to thirty field replacements applied atomically.
+    pub ops: Vec<SessionPatchOp>,
     pub match_query_keys: Option<Vec<String>>,
     pub ttl_seconds: u64,
     pub idempotency_key: Option<String>,
@@ -235,8 +272,8 @@ pub struct CreateSessionJsonRewriteParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ExtendSessionJsonRewriteParams {
-    /// ID returned by create_session_json_rewrite.
+pub struct ExtendSessionPatchParams {
+    /// Temporary patch rule ID returned by create_session_patch.
     pub rule_id: String,
     /// Additional lifetime in seconds, from 60 to 3600.
     pub additional_seconds: u64,
@@ -246,13 +283,10 @@ pub struct ExtendSessionJsonRewriteParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WaitForSessionJsonRewriteParams {
+pub struct WaitForSessionPatchParams {
     pub change_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_watermark: Option<String>,
-    /// Compatibility with sidecars that sent a numeric w1 watermark.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after_rowid: Option<i64>,
     pub timeout_ms: u64,
 }
 
@@ -368,6 +402,9 @@ pub struct VerifyAutomationChangeParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GetAutomationChangeParams {
+    /// Require session and body access for historical assertion values, prompting under Ask.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_body_values: bool,
     /// Change set id returned by apply_automation_plan.
     pub change_id: String,
 }

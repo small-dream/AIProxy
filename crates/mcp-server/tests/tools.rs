@@ -4,10 +4,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
 use aiproxy_agent_control::{
-    AgentCapability, AgentGrantRequestPolicy, ApplyAutomationPlanParams, AutomationPlan,
-    ClearAgentAutomationParams, ExtendSessionJsonRewriteParams, GetAutomationChangeParams,
-    GetAutomationResourceParams, ListAutomationResourcesParams, RollbackAutomationChangeParams,
-    ValidateAutomationPlanParams, VerifyAutomationChangeParams,
+    AgentCapability, AgentGrantRequestPolicy, AutomationPlan, ClearAgentAutomationParams,
+    ExtendSessionPatchParams, GetAutomationChangeParams, GetAutomationResourceParams,
+    ListAutomationResourcesParams, RollbackAutomationChangeParams, ValidateAutomationPlanParams,
+    VerifyAutomationChangeParams,
 };
 use aiproxy_db::sessions::{
     insert_ws_message, upsert_session, SessionDetailRow, SessionSummaryRow, WsMessageRow,
@@ -25,12 +25,12 @@ use aiproxy_mcp::tools::agent::{
 use aiproxy_mcp::tools::automation::{
     apply_automation_plan, clear_agent_automation, get_automation_change, get_automation_resource,
     list_automation_resources, rollback_automation_change, validate_automation_plan,
-    verify_automation_change,
+    verify_automation_change, ApplyAutomationPlanRequest,
 };
 use aiproxy_mcp::tools::body::{
     get_session_body as get_session_body_with_caller,
     get_session_fields as get_session_fields_with_caller, BodyPart, BodyRedactionMode,
-    GetSessionBodyRequest, GetSessionFieldsRequest,
+    GetSessionBodyRequest, GetSessionFieldsRequest, SessionBodyPart,
 };
 use aiproxy_mcp::tools::compare::{
     compare_sessions as compare_sessions_with_caller, CompareSessionsRequest, DiffMode,
@@ -38,8 +38,8 @@ use aiproxy_mcp::tools::compare::{
 use aiproxy_mcp::tools::diagnostics::{diagnose_issue, DiagnoseIssueRequest};
 use aiproxy_mcp::tools::insights::{get_insights, GetInsightsRequest, GroupBy};
 use aiproxy_mcp::tools::session_json_rewrite::{
-    create_session_json_rewrite, extend_session_json_rewrite, wait_for_session_json_rewrite,
-    CreateSessionJsonRewriteRequest, WaitForSessionJsonRewriteRequest,
+    create_session_patch, extend_session_patch, wait_for_session_patch, CreateSessionPatchRequest,
+    WaitForSessionPatchRequest,
 };
 use aiproxy_mcp::tools::sessions::{
     get_session, search, wait_for_sessions, GetSessionRequest, RedactionMode,
@@ -354,10 +354,8 @@ async fn agent_write_tools_fail_closed_when_permissions_are_disabled() {
         .unwrap_err(),
         apply_automation_plan(
             &context,
-            ApplyAutomationPlanParams {
-                plan,
-                expected_plan_hash: "plan-hash".to_string(),
-                expected_scope_hash: "scope-hash".to_string(),
+            ApplyAutomationPlanRequest {
+                plan_id: "ph_missing".to_string(),
             },
             caller,
         )
@@ -380,6 +378,7 @@ async fn agent_write_tools_fail_closed_when_permissions_are_disabled() {
         get_automation_change(
             &context,
             GetAutomationChangeParams {
+                include_body_values: false,
                 change_id: "change-1".to_string(),
             },
             caller,
@@ -553,7 +552,10 @@ async fn search_get_body_and_compare_are_redacted_by_default() {
         &context,
         GetSessionBodyRequest {
             session_id: "left".to_string(),
-            part: BodyPart::Response,
+            part: SessionBodyPart::Response,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::RedactedText,
             offset: None,
             max_bytes: Some(64),
@@ -582,7 +584,10 @@ async fn search_get_body_and_compare_are_redacted_by_default() {
         &context,
         GetSessionBodyRequest {
             session_id: "left".to_string(),
-            part: BodyPart::Response,
+            part: SessionBodyPart::Response,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::Raw,
             offset: None,
             max_bytes: None,
@@ -601,7 +606,10 @@ async fn search_get_body_and_compare_are_redacted_by_default() {
         &context,
         GetSessionBodyRequest {
             session_id: "left".to_string(),
-            part: BodyPart::Response,
+            part: SessionBodyPart::Response,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::RedactedText,
             offset: None,
             max_bytes: None,
@@ -635,7 +643,10 @@ async fn search_get_body_and_compare_are_redacted_by_default() {
         &context,
         GetSessionBodyRequest {
             session_id: "left".to_string(),
-            part: BodyPart::Response,
+            part: SessionBodyPart::Response,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::RedactedText,
             offset: None,
             max_bytes: None,
@@ -674,6 +685,7 @@ async fn search_get_body_and_compare_are_redacted_by_default() {
             redaction_mode: RedactionMode::RedactedText,
             json_paths: vec!["$.ab.ab_test".to_string()],
             diff_mode: DiffMode::Auto,
+            ignore_headers: Vec::new(),
         },
     )
     .await
@@ -963,7 +975,10 @@ async fn form_request_parameters_are_extracted_and_redacted() {
         &context,
         GetSessionBodyRequest {
             session_id: "form-urlencoded".to_string(),
-            part: BodyPart::Request,
+            part: SessionBodyPart::Request,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::RedactedText,
             offset: None,
             max_bytes: None,
@@ -1005,7 +1020,10 @@ async fn form_request_parameters_are_extracted_and_redacted() {
         &context,
         GetSessionBodyRequest {
             session_id: "form-urlencoded".to_string(),
-            part: BodyPart::Request,
+            part: SessionBodyPart::Request,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::RedactedText,
             offset: None,
             max_bytes: None,
@@ -1030,7 +1048,10 @@ async fn form_request_parameters_are_extracted_and_redacted() {
         &context,
         GetSessionBodyRequest {
             session_id: "form-multipart".to_string(),
-            part: BodyPart::Request,
+            part: SessionBodyPart::Request,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::RedactedText,
             offset: None,
             max_bytes: None,
@@ -1058,7 +1079,10 @@ async fn form_request_parameters_are_extracted_and_redacted() {
         &context,
         GetSessionBodyRequest {
             session_id: "left".to_string(),
-            part: BodyPart::Response,
+            part: SessionBodyPart::Response,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::RedactedText,
             offset: None,
             max_bytes: None,
@@ -1077,7 +1101,10 @@ async fn form_request_parameters_are_extracted_and_redacted() {
         &context,
         GetSessionBodyRequest {
             session_id: "form-urlencoded".to_string(),
-            part: BodyPart::Request,
+            part: SessionBodyPart::Request,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::RedactedText,
             offset: None,
             max_bytes: None,
@@ -1110,7 +1137,10 @@ async fn body_extraction_reports_non_json_and_invalid_paths() {
         &context,
         GetSessionBodyRequest {
             session_id: "plain-text-session".to_string(),
-            part: BodyPart::Response,
+            part: SessionBodyPart::Response,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::RedactedText,
             offset: None,
             max_bytes: None,
@@ -1129,7 +1159,10 @@ async fn body_extraction_reports_non_json_and_invalid_paths() {
         &context,
         GetSessionBodyRequest {
             session_id: "left".to_string(),
-            part: BodyPart::Response,
+            part: SessionBodyPart::Response,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::RedactedText,
             offset: None,
             max_bytes: None,
@@ -1173,6 +1206,7 @@ async fn body_extraction_reports_non_json_and_invalid_paths() {
             redaction_mode: RedactionMode::RedactedText,
             json_paths: Vec::new(),
             diff_mode: DiffMode::Json,
+            ignore_headers: Vec::new(),
         },
     )
     .await
@@ -1220,7 +1254,10 @@ async fn custom_sensitive_keys_and_disabled_hashing_apply_from_config() {
         &context,
         GetSessionBodyRequest {
             session_id: "custom-redaction".to_string(),
-            part: BodyPart::Response,
+            part: SessionBodyPart::Response,
+            find_keys: Vec::new(),
+            request_json_paths: Vec::new(),
+            response_json_paths: Vec::new(),
             redaction_mode: BodyRedactionMode::RedactedText,
             offset: None,
             max_bytes: None,
@@ -1302,6 +1339,7 @@ async fn raw_session_and_compare_require_and_honor_raw_permission() {
             redaction_mode: RedactionMode::Raw,
             json_paths: Vec::new(),
             diff_mode: DiffMode::Auto,
+            ignore_headers: Vec::new(),
         },
     )
     .await
@@ -1717,9 +1755,9 @@ fn sidecar_handles_mcp_initialize_and_tools_list() {
         "get_automation_resource",
         "validate_automation_plan",
         "apply_automation_plan",
-        "create_session_json_rewrite",
-        "extend_session_json_rewrite",
-        "wait_for_session_json_rewrite",
+        "create_session_patch",
+        "extend_session_patch",
+        "wait_for_session_patch",
         "verify_automation_change",
         "get_automation_change",
         "rollback_automation_change",
@@ -1730,6 +1768,73 @@ fn sidecar_handles_mcp_initialize_and_tools_list() {
             "missing automation tool {name}"
         );
     }
+    for retired in [
+        "create_session_json_rewrite",
+        "extend_session_json_rewrite",
+        "wait_for_session_json_rewrite",
+    ] {
+        assert!(
+            !tools.contains(&retired.to_string()),
+            "retired tool {retired} must not be advertised"
+        );
+    }
+    let apply_tool = tool_values
+        .iter()
+        .find(|tool| tool["name"] == "apply_automation_plan")
+        .expect("apply tool is advertised");
+    let properties = apply_tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("apply inputSchema has properties");
+    assert_eq!(
+        properties.keys().cloned().collect::<Vec<_>>(),
+        ["planId"],
+        "apply must only accept planId"
+    );
+    assert_eq!(apply_tool["inputSchema"]["required"], json!(["planId"]));
+    assert_eq!(apply_tool["inputSchema"]["additionalProperties"], false);
+
+    // Dispatch must also reject a cached tool name or the old full-plan input.
+    for (id, name, arguments) in [
+        (20, "create_session_json_rewrite", json!({})),
+        (21, "extend_session_json_rewrite", json!({})),
+        (22, "wait_for_session_json_rewrite", json!({})),
+        (
+            23,
+            "apply_automation_plan",
+            json!({"planId": "p1", "plan": {}}),
+        ),
+    ] {
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_str(
+            &receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["id"], id);
+        if name == "apply_automation_plan" {
+            let result = &reply["result"];
+            assert_eq!(result["isError"], true);
+            let envelope = &result["structuredContent"];
+            assert_eq!(envelope["ok"], false);
+            assert_eq!(envelope["error"]["code"], "INVALID_ARGUMENT");
+            assert_eq!(envelope["meta"]["schemaVersion"], MCP_TOOL_SCHEMA_VERSION);
+        } else {
+            assert!(
+                reply["error"].is_object(),
+                "obsolete tool {name} was accepted: {reply}"
+            );
+        }
+    }
+
     let mut expected_tools = aiproxy_mcp::context::available_tools();
     let mut actual_tools = tools.clone();
     expected_tools.sort_unstable();
@@ -1738,6 +1843,14 @@ fn sidecar_handles_mcp_initialize_and_tools_list() {
 
     for tool in &tool_values {
         let name = tool["name"].as_str().unwrap();
+        let schema = &tool["outputSchema"];
+        assert_eq!(schema["required"], json!(["ok", "meta"]), "{name}");
+        assert_eq!(schema["oneOf"].as_array().unwrap().len(), 2, "{name}");
+        assert_eq!(
+            schema["properties"]["meta"]["properties"]["schemaVersion"]["const"],
+            MCP_TOOL_SCHEMA_VERSION,
+            "{name}"
+        );
         assert!(tool["title"]
             .as_str()
             .is_some_and(|title| !title.is_empty()));
@@ -1770,9 +1883,9 @@ fn sidecar_handles_mcp_initialize_and_tools_list() {
                 );
             }
             "apply_automation_plan"
-            | "create_session_json_rewrite"
-            | "extend_session_json_rewrite"
-            | "wait_for_session_json_rewrite"
+            | "create_session_patch"
+            | "extend_session_patch"
+            | "wait_for_session_patch"
             | "verify_automation_change"
             | "rollback_automation_change"
             | "clear_agent_automation" => {
@@ -1934,6 +2047,12 @@ fn sidecar_handles_mcp_initialize_and_tools_list() {
     }
     assert_eq!(limit_error["ok"], false);
     assert_eq!(limit_error["error"]["code"], "RESULT_TOO_LARGE");
+    assert_eq!(
+        limit_error["meta"]["schemaVersion"],
+        MCP_TOOL_SCHEMA_VERSION
+    );
+    assert!(limit_error["meta"]["tookMs"].is_u64());
+    assert!(limit_error.get("data").is_none());
 
     let _ = child.kill();
     let _ = child.wait();
@@ -1941,8 +2060,8 @@ fn sidecar_handles_mcp_initialize_and_tools_list() {
 }
 
 #[tokio::test]
-async fn session_json_rewrite_returns_candidate_paths_without_control_access() {
-    let (directory, context) = create_fixture("session_rewrite_candidates");
+async fn session_patch_returns_candidate_paths_without_a_live_desktop() {
+    let (directory, context) = create_fixture("session_patch_candidates");
     let mut config = context.config().unwrap();
     config.permissions.manage_automation = true;
     write_config(&context.paths.config_path, &config).unwrap();
@@ -1952,19 +2071,22 @@ async fn session_json_rewrite_returns_candidate_paths_without_control_access() {
         r#"{"first":{"hide_user_name":0},"other":[{"hide_user_name":1}]}"#,
         "application/json",
     );
-    let params = serde_json::from_value::<CreateSessionJsonRewriteRequest>(json!({
+    let params = serde_json::from_value::<CreateSessionPatchRequest>(json!({
         "mode": "create", "sessionId": "mock-drawer",
-        "target": { "key": "hide_user_name" }, "value": 1,
+        "responsePatch": {"jsonOps": [
+            {"op":"set","target":{"key":"hide_user_name"},"value":1}
+        ]},
         "idempotencyKey": "mock-drawer-candidates-0001"
     }))
     .unwrap();
 
-    let (data, _) = create_session_json_rewrite(&context, params, TEST_CALLER)
+    let (data, _) = create_session_patch(&context, params, TEST_CALLER)
         .await
         .unwrap();
 
     assert_eq!(data["status"], "needs_input");
     assert_eq!(data["code"], "JSON_FIELD_AMBIGUOUS");
+    assert_eq!(data["opIndex"], 0);
     assert_eq!(
         data["candidates"],
         json!([
@@ -1975,8 +2097,29 @@ async fn session_json_rewrite_returns_candidate_paths_without_control_access() {
 }
 
 #[tokio::test]
-async fn session_json_rewrite_reports_app_and_control_channel_independently() {
-    let (directory, context) = create_fixture("session_rewrite_unavailable");
+async fn session_patch_requires_manage_automation_before_resolving_candidates() {
+    let (_directory, context) = create_fixture("session_patch_blocked");
+    let mut config = context.config().unwrap();
+    config.permissions.manage_automation = false;
+    config.grant_request_policy.insert(
+        AgentCapability::ManageAutomation,
+        AgentGrantRequestPolicy::Deny,
+    );
+    write_config(&context.paths.config_path, &config).unwrap();
+    let request = serde_json::from_value(json!({
+        "sessionId": "unavailable-session",
+        "responsePatch":{"jsonOps":[{"op":"set","target":{"key":"flag"},"value":true}]}
+    }))
+    .unwrap();
+    let error = create_session_patch(&context, request, TEST_CALLER)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "CONTROL_PERMISSION_DENIED");
+}
+
+#[tokio::test]
+async fn session_patch_reports_app_and_control_channel_independently() {
+    let (directory, context) = create_fixture("session_patch_unavailable");
     let mut config = context.config().unwrap();
     config.permissions.manage_automation = true;
     write_config(&context.paths.config_path, &config).unwrap();
@@ -1990,12 +2133,15 @@ async fn session_json_rewrite_reports_app_and_control_channel_independently() {
         r#"{"mydeals_bc_v3":{"mydeals_theme_info":{"hide_user_name":0}}}"#,
         "application/json",
     );
-    let params = serde_json::from_value::<CreateSessionJsonRewriteRequest>(json!({
-        "sessionId": "mock-drawer", "target": { "key": "hide_user_name" }, "value": 1
+    let params = serde_json::from_value::<CreateSessionPatchRequest>(json!({
+        "sessionId": "mock-drawer",
+        "responsePatch": {"jsonOps": [
+            {"op":"set","target":{"key":"hide_user_name"},"value":1}
+        ]}
     }))
     .unwrap();
 
-    let (data, _) = create_session_json_rewrite(&context, params, TEST_CALLER)
+    let (data, _) = create_session_patch(&context, params, TEST_CALLER)
         .await
         .unwrap();
 
@@ -2003,25 +2149,28 @@ async fn session_json_rewrite_reports_app_and_control_channel_independently() {
     assert_eq!(data["preflight"]["appRunning"], true);
     assert_eq!(data["preflight"]["controlAvailable"], false);
     assert_eq!(
-        data["jsonPath"],
+        data["ops"][0]["jsonPath"],
         "$.mydeals_bc_v3.mydeals_theme_info.hide_user_name"
     );
-    assert_eq!(data["baseline"]["value"], 0);
+    assert_eq!(data["ops"][0]["original"], 0);
 }
 
 #[tokio::test]
-async fn session_json_rewrite_rejects_sensitive_query_discriminators() {
-    let (_, context) = create_fixture("session_rewrite_query_redaction");
+async fn session_patch_rejects_sensitive_query_discriminators() {
+    let (_, context) = create_fixture("session_patch_query_redaction");
     let mut config = context.config().unwrap();
     config.permissions.manage_automation = true;
     write_config(&context.paths.config_path, &config).unwrap();
-    let params = serde_json::from_value::<CreateSessionJsonRewriteRequest>(json!({
-        "sessionId": "left", "target": { "key": "message" }, "value": "test",
+    let params = serde_json::from_value::<CreateSessionPatchRequest>(json!({
+        "sessionId": "left",
+        "responsePatch": {"jsonOps": [
+            {"op":"set","target":{"key":"message"},"value":"test"}
+        ]},
         "matchQueryKeys": ["token"]
     }))
     .unwrap();
 
-    let error = create_session_json_rewrite(&context, params, TEST_CALLER)
+    let error = create_session_patch(&context, params, TEST_CALLER)
         .await
         .unwrap_err();
 
@@ -2029,8 +2178,8 @@ async fn session_json_rewrite_rejects_sensitive_query_discriminators() {
 }
 
 #[tokio::test]
-async fn session_json_rewrite_explicit_path_selects_only_one_candidate() {
-    let (directory, context) = create_fixture("session_rewrite_explicit");
+async fn session_patch_explicit_path_selects_only_one_candidate() {
+    let (directory, context) = create_fixture("session_patch_explicit");
     let mut config = context.config().unwrap();
     config.permissions.manage_automation = true;
     write_config(&context.paths.config_path, &config).unwrap();
@@ -2040,20 +2189,22 @@ async fn session_json_rewrite_explicit_path_selects_only_one_candidate() {
         r#"{"first":{"hide_user_name":0},"other":[{"hide_user_name":1}]}"#,
         "application/json",
     );
-    let params = serde_json::from_value::<CreateSessionJsonRewriteRequest>(json!({
+    let params = serde_json::from_value::<CreateSessionPatchRequest>(json!({
         "sessionId": "mock-drawer",
-        "target": { "jsonPath": "$['other'][0].hide_user_name" }, "value": 0
+        "responsePatch": {"jsonOps": [
+            {"op":"set","target":{"jsonPath":"$['other'][0].hide_user_name"},"value":0}
+        ]}
     }))
     .unwrap();
 
-    let (data, _) = create_session_json_rewrite(&context, params, TEST_CALLER)
+    let (data, _) = create_session_patch(&context, params, TEST_CALLER)
         .await
         .unwrap();
 
     assert_eq!(data["status"], "blocked");
     assert_eq!(data["preflight"]["code"], "CONTROL_UNAVAILABLE");
-    assert_eq!(data["jsonPath"], "$.other[0].hide_user_name");
-    assert_eq!(data["baseline"]["value"], 1);
+    assert_eq!(data["ops"][0]["jsonPath"], "$.other[0].hide_user_name");
+    assert_eq!(data["ops"][0]["original"], 1);
 }
 
 #[tokio::test]
@@ -2065,9 +2216,9 @@ async fn resume_automation_tools_enforce_control_and_body_permissions() {
     }
     write_config(&context.paths.config_path, &config).unwrap();
 
-    let error = extend_session_json_rewrite(
+    let error = extend_session_patch(
         &context,
-        ExtendSessionJsonRewriteParams {
+        ExtendSessionPatchParams {
             rule_id: "rule-1".into(),
             additional_seconds: 600,
             idempotency_key: "lifecycle-permissions-1".into(),
@@ -2081,9 +2232,9 @@ async fn resume_automation_tools_enforce_control_and_body_permissions() {
     config.permissions.manage_automation = true;
     config.permissions.read_bodies = false;
     write_config(&context.paths.config_path, &config).unwrap();
-    let error = wait_for_session_json_rewrite(
+    let error = wait_for_session_patch(
         &context,
-        WaitForSessionJsonRewriteRequest {
+        WaitForSessionPatchRequest {
             change_id: "change-1".into(),
             after_watermark: None,
             timeout_ms: None,
@@ -2095,12 +2246,308 @@ async fn resume_automation_tools_enforce_control_and_body_permissions() {
     assert_eq!(error.code, "PERMISSION_DENIED");
 }
 
+fn insert_both_body_session(
+    directory: &Path,
+    id: &str,
+    request_body: Option<&str>,
+    response_body: Option<&str>,
+) {
+    let connection = aiproxy_db::rusqlite::Connection::open(directory.join("aiproxy.db")).unwrap();
+    let summary = SessionSummaryRow {
+        id: id.to_string(),
+        method: "POST".to_string(),
+        host: "api.example.com".to_string(),
+        path: format!("/{id}"),
+        protocol: "HTTP/2".to_string(),
+        scheme: "https".to_string(),
+        http_version: "2".to_string(),
+        transport_protocol: "tcp".to_string(),
+        application_protocol: "http".to_string(),
+        started_at: "2026-10-17T11:00:00Z".to_string(),
+        finished_at: "2026-10-17T11:00:01Z".to_string(),
+        duration_ms: 50,
+        size_bytes: 10,
+        status_code: 200,
+        url: format!("https://api.example.com/{id}"),
+        response_mime_type: Some("application/json".to_string()),
+        failure_origin: None,
+        failure_kind: None,
+        failure_message: None,
+    };
+    let reference = |body: Option<&str>| {
+        body.map(|body| {
+            json!({
+                "file_path": null, "inline_text": body, "base64_text": null,
+                "mime_type": "application/json", "encoding": null,
+                "size_bytes": body.len(), "truncated": false,
+            })
+            .to_string()
+        })
+    };
+    let detail = SessionDetailRow {
+        id: format!("{id}-detail"),
+        session_summary_id: id.to_string(),
+        query_params: "[]".to_string(),
+        cookies: "[]".to_string(),
+        request_headers: "[]".to_string(),
+        response_headers: "[]".to_string(),
+        raw_request: None,
+        raw_response: None,
+        client_address: None,
+        server_ip: None,
+        tls_cipher_suite: None,
+        tls_protocol: None,
+        request_body_ref: reference(request_body),
+        response_body_ref: reference(response_body),
+        timing: None,
+        trailers: None,
+        h2_stream_id: None,
+        via_upstream_proxy: None,
+        failure_message: None,
+    };
+    upsert_session(&connection, &summary, &detail).unwrap();
+}
+
+#[tokio::test]
+async fn get_session_body_find_keys_returns_visible_paths_and_skips_sensitive_subtrees() {
+    let (directory, context) = create_fixture("body_find_keys");
+    insert_inline_body_session(
+        &directory,
+        "keys",
+        r#"{"a":{"flag":0},"b":[{"flag":true}],"safe":{"flag":"x"},"password":{"flag":"hidden"}}"#,
+        "application/json",
+    );
+    let request = serde_json::from_value::<GetSessionBodyRequest>(json!({
+        "sessionId": "keys", "part": "response", "findKeys": ["flag"],
+    }))
+    .unwrap();
+    let (data, meta) = get_session_body(&context, request).await.unwrap();
+    let matches = data["matches"].as_array().unwrap();
+    assert_eq!(
+        matches
+            .iter()
+            .map(|item| item["jsonPath"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["$.a.flag", "$.b[0].flag", "$.safe.flag"]
+    );
+    assert_eq!(matches[0]["valueType"], "number");
+    assert_eq!(matches[1]["valueType"], "boolean");
+    assert_eq!(data["resultLimit"], false);
+    assert!(meta.redacted);
+    assert!(!data.to_string().contains("hidden"));
+}
+
+#[tokio::test]
+async fn get_session_body_both_reads_each_side_and_reports_side_errors() {
+    let (directory, context) = create_fixture("body_both");
+    insert_both_body_session(
+        &directory,
+        "both",
+        Some(r#"{"cart":{"id":"c-1"}}"#),
+        Some(r#"{"error":{"code":"E1"}}"#),
+    );
+    let request = serde_json::from_value::<GetSessionBodyRequest>(json!({
+        "sessionId": "both", "part": "both",
+        "requestJsonPaths": ["$.cart.id"],
+        "responseJsonPaths": ["$.error.code"],
+    }))
+    .unwrap();
+    let (data, _) = get_session_body(&context, request).await.unwrap();
+    assert_eq!(data["request"]["fields"][0]["value"], "c-1");
+    assert_eq!(data["response"]["fields"][0]["value"], "E1");
+    assert_eq!(data["request"]["part"], "request");
+    assert_eq!(data["response"]["part"], "response");
+
+    insert_both_body_session(&directory, "response-only", None, Some(r#"{"ok":true}"#));
+    let request = serde_json::from_value::<GetSessionBodyRequest>(json!({
+        "sessionId": "response-only", "part": "both",
+        "requestJsonPaths": ["$.cart.id"],
+        "responseJsonPaths": ["$.ok"],
+    }))
+    .unwrap();
+    let (data, _) = get_session_body(&context, request).await.unwrap();
+    assert_eq!(data["request"]["error"]["code"], "BODY_NOT_FOUND");
+    assert_eq!(data["response"]["fields"][0]["value"], true);
+}
+
+#[tokio::test]
+async fn get_session_body_rejects_incompatible_new_usage_arguments() {
+    let (_, context) = create_fixture("body_new_usage_validation");
+    for request in [
+        json!({"sessionId":"left","part":"both","requestJsonPaths":["$.a"]}),
+        json!({"sessionId":"left","part":"both","requestJsonPaths":["$.a"],"responseJsonPaths":["$.b"],"findKeys":["x"]}),
+        json!({"sessionId":"left","part":"response","findKeys":["x"],"jsonPaths":["$.a"]}),
+        json!({"sessionId":"left","part":"response","findKeys":["x"],"redactionMode":"raw"}),
+        json!({"sessionId":"left","part":"response","requestJsonPaths":["$.a"]}),
+        json!({"sessionId":"left","part":"response","findKeys":["x"],"textQuery":"x"}),
+    ] {
+        let request = serde_json::from_value::<GetSessionBodyRequest>(request).unwrap();
+        assert_eq!(
+            get_session_body(&context, request).await.unwrap_err().code,
+            "INVALID_ARGUMENT"
+        );
+    }
+}
+
+#[tokio::test]
+async fn compare_sessions_ignore_headers_filters_only_the_named_headers() {
+    let (directory, context) = create_fixture("compare_ignore_headers");
+    let connection = aiproxy_db::rusqlite::Connection::open(directory.join("aiproxy.db")).unwrap();
+    connection
+        .execute(
+            "UPDATE session_details SET response_headers=?1 WHERE session_summary_id='right'",
+            [json!([
+                {"name":"ETag","value":"right-etag"},
+                {"name":"X-Request-Id","value":"right-trace"},
+                {"name":"Content-Type","value":"application/json"}
+            ])
+            .to_string()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE session_details SET response_headers=?1 WHERE session_summary_id='left'",
+            [json!([
+                {"name":"ETag","value":"left-etag"},
+                {"name":"X-Request-Id","value":"left-trace"},
+                {"name":"Content-Type","value":"application/json"}
+            ])
+            .to_string()],
+        )
+        .unwrap();
+    drop(connection);
+
+    let request = |ignore: Vec<String>| CompareSessionsRequest {
+        left_session_id: "left".to_string(),
+        right_session_id: "right".to_string(),
+        include_body: false,
+        body_part: None,
+        redaction_mode: RedactionMode::RedactedText,
+        json_paths: Vec::new(),
+        diff_mode: DiffMode::Auto,
+        ignore_headers: ignore,
+    };
+    let (defaults, _) = compare_sessions(&context, request(Vec::new()))
+        .await
+        .unwrap();
+    let changed = defaults["headerDiff"]["response"]["changed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(changed.contains(&"etag"));
+    assert!(changed.contains(&"x-request-id"));
+
+    let (filtered, _) = compare_sessions(&context, request(vec!["X-Request-Id".to_string()]))
+        .await
+        .unwrap();
+    let changed = filtered["headerDiff"]["response"]["changed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(changed.contains(&"etag"));
+    assert!(!changed.contains(&"x-request-id"));
+}
+
+#[tokio::test]
+async fn session_patch_preview_resolves_three_fields_without_publishing() {
+    let (directory, context) = create_fixture("patch_preview");
+    let mut config = context.config().unwrap();
+    config.permissions.manage_automation = true;
+    write_config(&context.paths.config_path, &config).unwrap();
+    insert_inline_body_session(
+        &directory,
+        "patch-session",
+        r#"{"ab":{"new_checkout":false,"new_receipt":false},"ui":{"promo_banners":["a"]}}"#,
+        "application/json",
+    );
+    let request = serde_json::from_value::<CreateSessionPatchRequest>(json!({
+        "sessionId": "patch-session",
+        "responsePatch": { "jsonOps": [
+            {"op":"set","target":{"jsonPath":"$.ab.new_checkout"},"value":true},
+            {"op":"set","target":{"jsonPath":"$.ab.new_receipt"},"value":true},
+            {"op":"set","target":{"jsonPath":"$.ui.promo_banners"},"value":[]}
+        ]}
+    }))
+    .unwrap();
+    let (data, _) = create_session_patch(&context, request, TEST_CALLER)
+        .await
+        .unwrap();
+    assert_eq!(data["status"], "blocked");
+    assert_eq!(data["preflight"]["controlAvailable"], false);
+    assert_eq!(data["ops"][0]["jsonPath"], "$.ab.new_checkout");
+    assert_eq!(data["ops"][0]["existingType"], "scalar");
+    assert_eq!(data["ops"][0]["original"], false);
+    assert_eq!(data["ops"][2]["existingType"], "array");
+}
+
+#[tokio::test]
+async fn session_patch_rejects_ambiguous_sensitive_overlapping_and_mistyped_targets() {
+    let (directory, context) = create_fixture("patch_rejections");
+    let mut config = context.config().unwrap();
+    config.permissions.manage_automation = true;
+    write_config(&context.paths.config_path, &config).unwrap();
+    insert_inline_body_session(
+        &directory,
+        "patch-session",
+        r#"{"first":{"flag":0},"other":{"flag":1},"email":"user@example.com","array":[1],"nested":{"child":1},"sensitive":{"visible":1}}"#,
+        "application/json",
+    );
+    let run = |value: Value| {
+        let request = serde_json::from_value::<CreateSessionPatchRequest>(value).unwrap();
+        create_session_patch(&context, request, TEST_CALLER)
+    };
+
+    let (ambiguous, _) = run(json!({
+        "sessionId":"patch-session",
+        "responsePatch":{"jsonOps":[{"op":"set","target":{"key":"flag"},"value":1}]}
+    }))
+    .await
+    .unwrap();
+    assert_eq!(ambiguous["status"], "needs_input");
+    assert_eq!(ambiguous["candidates"].as_array().unwrap().len(), 2);
+
+    for (value, code) in [
+        (
+            json!({"sessionId":"patch-session","responsePatch":{"jsonOps":[
+                {"op":"set","target":{"jsonPath":"$.email"},"value":"x"}]}}),
+            "PERMISSION_DENIED",
+        ),
+        (
+            json!({"sessionId":"patch-session","responsePatch":{"jsonOps":[
+                {"op":"set","target":{"jsonPath":"$.nested"},"value":1}]}}),
+            "UNSUPPORTED_FIELD_TYPE",
+        ),
+        (
+            json!({"sessionId":"patch-session","responsePatch":{"jsonOps":[
+                {"op":"set","target":{"jsonPath":"$.array"},"value":1}]}}),
+            "INVALID_ARGUMENT",
+        ),
+        (
+            json!({"sessionId":"patch-session","responsePatch":{"jsonOps":[
+                {"op":"set","target":{"jsonPath":"$.array"},"value":[]},
+                {"op":"set","target":{"jsonPath":"$.array[0]"},"value":1}]}}),
+            "INVALID_ARGUMENT",
+        ),
+        (
+            json!({"sessionId":"patch-session","responsePatch":{"jsonOps":[
+                {"op":"set","target":{"jsonPath":"$.nested.child"},"value":"user@example.com"}]}}),
+            "PERMISSION_DENIED",
+        ),
+    ] {
+        assert_eq!(run(value).await.unwrap_err().code, code);
+    }
+}
+
 #[tokio::test]
 async fn waiting_for_rewrite_evidence_rejects_invalid_session_watermark() {
     let (_, context) = create_fixture("rewrite_lifecycle_bad_cursor");
-    let error = wait_for_session_json_rewrite(
+    let error = wait_for_session_patch(
         &context,
-        WaitForSessionJsonRewriteRequest {
+        WaitForSessionPatchRequest {
             change_id: "change-1".into(),
             after_watermark: Some("invalid-watermark".into()),
             timeout_ms: Some(1000),
@@ -2110,4 +2557,23 @@ async fn waiting_for_rewrite_evidence_rejects_invalid_session_watermark() {
     .await
     .unwrap_err();
     assert_eq!(error.code, "INVALID_ARGUMENT");
+}
+
+#[tokio::test]
+async fn v4_body_queries_require_session_access_even_with_body_access() {
+    let (_, context) = create_fixture("v4-body-session-access");
+    let mut config = context.config().unwrap();
+    config.permissions.read_sessions = false;
+    config.permissions.read_bodies = true;
+    write_config(&context.paths.config_path, &config).unwrap();
+    for arguments in [
+        json!({"sessionId":"left","part":"response","findKeys":["message"]}),
+        json!({"sessionId":"left","part":"both","requestJsonPaths":["$.a"],"responseJsonPaths":["$.b"]}),
+    ] {
+        let request = serde_json::from_value(arguments).unwrap();
+        assert_eq!(
+            get_session_body(&context, request).await.unwrap_err().code,
+            "PERMISSION_DENIED"
+        );
+    }
 }

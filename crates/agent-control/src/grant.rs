@@ -95,6 +95,8 @@ pub enum AgentGrantCleanupPolicy {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentGrantScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -103,6 +105,8 @@ pub struct AgentGrantScope {
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,7 +175,16 @@ pub struct AgentGrant {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub enum PatchReadUse {
+    Begin(String),
+    Finish(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ConsumeAgentGrantParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_read: Option<PatchReadUse>,
     pub grant_id: String,
     pub capability: AgentCapability,
     pub action_fingerprint: String,
@@ -222,7 +235,14 @@ pub fn allowed_approval_options(
 }
 
 pub fn operation_action_fingerprint(operation: &ControlOperation) -> String {
-    let serialized = serde_json::to_vec(operation).unwrap_or_default();
+    // A per-call body reservation is transport authorization, not part of the approved change.
+    let serialized = match operation {
+        ControlOperation::CreateSessionPatch(patch) => {
+            serde_json::to_vec(&("createSessionPatch", &patch.patch, &patch.match_scope))
+        }
+        _ => serde_json::to_vec(operation),
+    }
+    .unwrap_or_default();
     sha256_hex(&serialized)
 }
 
@@ -265,6 +285,35 @@ mod tests {
             allowed_approval_options(AgentCapability::ReadBodies, true),
             vec![AgentGrantApprovalOption::Once]
         );
+    }
+
+    #[test]
+    fn patch_approval_binds_workspace_route_and_resolved_operations() {
+        use crate::ScopedSessionPatch;
+        use serde_json::json;
+        let scoped: ScopedSessionPatch = serde_json::from_value(json!({
+            "patch": {"mode":"create","sessionId":"source","ops":[{"jsonPath":"$.flag","value":true,"existingType":"scalar"}],
+                      "ttlSeconds":60,"idempotencyKey":"grant-scope-test-01"},
+            "matchScope":{"workspaceId":"one","method":"GET","urlPattern":"https://example.test/items?a=1","queryParams":{"a":"1"}}
+        })).unwrap();
+        let fingerprint =
+            |value| operation_action_fingerprint(&ControlOperation::CreateSessionPatch(value));
+        let original = fingerprint(scoped.clone());
+        for (key, value) in [
+            ("workspaceId", json!("two")),
+            ("method", json!("POST")),
+            ("queryParams", json!({"a":"2"})),
+        ] {
+            let mut changed = scoped.clone();
+            changed.match_scope[key] = value;
+            assert_ne!(original, fingerprint(changed));
+        }
+        let mut changed = scoped.clone();
+        changed.patch.ops[0].json_path = "$.other".into();
+        assert_ne!(original, fingerprint(changed));
+        let mut same = scoped;
+        same.read_use_id = Some("a-fresh-body-reservation".into());
+        assert_eq!(original, fingerprint(same));
     }
 
     #[test]

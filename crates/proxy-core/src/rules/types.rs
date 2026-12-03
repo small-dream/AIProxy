@@ -201,6 +201,10 @@ pub(crate) struct RewriteBodyPayload {
     pub(crate) mode: Option<String>,
     pub(crate) target: String,
     pub(crate) text: Option<String>,
+    /// When set, `existingFields` skips the whole group if any target is
+    /// missing or its value category changed. Used by session patches.
+    #[serde(default)]
+    pub(crate) require_all_existing: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,6 +214,10 @@ pub(crate) struct RewriteBodyFieldPayload {
     pub(crate) path: String,
     pub(crate) value: Option<String>,
     pub(crate) value_type: Option<String>,
+    /// Captured category ("scalar" or "array") checked at runtime when the
+    /// enclosing payload requires all targets to stay compatible.
+    #[serde(default)]
+    pub(crate) existing_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

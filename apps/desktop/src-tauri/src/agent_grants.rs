@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -17,9 +17,18 @@ const FIFTEEN_MINUTES_SECS: i64 = 15 * 60;
 const FIFTEEN_MINUTE_MAX_USES: u32 = 50;
 const DENIAL_COOLDOWN_SECS: i64 = 60;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct GrantStore {
     grants: Vec<AgentGrant>,
+    patch_reads: HashMap<String, PatchReadReservation>,
+    executing_uses: HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone)]
+struct PatchReadReservation {
+    grant_id: String,
+    claimed: bool,
+    expires_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -82,6 +91,8 @@ pub fn initialize(data_dir: &Path) -> Result<(), String> {
     // and active approvals instead of silently restoring authority.
     let mut guard = store().lock().unwrap_or_else(|error| error.into_inner());
     guard.grants.clear();
+    guard.patch_reads.clear();
+    guard.executing_uses.clear();
     persist(&path, &guard.grants)
 }
 
@@ -309,6 +320,9 @@ pub fn revoke(input: RevokeAgentAccessGrantInput) -> Result<AgentGrant, String> 
         grant.remaining_uses = 0;
     }
     let updated = grant.clone();
+    guard
+        .patch_reads
+        .retain(|_, read| read.grant_id != updated.id);
     persist_path(&guard.grants)?;
     changed().notify_all();
     Ok(updated)
@@ -394,58 +408,212 @@ fn authorized_grant_id(
     Err("The approved Agent grant does not cover this capability".to_string())
 }
 
-pub fn mark_executing(grant_ids: &[String]) -> Result<(), String> {
+/// Publish the reserved use in memory only after its grant audit state is durable.
+fn persist_grant_use<T>(
+    update: impl FnOnce(&mut GrantStore) -> Result<T, String>,
+) -> Result<T, String> {
     let mut guard = store().lock().unwrap_or_else(|error| error.into_inner());
-    reserve_grants(&mut guard.grants, grant_ids)?;
-    persist_path(&guard.grants)
+    let mut next = guard.clone();
+    let result = update(&mut next)?;
+    persist_path(&next.grants)?;
+    *guard = next;
+    changed().notify_all();
+    Ok(result)
+}
+
+pub fn mark_executing(grant_ids: &[String]) -> Result<(), String> {
+    persist_grant_use(|store| store.begin_execution(grant_ids))
 }
 
 pub fn consume(
     params: ConsumeAgentGrantParams,
     requester: GrantRequester,
 ) -> Result<AgentGrant, String> {
-    let mut guard = store().lock().unwrap_or_else(|error| error.into_inner());
-    refresh_expired(&mut guard.grants);
-    let grant = guard
-        .grants
-        .iter_mut()
-        .find(|grant| grant.id == params.grant_id)
-        .ok_or_else(|| "The approved Agent grant no longer exists".to_string())?;
-    if grant.agent_instance_id != requester.agent_instance_id
-        || grant.client_name != requester.client_name
-        || grant.client_version != requester.client_version
-        || grant.capability != params.capability
-        || grant.action_fingerprint != params.action_fingerprint
-    {
-        return Err("The approved Agent grant does not match this action".to_string());
+    persist_grant_use(|store| store.consume(params, requester))
+}
+
+impl GrantStore {
+    fn begin_execution(&mut self, ids: &[String]) -> Result<(), String> {
+        refresh_expired(&mut self.grants);
+        reserve_grants(&mut self.grants, ids)?;
+        for id in ids {
+            *self.executing_uses.entry(id.clone()).or_default() += 1;
+        }
+        Ok(())
     }
-    if grant.status != AgentGrantStatus::Approved || grant.remaining_uses == 0 {
-        return Err("The approved Agent grant is no longer usable".to_string());
+
+    fn finish_execution(&mut self, ids: &[String], status: AgentGrantStatus) {
+        for id in ids {
+            let Some(uses) = self.executing_uses.get_mut(id) else {
+                continue;
+            };
+            *uses -= 1;
+            let last = *uses == 0;
+            if last {
+                self.executing_uses.remove(id);
+            }
+            if let Some(grant) = self.grants.iter_mut().find(|grant| &grant.id == id) {
+                // A sibling long poll still owns its reserved use. Revocation and expiry win.
+                if grant.status == AgentGrantStatus::Executing
+                    && (last || status == AgentGrantStatus::Unknown)
+                {
+                    grant.status = completed_grant_status(status, grant.remaining_uses);
+                }
+            }
+        }
     }
-    grant.remaining_uses = grant.remaining_uses.saturating_sub(1);
-    if grant.remaining_uses == 0 {
-        grant.status = AgentGrantStatus::Expired;
+
+    fn consume(
+        &mut self,
+        params: ConsumeAgentGrantParams,
+        requester: GrantRequester,
+    ) -> Result<AgentGrant, String> {
+        refresh_expired(&mut self.grants);
+        let now = chrono::Utc::now();
+        self.patch_reads.retain(|_, read| read.expires_at > now);
+        let GrantStore {
+            grants,
+            patch_reads,
+            ..
+        } = self;
+        let grant = grants
+            .iter_mut()
+            .find(|grant| grant.id == params.grant_id)
+            .ok_or_else(|| "The approved Agent grant no longer exists".to_string())?;
+        if grant.agent_instance_id != requester.agent_instance_id
+            || grant.client_name != requester.client_name
+            || grant.client_version != requester.client_version
+            || grant.capability != params.capability
+            || grant.action_fingerprint != params.action_fingerprint
+        {
+            return Err("The approved Agent grant does not match this action".to_string());
+        }
+        if let Some(phase) = params.patch_read {
+            use aiproxy_agent_control::PatchReadUse;
+            if grant.capability != AgentCapability::ReadBodies || grant.scope.session_ids.len() != 1
+            {
+                return Err("A patch requires a body grant for one exact session".into());
+            }
+            match phase {
+                PatchReadUse::Begin(id) => {
+                    if uuid::Uuid::parse_str(&id).is_err()
+                        || patch_reads.contains_key(&id)
+                        || patch_reads.len() >= MAX_GRANTS
+                    {
+                        return Err("Invalid or unavailable patch read reservation".into());
+                    }
+                    if grant.status != AgentGrantStatus::Approved || grant.remaining_uses == 0 {
+                        return Err("The body grant is no longer usable".into());
+                    }
+                    let expires_at = chrono::DateTime::parse_from_rfc3339(&grant.expires_at)
+                        .map_err(|_| "Invalid body grant deadline")?
+                        .with_timezone(&chrono::Utc);
+                    grant.remaining_uses -= 1;
+                    if grant.remaining_uses == 0 {
+                        grant.status = AgentGrantStatus::Executing;
+                    }
+                    patch_reads.insert(
+                        id,
+                        PatchReadReservation {
+                            grant_id: grant.id.clone(),
+                            expires_at,
+                            claimed: false,
+                        },
+                    );
+                }
+                PatchReadUse::Finish(id) => {
+                    if patch_reads
+                        .get(&id)
+                        .is_none_or(|read| read.grant_id != grant.id)
+                    {
+                        return Err("The patch read reservation is no longer valid".into());
+                    }
+                    patch_reads.remove(&id);
+                    if !is_usable(grant, &now) {
+                        return Err("The body grant was revoked or expired".into());
+                    }
+                    if grant.status == AgentGrantStatus::Executing
+                        && grant.remaining_uses == 0
+                        && !patch_reads.values().any(|read| read.grant_id == grant.id)
+                    {
+                        grant.status = AgentGrantStatus::Expired;
+                    }
+                }
+            }
+            return Ok(grant.clone());
+        }
+        if grant.status != AgentGrantStatus::Approved || grant.remaining_uses == 0 {
+            return Err("The approved Agent grant is no longer usable".to_string());
+        }
+        grant.remaining_uses = grant.remaining_uses.saturating_sub(1);
+        if grant.remaining_uses == 0 {
+            grant.status = if patch_reads.values().any(|read| read.grant_id == grant.id) {
+                AgentGrantStatus::Executing
+            } else {
+                AgentGrantStatus::Expired
+            };
+        }
+        Ok(grant.clone())
     }
-    let updated = grant.clone();
-    persist_path(&guard.grants)?;
-    changed().notify_all();
-    Ok(updated)
+
+    /// Claim the already charged discovery read for a single Patch operation. The returned grant remains revocable.
+    fn claim_patch_read(
+        &mut self,
+        id: &str,
+        session: &str,
+        requester: &GrantRequester,
+    ) -> Option<String> {
+        let GrantStore {
+            grants,
+            patch_reads,
+            ..
+        } = self;
+        let read = patch_reads.get_mut(id)?;
+        let now = chrono::Utc::now();
+        if read.claimed
+            || read.expires_at <= now
+            || !grants.iter().any(|grant| {
+                grant.id == read.grant_id
+                    && is_usable(grant, &now)
+                    && grant.agent_instance_id == requester.agent_instance_id
+                    && grant.client_name == requester.client_name
+                    && grant.client_version == requester.client_version
+                    && grant.scope.session_ids.len() == 1
+                    && grant.scope.session_ids[0] == session
+            })
+        {
+            return None;
+        }
+        read.claimed = true;
+        Some(read.grant_id.clone())
+    }
+}
+
+pub fn claim_patch_read(id: &str, session: &str, requester: &GrantRequester) -> Option<String> {
+    store()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .claim_patch_read(id, session, requester)
+}
+
+/// The quota was reserved at dispatch. A long poll only checks continued validity.
+pub fn active_capability(ids: &[String], capability: AgentCapability) -> bool {
+    let guard = store().lock().unwrap_or_else(|error| error.into_inner());
+    let now = chrono::Utc::now();
+    guard.grants.iter().any(|grant| {
+        ids.contains(&grant.id)
+            && grant.capability == capability
+            && matches!(
+                grant.status,
+                AgentGrantStatus::Approved | AgentGrantStatus::Executing
+            )
+            && is_usable(grant, &now)
+    })
 }
 
 pub fn finish(grant_ids: &[String], status: AgentGrantStatus) -> Result<(), String> {
     let mut guard = store().lock().unwrap_or_else(|error| error.into_inner());
-    for grant in guard
-        .grants
-        .iter_mut()
-        .filter(|grant| grant_ids.contains(&grant.id))
-    {
-        // `mark_executing` already reserved one use. Preserve a revocation or
-        // expiry that happened while the action was running instead of
-        // reviving the grant with a late success.
-        if grant.status == AgentGrantStatus::Executing {
-            grant.status = completed_grant_status(status, grant.remaining_uses);
-        }
-    }
+    guard.finish_execution(grant_ids, status);
     changed().notify_all();
     persist_path(&guard.grants)
 }
@@ -453,6 +621,8 @@ pub fn finish(grant_ids: &[String], status: AgentGrantStatus) -> Result<(), Stri
 pub fn clear() -> Result<(), String> {
     let mut guard = store().lock().unwrap_or_else(|error| error.into_inner());
     guard.grants.clear();
+    guard.patch_reads.clear();
+    guard.executing_uses.clear();
     changed().notify_all();
     persist_path(&guard.grants)
 }
@@ -778,6 +948,84 @@ mod tests {
             non_idempotent: false,
             approval_options: vec![AgentGrantApprovalOption::Once],
         }
+    }
+
+    #[test]
+    fn concurrent_waits_retain_their_reserved_grant_until_the_last_wait_finishes() {
+        let grant = test_grant(AgentGrantStatus::Approved, 2);
+        let ids = vec![grant.id.clone()];
+        let mut store = GrantStore {
+            grants: vec![grant],
+            ..Default::default()
+        };
+        store.begin_execution(&ids).unwrap();
+        store.begin_execution(&ids).unwrap();
+        store.finish_execution(&ids, AgentGrantStatus::Succeeded);
+        assert_eq!(store.grants[0].status, AgentGrantStatus::Executing);
+        assert_eq!(store.grants[0].remaining_uses, 0);
+        store.finish_execution(&ids, AgentGrantStatus::Succeeded);
+        assert_eq!(store.grants[0].status, AgentGrantStatus::Expired);
+        assert!(store.executing_uses.is_empty());
+    }
+
+    #[test]
+    fn patch_body_reservation_is_scoped_revocable_and_charged_once() {
+        use aiproxy_agent_control::PatchReadUse;
+        let mut grant = test_grant(AgentGrantStatus::Approved, 1);
+        grant.scope.session_ids = vec!["source".into()];
+        let id = uuid::Uuid::new_v4().to_string();
+        let caller = GrantRequester {
+            agent_instance_id: grant.agent_instance_id.clone(),
+            client_name: grant.client_name.clone(),
+            client_version: grant.client_version.clone(),
+        };
+        let call = |phase| ConsumeAgentGrantParams {
+            patch_read: Some(phase),
+            grant_id: grant.id.clone(),
+            capability: grant.capability,
+            action_fingerprint: grant.action_fingerprint.clone(),
+        };
+        let mut state = GrantStore {
+            grants: vec![grant.clone()],
+            ..Default::default()
+        };
+        let reserved = state
+            .consume(call(PatchReadUse::Begin(id.clone())), caller.clone())
+            .unwrap();
+        assert_eq!(reserved.remaining_uses, 0);
+        assert!(state.claim_patch_read(&id, "other", &caller).is_none());
+        assert!(state
+            .claim_patch_read(
+                &id,
+                "source",
+                &GrantRequester {
+                    agent_instance_id: "new-sidecar".into(),
+                    ..caller.clone()
+                }
+            )
+            .is_none());
+        assert_eq!(
+            state.claim_patch_read(&id, "source", &caller),
+            Some(grant.id.clone())
+        );
+        assert!(state.claim_patch_read(&id, "source", &caller).is_none());
+        let finished = state
+            .consume(call(PatchReadUse::Finish(id.clone())), caller.clone())
+            .unwrap();
+        assert_eq!(finished.status, AgentGrantStatus::Expired);
+        assert!(state.patch_reads.is_empty());
+        let mut state = GrantStore {
+            grants: vec![grant.clone()],
+            ..Default::default()
+        };
+        state
+            .consume(call(PatchReadUse::Begin(id.clone())), caller.clone())
+            .unwrap();
+        state.grants[0].status = AgentGrantStatus::Revoked;
+        assert!(state.claim_patch_read(&id, "source", &caller).is_none());
+        assert!(state
+            .consume(call(PatchReadUse::Finish(id)), caller)
+            .is_err());
     }
 
     #[test]

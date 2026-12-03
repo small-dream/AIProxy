@@ -1,6 +1,6 @@
 use super::types::RewriteBodyFieldPayload;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JsonPathSegment {
     Index(usize),
     Key(String),
@@ -110,6 +110,20 @@ pub(crate) fn parse_json_field_path(path: &str) -> Result<Vec<JsonPathSegment>, 
 
 pub fn validate_json_field_path(path: &str) -> Result<(), String> {
     parse_json_field_path(path).map(|_| ())
+}
+
+/// Whether two single-field paths address the same field or one is a parent of
+/// the other. Session patches reject overlapping targets so one edit cannot
+/// invalidate another.
+pub fn json_field_paths_overlap(left: &str, right: &str) -> Result<bool, String> {
+    let left = parse_json_field_path(left)?;
+    let right = parse_json_field_path(right)?;
+    let (shorter, longer) = if left.len() <= right.len() {
+        (&left, &right)
+    } else {
+        (&right, &left)
+    };
+    Ok(longer.starts_with(shorter.as_slice()))
 }
 
 /// Look up the same single-field path used by Rewrite.

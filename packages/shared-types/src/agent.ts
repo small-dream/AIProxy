@@ -37,10 +37,12 @@ export type AgentGrantStatus =
 export type AgentGrantApprovalOption = "once" | "fifteenMinutes";
 
 export type AgentGrantScope = {
+  changeId?: string | null;
   sessionIds?: string[];
   connectionIds?: string[];
   host?: string | null;
   pathPrefix?: string | null;
+  matchUrl?: string | null;
   methods?: string[];
   workspaceId?: string | null;
   automationRoots?: string[];

@@ -60,6 +60,7 @@ impl Default for ControlCaller<'_> {
 
 pub fn operation_has_permission(config: &AgentAccessConfig, permission: ControlPermission) -> bool {
     match permission {
+        ControlPermission::ReadBodies => config.permissions.read_bodies,
         ControlPermission::ControlCapture => config.permissions.control_capture,
         ControlPermission::ControlSystemProxy => config.permissions.control_system_proxy,
         ControlPermission::ManageCertificates => config.permissions.manage_certificates,
@@ -79,6 +80,7 @@ pub fn operation_has_permission(config: &AgentAccessConfig, permission: ControlP
 
 pub fn permission_label(permission: ControlPermission) -> &'static str {
     match permission {
+        ControlPermission::ReadBodies => "readBodies",
         ControlPermission::ControlCapture => "controlCapture",
         ControlPermission::ControlSystemProxy => "controlSystemProxy",
         ControlPermission::ManageCertificates => "manageCertificates",
@@ -114,7 +116,10 @@ async fn prepare_control_auth(
     let missing = operation
         .required_permissions()
         .into_iter()
-        .filter(|permission| !operation_has_permission(&config, *permission))
+        .filter(|permission| {
+            !operation_has_permission(&config, *permission)
+                && !operation.has_reserved_patch_read(*permission)
+        })
         .collect::<Vec<_>>();
     if missing.is_empty() {
         return Ok(ControlAuth::default());
@@ -125,7 +130,7 @@ async fn prepare_control_auth(
         let capability = capability_for_permission(permission);
         if config.grant_request_policy.get(&capability) != Some(&AgentGrantRequestPolicy::Ask) {
             return Err(ToolError::new(
-                "CONTROL_PERMISSION_DENIED",
+                permission.denied_code(),
                 format!(
                     "Agent control permission {} is disabled and is not allowed to request temporary approval.",
                     permission_label(permission)
@@ -202,9 +207,19 @@ pub async fn consume_capability_grant(
     grant: &AgentGrant,
     caller: ControlCaller<'_>,
 ) -> Result<AgentGrant, ToolError> {
+    use_capability_grant(paths, grant, caller, None).await
+}
+
+pub(crate) async fn use_capability_grant(
+    paths: &AppPaths,
+    grant: &AgentGrant,
+    caller: ControlCaller<'_>,
+    patch_read: Option<aiproxy_agent_control::PatchReadUse>,
+) -> Result<AgentGrant, ToolError> {
     let descriptor = resolve_descriptor(paths, false).await?;
     let value = call_once(
         ControlOperation::ConsumeAgentGrant(ConsumeAgentGrantParams {
+            patch_read,
             grant_id: grant.id.clone(),
             capability: grant.capability,
             action_fingerprint: grant.action_fingerprint.clone(),
@@ -324,6 +339,7 @@ async fn request_grant_with_descriptor(
 
 pub fn capability_for_permission(permission: ControlPermission) -> AgentCapability {
     match permission {
+        ControlPermission::ReadBodies => AgentCapability::ReadBodies,
         ControlPermission::ControlCapture => AgentCapability::ControlCapture,
         ControlPermission::ControlSystemProxy => AgentCapability::ControlSystemProxy,
         ControlPermission::ManageCertificates => AgentCapability::ManageCertificates,
@@ -416,8 +432,25 @@ fn operation_scope(operation: &ControlOperation) -> AgentGrantScope {
                 ..AgentGrantScope::default()
             }
         }
-        ControlOperation::CreateSessionJsonRewrite(params) => AgentGrantScope {
-            session_ids: vec![params.session_id.clone()],
+        ControlOperation::GetAutomationChange(params) => AgentGrantScope {
+            change_id: Some(params.change_id.clone()),
+            ..AgentGrantScope::default()
+        },
+        ControlOperation::WaitForSessionPatch(params) => AgentGrantScope {
+            change_id: Some(params.change_id.clone()),
+            ..AgentGrantScope::default()
+        },
+        ControlOperation::CreateSessionPatch(params) => AgentGrantScope {
+            session_ids: vec![params.patch.session_id.clone()],
+            workspace_id: params.match_scope["workspaceId"]
+                .as_str()
+                .map(str::to_owned),
+            match_url: params.match_scope["urlPattern"].as_str().map(str::to_owned),
+            methods: params.match_scope["method"]
+                .as_str()
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
             ..AgentGrantScope::default()
         },
         ControlOperation::ApplyAutomationPlan(params) => AgentGrantScope {
@@ -508,8 +541,8 @@ fn replay_scope_with_target(
 
 fn operation_resource_policy(operation: &ControlOperation) -> Option<AgentGrantResourcePolicy> {
     let temporary_lifetime = match operation {
-        ControlOperation::CreateSessionJsonRewrite(params) => Some(params.ttl_seconds),
-        ControlOperation::ExtendSessionJsonRewrite(params) => Some(params.additional_seconds),
+        ControlOperation::CreateSessionPatch(params) => Some(params.patch.ttl_seconds),
+        ControlOperation::ExtendSessionPatch(params) => Some(params.additional_seconds),
         _ => None,
     };
     if let Some(ttl_seconds) = temporary_lifetime {
