@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-agent-control"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "schemars 1.2.1",
  "serde",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-db"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-desktop"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aiproxy-agent-control",
  "aiproxy-db",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-mcp"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aiproxy-agent-control",
  "aiproxy-db",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-proxy-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aiproxy-rule-engine",
  "aiproxy-sys-util",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-rule-engine"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "deno_ast",
@@ -180,11 +180,11 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-sys-util"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "aiproxy-tls-manager"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aiproxy-sys-util",
  "base64 0.22.1",
@@ -2803,8 +2803,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4a4fff6c51dece332bdbf3af5fe376c49cfc8dced782725e95be0bb489e35d7"
 dependencies = [
  "doctest-file",
+ "futures-core",
  "libc",
  "recvmsg",
+ "tokio",
  "widestring",
  "windows-sys 0.61.2",
 ]
