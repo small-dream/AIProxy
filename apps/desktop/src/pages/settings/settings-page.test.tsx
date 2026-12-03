@@ -107,6 +107,67 @@ describe("SettingsPage navigation", () => {
     expect(document.getElementById("settings-item-agent-control-system-proxy")).toBeInTheDocument();
   });
 
+  it("finds the throttling control in Agent Access", async () => {
+    renderSettings();
+
+    fireEvent.change(screen.getByLabelText("Search settings"), {
+      target: { value: "packet loss" },
+    });
+    fireEvent.click(screen.getAllByText("Control throttling").at(-1)!);
+
+    expect(
+      await screen.findByRole("combobox", { name: "Control throttling permission policy" }),
+    ).toHaveTextContent("Blocked");
+  });
+
+  it.each([false, true])(
+    "reports endpoint throttling after revocation and stops it only through the separate action (settings refresh fails: %s)",
+    async (settingsRefreshFails) => {
+      if (settingsRefreshFails) {
+        const settings = await commands.getAgentAccessSettings();
+        vi.spyOn(commands, "getAgentAccessSettings")
+          .mockResolvedValueOnce(settings)
+          .mockRejectedValue(new Error("Settings refresh failed"));
+      }
+      vi.spyOn(commands, "revokeAgentControlPermissions").mockResolvedValue({
+        revokedCapabilities: ["manageThrottling"],
+        retainedReadCapabilities: [],
+        activeEffects: {
+          captureRunning: false,
+          systemProxyEnabled: false,
+          certificateTrusted: false,
+          agentRuleCount: 0,
+          agentThrottleRuleCount: 3,
+          agentAutomationResourceCount: 0,
+        },
+        grantsCleared: true,
+      });
+      const count = vi.spyOn(commands, "countAgentThrottleEndpoints").mockResolvedValue(3);
+      const stop = vi.spyOn(commands, "stopAgentThrottleEndpoints").mockImplementation(async () => {
+        count.mockResolvedValue(0);
+        return 3;
+      });
+      renderSettings("/settings?section=agent");
+
+      fireEvent.click(await screen.findByRole("button", { name: "Revoke control now" }));
+      fireEvent.click(
+        within(await screen.findByRole("dialog")).getByRole("button", { name: "Revoke now" }),
+      );
+
+      expect(
+        await screen.findByText("Active Agent endpoint throttle rules across all workspaces: 3"),
+      ).toBeInTheDocument();
+      expect(stop).not.toHaveBeenCalled();
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Stop all Agent endpoint throttle rules" }),
+      );
+      expect(
+        await screen.findByText("Agent endpoint throttle rules stopped: 3."),
+      ).toBeInTheDocument();
+      expect(stop).toHaveBeenCalledWith({ scope: "allWorkspaces" });
+    },
+  );
+
   it("does not block an in-page Agent search when the draft has changes", async () => {
     renderSettings("/settings?section=agent");
 

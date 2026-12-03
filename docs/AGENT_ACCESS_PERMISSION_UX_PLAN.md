@@ -217,6 +217,7 @@ P0-B 最终提供 3 个始终可选的权限预设：
 | `readRawBodies` | 关 | 开 | 关 | 高风险项 |
 | `controlCapture` | 关 | 开 | 关 | 控制桌面 |
 | `controlSystemProxy` | 关 | 开 | 关 | 控制桌面 |
+| `manageThrottling` | 关 | 开 | 关 | 控制桌面；临时接口弱网默认禁止 |
 | `manageCertificates` | 关 | 开 | 关 | 控制桌面 |
 | `deleteSessions` | 关 | 开 | 关 | 危险操作 |
 | `sendRequests` | 关 | 开 | 关 | 非幂等重放仍需一次一授权 |

@@ -29,6 +29,7 @@ mod agent_grants;
 mod agent_replay;
 mod agent_rules;
 mod agent_status;
+mod agent_throttling;
 mod automation;
 mod bootstrap;
 mod commands;
@@ -277,6 +278,9 @@ pub fn run() {
             commands::list_throttled_session_ids,
             commands::list_throttle_profiles,
             commands::list_throttle_rules,
+            commands::list_agent_throttle_endpoints,
+            commands::count_agent_throttle_endpoints,
+            commands::stop_agent_throttle_endpoints,
             commands::save_throttle_profile,
             commands::save_throttle_rule,
             commands::delete_throttle_rule,

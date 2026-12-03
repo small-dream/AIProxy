@@ -35,6 +35,24 @@ export type ThrottleRuntimeStats = {
   responseDelayMs: number;
 };
 
+export type AgentThrottleEndpoint = {
+  ruleId: string;
+  workspaceId: string;
+  url: string;
+  method: string | null;
+  enabled: true;
+  latencyMs: number;
+  uploadKbps: number;
+  downloadKbps: number;
+  packetLossPercent: number;
+  expiresAt: string;
+};
+
+export type StopAgentThrottleEndpointsInput =
+  | { scope: "endpoint"; workspaceId: string; ruleId: string }
+  | { scope: "workspace"; workspaceId: string }
+  | { scope: "allWorkspaces" };
+
 export type ThrottleSessionTrace = {
   bodyBytes: number;
   delayMs: number;

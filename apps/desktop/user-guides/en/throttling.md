@@ -47,11 +47,17 @@ Not yet supported:
 - A pre-save tester
 - API QPS / quota / concurrency limiting
 
-### Agent automation boundary
+### Control throttling through MCP
 
-First-release Agent automation cannot create, update, delete, or activate Throttle Profiles / Rules, or start the 15-minute temporary weak-network window. Those plans and activation return `FEATURE_NOT_AVAILABLE`; reserved permissions such as `manageGlobalAutomation` do not bypass the limit.
+Under **Settings → Agent Access → Control permissions → Control throttling**, choose **Ask** or **Always allow**. The permission defaults to **Blocked**. **Ask** requires desktop approval for each action.
 
-The Agent can inspect captured Timing, Throttling traces, packet loss, and delay results to help diagnose behavior, but it cannot change weak-network configuration for you. Create, adjust, or enable throttling on this page, and turn off global weak-network when debugging ends.
+- `get_throttle_status` shows the workspace's presets, saved profiles, active workspace-wide profile, and Agent endpoint rules.
+- `set_throttle_profile` enables, switches, or disables workspace-wide throttling. The selection is saved and affects subsequent proxied requests immediately. Agent endpoint rules keep their own deadlines when workspace-wide throttling is turned off.
+- `set_throttle_endpoint` sets fixed latency, upload bandwidth, download bandwidth, and packet loss for an HTTP(S) endpoint. It can also disable the same rule. It matches the original request's scheme, host, port, and path across all query variants. A method-specific rule takes priority over an all-methods rule for the same endpoint. Rules expire after 15 minutes by default or when AIProxy exits.
+
+To verify an effect, have the real client send through AIProxy again and inspect the session timing and `ruleTraces.throttle`. HTTPS requests require HTTPS interception. See the [Agent Access guide](./agent-access.md#control-throttling-through-mcp) for parameters.
+
+**Agent endpoint throttle rules** at the top of the Throttling page lists active rules in the current workspace with method, URL, network settings, and time left. Select **Stop** on a rule or **Stop all Agent endpoint rules in this workspace** to stop the rules immediately. Subsequent requests use the workspace's remaining rules and workspace-wide profile.
 
 ## Page layout
 
@@ -69,9 +75,9 @@ It shows:
 | Drops | Number of requests simulated as failed by packet loss |
 | Delay | Cumulative added request / response latency |
 | 15 min | Temporarily enable the selected profile |
-| Disable Throttling | Immediately turn off global weak-network |
+| Disable Workspace-wide Throttling | Immediately disable the workspace-wide profile |
 
-Tip: click **Disable Throttling** after testing so later captures aren't affected.
+After testing, you can turn off the workspace-wide profile and stop any active Agent endpoint rules separately.
 
 During a temporary enable, a countdown chip shows the remaining time and a scope line summarizes "global profile + N targeted rules". Note the countdown lives in the app layer — if AIProxy restarts mid-window, the temporarily enabled profile stays active until you disable it.
 
@@ -235,7 +241,7 @@ Common readings:
 3. Click **Apply** for a temporary 15-minute run (or **Save & Apply** to keep it on)
 4. Go run your test flow
 5. Watch slow requests and error states in Sessions
-6. Click **Disable Throttling** when done
+6. Click **Disable Workspace-wide Throttling** when done
 
 ### Precise single-endpoint weak-network test
 

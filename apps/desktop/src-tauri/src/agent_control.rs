@@ -910,6 +910,39 @@ async fn dispatch(
         ControlOperation::StartCapture(params) => start_capture(state, params.workspace_id).await,
         ControlOperation::StopCapture(params) => stop_capture(state, params.workspace_id).await,
         ControlOperation::SetSystemProxy(params) => set_system_proxy(state, params.enabled).await,
+        ControlOperation::GetThrottleStatus(params) => {
+            crate::agent_throttling::get_throttle_status(&state, params)
+        }
+        ControlOperation::SetThrottleProfile(params) => {
+            use crate::commands::throttling::{
+                set_active_throttle_profile_impl, SetActiveThrottleProfileInput,
+            };
+
+            crate::agent_throttling::require_workspace(&state, &params.workspace_id)?;
+            let workspace_id = params.workspace_id;
+            let profile_id = params.profile_id;
+            set_active_throttle_profile_impl(
+                SetActiveThrottleProfileInput {
+                    workspace_id: workspace_id.clone(),
+                    profile_id: profile_id.clone(),
+                },
+                state,
+            )
+            .await
+            .map_err(control_error)?;
+            Ok(json!({ "workspaceId": workspace_id, "activeProfileId": profile_id }))
+        }
+        ControlOperation::SetThrottleEndpoint(params) => {
+            let _access = crate::agent_throttling::lock_endpoint_access();
+            let live = live_agent_config(&data_dir).map_err(automation_control_error)?;
+            if !capability_is_live(&live, grant_ids, AgentCapability::ManageThrottling) {
+                return Err(ControlError::new(
+                    "CONTROL_PERMISSION_DENIED",
+                    "Throttling access was revoked.",
+                ));
+            }
+            crate::agent_throttling::set_throttle_endpoint(state, params)
+        }
         ControlOperation::GenerateCertificate(params) => {
             let status = generate_root_certificate_impl(
                 GenerateRootCertificateInput {
@@ -1720,6 +1753,7 @@ fn control_permission_enabled(config: &AgentAccessConfig, permission: ControlPer
         ControlPermission::ReadBodies => config.permissions.read_bodies,
         ControlPermission::ControlCapture => config.permissions.control_capture,
         ControlPermission::ControlSystemProxy => config.permissions.control_system_proxy,
+        ControlPermission::ManageThrottling => config.permissions.manage_throttling,
         ControlPermission::ManageCertificates => config.permissions.manage_certificates,
         ControlPermission::DeleteSessions => config.permissions.delete_sessions,
         ControlPermission::SendRequests => config.permissions.send_requests,
@@ -1740,6 +1774,7 @@ fn capability_for_control_permission(permission: ControlPermission) -> AgentCapa
         ControlPermission::ReadBodies => AgentCapability::ReadBodies,
         ControlPermission::ControlCapture => AgentCapability::ControlCapture,
         ControlPermission::ControlSystemProxy => AgentCapability::ControlSystemProxy,
+        ControlPermission::ManageThrottling => AgentCapability::ManageThrottling,
         ControlPermission::ManageCertificates => AgentCapability::ManageCertificates,
         ControlPermission::DeleteSessions => AgentCapability::DeleteSessions,
         ControlPermission::SendRequests => AgentCapability::SendRequests,
@@ -1758,6 +1793,7 @@ fn permission_name(permission: ControlPermission) -> &'static str {
         ControlPermission::ReadBodies => "readBodies",
         ControlPermission::ControlCapture => "controlCapture",
         ControlPermission::ControlSystemProxy => "controlSystemProxy",
+        ControlPermission::ManageThrottling => "manageThrottling",
         ControlPermission::ManageCertificates => "manageCertificates",
         ControlPermission::DeleteSessions => "deleteSessions",
         ControlPermission::SendRequests => "sendRequests",
@@ -1773,6 +1809,27 @@ fn permission_name(permission: ControlPermission) -> &'static str {
 
 fn validate_operation(operation: &ControlOperation) -> Result<(), ControlError> {
     match operation {
+        ControlOperation::GetThrottleStatus(params) => {
+            if let Some(id) = &params.workspace_id {
+                validate_id(id, "workspaceId")?;
+            }
+        }
+        ControlOperation::SetThrottleProfile(params) => {
+            validate_id(&params.workspace_id, "workspaceId")?;
+            params
+                .validate()
+                .map_err(|message| ControlError::new("INVALID_ARGUMENT", message))?;
+            if let Some(id) = &params.profile_id {
+                validate_id(id, "profileId")?;
+            }
+        }
+        ControlOperation::SetThrottleEndpoint(params) => {
+            validate_id(&params.workspace_id, "workspaceId")?;
+            params
+                .validate()
+                .map_err(|message| ControlError::new("INVALID_ARGUMENT", message))?;
+            crate::agent_throttling::validate_endpoint_url(&params.url)?;
+        }
         ControlOperation::ConfigureWorkspace(params) => {
             if !has_workspace_change(params) {
                 return Err(ControlError::new(

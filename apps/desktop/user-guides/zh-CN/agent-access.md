@@ -158,7 +158,7 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 
 **待审批与限时授权** 列表展示 pending、已批准和正在执行的授权，可刷新或单条撤销。撤销只阻止后续调用，不会撤销已经发出的请求、已经启动的抓包、已经接管的系统代理、已经信任的证书或已经创建的 Agent 资源。
 
-如需立刻停止 Agent 的后续控制能力，使用 **立即收回控制**。它会立即关闭全部控制与自动化权限、把所有控制类策略改为 **禁止**、清除全部临时授权，并保留读取能力。随后界面会列出仍在生效的抓包、系统代理、证书、Agent 临时规则和自动化资源，并提供停止抓包、恢复系统代理、管理证书和查看 Agent 资源的入口。收回权限不等于清理副作用，必须逐项处理。
+如需立刻停止 Agent 的后续控制能力，使用 **立即收回控制**。它会关闭全部控制与自动化权限、把控制类策略设为 **禁止**、清除临时授权，并保留读取能力。回执列出仍在生效的抓包、系统代理、证书和 Agent 资源。所有工作区仍生效的 Agent 接口弱网规则会单独计数，可点击 **停止所有 Agent 接口弱网规则** 一键停止。已生效的接口规则会保留到手动停止、到期或退出 AIProxy。
 
 本地映射批准根目录只在“管理 Agent 自动化”不为 **禁止** 时出现；代理验证站点来源白名单只在“通过 AIProxy 验证”不为 **禁止** 时出现。代理验证还需要“管理 Agent 自动化”，缺少时会显示依赖提示。使用设置搜索命中具体权限时，界面会自动展开权限矩阵；命中脱敏策略或查询上限时还会展开“高级权限”。
 
@@ -189,6 +189,34 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 
 Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修改 Agent 规则时返回 `RULE_READ_ONLY`。实验结束后应及时调用 `remove_agent_rules`，不要依赖到期清理。
 
+### 通过 MCP 控制弱网
+
+在 **设置 → Agent 接入 → 控制权限 → 控制弱网模拟** 启用 `manageThrottling`。它默认禁止，选择 **请求时询问** 后每次操作都需单独批准。
+
+- `get_throttle_status` 默认读取当前工作区。它返回 `workspaceId`、`activeProfileId`、可用 `profiles` 和仍生效的 `agentEndpoints`。
+- `set_throttle_profile` 传入 `workspaceId`、`enabled: true` 和 `profileId` 即可启用或切换全局预设。传入 `enabled: false` 并省略 `profileId` 即可关闭全局弱网。选择会保存，Agent 定向规则按自己的有效期继续生效。
+- `set_throttle_endpoint` 传入工作区、绝对接口 URL、可选 `method`、`enabled: true` 和 `settings`。匹配原始请求的协议、主机、端口和路径，覆盖该路径所有查询参数组合。指定方法的规则优先于相同接口的全方法规则。关闭时使用相同工作区、URL 和方法，传 `enabled: false` 并省略 `settings`。
+
+例如，让 `GET /v1/items` 的代理链路增加延迟并限制带宽：
+
+```json
+{
+  "workspaceId": "default",
+  "url": "https://api.example.com/v1/items",
+  "method": "GET",
+  "enabled": true,
+  "settings": {
+    "latencyMs": 300,
+    "uploadKbps": 320,
+    "downloadKbps": 768,
+    "packetLossPercent": 1.2,
+    "ttlSeconds": 900
+  }
+}
+```
+
+延迟以毫秒计算，带宽以 kbps 计算，`0` 表示不限速。`packetLossPercent` 的单位是百分比。规则默认存活 900 秒，允许 1–3600 秒，AIProxy 退出时清除。关闭全局预设与关闭接口规则是独立操作。验证时由真实客户端经代理发送请求，再用 `get_session` 查看 `timing` 和 `ruleTraces`。HTTPS 需要开启拦截。
+
 ### Agent 自动化实验
 
 自动化实验与旧的 `create_agent_rule` 是两套独立能力。自动化工具使用新的 `manageAutomation`，首版只写改写与本地映射；旧的临时规则仍只使用 `manageRules`，不会获得持久化、脚本或跨主机能力。
@@ -202,7 +230,7 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 - 常驻计划不能更新仍属于临时实验的资源。请等待临时资源到期、先清理 Agent 资源，或新建常驻资源；应用不支持跨生命周期原地转换。
 - 本地映射的文件必须位于 **设置 → Agent 接入 → 本地映射批准根目录** 中，或引用同一计划托管的上传资产。最多批准 10 个根目录；目录只能通过系统选择器添加，失效路径会保留并显示 warning。越界、文件不存在、不是普通文件或符号链接逃逸都会返回 `PATH_NOT_APPROVED`。
 - 改写重定向只能指向规则匹配主机上的 HTTP/S URL。跨主机重定向返回 `FEATURE_NOT_AVAILABLE`；即使开启“映射到其他主机”也不能绕过。
-- 首版 `Map Remote`、DNS、脚本、弱网预设 / 规则、断点、弱网 activation、global scope、跨主机重定向和跨主机映射写入均返回 `FEATURE_NOT_AVAILABLE`。
+- 自动化计划只接受改写和本地映射。远程映射、DNS、脚本、弱网、断点、全局作用域、跨主机重定向和跨主机映射计划均返回 `FEATURE_NOT_AVAILABLE`。弱网模拟有独立工具和权限。
 
 #### 从抓包创建临时 JSON 响应 Patch
 
@@ -315,7 +343,7 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 | `APPROVAL_DENIED` / `APPROVAL_TIMEOUT` / `APPROVAL_CANCELLED` | 用户拒绝、30 秒内未审批，或授权被撤销。不要自动循环重试；让用户重新决定。 |
 | `CONTROL_UNAVAILABLE` | 抓包期间若本地控制入口或描述文件丢失，桌面端会自动恢复。几秒后用 `get_app_status` 检查；如仍不可用，检查桌面日志及桌面端与 MCP 版本。若应用已关闭，请先打开。 |
 | `AUDIT_UNAVAILABLE` | 审计日志不可写，敏感操作已被拒绝。检查数据目录权限，不要反复重试。 |
-| `FEATURE_NOT_AVAILABLE` | 首版尚未开放该资源类型或操作，例如远程映射、DNS、脚本、弱网、断点、global scope 或 activation。不要通过开启预留权限绕过。 |
+| `FEATURE_NOT_AVAILABLE` | 自动化计划不支持远程映射、DNS、脚本、弱网、断点、全局作用域或 activation。弱网请使用本指南的独立工具。 |
 | `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT` | 计划或作用域已经变化。重新读取资源、执行 `validate_automation_plan`，不要手工沿用旧哈希。 |
 | `IDEMPOTENCY_CONFLICT` | 同一 `idempotencyKey` 已用于另一份计划。读取返回的 `changeId`，使用新的 key 或复用原计划。 |
 | `PLAN_HANDLE_EXPIRED` | `planId` 已过期、被淘汰、来自其他 sidecar/客户端，或 sidecar 已重启。把原计划和原 `idempotencyKey` 重新交给 validate；已生效会返回 `alreadyApplied=true`。 |

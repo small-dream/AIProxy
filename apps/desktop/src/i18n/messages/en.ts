@@ -139,6 +139,8 @@ export const enMessages = {
     agentControlRemoveAgentRules: "removed temporary Agent rules",
     agentControlReplaySession: "replayed a captured request",
     agentControlSetSystemProxy: "changed the system proxy",
+    agentControlSetThrottleProfile: "changed workspace-wide throttling",
+    agentControlSetThrottleEndpoint: "changed endpoint throttling",
     agentControlStartCapture: "started capture",
     agentControlStopCapture: "stopped capture",
     updateAvailableAction: "Update",
@@ -378,6 +380,9 @@ export const enMessages = {
       manageCertificatesDescription:
         "Let the Agent generate or rotate the root certificate, open the system installer, and revoke trust. The operating system still asks you for passwords or installation approval.",
       manageCertificatesLabel: "Manage the root certificate",
+      manageThrottlingLabel: "Control throttling",
+      manageThrottlingDescription:
+        "Let the Agent switch workspace-wide presets or set temporary latency, bandwidth, and packet loss for an exact HTTP endpoint. These actions affect traffic through AIProxy.",
       sendRequestsLabel: "Replay captured requests",
       sendRequestsDescription:
         "Let the Agent resend a captured request to its original host with edited headers, query parameters, or body. Replays go directly to the upstream and do not run AIProxy rules.",
@@ -409,7 +414,7 @@ export const enMessages = {
         "Create, verify, roll back, or clean up Agent-owned experiments and resources.",
       permissionGroupControlDesktop: "Control the desktop",
       permissionGroupControlDesktopDescription:
-        "Change capture, the system proxy, or the local root certificate.",
+        "Change capture, throttling, the system proxy, or the local root certificate.",
       permissionGroupDangerous: "Dangerous operations",
       permissionGroupDangerousDescription: "Actions that delete data or cannot be undone.",
       permissionGroupModifyRequests: "Modify requests",
@@ -680,6 +685,8 @@ export const enMessages = {
       revokeEffectCertificate: "The root certificate is still trusted",
       revokeEffectNone: "No residual side effects were detected.",
       revokeEffectProxy: "AIProxy still owns the system proxy",
+      revokeEffectThrottleEndpoints:
+        "Active Agent endpoint throttle rules across all workspaces: {{count}}",
       revokeEffectResources:
         "{{rules}} Agent rules and {{automation}} Agent automation resources still exist",
       revokeEffectsTitle: "Still active and needs separate cleanup",
@@ -690,6 +697,8 @@ export const enMessages = {
       revokeViewCertificate: "Manage certificates",
       revokeRestoreProxy: "Restore system proxy",
       revokeStopCapture: "Stop capture",
+      revokeStopThrottleEndpoints: "Stop all Agent endpoint throttle rules",
+      revokeThrottleEndpointsStopped: "Agent endpoint throttle rules stopped: {{count}}.",
       revokeGrantsCleared: "All temporary grants were cleared.",
       revokeGrantsNotCleared:
         "Permissions were revoked, but the temporary grant store could not be cleared. Restart AIProxy.",
@@ -2055,7 +2064,23 @@ export const enMessages = {
     deleteRuleTitle: "Delete Rule",
     description:
       "Switch between realistic network presets or fine-tune upload, download, latency, and packet loss for a specific test case.",
-    disableGlobal: "Disable Throttling",
+    disableGlobal: "Disable Workspace-wide Throttling",
+    globalOn: "Workspace-wide throttling on",
+    globalOff: "Workspace-wide throttling off",
+    agentEndpointsTitle: "Agent endpoint throttle rules",
+    agentEndpointsCount: "Active in this workspace: {{count}}",
+    agentEndpointsLoading: "Loading rules for this workspace",
+    agentEndpointsWorkspaceError:
+      "Agent endpoint throttle rules are unavailable because the active workspace could not be loaded.",
+    agentEndpointsLoadError: "Could not load Agent endpoint throttle rules for this workspace.",
+    agentEndpointsStopError: "Could not stop Agent endpoint throttle rules. Try again.",
+    agentEndpointRemaining: "{{duration}} left",
+    agentEndpointNetwork:
+      "{{latency}} ms delay · Down {{download}} · Up {{upload}} · {{loss}}% loss",
+    agentEndpointUnlimited: "unlimited",
+    stopWorkspaceEndpoints: "Stop all Agent endpoint rules in this workspace",
+    stopEndpoint: "Stop",
+    stopEndpointLabel: "Stop throttling {{method}} {{url}}",
     downloadChip: "Down {{value}} kbps",
     duplicateRule: "Duplicate",
     editorDescription:

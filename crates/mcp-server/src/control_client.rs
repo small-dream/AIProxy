@@ -64,6 +64,7 @@ pub fn operation_has_permission(config: &AgentAccessConfig, permission: ControlP
         ControlPermission::ReadBodies => config.permissions.read_bodies,
         ControlPermission::ControlCapture => config.permissions.control_capture,
         ControlPermission::ControlSystemProxy => config.permissions.control_system_proxy,
+        ControlPermission::ManageThrottling => config.permissions.manage_throttling,
         ControlPermission::ManageCertificates => config.permissions.manage_certificates,
         ControlPermission::DeleteSessions => config.permissions.delete_sessions,
         ControlPermission::SendRequests => config.permissions.send_requests,
@@ -84,6 +85,7 @@ pub fn permission_label(permission: ControlPermission) -> &'static str {
         ControlPermission::ReadBodies => "readBodies",
         ControlPermission::ControlCapture => "controlCapture",
         ControlPermission::ControlSystemProxy => "controlSystemProxy",
+        ControlPermission::ManageThrottling => "manageThrottling",
         ControlPermission::ManageCertificates => "manageCertificates",
         ControlPermission::DeleteSessions => "deleteSessions",
         ControlPermission::SendRequests => "sendRequests",
@@ -351,6 +353,7 @@ pub fn capability_for_permission(permission: ControlPermission) -> AgentCapabili
         ControlPermission::ReadBodies => AgentCapability::ReadBodies,
         ControlPermission::ControlCapture => AgentCapability::ControlCapture,
         ControlPermission::ControlSystemProxy => AgentCapability::ControlSystemProxy,
+        ControlPermission::ManageThrottling => AgentCapability::ManageThrottling,
         ControlPermission::ManageCertificates => AgentCapability::ManageCertificates,
         ControlPermission::DeleteSessions => AgentCapability::DeleteSessions,
         ControlPermission::SendRequests => AgentCapability::SendRequests,
@@ -433,6 +436,20 @@ fn operation_scope(operation: &ControlOperation) -> AgentGrantScope {
         },
         ControlOperation::ConfigureWorkspace(params) => AgentGrantScope {
             workspace_id: params.workspace_id.clone(),
+            ..AgentGrantScope::default()
+        },
+        ControlOperation::GetThrottleStatus(params) => AgentGrantScope {
+            workspace_id: params.workspace_id.clone(),
+            ..AgentGrantScope::default()
+        },
+        ControlOperation::SetThrottleProfile(params) => AgentGrantScope {
+            workspace_id: Some(params.workspace_id.clone()),
+            ..AgentGrantScope::default()
+        },
+        ControlOperation::SetThrottleEndpoint(params) => AgentGrantScope {
+            workspace_id: Some(params.workspace_id.clone()),
+            match_url: Some(params.url.clone()),
+            methods: params.method.iter().cloned().collect(),
             ..AgentGrantScope::default()
         },
         ControlOperation::StartCapture(params) | ControlOperation::StopCapture(params) => {

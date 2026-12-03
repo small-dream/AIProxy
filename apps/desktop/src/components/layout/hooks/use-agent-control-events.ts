@@ -7,6 +7,11 @@ import { PROXY_STATUS_QUERY_KEY } from "@/features/proxy-status/use-proxy-status
 import { MAP_RULES_QUERY_KEY, REWRITE_RULES_QUERY_KEY } from "@/features/rules/use-rule-center";
 import { SESSION_DETAIL_QUERY_KEY } from "@/features/sessions/use-session-detail";
 import { SESSIONS_QUERY_KEY } from "@/features/sessions/use-sessions";
+import { AGENT_THROTTLE_ENDPOINTS_QUERY_KEY } from "@/features/throttling/use-agent-throttle-endpoints";
+import {
+  THROTTLE_PROFILES_QUERY_KEY,
+  THROTTLE_STATS_QUERY_KEY,
+} from "@/features/throttling/use-throttle-profiles";
 import { WORKSPACES_KEY } from "@/features/workspace-manager/use-workspaces";
 import { useI18n, type TranslationKey } from "@/i18n";
 import { getRecentAgentControlActions } from "@/services/commands";
@@ -27,6 +32,8 @@ const ACTION_LABEL_KEYS: Record<string, TranslationKey> = {
   removeCertificateTrust: "appShell.agentControlRemoveCertificateTrust",
   replaySession: "appShell.agentControlReplaySession",
   setSystemProxy: "appShell.agentControlSetSystemProxy",
+  setThrottleProfile: "appShell.agentControlSetThrottleProfile",
+  setThrottleEndpoint: "appShell.agentControlSetThrottleEndpoint",
   startCapture: "appShell.agentControlStartCapture",
   stopCapture: "appShell.agentControlStopCapture",
 };
@@ -96,6 +103,15 @@ export function useAgentControlEvents() {
           queryClient.invalidateQueries({ queryKey: MAP_RULES_QUERY_KEY }),
         ]).catch((error) => {
           logDevWarn("events", "agent_control_rule_refresh_failed", { error });
+        });
+      }
+      if (event.method === "setThrottleProfile" || event.method === "setThrottleEndpoint") {
+        void Promise.all([
+          queryClient.invalidateQueries({ queryKey: THROTTLE_PROFILES_QUERY_KEY }),
+          queryClient.invalidateQueries({ queryKey: THROTTLE_STATS_QUERY_KEY }),
+          queryClient.invalidateQueries({ queryKey: AGENT_THROTTLE_ENDPOINTS_QUERY_KEY }),
+        ]).catch((error) => {
+          logDevWarn("events", "agent_control_throttle_refresh_failed", { error });
         });
       }
 

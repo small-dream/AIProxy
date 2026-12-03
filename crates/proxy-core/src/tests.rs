@@ -2644,6 +2644,168 @@ fn throttle_rule_does_not_match_when_pattern_absent_from_url() {
     );
 }
 
+fn agent_test_endpoint(method: Option<&str>, ttl_seconds: u64) -> super::AgentThrottleEndpoint {
+    super::AgentThrottleEndpoint::new(
+        Url::parse("https://api.example.com:8443/v1/users").unwrap(),
+        method.map(str::to_owned),
+        ThrottleProfileData {
+            id: method.unwrap_or("all-methods").into(),
+            workspace_id: "default".into(),
+            name: "Agent endpoint".into(),
+            note: None,
+            preset: false,
+            enabled: true,
+            latency_ms: 120,
+            upload_kbps: 512,
+            download_kbps: 1024,
+            packet_loss_ratio: 1.0,
+        },
+        ttl_seconds,
+    )
+}
+
+#[test]
+fn agent_throttle_matches_original_route_without_a_workspace_profile() {
+    let manager = Arc::new(ThrottleManager::new());
+    assert!(manager.set_agent_endpoint(agent_test_endpoint(Some("GET"), 60)));
+    let mut request = build_test_request("https://api.example.com:8443/v1/users?limit=1");
+
+    let outcome = super::rules::apply_request_runtime_rules(
+        &None,
+        &None,
+        &Some(manager),
+        "default",
+        &mut request,
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(outcome.throttle_selection.unwrap().profile.latency_ms, 120);
+}
+
+#[test]
+fn agent_throttle_stays_on_its_origin_path_and_workspace() {
+    let manager = Arc::new(ThrottleManager::new());
+    assert!(manager.set_agent_endpoint(agent_test_endpoint(None, 60)));
+
+    for (workspace, url) in [
+        ("other", "https://api.example.com:8443/v1/users"),
+        ("default", "https://api.example.com/v1/users"),
+        ("default", "https://not-api.example.com:8443/v1/users"),
+        ("default", "http://api.example.com:8443/v1/users"),
+        ("default", "https://api.example.com:8443/v1/users/42"),
+    ] {
+        let mut request = build_test_request(url);
+        let selected = super::rules::apply_request_runtime_rules(
+            &None,
+            &None,
+            &Some(Arc::clone(&manager)),
+            workspace,
+            &mut request,
+            false,
+        )
+        .unwrap()
+        .throttle_selection;
+        assert!(
+            selected.is_none(),
+            "unexpected override for {workspace} {url}"
+        );
+    }
+}
+
+#[test]
+fn agent_throttle_falls_back_to_all_methods_when_specific_rule_is_removed() {
+    let manager = Arc::new(ThrottleManager::new());
+    assert!(manager.set_agent_endpoint(agent_test_endpoint(None, 60)));
+    let specific = agent_test_endpoint(Some("GET"), 60);
+    assert!(manager.set_agent_endpoint(specific.clone()));
+    let select = || {
+        let mut request = build_test_request("https://api.example.com:8443/v1/users");
+        super::rules::apply_request_runtime_rules(
+            &None,
+            &None,
+            &Some(Arc::clone(&manager)),
+            "default",
+            &mut request,
+            false,
+        )
+        .unwrap()
+        .throttle_selection
+        .unwrap()
+        .profile
+        .id
+    };
+    assert_eq!(select(), "GET");
+
+    manager.remove_agent_endpoint("default", &specific.url, Some("GET"));
+
+    assert_eq!(select(), "all-methods");
+}
+
+#[test]
+fn expired_agent_throttle_is_excluded_even_with_no_cleanup_task() {
+    let manager = Arc::new(ThrottleManager::new());
+    assert!(manager.set_agent_endpoint(agent_test_endpoint(Some("GET"), 0)));
+    let mut request = build_test_request("https://api.example.com:8443/v1/users");
+
+    let selected = super::rules::apply_request_runtime_rules(
+        &None,
+        &None,
+        &Some(manager),
+        "default",
+        &mut request,
+        false,
+    )
+    .unwrap()
+    .throttle_selection;
+
+    assert!(selected.is_none());
+}
+
+#[test]
+fn stopping_one_agent_endpoint_preserves_other_rules_in_its_workspace() {
+    let manager = ThrottleManager::new();
+    assert!(manager.set_agent_endpoint(agent_test_endpoint(Some("GET"), 60)));
+    assert!(manager.set_agent_endpoint(agent_test_endpoint(Some("POST"), 60)));
+
+    assert_eq!(
+        manager.stop_agent_endpoints(Some("default"), Some("GET")),
+        1
+    );
+
+    let endpoints = manager.list_agent_endpoints("default");
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].method.as_deref(), Some("POST"));
+}
+
+#[test]
+fn stopping_workspace_agent_endpoints_preserves_other_workspaces() {
+    let manager = ThrottleManager::new();
+    assert!(manager.set_agent_endpoint(agent_test_endpoint(Some("GET"), 60)));
+    let mut other_workspace = agent_test_endpoint(Some("POST"), 60);
+    other_workspace.profile.workspace_id = "other".into();
+    assert!(manager.set_agent_endpoint(other_workspace));
+
+    assert_eq!(manager.stop_agent_endpoints(Some("default"), None), 1);
+
+    assert_eq!(manager.list_agent_endpoints("other").len(), 1);
+    assert!(manager.list_agent_endpoints("default").is_empty());
+}
+
+#[test]
+fn stopping_all_agent_endpoints_counts_only_live_rules_across_workspaces() {
+    let manager = ThrottleManager::new();
+    assert!(manager.set_agent_endpoint(agent_test_endpoint(Some("GET"), 60)));
+    let mut other_workspace = agent_test_endpoint(Some("POST"), 60);
+    other_workspace.profile.workspace_id = "other".into();
+    assert!(manager.set_agent_endpoint(other_workspace));
+    assert!(manager.set_agent_endpoint(agent_test_endpoint(None, 0)));
+
+    assert_eq!(manager.count_agent_endpoints(), 2);
+    assert_eq!(manager.stop_agent_endpoints(None, None), 2);
+    assert_eq!(manager.count_agent_endpoints(), 0);
+}
+
 #[tokio::test]
 async fn pooled_h1_reuses_one_upstream_connection_for_sequential_requests() {
     let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

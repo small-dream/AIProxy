@@ -438,10 +438,13 @@ impl MapManager {
     }
 }
 
+const MAX_AGENT_THROTTLE_ENDPOINTS: usize = 20;
+
 /// Manages throttle profiles in memory.
 pub struct ThrottleManager {
     profiles: Mutex<Vec<ThrottleProfileData>>,
     rules: Mutex<Vec<ThrottleRuleData>>,
+    agent_endpoints: Mutex<Vec<AgentThrottleEndpoint>>,
     stats: Mutex<ThrottleRuntimeStats>,
 }
 
@@ -464,6 +467,7 @@ impl ThrottleManager {
         Self {
             profiles: Mutex::new(Vec::new()),
             rules: Mutex::new(Vec::new()),
+            agent_endpoints: Mutex::new(Vec::new()),
             stats: Mutex::new(ThrottleRuntimeStats {
                 dropped_requests: 0,
                 matched_requests: 0,
@@ -487,6 +491,14 @@ impl ThrottleManager {
 
     pub fn save_profile(&self, profile: ThrottleProfileData) -> ThrottleProfileData {
         let mut profiles = self.profiles.lock().unwrap_or_else(|e| e.into_inner());
+        if profile.enabled {
+            for other in profiles
+                .iter_mut()
+                .filter(|p| p.workspace_id == profile.workspace_id)
+            {
+                other.enabled = false;
+            }
+        }
         if let Some(existing) = profiles.iter_mut().find(|p| p.id == profile.id) {
             *existing = profile.clone();
         } else {
@@ -553,6 +565,109 @@ impl ThrottleManager {
                 };
             }
         }
+    }
+
+    pub fn list_agent_endpoints(&self, workspace_id: &str) -> Vec<AgentThrottleEndpoint> {
+        let endpoints = self
+            .agent_endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        endpoints
+            .iter()
+            .filter(|endpoint| {
+                endpoint.deadline > now && endpoint.profile.workspace_id == workspace_id
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn count_agent_endpoints(&self) -> usize {
+        let endpoints = self
+            .agent_endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        endpoints
+            .iter()
+            .filter(|endpoint| endpoint.deadline > now)
+            .count()
+    }
+
+    /// Stops live rules in the requested scope and prunes entries that already expired.
+    pub fn stop_agent_endpoints(&self, workspace_id: Option<&str>, rule_id: Option<&str>) -> usize {
+        let mut endpoints = self
+            .agent_endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut stopped = 0;
+        endpoints.retain(|endpoint| {
+            if endpoint.deadline <= now {
+                return false;
+            }
+            let matches = workspace_id.is_none_or(|id| endpoint.profile.workspace_id == id)
+                && rule_id.is_none_or(|id| endpoint.profile.id == id);
+            if matches {
+                stopped += 1;
+            }
+            !matches
+        });
+        stopped
+    }
+
+    pub fn set_agent_endpoint(&self, endpoint: AgentThrottleEndpoint) -> bool {
+        let mut endpoints = self
+            .agent_endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        endpoints.retain(|current| current.deadline > now);
+        if let Some(current) = endpoints.iter_mut().find(|current| {
+            current.matches_route(&endpoint.profile.workspace_id, &endpoint.url)
+                && current.method == endpoint.method
+        }) {
+            *current = endpoint;
+        } else if endpoints.len() < MAX_AGENT_THROTTLE_ENDPOINTS {
+            endpoints.push(endpoint);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub fn remove_agent_endpoint(&self, workspace_id: &str, url: &Url, method: Option<&str>) {
+        let mut endpoints = self
+            .agent_endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        endpoints.retain(|endpoint| {
+            !endpoint.matches_route(workspace_id, url) || endpoint.method.as_deref() != method
+        });
+    }
+
+    pub(super) fn find_agent_endpoint(
+        &self,
+        workspace_id: &str,
+        url: &Url,
+        method: &str,
+    ) -> Option<AgentThrottleEndpoint> {
+        let endpoints = self
+            .agent_endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        endpoints
+            .iter()
+            .filter(|endpoint| endpoint.deadline > now && endpoint.matches_route(workspace_id, url))
+            .filter(|endpoint| {
+                endpoint
+                    .method
+                    .as_deref()
+                    .is_none_or(|value| value.eq_ignore_ascii_case(method))
+            })
+            .max_by_key(|endpoint| endpoint.method.is_some())
+            .cloned()
     }
 
     pub fn runtime_stats(&self) -> ThrottleRuntimeStats {

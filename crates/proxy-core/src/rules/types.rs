@@ -138,6 +138,58 @@ pub struct ThrottleRuleData {
     pub workspace_id: String,
 }
 
+/// An expiring MCP override for one HTTP route, independent of the active profile.
+#[derive(Debug, Clone)]
+pub struct AgentThrottleEndpoint {
+    pub url: Url,
+    pub method: Option<String>,
+    pub profile: ThrottleProfileData,
+    pub expires_at: DateTime<Utc>,
+    pub(super) deadline: Instant,
+}
+
+impl AgentThrottleEndpoint {
+    pub fn new(
+        url: Url,
+        method: Option<String>,
+        profile: ThrottleProfileData,
+        ttl_seconds: u64,
+    ) -> Self {
+        Self {
+            url,
+            method,
+            profile,
+            expires_at: Utc::now() + chrono::TimeDelta::seconds(ttl_seconds as i64),
+            deadline: Instant::now() + Duration::from_secs(ttl_seconds),
+        }
+    }
+
+    pub(super) fn matches_route(&self, workspace_id: &str, url: &Url) -> bool {
+        self.profile.workspace_id == workspace_id
+            && self.url.origin() == url.origin()
+            && self.url.path() == url.path()
+    }
+
+    pub(super) fn into_selection(self) -> ThrottleRuntimeSelection {
+        ThrottleRuntimeSelection {
+            rule: Some(ThrottleRuleData {
+                id: self.profile.id.clone(),
+                enabled: true,
+                methods: self.method.into_iter().collect(),
+                name: self.profile.name.clone(),
+                note: None,
+                priority: 0,
+                profile_id: self.profile.id.clone(),
+                stage: "both".into(),
+                url_pattern: self.url.to_string(),
+                match_type: None,
+                workspace_id: self.profile.workspace_id.clone(),
+            }),
+            profile: self.profile,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThrottleTrace {

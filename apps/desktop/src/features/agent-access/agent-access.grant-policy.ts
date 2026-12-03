@@ -13,6 +13,7 @@ export type AgentCapabilityMode = "deny" | "ask" | "always";
 const DENY_BY_DEFAULT: ReadonlySet<AgentCapability> = new Set([
   "readSessions",
   "controlSystemProxy",
+  "manageThrottling",
   "manageCertificates",
   "deleteSessions",
   "manageScripts",

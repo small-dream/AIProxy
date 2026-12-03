@@ -12,6 +12,7 @@ pub mod session_field_search;
 pub mod session_json_rewrite;
 pub mod sessions;
 pub(crate) mod text_search;
+pub(crate) mod throttling;
 pub mod websocket;
 pub mod workspaces;
 

@@ -7,9 +7,11 @@ use serde_json::Value;
 
 mod automation;
 mod grant;
+mod throttling;
 
 pub use automation::*;
 pub use grant::*;
+pub use throttling::*;
 
 pub const CONTROL_PROTOCOL_VERSION: u16 = 4;
 pub const CONTROL_DESCRIPTOR_FILE: &str = "agent-control.json";
@@ -67,6 +69,9 @@ pub enum ControlOperation {
     StartCapture(WorkspaceParams),
     StopCapture(WorkspaceParams),
     SetSystemProxy(SetSystemProxyParams),
+    GetThrottleStatus(ThrottleStatusParams),
+    SetThrottleProfile(SetThrottleProfileParams),
+    SetThrottleEndpoint(SetThrottleEndpointParams),
     GenerateCertificate(GenerateCertificateParams),
     OpenCertificateInstaller,
     RemoveCertificateTrust,
@@ -109,6 +114,11 @@ impl ControlOperation {
                 vec![ControlPermission::ControlCapture]
             }
             Self::SetSystemProxy(_) => vec![ControlPermission::ControlSystemProxy],
+            Self::GetThrottleStatus(_)
+            | Self::SetThrottleProfile(_)
+            | Self::SetThrottleEndpoint(_) => {
+                vec![ControlPermission::ManageThrottling]
+            }
             Self::GenerateCertificate(_)
             | Self::OpenCertificateInstaller
             | Self::RemoveCertificateTrust => vec![ControlPermission::ManageCertificates],
@@ -153,6 +163,7 @@ impl ControlOperation {
         !matches!(
             self,
             Self::GetStatus
+                | Self::GetThrottleStatus(_)
                 | Self::ReadDiagnosticLogs(_)
                 | Self::ListAgentRules
                 | Self::ListAutomationResources(_)
@@ -180,6 +191,9 @@ impl ControlOperation {
             Self::StartCapture(_) => "startCapture",
             Self::StopCapture(_) => "stopCapture",
             Self::SetSystemProxy(_) => "setSystemProxy",
+            Self::GetThrottleStatus(_) => "getThrottleStatus",
+            Self::SetThrottleProfile(_) => "setThrottleProfile",
+            Self::SetThrottleEndpoint(_) => "setThrottleEndpoint",
             Self::GenerateCertificate(_) => "generateCertificate",
             Self::OpenCertificateInstaller => "openCertificateInstaller",
             Self::RemoveCertificateTrust => "removeCertificateTrust",
@@ -217,6 +231,9 @@ impl ControlOperation {
             Self::StartCapture(_) => "start_capture",
             Self::StopCapture(_) => "stop_capture",
             Self::SetSystemProxy(_) => "set_system_proxy",
+            Self::GetThrottleStatus(_) => "get_throttle_status",
+            Self::SetThrottleProfile(_) => "set_throttle_profile",
+            Self::SetThrottleEndpoint(_) => "set_throttle_endpoint",
             Self::GenerateCertificate(_) => "generate_certificate",
             Self::OpenCertificateInstaller => "open_certificate_installer",
             Self::RemoveCertificateTrust => "remove_certificate_trust",
@@ -267,6 +284,21 @@ impl ControlOperation {
             Self::SetSystemProxy(params) => {
                 format!("Set system proxy enabled={}", params.enabled)
             }
+            Self::GetThrottleStatus(_) => "Read workspace throttling status".into(),
+            Self::SetThrottleProfile(params) => {
+                format!("Set workspace-wide throttling enabled={}", params.enabled)
+            }
+            Self::SetThrottleEndpoint(params) => match &params.settings {
+                Some(settings) => format!(
+                    "Set endpoint throttling (delay={} ms, upload={} kbps, download={} kbps, loss={}%, duration={} s)",
+                    settings.latency_ms,
+                    settings.upload_kbps,
+                    settings.download_kbps,
+                    settings.packet_loss_percent,
+                    settings.ttl_seconds,
+                ),
+                None => "Disable an Agent endpoint throttle rule".into(),
+            },
             Self::GenerateCertificate(params) => format!(
                 "Generate root certificate (forceRegenerate={})",
                 params.force_regenerate
@@ -369,6 +401,7 @@ pub enum ControlPermission {
     ReadBodies,
     ControlCapture,
     ControlSystemProxy,
+    ManageThrottling,
     ManageCertificates,
     DeleteSessions,
     SendRequests,

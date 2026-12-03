@@ -99,6 +99,8 @@ pub fn is_agent_control_tool(tool: &str) -> bool {
             | "start_capture"
             | "stop_capture"
             | "set_system_proxy"
+            | "set_throttle_profile"
+            | "set_throttle_endpoint"
             | "generate_certificate"
             | "open_certificate_installer"
             | "remove_certificate_trust"

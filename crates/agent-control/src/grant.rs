@@ -12,6 +12,7 @@ pub enum AgentCapability {
     ExportSnapshots,
     ControlCapture,
     ControlSystemProxy,
+    ManageThrottling,
     ManageCertificates,
     DeleteSessions,
     SendRequests,
@@ -34,6 +35,7 @@ impl AgentCapability {
             Self::ExportSnapshots => "exportSnapshots",
             Self::ControlCapture => "controlCapture",
             Self::ControlSystemProxy => "controlSystemProxy",
+            Self::ManageThrottling => "manageThrottling",
             Self::ManageCertificates => "manageCertificates",
             Self::DeleteSessions => "deleteSessions",
             Self::SendRequests => "sendRequests",
@@ -207,6 +209,7 @@ pub fn capability_allows_repeat_approval(capability: AgentCapability) -> bool {
         capability,
         AgentCapability::ReadRawBodies
             | AgentCapability::ControlSystemProxy
+            | AgentCapability::ManageThrottling
             | AgentCapability::ManageCertificates
             | AgentCapability::DeleteSessions
             | AgentCapability::ManageUserAutomation

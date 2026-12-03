@@ -14,6 +14,7 @@ describe("Agent capability mode policy", () => {
     const policy = defaultGrantRequestPolicy();
     expect(policy.readSessions).toBe("deny");
     expect(policy.controlSystemProxy).toBe("deny");
+    expect(policy.manageThrottling).toBe("deny");
     expect(policy.manageCertificates).toBe("deny");
     expect(policy.deleteSessions).toBe("deny");
     expect(policy.manageScripts).toBe("deny");

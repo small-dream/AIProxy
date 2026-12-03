@@ -909,7 +909,8 @@ ThrottlingPage
 │  ├─ ActiveProfileSummary
 │  ├─ RuntimeStatsPills
 │  ├─ TemporaryEnableButton
-│  └─ DisableButton
+│  ├─ DisableButton
+│  └─ AgentThrottleEndpointsPanel
 ├─ Main Split Layout
 │  ├─ Left Pane
 │  │  ├─ Mode Toggle: Profiles / Rules
@@ -923,6 +924,8 @@ ThrottlingPage
 ```
 
 ### 6.6.4 页面事件流
+
+Agent 接口规则面板通过代理状态取得当前工作区。进入页面、切换工作区、收到 Agent 规则变更或定期刷新时，读取当前工作区的有效规则。单条停止按工作区和规则 ID 提交，批量停止按工作区提交，成功后刷新规则清单与数量。
 
 ```text
 User clicks a preset
@@ -1257,7 +1260,7 @@ AppShell
 8. 客户端状态基于“aiproxy 条目是否存在 + Skill 内容是否为当前版本”，不使用“配置文件是否存在”判断；状态文案为 `已配置` / `需更新` / `未配置`。手动配置区展示已安装 Skill 版本与内置版本。桌面端启动时自动升级带 AIProxy 管理标记的 Skill，缺失文件不创建、自定义 Skill 不覆盖、安装版本高于内置版本时不降级；升级后由客户端重新加载或重启读取。
 9. 断开连接需二次确认：说明将移除的配置路径、将删除的受管 Skill 路径与备份行为；自定义 Skill 保留并提示。移除后状态回到 `未配置`。
 10. 客户端列表顶部固定展示数据流向说明：AIProxy 不上传抓包，但 Agent 读取后会把内容发送给对应模型服务商；读取默认保守，控制权限默认关闭。已连接且 Body 关闭时追加 `BodyDisabledNotice`，说明 Agent 无法分析响应体。
-11. 权限矩阵默认折叠，首屏只展示能力摘要和“查看权限分组”。展开后仅渲染本版可用能力，并按读取数据、控制桌面、危险操作、修改请求、Agent 自动化分组；每组显示风险标签与“已启用/可用总数”。不再提供“启用完整控制”快捷操作。`sendRequests` 明确说明会发出真实外部请求，`manageRules` 明确说明只创建内存临时规则但仍会影响经过代理的匹配流量；`manageUserAutomation` 使用 error 色并说明可修改用户资源；`manageProxiedVerification` 说明会通过本地代理发出受控请求。预留能力 `exportSnapshots`、`manageScripts`、`manageCrossHostMappings`、`manageGlobalAutomation` 不渲染选择器，也不出现在设置搜索中。开启高风险能力的询问或始终允许状态都必须二次确认；删除类操作、撤销证书信任、非幂等重放、用户资源修改/删除和规则提升仍由 Agent Skill 要求当前对话的明确用户请求。
+11. 权限矩阵默认折叠，首屏只展示能力摘要和“查看权限分组”。展开后仅渲染本版可用能力，并按读取数据、控制桌面、危险操作、修改请求、Agent 自动化分组；每组显示风险标签与“已启用/可用总数”。`manageThrottling` 位于控制桌面分组，默认禁止，可通过弱网、限速、丢包等设置关键词定位。`sendRequests` 明确说明会发出真实外部请求，`manageRules` 明确说明只创建内存临时规则但仍会影响经过代理的匹配流量；`manageUserAutomation` 使用 error 色并说明可修改用户资源；`manageProxiedVerification` 说明会通过本地代理发出受控请求。预留能力 `exportSnapshots`、`manageScripts`、`manageCrossHostMappings`、`manageGlobalAutomation` 不渲染选择器，也不出现在设置搜索中。开启高风险能力的询问或始终允许状态都必须二次确认；删除类操作、撤销证书信任、非幂等重放、用户资源修改/删除和规则提升仍由 Agent Skill 要求当前对话的明确用户请求。
 11.1 新增权限迁移提示必须常驻：升级不会把 `manageRules` 迁移为任何自动化权限，也不会自动勾选新字段。用户必须显式开启并保存 `manageAutomation` 才能使用 8 个自动化工具。
 11.2 Map Local 批准根目录最多 10 个，只能通过系统文件夹选择器添加，并且只在 `manageAutomation` 开启时展示；每一项显示单行路径与移除按钮，路径不存在或不是目录时显示 warning，且不会自动删除。代理验证 origin 白名单只在 `manageProxiedVerification` 开启时展示，只接受规范化后的精确 `http` / `https` origin，不支持通配 host。代理验证还需要 `manageAutomation`；缺少时在权限矩阵内显示依赖 warning。
 11.3 自动化边界区必须说明首版仅开放 Rewrite 与 Map Local；`offline` / `proxy` / `external` 证据的差异由 Rules 页 Agent 实验展示，Settings 不重复渲染验证结果。
@@ -1265,7 +1268,7 @@ AppShell
 11.5 保存前可打开字段级变更摘要，逐项展示 `已保存值 → 草稿值`；高风险权限启用项在摘要中使用对应风险标签，保存确认必须列出本次将开启的高风险权限名称。
 11.6 待审批授权由 `AppShell` 全局对话框承载，系统通知只负责提醒；用户批准或拒绝后，原 sidecar 调用继续或结束，不能让用户回到聊天再重复“我批准了”。审批卡展示客户端、能力、动作摘要、范围、原因、一次性/15 分钟选项、动作指纹和资源生命周期提示。非幂等动作只显示“允许一次”并展示真实副作用警告。
 11.7 `GrantsCard` 展示 pending、approved 与 executing 授权，支持刷新与单条撤销；撤销确认必须说明已执行动作和副作用不会回滚。授权到期只阻止后续调用，不自动清理已有抓包、系统代理、证书或 Agent 资源。
-11.8 “立即收回控制”必须二次确认，成功后显示已收回能力、保留读取能力、仍生效的抓包/系统代理/证书/Agent 资源，以及停止抓包、恢复系统代理、管理证书和查看 Agent 资源的收尾入口。该操作清除全部临时授权；若清理失败，显示 `grantsCleared=false` 并提示重启。
+11.8 “立即收回控制”必须二次确认，成功后显示已收回能力、保留读取能力、仍生效的抓包、系统代理、证书和 Agent 资源。有效 Agent 接口弱网规则数按所有工作区汇总，回执开启时继续刷新。用户点击独立的停止入口后清理所有工作区的 Agent 接口弱网规则，其余副作用通过各自的入口处理。撤权操作清除全部临时授权，若清理失败，显示 `grantsCleared=false` 并提示重启。
 12. 审计表默认只显示最近调用数量摘要；展开后按时间倒序展示明细，新增动作摘要列与 `agentControl` 写控制标记，刷新时重新读取 JSONL。
 13. Cursor 行明确目标为 `~/.cursor/mcp.json`，连接后需重新加载 Cursor 窗口；Claude Code 目标为 `CLAUDE_CONFIG_DIR/.claude.json`（默认 `~/.claude.json`），连接后需重新启动 Claude Code。
 14. `AppShell` 订阅 `agent-control-action` 并读取最近 20 条回放缓冲区：按 `eventId` 去重后刷新代理、工作区、证书、Session 与规则查询；删除类动作清除详情缓存；除 `getStatus` 外显示动作成功/失败通知，确保自动拉起后的首个 Agent 动作也可见。

@@ -369,6 +369,8 @@ TLS 证书缓存机制：
 - 生成 Session 级 Throttling Trace，用于解释延迟、传输耗时与丢包结果
 - 维护运行期统计：命中请求数、丢包数、累计 request / response delay
 - 运行时实现位于 `proxy-core/src/rules/throttle.rs`，DB 与命令层分别位于 `crates/db` 和 `apps/desktop/src-tauri/src/commands/throttling.rs`
+- MCP 全局预设复用桌面命令的持久化和发布路径。MCP 接口规则保存在 `ThrottleManager` 的有界内存集合，按单调时钟过期，在 Rewrite / Map 修改请求前匹配原始接口，并复用相同的延迟、带宽、丢包和 trace 管线
+- 桌面端通过同一 `ThrottleManager` 查询当前工作区的有效 Agent 接口规则，并按规则 ID、工作区或全部工作区原子停止。撤权与 MCP 接口规则发布串行，回执读出全部工作区的有效数量，规则继续由本地入口停止或按时到期
 
 ## 6.6 导入导出
 
@@ -385,7 +387,7 @@ TLS 证书缓存机制：
 
 职责：
 
-- 通过 `aiproxy-mcp` stdio sidecar 向 Codex、Claude Code、Cursor 暴露 37 个工具（schema `4.0`）：11 个读取工具、2 个只读诊断工具、1 个 legacy 临时规则读取工具、12 个控制工具与 11 个自动化工具
+- 通过 `aiproxy-mcp` stdio sidecar 向 Codex、Claude Code、Cursor 暴露 40 个工具（schema `4.0`），包括 3 个需要独立授权的弱网工具
 - 复用 `aiproxy-db` 的会话检索、详情、Body、WebSocket、Insights 与规则 trace 查询
 - 在 sidecar 内强制执行 Agent Access 权限、统一脱敏、字段提取、返回上限、cursor 分页与审计
 - 新增共享 crate `aiproxy-agent-control`，定义本地控制协议 v4、请求/响应信封、操作 DTO、临时授权模型、权限、错误码和描述文件格式
@@ -412,7 +414,7 @@ TLS 证书缓存机制：
 - `crates/db/src/automation.rs` 维护 `automation_resources`、`automation_change_sets`、`automation_change_items`、`automation_experiments`、`automation_verifications`；数据库是资源所有权、change 状态、实验、验证与清理状态的权威来源
 - `AppState::automation_mutation_lock` 串行化所有 workspace 的自动化写入；Rules 页 Rewrite / Map 保存与删除、legacy 临时规则发布、TTL 清理、回滚、提升和 clear 都获取同一把锁。`AgentRuleRegistry::mutation_lock` 保护 legacy 临时规则注册表
 - `crates/proxy-core` 的 `RuntimeRuleSnapshot` 将 Rewrite 与 Map 作为同一发布单元；每次成功发布递增共享 `RewriteManager::runtime_generation()`，代理请求固定使用入口 generation。只有 DB 已提交且运行时发布成功后，change set 才进入 `active`
-- 首版自动化写能力仅覆盖 Rewrite 与 Map Local；Map Remote、DNS、Script、Throttle、Breakpoint、Throttle 激活与 global scope 在参数校验阶段返回 `FEATURE_NOT_AVAILABLE`。常驻 Agent 资源写入 SQLite，临时资源保留审计元数据但不写入用户规则表，并受 60-3600 秒 TTL 约束
+- 自动化计划写入覆盖 Rewrite 与 Map Local。弱网通过独立的 `manageThrottling` 和专用工具控制。常驻自动化资源写入 SQLite，临时自动化资源保留审计元数据并受 60–3600 秒 TTL 约束
 - 验证服务区分 `offline`、`proxy`、`external`：离线模式调用共享规则评估门面但不联网；代理模式只向本地 AIProxy 监听端口发送白名单 origin 上的 `GET` / `HEAD` / `OPTIONS`，每批最多 20 个、每分钟最多 10 个、响应读取上限 256 KiB；外部模式只读取 change 激活后的真实客户端会话，并拒绝 `timingSource=agentReplay`
 - 回滚按 change items 的目标版本和依赖做资源级检查，没有变化才重建删除项或恢复更新前快照；无关资源变化不影响回滚。常驻 change 可提升为用户规则，提升后状态为 `promoted` 且不可回滚；`clear_agent_automation` 只处理当前安装实例中的 Agent 自有资源
 - 应用启动执行自动化恢复：丢弃重启前仍有效的 ephemeral change，对未完成常驻 change 比较目标版本处于变更前或变更后；混合状态返回 `RECOVERY_CONFLICT`，staging 资产由恢复与定期清理任务删除
@@ -423,7 +425,7 @@ TLS 证书缓存机制：
 
 - 不使用会创建目录或执行 migration 的 `open_database()`；sidecar 使用 `open_read_only_database()` 与 `PRAGMA query_only=ON`
 - 不提供任意 SQL、任意文件读取、任意规则写入、跨 host 重放、上游代理配置、移动设备 ADB/HDC、导入导出、AI 模型设置、应用更新控制或 Snapshot 导出；诊断日志仅限 AIProxy 白名单日志与元数据审计文件
-- 首版不提供 Map Remote、DNS、Script、Throttle、Breakpoint 写入；Breakpoint 保持全局资源语义，当前没有 `workspaceId`，不能假装按 workspace 隔离
+- 自动化计划中的 Map Remote、DNS、Script、Throttle、Breakpoint 写入及全局作用域均返回 `FEATURE_NOT_AVAILABLE`。Breakpoint 保持全局资源语义，当前没有 `workspaceId`
 - 修改或删除用户资源必须额外具备 `manageUserAutomation`；代理验证必须额外具备 `manageProxiedVerification`；Map Local 只能读取用户在系统文件夹选择器中批准的根目录
 - Agent 不能读取或修改自己的 Agent Access 权限、MCP 配置或 Skill，避免自我提权
 - SQL 只存在于 `aiproxy-db`，MCP 层不复制聚合查询

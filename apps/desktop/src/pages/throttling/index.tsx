@@ -5,6 +5,7 @@ import SignalCellularAltRoundedIcon from "@mui/icons-material/SignalCellularAltR
 import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
 import TimerOutlinedIcon from "@mui/icons-material/TimerOutlined";
 import WifiTetheringRoundedIcon from "@mui/icons-material/WifiTetheringRounded";
+import { DEFAULT_WORKSPACE_ID } from "@aiproxy/shared-types";
 import {
   Alert,
   Box,
@@ -25,6 +26,8 @@ import {
 import { useState } from "react";
 
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
+import { useProxyStatus } from "@/features/proxy-status/use-proxy-status";
+import { AgentThrottleEndpointsPanel } from "@/features/throttling/components/AgentThrottleEndpointsPanel";
 import { ProfileEditor } from "@/features/throttling/components/ProfileEditor";
 import { RuleEditor } from "@/features/throttling/components/RuleEditor";
 import {
@@ -48,6 +51,10 @@ function stageLabelKey(stage: string): TranslationKey {
 export function ThrottlingPage() {
   const { t } = useI18n();
   const ed = useThrottleEditor();
+  const { data: proxyStatus, isError: proxyStatusError } = useProxyStatus();
+  const activeWorkspaceId = proxyStatus
+    ? (proxyStatus.activeWorkspaceId ?? DEFAULT_WORKSPACE_ID)
+    : undefined;
   // Destructive delete is confirmed first; the target drives the dialog copy.
   const [deleteRuleConfirm, setDeleteRuleConfirm] = useState<{
     id: string;
@@ -107,7 +114,11 @@ export function ThrottlingPage() {
                   <Chip
                     size="small"
                     color={ed.activeProfile ? "success" : "default"}
-                    label={ed.activeProfile ? t("throttlingPage.on") : t("throttlingPage.off")}
+                    label={
+                      ed.activeProfile
+                        ? t("throttlingPage.globalOn")
+                        : t("throttlingPage.globalOff")
+                    }
                     sx={{ height: 20, fontSize: 11 }}
                   />
                   {ed.temporaryUntil ? (
@@ -184,6 +195,14 @@ export function ThrottlingPage() {
             </Stack>
           </Stack>
         </Box>
+        {activeWorkspaceId ? (
+          <>
+            <Divider />
+            <AgentThrottleEndpointsPanel key={activeWorkspaceId} workspaceId={activeWorkspaceId} />
+          </>
+        ) : proxyStatusError ? (
+          <Alert severity="error">{t("throttlingPage.agentEndpointsWorkspaceError")}</Alert>
+        ) : null}
       </Paper>
       <Box
         sx={{

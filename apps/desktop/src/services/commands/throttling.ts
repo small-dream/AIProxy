@@ -7,6 +7,8 @@ import {
   parseThrottleRules,
   parseThrottleRuntimeStats,
   parseThrottleSessionTrace,
+  type AgentThrottleEndpoint,
+  type StopAgentThrottleEndpointsInput,
   type ThrottleProfile,
   type ThrottleRule,
   type ThrottleRuntimeStats,
@@ -274,6 +276,42 @@ export async function getThrottleRuntimeStats(): Promise<ThrottleRuntimeStats> {
     requestDelayMs: 0,
     responseDelayMs: 0,
   };
+}
+
+export async function listAgentThrottleEndpoints(
+  workspaceId: string,
+): Promise<AgentThrottleEndpoint[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<AgentThrottleEndpoint[]>("list_agent_throttle_endpoints", {
+      input: { workspaceId },
+    });
+  } catch (error) {
+    reportCommandFailure("list_agent_throttle_endpoints", error, { workspaceId });
+    throw coerceAppError(error);
+  }
+}
+
+export async function countAgentThrottleEndpoints(): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  try {
+    return await invoke<number>("count_agent_throttle_endpoints");
+  } catch (error) {
+    reportCommandFailure("count_agent_throttle_endpoints", error);
+    throw coerceAppError(error);
+  }
+}
+
+export async function stopAgentThrottleEndpoints(
+  input: StopAgentThrottleEndpointsInput,
+): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  try {
+    return await invoke<number>("stop_agent_throttle_endpoints", { input });
+  } catch (error) {
+    reportCommandFailure("stop_agent_throttle_endpoints", error, { scope: input.scope });
+    throw coerceAppError(error);
+  }
 }
 
 export async function listThrottleSessionTrace(sessionId: string): Promise<ThrottleSessionTrace[]> {

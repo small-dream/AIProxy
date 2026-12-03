@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 const SKILL_MARKER: &str = "<!-- aiproxy-managed-skill: v1 -->";
-const AGENT_SKILL_VERSION: &str = "4.0";
+const AGENT_SKILL_VERSION: &str = "4.1";
 const SKILL_CONTENT: &str = include_str!("../../resources/agent-skill/aiproxy/SKILL.md");
 const MAX_AUDIT_ENTRIES: usize = 200;
 
@@ -89,6 +89,7 @@ pub struct AgentAccessResidualEffects {
     pub workspace_id: Option<String>,
     pub certificate_trusted: bool,
     pub agent_rule_count: usize,
+    pub agent_throttle_rule_count: usize,
     pub agent_automation_resource_count: usize,
 }
 
@@ -289,6 +290,7 @@ pub async fn revoke_agent_control_permissions(
 ) -> Result<RevokeAgentControlResult, String> {
     let state = Arc::clone(state.inner());
     run_blocking_command("revoke_agent_control_permissions", move || {
+        let endpoint_access = crate::agent_throttling::lock_endpoint_access();
         let paths = resolved_paths()?;
         let mut config = read_existing_config(&paths);
         let mut revoked_capabilities = Vec::new();
@@ -328,6 +330,11 @@ pub async fn revoke_agent_control_permissions(
             (
                 config.permissions.control_system_proxy,
                 AgentCapability::ControlSystemProxy,
+                false,
+            ),
+            (
+                config.permissions.manage_throttling,
+                AgentCapability::ManageThrottling,
                 false,
             ),
             (
@@ -393,6 +400,7 @@ pub async fn revoke_agent_control_permissions(
 
         config.permissions.control_capture = false;
         config.permissions.control_system_proxy = false;
+        config.permissions.manage_throttling = false;
         config.permissions.manage_certificates = false;
         config.permissions.delete_sessions = false;
         config.permissions.send_requests = false;
@@ -406,6 +414,7 @@ pub async fn revoke_agent_control_permissions(
         for capability in [
             AgentCapability::ControlCapture,
             AgentCapability::ControlSystemProxy,
+            AgentCapability::ManageThrottling,
             AgentCapability::ManageCertificates,
             AgentCapability::DeleteSessions,
             AgentCapability::SendRequests,
@@ -433,12 +442,15 @@ pub async fn revoke_agent_control_permissions(
             )
         })?;
 
+        let agent_throttle_rule_count = state.read_throttle_manager().count_agent_endpoints();
+        let grants_cleared = crate::agent_grants::clear().is_ok();
+        drop(endpoint_access);
+
         let bootstrap = state.read_status();
         let certificate_trusted =
             get_certificate_status_impl(Arc::clone(&state)).is_ok_and(|status| status.trusted);
         let agent_automation_resource_count = count_agent_automation_resources(&state);
         let agent_rule_count = state.read_agent_rule_registry().list().len();
-        let grants_cleared = crate::agent_grants::clear().is_ok();
 
         tracing::info!(
             component = "desktop.agent_access",
@@ -459,6 +471,7 @@ pub async fn revoke_agent_control_permissions(
                 workspace_id: bootstrap.active_workspace_id,
                 certificate_trusted,
                 agent_rule_count,
+                agent_throttle_rule_count,
                 agent_automation_resource_count,
             },
             grants_cleared,
@@ -759,6 +772,7 @@ fn test_agent_access_blocking() -> Result<AgentAccessTestResult, String> {
                         [
                             ("controlCapture", "capture control"),
                             ("controlSystemProxy", "system proxy"),
+                            ("manageThrottling", "throttling"),
                             ("manageCertificates", "certificates"),
                             ("deleteSessions", "session deletion"),
                         ]

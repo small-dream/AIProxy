@@ -22,6 +22,7 @@ const AGENT_PERMISSION_SEARCH_KEYWORDS: Partial<Record<AgentPermissionKey, reado
   readWebSocket: ["websocket", "ws", "消息"],
   controlCapture: ["capture", "proxy", "start", "stop", "restart", "抓包", "启动", "停止"],
   controlSystemProxy: ["system proxy", "os proxy", "network", "系统代理", "系统网络"],
+  manageThrottling: ["throttling", "bandwidth", "packet loss", "弱网", "限速", "丢包"],
   manageCertificates: [
     "certificate",
     "root ca",

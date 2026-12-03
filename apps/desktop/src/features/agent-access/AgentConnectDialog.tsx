@@ -165,6 +165,7 @@ function permissionsSummary(
   const controlPermissionCount = [
     permissions.controlCapture,
     permissions.controlSystemProxy,
+    permissions.manageThrottling,
     permissions.manageCertificates,
     permissions.deleteSessions,
   ].filter(Boolean).length;

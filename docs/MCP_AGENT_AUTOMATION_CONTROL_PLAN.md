@@ -17,7 +17,7 @@
   - `docs/DECISIONS/ADR-009-agent-replay-and-temporary-rules.md`
   - `docs/MCP_AGENT_SKILL_ARCHITECTURE.md`
 
-> 本文同时记录已落地实现与后续扩展边界。当前版本已提供 8 个自动化工具、实验与证据记录、资源级回滚和临时资源 TTL；写能力仅覆盖 `Rewrite` 与 `Map Local`。`Map Remote`、`Script`、`DNS`、`Throttle` 与 `Breakpoint` 写入返回 `FEATURE_NOT_AVAILABLE`。现有 `replay_session` 仍直连上游并绕过全部规则，不能作为规则效果证据。
+> 本文同时记录已落地实现与后续扩展边界。当前版本已提供 8 个自动化工具、实验与证据记录、资源级回滚和临时资源 TTL；自动化计划写能力覆盖 `Rewrite` 与 `Map Local`，弱网由独立控制工具实现全局预设启停、切换与临时接口模拟。`Map Remote`、`Script`、`DNS`、`Throttle` 与 `Breakpoint` 写入返回 `FEATURE_NOT_AVAILABLE`。现有 `replay_session` 仍直连上游并绕过全部规则，不能作为规则效果证据。
 
 ## 2. 结论先行
 

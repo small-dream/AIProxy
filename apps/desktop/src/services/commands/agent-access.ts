@@ -34,6 +34,7 @@ const defaultPermissions = {
   exportSnapshots: false,
   controlCapture: false,
   controlSystemProxy: false,
+  manageThrottling: false,
   manageCertificates: false,
   deleteSessions: false,
   sendRequests: false,
@@ -51,6 +52,7 @@ const defaultGrantRequestPolicy = Object.fromEntries(
     capability,
     [
       "controlSystemProxy",
+      "manageThrottling",
       "manageCertificates",
       "deleteSessions",
       "manageScripts",
@@ -267,6 +269,7 @@ export async function revokeAgentControlPermissions(): Promise<RevokeAgentContro
         workspaceId: null,
         certificateTrusted: false,
         agentRuleCount: 0,
+        agentThrottleRuleCount: 0,
         agentAutomationResourceCount: 0,
       },
       grantsCleared: true,

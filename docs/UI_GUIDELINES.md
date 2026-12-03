@@ -848,7 +848,8 @@ Throttling Page
 │  ├─ Active State
 │  ├─ Hits / Drops / Delay Stats
 │  ├─ Temporary Enable
-│  └─ Disable
+│  ├─ Disable Workspace-wide Throttling
+│  └─ Agent Endpoint Rules for the Active Workspace
 ├─ Main Split Layout
 │  ├─ Left Pane
 │  │  ├─ Segmented Control: Profiles / Rules
@@ -872,6 +873,7 @@ Throttling Page
 - 自定义配置必须支持“保存”和“保存并启用”两条路径
 - 运行状态栏始终可见，避免用户误以为编辑即生效
 - 全局启用必须提供一键关闭；临时启用需显示剩余时长
+- 运行状态栏分别显示全局预设状态和当前工作区生效的 Agent 接口弱网规则。接口规则列表显示方法、URL、网络参数和剩余时间，并提供单条停止和停止本工作区全部 Agent 接口规则的入口。
 - Rules 模式必须清楚展示作用范围，避免误伤所有请求
 - 从 Session 创建规则时，应自动带入 host / path / method，减少复制粘贴
 - Session Automation tab 应展示 Throttling trace，让用户确认 profile / rule 是否命中
@@ -1008,7 +1010,8 @@ Settings Page
 - 展开权限矩阵后按读取数据、控制桌面、危险操作、修改请求、Agent 自动化分组；每组标题展示风险标签和“已启用/可用总数”。“完全控制”预设只选择本版可用能力，确认后仅写入草稿；需要快速授权大量能力时仍提供“批量授权…”入口，确认框展示完整能力清单，保存时两种入口都必须经过高风险二次确认。`manageUserAutomation` 使用 error 色；`manageProxiedVerification` 使用 warning 色并说明会通过本地代理发出真实请求。
 - 预留能力 `exportSnapshots`、`manageScripts`、`manageCrossHostMappings`、`manageGlobalAutomation` 不渲染开关，也不进入设置搜索。不要用不可操作的开关或“最接近模式”暗示这些能力已生效。
 - 自动化边界按依赖展示：Map Local 批准根目录（最多 10 个、失效路径 warning、系统文件夹选择器、移除操作）只在 `manageAutomation` 开启时出现；代理验证精确 origin 白名单只在 `manageProxiedVerification` 开启时出现。代理验证未同时开启 `manageAutomation` 时必须显示依赖 warning。白名单不允许通配 host。
-- 自动化分区说明必须明确“Rewrite / Map Local 首版可读写”“Map Remote、DNS、Script、Throttle、Breakpoint 写入返回 `FEATURE_NOT_AVAILABLE`”“代理验证只允许幂等方法与白名单 origin”“删除资源不可恢复”“临时资源会在 TTL 到期或应用重启后撤销”。
+- 自动化分区说明明确计划支持 Rewrite / Map Local，以及验证、删除和生命周期边界。控制桌面分区单独显示 `manageThrottling`，说明它影响真实代理流量，提供弱网预设切换和临时接口模拟，默认禁止并遵循高风险授权确认。
+- 撤权回执显示所有工作区仍生效的 Agent 接口弱网规则数，有存量时提供独立的停止全部入口。撤权只收回权限，规则由用户单独停止或到期失效。
 - `始终允许` 的控制执行后不弹应用内确认框；`请求时询问` 必须先显示全局审批对话框。审批卡展示客户端、能力、动作摘要、范围、原因、动作指纹、批准选项和资源生命周期提示；重放范围必须包含实际 host、path 与最终方法，不能只显示 sessionId。可重复动作提供“允许一次 / 允许 15 分钟”，非幂等与高风险动作只提供“允许一次”，并明确“结果未知时先检查上游状态，不能直接重复提交”。
 - 待审批入口必须全局可达：`AppShell` 挂载审批宿主，并通过系统通知提醒；Settings 的授权列表只负责管理与撤销，不是唯一入口。用户批准后原工具调用继续执行，不要求 Agent 回聊天重述“用户已批准”。拒绝、超时、撤销和 `unknown` 都要有明确状态。
 - 限时授权只约束后续调用，不能自动回滚副作用。撤销确认必须说明已经发出的请求、已启动的抓包、已接管的系统代理、已信任的证书、已创建的 Agent 规则与自动化资源不会因此消失。15 分钟授权与自动化资源 TTL 是两件事，持久资源不会随授权到期自动删除。

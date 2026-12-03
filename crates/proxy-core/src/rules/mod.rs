@@ -11,8 +11,8 @@ mod types;
 
 // Re-export all pub types from types.rs
 pub use types::{
-    MapRule, MapTrace, RewriteRule, RewriteRuleMatch, RewriteTrace, RewriteTraceEntry,
-    ThrottleProfileData, ThrottleRuleData, ThrottleRuntimeStats, ThrottleTrace,
+    AgentThrottleEndpoint, MapRule, MapTrace, RewriteRule, RewriteRuleMatch, RewriteTrace,
+    RewriteTraceEntry, ThrottleProfileData, ThrottleRuleData, ThrottleRuntimeStats, ThrottleTrace,
 };
 
 // Re-export all pub structs from managers.rs
@@ -345,6 +345,17 @@ pub(crate) fn active_throttle_selection_for_request(
     })
 }
 
+fn agent_throttle_selection(
+    throttle_manager: &Option<Arc<ThrottleManager>>,
+    workspace_id: &str,
+    request: &ParsedProxyRequest,
+) -> Option<ThrottleRuntimeSelection> {
+    throttle_manager
+        .as_ref()?
+        .find_agent_endpoint(workspace_id, &request.url, request.method.as_str())
+        .map(AgentThrottleEndpoint::into_selection)
+}
+
 #[allow(dead_code)]
 pub(crate) fn apply_request_runtime_rules(
     rewrite_manager: &Option<Arc<RewriteManager>>,
@@ -354,11 +365,12 @@ pub(crate) fn apply_request_runtime_rules(
     request: &mut ParsedProxyRequest,
     is_http2: bool,
 ) -> Result<RequestRuntimeOutcome, String> {
+    let agent_throttle = agent_throttle_selection(throttle_manager, workspace_id, request);
     let rewrite_traces =
         apply_request_rewrite_rules(rewrite_manager, workspace_id, request, is_http2)?;
     let (local_response, map_traces) = apply_map_rules(map_manager, workspace_id, request)?;
-    let throttle_selection =
-        active_throttle_selection_for_request(throttle_manager, workspace_id, request);
+    let throttle_selection = agent_throttle
+        .or_else(|| active_throttle_selection_for_request(throttle_manager, workspace_id, request));
 
     Ok(RequestRuntimeOutcome {
         local_response,
@@ -411,6 +423,7 @@ pub(crate) fn apply_request_runtime_rules_with_snapshot(
     request: &mut ParsedProxyRequest,
     is_http2: bool,
 ) -> Result<RequestRuntimeOutcome, String> {
+    let agent_throttle = agent_throttle_selection(throttle_manager, workspace_id, request);
     let rewrite_traces = rewrite::apply_request_rewrite_rules_with_snapshot(
         snapshot,
         workspace_id,
@@ -419,8 +432,8 @@ pub(crate) fn apply_request_runtime_rules_with_snapshot(
     )?;
     let (local_response, map_traces) =
         map::apply_map_rules_with_snapshot(snapshot, workspace_id, request)?;
-    let throttle_selection =
-        active_throttle_selection_for_request(throttle_manager, workspace_id, request);
+    let throttle_selection = agent_throttle
+        .or_else(|| active_throttle_selection_for_request(throttle_manager, workspace_id, request));
     Ok(RequestRuntimeOutcome {
         local_response,
         map_traces,

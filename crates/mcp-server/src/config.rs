@@ -59,6 +59,8 @@ pub struct AgentAccessPermissions {
     #[serde(default)]
     pub control_system_proxy: bool,
     #[serde(default)]
+    pub manage_throttling: bool,
+    #[serde(default)]
     pub manage_certificates: bool,
     #[serde(default)]
     pub delete_sessions: bool,
@@ -100,6 +102,7 @@ impl Default for AgentAccessPermissions {
             export_snapshots: false,
             control_capture: false,
             control_system_proxy: false,
+            manage_throttling: false,
             manage_certificates: false,
             delete_sessions: false,
             send_requests: false,
@@ -124,6 +127,7 @@ impl AgentAccessPermissions {
             AgentCapability::ExportSnapshots => self.export_snapshots,
             AgentCapability::ControlCapture => self.control_capture,
             AgentCapability::ControlSystemProxy => self.control_system_proxy,
+            AgentCapability::ManageThrottling => self.manage_throttling,
             AgentCapability::ManageCertificates => self.manage_certificates,
             AgentCapability::DeleteSessions => self.delete_sessions,
             AgentCapability::SendRequests => self.send_requests,
@@ -237,7 +241,7 @@ impl Default for AgentAccessConfig {
 
 fn default_grant_request_policy(
 ) -> std::collections::BTreeMap<AgentCapability, AgentGrantRequestPolicy> {
-    const CAPABILITIES: [AgentCapability; 17] = [
+    const CAPABILITIES: [AgentCapability; 18] = [
         AgentCapability::ReadSessions,
         AgentCapability::ReadBodies,
         AgentCapability::ReadRawBodies,
@@ -245,6 +249,7 @@ fn default_grant_request_policy(
         AgentCapability::ExportSnapshots,
         AgentCapability::ControlCapture,
         AgentCapability::ControlSystemProxy,
+        AgentCapability::ManageThrottling,
         AgentCapability::ManageCertificates,
         AgentCapability::DeleteSessions,
         AgentCapability::SendRequests,
@@ -262,6 +267,7 @@ fn default_grant_request_policy(
             let policy = match capability {
                 AgentCapability::ReadSessions
                 | AgentCapability::ControlSystemProxy
+                | AgentCapability::ManageThrottling
                 | AgentCapability::ManageCertificates
                 | AgentCapability::DeleteSessions
                 | AgentCapability::ManageScripts
@@ -683,6 +689,7 @@ mod tests {
         assert!(!loaded.permissions.manage_cross_host_mappings);
         assert!(!loaded.permissions.manage_proxied_verification);
         assert!(!loaded.permissions.manage_global_automation);
+        assert!(!loaded.permissions.manage_throttling);
     }
 
     #[test]
@@ -691,6 +698,7 @@ mod tests {
         for capability in [
             AgentCapability::ReadSessions,
             AgentCapability::ControlSystemProxy,
+            AgentCapability::ManageThrottling,
             AgentCapability::ManageCertificates,
             AgentCapability::DeleteSessions,
             AgentCapability::ManageScripts,

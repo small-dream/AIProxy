@@ -1707,6 +1707,27 @@ type ListThrottleRulesInput = {
 type ListThrottleRulesOutput = ThrottleRule[];
 ```
 
+### `list_agent_throttle_endpoints`
+
+桌面端传入 `{input: {workspaceId}}`，返回该工作区当前有效的规则。元素与 MCP `get_throttle_status` 的 `agentEndpoints` 结构相同。
+
+### `count_agent_throttle_endpoints`
+
+桌面端调用，无参数。返回所有工作区当前有效的 Agent 接口规则数。
+
+### `stop_agent_throttle_endpoints`
+
+桌面端传入 `{input: StopAgentThrottleEndpointsInput}`，返回本次实际停止的有效规则数。
+
+```ts
+type StopAgentThrottleEndpointsInput =
+  | { scope: "endpoint"; workspaceId: string; ruleId: string }
+  | { scope: "workspace"; workspaceId: string }
+  | { scope: "allWorkspaces" };
+```
+
+操作只处理内存中的 Agent 接口规则。停止后，后续请求按剩余规则和工作区预设执行。按 ID 连续停止或停止已到期规则时，返回 `0`。
+
 ### `save_throttle_rule`
 
 请求：
@@ -2365,6 +2386,7 @@ type AgentAccessSettings = {
     exportSnapshots: boolean;
     controlCapture: boolean;
     controlSystemProxy: boolean;
+    manageThrottling: boolean;
     manageCertificates: boolean;
     deleteSessions: boolean;
     sendRequests: boolean;
@@ -2474,6 +2496,7 @@ type AgentAccessGrantList = {
 type AgentCapability =
   | "readSessions" | "readBodies" | "readRawBodies" | "readWebSocket"
   | "exportSnapshots" | "controlCapture" | "controlSystemProxy"
+  | "manageThrottling"
   | "manageCertificates" | "deleteSessions" | "sendRequests" | "manageRules"
   | "manageAutomation" | "manageUserAutomation" | "manageScripts"
   | "manageCrossHostMappings" | "manageProxiedVerification" | "manageGlobalAutomation";
@@ -2549,13 +2572,14 @@ type RevokeAgentControlResult = {
     workspaceId?: string | null;
     certificateTrusted: boolean;
     agentRuleCount: number;
+    agentThrottleRuleCount: number;
     agentAutomationResourceCount: number;
   };
   grantsCleared: boolean;
 };
 ```
 
-说明：命令立即落盘关闭全部控制与自动化权限，保留读取权限，把所有控制类能力的 `grantRequestPolicy` 改为 `deny`，并清除全部临时授权。它不会自动停止抓包、恢复系统代理、撤销证书信任或删除 Agent 规则与自动化资源；UI 必须展示 `activeEffects` 并提供对应清理入口。若权限已保存但 grant 文件清理失败，返回 `grantsCleared=false`，不得报告完全成功。
+说明：命令立即落盘关闭全部控制与自动化权限，保留读取权限，把所有控制类能力的 `grantRequestPolicy` 改为 `deny`，并清除全部临时授权。`agentThrottleRuleCount` 是撤权时所有工作区的有效 Agent 接口规则数。已生效的抓包、系统代理、证书信任、Agent 规则和自动化资源维持原状态，UI 根据 `activeEffects` 提供各自的清理入口。若权限已保存但 grant 文件清理失败，返回 `grantsCleared=false`，不得报告完全成功。
 
 ### `pick_automation_approved_root`
 
@@ -2621,6 +2645,7 @@ type DoctorResult = {
       exportSnapshots: boolean;
       controlCapture: boolean;
       controlSystemProxy: boolean;
+      manageThrottling: boolean;
       manageCertificates: boolean;
       deleteSessions: boolean;
       sendRequests: boolean;
@@ -2806,13 +2831,14 @@ type AgentAuditLog = {
 
 ### MCP stdio tool contract
 
-`aiproxy-mcp` 当前工具契约版本为 `4.0`，共 37 个工具：
+`aiproxy-mcp` 当前工具契约版本为 `4.0`，共 40 个工具：
 
 - 11 个读取工具：`list_workspaces`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`get_insights`、`compare_sessions`、`export_session_as_curl`。
 - 2 个只读诊断工具：`get_app_status`、`diagnose_ai_proxy_issue`。
 - 1 个受 `manageRules` 保护的 legacy 临时规则只读工具：`list_agent_rules`。
 - 12 个受权限保护的控制工具：`configure_workspace`、`start_capture`、`stop_capture`、`set_system_proxy`、`generate_certificate`、`open_certificate_installer`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`replay_session`、`create_agent_rule`、`remove_agent_rules`。
 - 11 个自动化工具（4 个只读、6 个写工具及 1 个支持预览与写入的工具）：`list_automation_resources`、`get_automation_resource`、`validate_automation_plan`、`apply_automation_plan`、`verify_automation_change`、`get_automation_change`、`rollback_automation_change`、`clear_agent_automation`、`create_session_patch`、`extend_session_patch`、`wait_for_session_patch`。
+- 3 个弱网工具：`get_throttle_status`、`set_throttle_profile`、`set_throttle_endpoint`。
 
 `v4.0` 是同步升级的破坏性工具合约：`apply_automation_plan` 只接受 `{planId}`，`create_session_patch` 同时承担单字段与多字段改写，`extend_session_patch` 与 `wait_for_session_patch` 取代旧续期 / 等待工具，退役的三个旧工具名不再注册。`get_session_body` 的 `findKeys` / `part="both"` 与 `compare_sessions.ignoreHeaders` 保持 v3.4 形态。
 
@@ -2820,10 +2846,21 @@ type AgentAuditLog = {
 
 `replay_session` 产生的会话带 `timingSource=agentReplay`，继续直连原始上游并绕过全部规则，不能作为 Rewrite、Map 或任何规则已生效的证据。自动化证据必须来自 `verify_automation_change`，并明确标注 `offline` / `proxy` / `external` 证据等级及其限制。
 
-权限分为两组，全部默认关闭；旧 `manageRules` 不推导任何新权限：
+以下控制权限默认关闭，`manageRules` 不推导任何其他权限：
 
 - 旧控制组：`controlCapture`、`controlSystemProxy`、`manageCertificates`、`deleteSessions`、`sendRequests`、`manageRules`。
 - 自动化组：`manageAutomation`、`manageUserAutomation`、`manageScripts`、`manageCrossHostMappings`、`manageProxiedVerification`、`manageGlobalAutomation`。首版只启用 `manageAutomation`、`manageUserAutomation` 与 `manageProxiedVerification` 的实际写路径；其余三个保留为后续能力的独立授权位，不因开启而开放额外写入口。
+- `manageThrottling` 独立授权三个弱网工具。该权限默认为 `deny`，设置为 `ask` 时每项操作仅可批准一次。
+
+#### MCP 弱网工具
+
+| 工具 | 参数 | `data` |
+|---|---|---|
+| `get_throttle_status` | `{workspaceId?: string}`，默认当前工作区 | `{workspaceId, activeProfileId, profiles, agentEndpoints}`，停用时 `activeProfileId` 为 `null`。每个 Profile 包含 `id`、`name`、`preset`、`latencyMs`、`uploadKbps`、`downloadKbps`、`packetLossPercent`。 |
+| `set_throttle_profile` | `{workspaceId: string, enabled: boolean, profileId?: string}`。启用时必须提供当前工作区的 Profile ID，关闭时省略 | `{workspaceId, activeProfileId}`。切换立即生效并持久化。 |
+| `set_throttle_endpoint` | `{workspaceId: string, url: string, method?: string, enabled: boolean, settings?: {latencyMs, uploadKbps, downloadKbps, packetLossPercent, ttlSeconds?}}`。启用时提供 `settings`，关闭时省略 | 启用时返回 `ruleId`、`workspaceId`、`url`、`method`、`enabled`、实际网络参数和 `expiresAt`。关闭时返回 `workspaceId`、`url`、`method`、`enabled: false`。`agentEndpoints` 与启用结果使用同一结构。 |
+
+接口 URL 为不含凭证、通配符、查询参数和片段的绝对 HTTP(S) URL，按原始请求的协议、主机、端口、路径和可选方法匹配。路径精确匹配，查询参数不参与。指定方法的规则优先于同接口的全方法规则。接口规则优先于全局预设和桌面端的普通弱网规则，且在全局关闭时仍可独立生效。延迟范围为 0–2000 毫秒，带宽为非负整数 kbps（`0` 不限速），丢包率范围为 0–100%。延迟与丢包按请求和响应阶段应用。接口规则最多同时生效 20 条，TTL 为 1–3600 秒，默认 900 秒，退出时清除。同一目标再次启用会更新配置并重置有效期。会话证据使用 `get_session` 的 `timing`、`ruleTraces.throttle`。
 
 所有工具成功时返回 `{ok:true,data,meta}`，业务失败时返回 `{ok:false,error,meta}`。`error` 包含 `code`、`message`、`retryable` 和可选的 `details`。两者的 `meta` 均包含 `schemaVersion="4.0"` 和非负耗时 `tookMs`。已注册工具的参数不符合 Schema 时返回工具错误 `INVALID_ARGUMENT`；未知工具名返回 JSON-RPC 错误。成功响应的 `meta` 包含 `schemaVersion`、`dataFreshness`、`latestSessionAt`、`captureStatus`、`captureUpdatedAt`、`truncated`、`redacted`、`nextCursor`、`tookMs`、`readAt`、`auditDegraded`；会话是全局的，不再返回恒为 `null` 的 `workspaceId`。稳定排序：
 
@@ -3017,6 +3054,9 @@ Body 与字段提取：
 | `start_capture` | `controlCapture` | 使用工作区已保存配置启动抓包；SSL 未信任时仍可启动，但返回明确 warning |
 | `stop_capture` | `controlCapture` | 停止代理并恢复 AIProxy 接管前的系统代理；该收尾动作不额外要求 `controlSystemProxy`。恢复失败时返回 `systemProxyRestoreFailed=true` 与 `warnings`，不会把失败伪装成完整成功 |
 | `set_system_proxy` | `controlSystemProxy` | 启停系统代理；启用前要求代理已运行 |
+| `get_throttle_status` | `manageThrottling` | 读取工作区可用的弱网预设、已保存配置、当前全局预设和仍生效的 Agent 接口规则 |
+| `set_throttle_profile` | `manageThrottling` | 启用、切换或关闭工作区全局弱网预设；选择立即生效并持久化，Agent 接口规则不受影响 |
+| `set_throttle_endpoint` | `manageThrottling` | 为工作区内的精确 HTTP(S) 接口创建、更新或关闭临时弱网规则；按原始请求匹配，默认 900 秒后失效，最多同时 20 条 |
 | `generate_certificate` | `manageCertificates` | 生成或强制轮换根证书；运行中按现有逻辑重启代理 |
 | `open_certificate_installer` | `manageCertificates` | 打开平台证书安装入口，返回 `userActionRequired`、证书路径和步骤 |
 | `remove_certificate_trust` | `manageCertificates` | 撤销信任、删除证书、关闭 SSL、交还系统代理并重启为 HTTP-only |
@@ -3140,7 +3180,7 @@ type ApplyAutomationPlanRequest = { planId: string }; // 只有这一个字段
 - `ephemeral` 首版只能新建资源，不能 update、delete 或激活既有 Profile；TTL 到期、主动 clear 或应用重启都会撤销该实验，不能把“临时”当成修改用户资源的通用事务。
 - 常驻（`persistent`）计划不能更新仍归属于临时 change 的资源；此时返回 `INVALID_ARGUMENT`，调用方应等待 TTL、先清理临时资源，或创建新的常驻资源。禁止跨生命周期原地转换，避免运行时的临时快照覆盖新内容。
 - Rewrite 的 Redirect `targetUrl` 必须使用 `http` / `https`，且 host 必须与规则 `urlPattern` 锁定的精确 host 一致。跨 host Redirect 首版返回 `FEATURE_NOT_AVAILABLE`；`manageCrossHostMappings` 只预留给后续 Map Remote，不能绕过此限制。
-- `global` scope、Map Remote 写入、DNS、Script、Throttle Profile / Rule、Breakpoint 与 Throttle activation 在首版均返回 `FEATURE_NOT_AVAILABLE`。`manageScripts`、`manageCrossHostMappings`、`manageGlobalAutomation` 不会绕过这一限制。
+- 自动化计划仍只接受 Rewrite 与 Map Local。`global` scope、Map Remote 写入、DNS、Script、Throttle Profile / Rule、Breakpoint 与 Throttle activation 返回 `FEATURE_NOT_AVAILABLE`。弱网启停、预设切换和临时定向规则通过独立的 MCP 弱网工具执行。
 - 用户拥有的资源只能在其 `manageUserAutomation` 已开启时更新、删除或回滚；升级、旧 `manageRules` 或新建 Agent 资源都不产生该授权。
 
 验证证据：

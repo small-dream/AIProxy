@@ -95,6 +95,11 @@ import {
   type AgentPermissionGroupId,
   type AgentPermissionRisk,
 } from "@/features/agent-access/agent-access.permissions";
+import {
+  AGENT_THROTTLE_ENDPOINT_COUNT_QUERY_KEY,
+  useAgentThrottleEndpointCount,
+  useStopAgentThrottleEndpoints,
+} from "@/features/throttling/use-agent-throttle-endpoints";
 import { useUnsavedChangesGuard } from "@/hooks/use-unsaved-changes-guard";
 import { useI18n, type TranslationKey } from "@/i18n";
 import {
@@ -231,6 +236,8 @@ export function AgentAccessSection({
   const [revokeControlOpen, setRevokeControlOpen] = useState(false);
   const [revokeResult, setRevokeResult] = useState<RevokeAgentControlResult | null>(null);
   const [pendingRevokeGrant, setPendingRevokeGrant] = useState<AgentGrant | null>(null);
+  const throttleEndpointCount = useAgentThrottleEndpointCount(revokeResult !== null);
+  const stopThrottleEndpoints = useStopAgentThrottleEndpoints();
 
   const settingsQuery = useQuery({
     queryKey: AGENT_SETTINGS_QUERY_KEY,
@@ -445,17 +452,16 @@ export function AgentAccessSection({
   });
 
   const revokeControlMutation = useMutation({
-    mutationFn: async () => {
-      const result = await revokeAgentControlPermissions();
-      const settings = await getAgentAccessSettings();
-      return { result, settings };
-    },
-    onSuccess: ({ result, settings }) => {
+    mutationFn: revokeAgentControlPermissions,
+    onSuccess: async (result) => {
       setRevokeControlOpen(false);
+      queryClient.setQueryData(
+        AGENT_THROTTLE_ENDPOINT_COUNT_QUERY_KEY,
+        result.activeEffects.agentThrottleRuleCount,
+      );
+      stopThrottleEndpoints.reset();
       setRevokeResult(result);
       setPendingHighRiskSave(null);
-      queryClient.setQueryData(AGENT_SETTINGS_QUERY_KEY, settings);
-      replaceDraftFromSettings(settings);
       void queryClient.invalidateQueries({ queryKey: AGENT_GRANTS_QUERY_KEY });
       void queryClient.invalidateQueries({ queryKey: AGENT_AUDIT_QUERY_KEY });
       setFeedback({
@@ -463,6 +469,17 @@ export function AgentAccessSection({
         severity: "success",
         message: t("settingsPage.agentAccess.revokeResultTitle"),
       });
+      try {
+        const settings = await getAgentAccessSettings();
+        queryClient.setQueryData(AGENT_SETTINGS_QUERY_KEY, settings);
+        replaceDraftFromSettings(settings);
+      } catch (error) {
+        setFeedback({
+          area: "permissions",
+          severity: "error",
+          message: coerceAppError(error).message,
+        });
+      }
     },
     onError: (error) => {
       setFeedback({
@@ -1209,11 +1226,17 @@ export function AgentAccessSection({
       {revokeResult ? (
         <RevokeResultCard
           result={revokeResult}
-          cleanupPending={residualCleanupMutation.isPending}
+          cleanupPending={residualCleanupMutation.isPending || stopThrottleEndpoints.isPending}
+          throttleRuleCount={
+            throttleEndpointCount.data ?? revokeResult.activeEffects.agentThrottleRuleCount
+          }
+          throttleCleanupFailed={stopThrottleEndpoints.isError}
+          stoppedThrottleRuleCount={stopThrottleEndpoints.data}
           onClose={() => setRevokeResult(null)}
           onManageCertificates={() => navigate("/certificates")}
           onRestoreProxy={() => residualCleanupMutation.mutate("restoreProxy")}
           onStopCapture={() => residualCleanupMutation.mutate("stopCapture")}
+          onStopThrottleEndpoints={() => stopThrottleEndpoints.mutate({ scope: "allWorkspaces" })}
           onViewRules={() => navigate("/rules")}
         />
       ) : null}
@@ -1487,6 +1510,21 @@ export function AgentAccessSection({
                       "controlSystemProxy",
                     )}
                     onChange={(mode) => updateCapabilityMode("controlSystemProxy", mode)}
+                  />
+                </SettingsRow>
+                <SettingsRow
+                  itemId="agent-manage-throttling"
+                  label={t("settingsPage.agentAccess.manageThrottlingLabel")}
+                  description={t("settingsPage.agentAccess.manageThrottlingDescription")}
+                >
+                  <AgentCapabilityModeSelect
+                    capability="manageThrottling"
+                    mode={capabilityMode(
+                      draft.permissions,
+                      draft.grantRequestPolicy,
+                      "manageThrottling",
+                    )}
+                    onChange={(mode) => updateCapabilityMode("manageThrottling", mode)}
                   />
                 </SettingsRow>
                 <SettingsRow
@@ -2194,16 +2232,24 @@ function RevokeResultCard({
   onManageCertificates,
   onRestoreProxy,
   onStopCapture,
+  onStopThrottleEndpoints,
   onViewRules,
   result,
+  stoppedThrottleRuleCount,
+  throttleCleanupFailed,
+  throttleRuleCount,
 }: {
   cleanupPending: boolean;
   onClose: () => void;
   onManageCertificates: () => void;
   onRestoreProxy: () => void;
   onStopCapture: () => void;
+  onStopThrottleEndpoints: () => void;
   onViewRules: () => void;
   result: RevokeAgentControlResult;
+  stoppedThrottleRuleCount: number | undefined;
+  throttleCleanupFailed: boolean;
+  throttleRuleCount: number;
 }) {
   const { t } = useI18n();
   const effects: string[] = [];
@@ -2219,6 +2265,11 @@ function RevokeResultCard({
   }
   if (result.activeEffects.certificateTrusted) {
     effects.push(t("settingsPage.agentAccess.revokeEffectCertificate"));
+  }
+  if (throttleRuleCount > 0) {
+    effects.push(
+      t("settingsPage.agentAccess.revokeEffectThrottleEndpoints", { count: throttleRuleCount }),
+    );
   }
   if (
     result.activeEffects.agentRuleCount > 0 ||
@@ -2276,7 +2327,27 @@ function RevokeResultCard({
             )}
           </Stack>
         </Alert>
+        {throttleCleanupFailed && (
+          <Alert severity="error">{t("throttlingPage.agentEndpointsStopError")}</Alert>
+        )}
+        {stoppedThrottleRuleCount !== undefined && (
+          <Typography variant="body2" role="status">
+            {t("settingsPage.agentAccess.revokeThrottleEndpointsStopped", {
+              count: stoppedThrottleRuleCount,
+            })}
+          </Typography>
+        )}
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap" }}>
+          {throttleRuleCount > 0 && (
+            <Button
+              size="small"
+              variant="outlined"
+              disabled={cleanupPending}
+              onClick={onStopThrottleEndpoints}
+            >
+              {t("settingsPage.agentAccess.revokeStopThrottleEndpoints")}
+            </Button>
+          )}
           {result.activeEffects.captureRunning ? (
             <Button
               size="small"

@@ -1745,6 +1745,17 @@ fn sidecar_handles_mcp_initialize_and_tools_list() {
     assert!(tools.contains(&"get_app_status".to_string()));
     assert!(tools.contains(&"diagnose_ai_proxy_issue".to_string()));
     assert!(tools.contains(&"configure_workspace".to_string()));
+    for (name, read_only) in [
+        ("get_throttle_status", true),
+        ("set_throttle_profile", false),
+        ("set_throttle_endpoint", false),
+    ] {
+        let tool = tool_values
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only);
+    }
     assert!(tools.contains(&"clear_sessions".to_string()));
     assert!(tools.contains(&"replay_session".to_string()));
     assert!(tools.contains(&"create_agent_rule".to_string()));

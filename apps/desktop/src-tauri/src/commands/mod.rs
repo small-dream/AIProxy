@@ -15,7 +15,7 @@ mod port_manager;
 mod proxy;
 mod rules;
 mod sessions;
-mod throttling;
+pub(crate) mod throttling;
 mod workspaces;
 mod ws;
 
