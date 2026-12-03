@@ -391,7 +391,7 @@ async fn resolve_and_submit_patch(
                     "code": error.code, "appRunning": status["appRunning"],
                     "controlAvailable": false, "message": status["controlError"]["message"],
                     "recommendedAction": if status["appRunning"] == true {
-                        "Restart AIProxy to restore the local Agent control channel."
+                        "Keep capture running and check get_app_status again after the desktop restores the local Agent control channel."
                     } else {
                         "Open AIProxy and start capture."
                     },

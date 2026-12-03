@@ -92,66 +92,21 @@ async fn call_tool(
 }
 
 /// Use the desktop IPC preflight and dispatch functions without starting a GUI.
-fn serve_patch_requests(
+fn serve_control_requests(
     paths: &AppPaths,
     state: Arc<AppState>,
-    count: usize,
-) -> tokio::task::JoinHandle<()> {
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
     let directory = paths.data_dir.clone();
-    let endpoint = control_endpoint(&directory);
-    #[cfg(unix)]
-    let name = endpoint
-        .as_str()
-        .to_fs_name::<interprocess::local_socket::GenericFilePath>()
-        .unwrap();
-    #[cfg(windows)]
-    let name = endpoint
-        .as_str()
-        .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
-        .unwrap();
-    let listener = ListenerOptions::new()
-        .name(name)
-        .reclaim_name(true)
-        .create_sync()
-        .unwrap();
-    listener
-        .set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)
-        .unwrap();
-    let token = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-    write_descriptor(
-        &directory,
-        &ControlDescriptor {
-            protocol_version: CONTROL_PROTOCOL_VERSION,
-            endpoint,
-            token: token.clone(),
-            pid: std::process::id(),
-            app_version: env!("CARGO_PKG_VERSION").into(),
-            started_at: chrono::Utc::now().to_rfc3339(),
-        },
-    )
-    .unwrap();
-    let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        for _ in 0..count {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            let connection = loop {
-                match listener.accept() {
-                    Ok(stream) => break stream,
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            && Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("Desktop IPC accept failed: {error}"),
-                }
-            };
-            let bytes = read_json_line(&mut BufReader::new(&connection), CONTROL_MAX_REQUEST_BYTES)
-                .unwrap();
+    let channel = ControlListener::open(&directory).unwrap();
+    let token = channel.descriptor().token.clone();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(channel.serve(stopped, move |mut connection| {
+        let (state, directory, token) = (state.clone(), directory.clone(), token.clone());
+        tokio::spawn(async move {
+            let bytes = read_request_frame(&mut connection).await.unwrap();
             let request: ControlRequest = serde_json::from_slice(&bytes).unwrap();
             let auth = preflight_request(&token, &directory, &request).unwrap();
             let permissions = automation_permissions(&auth.config, &auth.grants.capabilities);
@@ -159,62 +114,67 @@ fn serve_patch_requests(
                 request.client_name.as_deref().unwrap(),
                 request.client_version.as_deref().unwrap(),
             );
-            let result = runtime
-                .block_on(dispatch(
-                    state.clone(),
-                    directory.clone(),
-                    request.operation,
-                    caller,
-                    permissions,
-                    &GrantRequester {
-                        client_name: caller.0.into(),
-                        client_version: caller.1.into(),
-                        agent_instance_id: request.agent_instance_id.clone().unwrap_or_default(),
-                    },
-                    &auth.grants.grant_ids,
-                ))
-                .unwrap();
-            write_json_line(
-                &mut &connection,
+            let result = dispatch(
+                state.clone(),
+                directory.clone(),
+                request.operation,
+                caller,
+                permissions,
+                &GrantRequester {
+                    client_name: caller.0.into(),
+                    client_version: caller.1.into(),
+                    agent_instance_id: request.agent_instance_id.clone().unwrap_or_default(),
+                },
+                &auth.grants.grant_ids,
+            )
+            .await
+            .unwrap();
+            send_response(
+                &mut connection,
                 &ControlResponse::success(request.request_id, result),
             )
+            .await
             .unwrap();
-        }
-    })
+        });
+    }));
+    (stop, task)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_reconnect_verifies_the_original_patch_change() {
-    let directory = tempfile::tempdir().unwrap();
-    let paths = AppPaths::resolve(Some(directory.path().into()), None).unwrap();
-    let connection = aiproxy_db::rusqlite::Connection::open(&paths.db_path).unwrap();
-    let harness = test_harness_with_connection(directory, connection);
-    let state = Arc::new(harness.state);
-    let mut config = AgentAccessConfig {
-        enabled: true,
-        ..Default::default()
-    };
-    config.permissions.read_sessions = true;
-    config.permissions.read_bodies = true;
-    config.permissions.manage_automation = true;
-    write_config(&paths.config_path, &config).unwrap();
-
-    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let target = format!("http://{}/v1/items", upstream.local_addr().unwrap());
+async fn start_loopback_proxy(
+    state: &AppState,
+    target: &str,
+    origin_body: &'static str,
+    origin_requests: usize,
+) -> (
+    String,
+    u16,
+    aiproxy_proxy_core::StartedProxyServer,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut target = url::Url::parse(target).unwrap();
+    assert_eq!(target.scheme(), "http");
+    assert_eq!(target.host_str(), Some("127.0.0.1"));
+    let upstream = TcpListener::bind(("127.0.0.1", target.port().unwrap()))
+        .await
+        .unwrap();
+    target
+        .set_port(Some(upstream.local_addr().unwrap().port()))
+        .unwrap();
     let upstream_task = tokio::spawn(async move {
-        for _ in 0..3 {
+        for _ in 0..origin_requests {
             let (mut stream, _) = upstream.accept().await.unwrap();
             let mut headers = Vec::new();
             while !headers.ends_with(b"\r\n\r\n") {
                 headers.push(stream.read_u8().await.unwrap());
             }
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"flag\":false}").await.unwrap();
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{origin_body}", origin_body.len());
+            stream.write_all(response.as_bytes()).await.unwrap();
         }
     });
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let mut proxy = start_proxy_server(
+    let proxy = start_proxy_server(
         ProxyConfig {
             runtime: ProxyRuntimeConfig {
                 port,
@@ -242,6 +202,109 @@ async fn mcp_reconnect_verifies_the_original_patch_change() {
     .await
     .unwrap();
     state.start_proxy(port, false, false, "workspace-test".into());
+    (target.to_string(), port, proxy, upstream_task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_repairs_control_and_mocks_the_same_request_during_capture() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = AppPaths::resolve(Some(directory.path().into()), None).unwrap();
+    let connection = aiproxy_db::rusqlite::Connection::open(&paths.db_path).unwrap();
+    let _owner = crate::agent_control_listener::DesktopOwner::claim(directory.path())
+        .unwrap()
+        .unwrap();
+    let harness = test_harness_with_connection(directory, connection);
+    let state = Arc::new(harness.state);
+    let mut config = AgentAccessConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    config.permissions.manage_rules = true;
+    write_config(&paths.config_path, &config).unwrap();
+    // An explicit loopback URL can replay a previously captured request verbatim.
+    let test_url = std::env::var("AIPROXY_TEST_MOCK_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:0/v1/items".into());
+    let origin_body = r#"{"mockSource":"origin"}"#;
+    let (url, port, mut proxy, origin) =
+        start_loopback_proxy(&state, &test_url, origin_body, 2).await;
+    let initial = state.read_status();
+    std::fs::write(
+        paths.data_dir.join(crate::agent_status::STATUS_FILE_NAME),
+        serde_json::to_vec(&crate::agent_status::snapshot(&initial)).unwrap(),
+    )
+    .unwrap();
+    let (stop, task) = serve_control_requests(&paths, state.clone());
+
+    let baseline = request_through_proxy(port, "GET", &url).await;
+    assert_eq!(baseline, origin_body);
+    assert!(completed_session(&mut proxy).await.map_traces.is_empty());
+    assert!(
+        crate::agent_control_listener::DesktopOwner::claim(&paths.data_dir)
+            .unwrap()
+            .is_none()
+    );
+    // Simulate the disappearing discovery entries while the original proxy keeps listening.
+    #[cfg(windows)]
+    aiproxy_agent_control::remove_descriptor(&paths.data_dir);
+    #[cfg(unix)]
+    std::fs::remove_file(crate::agent_control_listener::control_endpoint(
+        &paths.data_dir,
+    ))
+    .unwrap();
+    let created = call_after_connect(&paths, "create_agent_rule", json!({
+        "urlPattern":url, "matchType":"exact","name":"loopback mock","ttlSeconds":120,
+        "action":{"type":"mockResponseBody","body":r#"{"mockSource":"mocked"}"#,"contentType":"application/json"}
+    })).await;
+    let rule = created["ruleId"].as_str().unwrap();
+    let mocked = request_through_proxy(port, "GET", &url).await;
+    assert_eq!(mocked, r#"{"mockSource":"mocked"}"#);
+    let hit = completed_session(&mut proxy).await;
+    assert!(hit
+        .map_traces
+        .iter()
+        .any(|trace| trace.rule_id == rule && trace.outcome == "success"));
+    // Exercise descriptor-only recovery on the removal path as well.
+    aiproxy_agent_control::remove_descriptor(&paths.data_dir);
+    let removed = call_after_connect(&paths, "remove_agent_rules", json!({"ruleIds":[rule]})).await;
+    assert_eq!(removed["removedCount"], 1);
+    let restored = request_through_proxy(port, "GET", &url).await;
+    assert_eq!(baseline, restored);
+    assert!(completed_session(&mut proxy).await.map_traces.is_empty());
+    assert!(state.read_status().running);
+    assert_eq!(state.read_status().started_at, initial.started_at);
+    eprintln!(
+        "GET {url} | original={baseline} | mocked={mocked} | restored={restored} | sessionId={}",
+        hit.id
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    proxy.server_handle.shutdown().await;
+    origin.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reconnect_verifies_the_original_patch_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = AppPaths::resolve(Some(directory.path().into()), None).unwrap();
+    let connection = aiproxy_db::rusqlite::Connection::open(&paths.db_path).unwrap();
+    let harness = test_harness_with_connection(directory, connection);
+    let state = Arc::new(harness.state);
+    let mut config = AgentAccessConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    config.permissions.read_sessions = true;
+    config.permissions.read_bodies = true;
+    config.permissions.manage_automation = true;
+    write_config(&paths.config_path, &config).unwrap();
+
+    let (target, port, mut proxy, upstream_task) = start_loopback_proxy(
+        &state,
+        "http://127.0.0.1:0/v1/items",
+        r#"{"flag":false}"#,
+        3,
+    )
+    .await;
     let baseline = request_through_proxy(port, "GET", &target).await;
     assert_eq!(
         serde_json::from_str::<Value>(&baseline).unwrap()["flag"],
@@ -250,7 +313,7 @@ async fn mcp_reconnect_verifies_the_original_patch_change() {
     let source = completed_session(&mut proxy).await;
     let source_id = source.id.clone();
     state.upsert_session_async(source).await;
-    let desktop = serve_patch_requests(&paths, state.clone(), 7);
+    let (stop, desktop) = serve_control_requests(&paths, state.clone());
 
     let created = call_after_connect(
         &paths,
@@ -353,6 +416,7 @@ async fn mcp_reconnect_verifies_the_original_patch_change() {
     }
     config.permissions.read_sessions = true;
     write_config(&paths.config_path, &config).unwrap();
+    stop.send(()).unwrap();
     desktop.await.unwrap();
     proxy.server_handle.shutdown().await;
     upstream_task.await.unwrap();

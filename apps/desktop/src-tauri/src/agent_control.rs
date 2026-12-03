@@ -5,19 +5,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::agent_control_listener::ControlListener;
 use aiproxy_agent_control::{
-    operation_action_fingerprint, read_json_line, remove_descriptor, token_matches,
-    write_descriptor, write_json_line, AgentCapability, AgentGrantRequestPolicy, AgentGrantStatus,
-    ConfigureWorkspaceParams, ControlDescriptor, ControlError, ControlOperation, ControlPermission,
-    ControlRequest, ControlResponse, DiagnosticLogLevel, ReadDiagnosticLogsParams,
-    CONTROL_MAX_REQUEST_BYTES, CONTROL_MAX_RESPONSE_BYTES, CONTROL_PROTOCOL_VERSION,
-    DIAGNOSTIC_AUDIT_MAX_ENTRIES, DIAGNOSTIC_LOG_MAX_BYTES, DIAGNOSTIC_LOG_MAX_LINES,
+    operation_action_fingerprint, read_json_line, token_matches, write_json_line, AgentCapability,
+    AgentGrantRequestPolicy, AgentGrantStatus, ConfigureWorkspaceParams, ControlError,
+    ControlOperation, ControlPermission, ControlRequest, ControlResponse, DiagnosticLogLevel,
+    ReadDiagnosticLogsParams, CONTROL_MAX_REQUEST_BYTES, CONTROL_MAX_RESPONSE_BYTES,
+    CONTROL_PROTOCOL_VERSION, DIAGNOSTIC_AUDIT_MAX_ENTRIES, DIAGNOSTIC_LOG_MAX_BYTES,
+    DIAGNOSTIC_LOG_MAX_LINES,
 };
 use aiproxy_mcp::audit::{AuditEntry, AuditLog};
 use aiproxy_mcp::config::{read_config, AgentAccessConfig};
-use interprocess::local_socket::{prelude::*, ListenerOptions};
+use interprocess::local_socket::tokio::Stream;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use crate::agent_grants::{self, GrantRequester};
 use crate::automation::{AutomationError, AutomationPermissions};
@@ -36,15 +38,9 @@ const MAX_RECENT_CONTROL_ACTIONS: usize = 20;
 const CONTROL_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_CONTROL_CONNECTIONS: usize = 16;
 
-#[derive(Debug)]
 struct ControlServerState {
-    data_dir: PathBuf,
-    /// Unix-domain socket path, removed on shutdown by the `#[cfg(unix)]` branch
-    /// in `shutdown`. Windows uses a named pipe, so the field is deliberately
-    /// unread there — silence the platform-specific dead-code warning so
-    /// `clippy -D warnings` is clean on every host, matching CI.
-    #[cfg_attr(windows, allow(dead_code))]
-    socket_path: Option<PathBuf>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tauri::async_runtime::JoinHandle<()>,
 }
 
 struct ControlConnectionPermit(Arc<AtomicUsize>);
@@ -69,177 +65,56 @@ fn acquire_connection_permit(
 pub fn start(app: &AppHandle) -> Result<(), String> {
     let data_dir = aiproxy_db::connection::resolve_db_dir()
         .map_err(|error| format!("resolve AIProxy data directory: {error}"))?;
-    remove_descriptor(&data_dir);
-    let endpoint = control_endpoint(&data_dir);
-    let token = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-
-    #[cfg(unix)]
-    let socket_path = Some(PathBuf::from(&endpoint));
-    #[cfg(not(unix))]
-    let socket_path = None;
-    #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(&endpoint);
-    }
-
-    #[cfg(unix)]
-    let name = endpoint
-        .as_str()
-        .to_fs_name::<interprocess::local_socket::GenericFilePath>()
-        .map_err(|error| format!("create AIProxy control socket name: {error}"))?;
-    #[cfg(windows)]
-    let name = endpoint
-        .as_str()
-        .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
-        .map_err(|error| format!("create AIProxy control pipe name: {error}"))?;
-
-    let listener_options = ListenerOptions::new().name(name).reclaim_name(true);
-    #[cfg(windows)]
-    let listener_options = {
-        use interprocess::os::windows::{
-            local_socket::ListenerOptionsExt, security_descriptor::SecurityDescriptor,
-        };
-        use widestring::U16CString;
-
-        // A protected DACL that grants access only to the pipe object's owner
-        // (OW). Windows sets the owner to the user that created the pipe.
-        let sddl = U16CString::from_str("D:P(A;;GA;;;OW)")
-            .map_err(|error| format!("create AIProxy control pipe ACL: {error}"))?;
-        let descriptor = SecurityDescriptor::deserialize(&sddl)
-            .map_err(|error| format!("parse AIProxy control pipe ACL: {error}"))?;
-        listener_options.security_descriptor(descriptor)
-    };
-    let listener = listener_options
-        .create_sync()
-        .map_err(|error| format!("start AIProxy Agent control listener: {error}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("restrict AIProxy control socket permissions: {error}"))?;
-    }
-
-    let descriptor = ControlDescriptor {
-        protocol_version: CONTROL_PROTOCOL_VERSION,
-        endpoint: endpoint.clone(),
-        token: token.clone(),
-        pid: std::process::id(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
-        started_at: chrono::Utc::now().to_rfc3339(),
-    };
-    write_descriptor(&data_dir, &descriptor)?;
-
-    let slot = SERVER.get_or_init(|| Mutex::new(None));
-    let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+    let mut guard = SERVER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if guard.is_some() {
-        remove_descriptor(&data_dir);
-        return Err("AIProxy Agent control server is already running".to_string());
+        return Ok(());
     }
-    *guard = Some(ControlServerState {
-        data_dir: data_dir.clone(),
-        socket_path,
-    });
-    drop(guard);
-
+    let channel = tauri::async_runtime::block_on(async { ControlListener::open(&data_dir) })?;
+    let token = channel.descriptor().token.clone();
     let app = app.clone();
     let write_lock = Arc::new(tokio::sync::Mutex::new(()));
-    let active_connections = Arc::new(AtomicUsize::new(0));
-    if let Err(error) = std::thread::Builder::new()
-        .name("agent-control-listener".to_string())
-        .spawn(move || loop {
-            match listener.accept() {
-                Ok(connection) => {
-                    let Some(permit) = acquire_connection_permit(
-                        &active_connections,
-                        MAX_CONCURRENT_CONTROL_CONNECTIONS,
-                    ) else {
-                        tracing::warn!(
-                            component = "desktop.agent_control",
-                            event = "control_connection_rejected",
-                            limit = MAX_CONCURRENT_CONTROL_CONNECTIONS,
-                            "control_connection_rejected"
-                        );
-                        continue;
-                    };
-                    if let Err(error) = connection
-                        .set_recv_timeout(Some(CONTROL_REQUEST_READ_TIMEOUT))
-                        .and_then(|()| {
-                            connection.set_send_timeout(Some(CONTROL_REQUEST_READ_TIMEOUT))
-                        })
-                    {
-                        tracing::warn!(
-                            component = "desktop.agent_control",
-                            event = "control_connection_timeout_failed",
-                            error = %error,
-                            "control_connection_timeout_failed"
-                        );
-                        continue;
-                    }
-                    let app = app.clone();
-                    let token = token.clone();
-                    let data_dir = data_dir.clone();
-                    let write_lock = Arc::clone(&write_lock);
-                    if let Err(error) = std::thread::Builder::new()
-                        .name("agent-control-request".to_string())
-                        .spawn(move || {
-                            let _permit = permit;
-                            handle_connection(app, connection, token, data_dir, write_lock)
-                        })
-                    {
-                        tracing::error!(
-                            component = "desktop.agent_control",
-                            event = "control_request_thread_failed",
-                            error = %error,
-                            "control_request_thread_failed"
-                        );
-                    }
-                }
-                Err(error) => {
-                    tracing::error!(
-                        component = "desktop.agent_control",
-                        event = "control_accept_failed",
-                        error = %error,
-                        "control_accept_failed"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
-        })
-    {
-        // Do not leave a descriptor or socket behind when the accept loop
-        // could not be started; the sidecar would otherwise see a channel
-        // that can never answer.
-        shutdown();
-        return Err(format!("spawn AIProxy control listener: {error}"));
-    }
-
+    let active = Arc::new(AtomicUsize::new(0));
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tauri::async_runtime::spawn(channel.serve(stopped, move |connection| {
+        let Some(permit) = acquire_connection_permit(&active, MAX_CONCURRENT_CONTROL_CONNECTIONS)
+        else {
+            tracing::warn!(
+                event = "control_connection_rejected",
+                "control_connection_rejected"
+            );
+            return;
+        };
+        let (app, token, directory, lock) = (
+            app.clone(),
+            token.clone(),
+            data_dir.clone(),
+            write_lock.clone(),
+        );
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            handle_connection(app, connection, token, directory, lock);
+        });
+    }));
+    *guard = Some(ControlServerState { stop, task });
     tracing::info!(
         component = "desktop.agent_control",
         event = "control_server_started",
-        protocol_version = CONTROL_PROTOCOL_VERSION,
-        endpoint = %endpoint,
         "control_server_started"
     );
     Ok(())
 }
 
 pub fn shutdown() {
-    let Some(slot) = SERVER.get() else {
-        return;
-    };
-    let state = slot
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
-    if let Some(state) = state {
-        remove_descriptor(&state.data_dir);
-        #[cfg(unix)]
-        if let Some(path) = state.socket_path {
-            let _ = std::fs::remove_file(path);
+    if let Some(server) = SERVER
+        .get()
+        .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+    {
+        let _ = server.stop.send(());
+        if let Err(error) = tauri::async_runtime::block_on(server.task) {
+            tracing::error!(event = "control_shutdown_failed", %error, "control_shutdown_failed");
         }
         tracing::info!(
             component = "desktop.agent_control",
@@ -249,15 +124,32 @@ pub fn shutdown() {
     }
 }
 
+async fn read_request_frame(connection: &mut Stream) -> std::io::Result<Vec<u8>> {
+    tokio::time::timeout(CONTROL_REQUEST_READ_TIMEOUT, async {
+        let mut bytes = Vec::new();
+        let limited = connection.take((CONTROL_MAX_REQUEST_BYTES + 1) as u64);
+        tokio::io::BufReader::new(limited)
+            .read_until(b'\n', &mut bytes)
+            .await?;
+        read_json_line(&mut bytes.as_slice(), CONTROL_MAX_REQUEST_BYTES)
+    })
+    .await?
+}
+
+async fn send_response(connection: &mut Stream, response: &ControlResponse) -> std::io::Result<()> {
+    let mut frame = Vec::new();
+    write_json_line(&mut frame, response)?;
+    tokio::time::timeout(CONTROL_REQUEST_READ_TIMEOUT, connection.write_all(&frame)).await?
+}
+
 fn handle_connection(
     app: AppHandle,
-    connection: interprocess::local_socket::Stream,
+    mut connection: Stream,
     token: String,
     data_dir: PathBuf,
     write_lock: Arc<tokio::sync::Mutex<()>>,
 ) {
-    let mut reader = BufReader::new(&connection);
-    let request_bytes = match read_json_line(&mut reader, CONTROL_MAX_REQUEST_BYTES) {
+    let request_bytes = match tauri::async_runtime::block_on(read_request_frame(&mut connection)) {
         Ok(bytes) => bytes,
         Err(error) => {
             let response = ControlResponse::failure(
@@ -267,17 +159,16 @@ fn handle_connection(
                     format!("Read AIProxy control request: {error}"),
                 ),
             );
-            let _ = write_json_line(&mut &connection, &response);
+            let _ = tauri::async_runtime::block_on(send_response(&mut connection, &response));
             return;
         }
     };
-    drop(reader);
 
     let request = match parse_control_request(&request_bytes) {
         Ok(request) => request,
         Err(error) => {
             let response = ControlResponse::failure(String::new(), error);
-            let _ = write_json_line(&mut &connection, &response);
+            let _ = tauri::async_runtime::block_on(send_response(&mut connection, &response));
             return;
         }
     };
@@ -329,7 +220,8 @@ fn handle_connection(
         }
     }
     let response = cap_response_size(response);
-    let response_written = write_json_line(&mut &connection, &response).is_ok();
+    let response_written =
+        tauri::async_runtime::block_on(send_response(&mut connection, &response)).is_ok();
     if !grant_ids.is_empty() {
         let audit_failed_after_success = action_succeeded
             && !response.ok
@@ -2035,23 +1927,6 @@ fn workspace_status_json(
             .is_some_and(|settings| settings.enabled),
         "runtimeStatus": runtime_status,
     })
-}
-
-fn control_endpoint(data_dir: &Path) -> String {
-    #[cfg(unix)]
-    {
-        data_dir
-            .join("agent-control.sock")
-            .to_string_lossy()
-            .to_string()
-    }
-    #[cfg(windows)]
-    {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        data_dir.hash(&mut hasher);
-        format!("aiproxy-agent-control-{:016x}", hasher.finish())
-    }
 }
 
 #[cfg(test)]

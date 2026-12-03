@@ -568,7 +568,7 @@ fn analyze(
             reason: "The MCP sidecar could not reach the desktop Agent control channel. AIProxy may be closed, starting, from an older build, or its control service failed to start.".to_string(),
             solutions: vec![
                 "Open the current AIProxy build and keep it running, then retry diagnose_ai_proxy_issue.",
-                "If AIProxy is already running, update the desktop app and MCP sidecar together, then restart AIProxy.",
+                "If AIProxy is running, allow a few seconds for control-channel recovery and check get_app_status. Check the desktop and sidecar versions if the problem persists.",
                 "If this persists, check the app log shown by Help > Show log file and the control-channel startup errors in AIProxy Settings > Agent Access diagnostics.",
             ],
         }),
@@ -585,7 +585,7 @@ fn analyze(
                         .unwrap_or("The desktop reported controlAvailable=false.")
                         .to_string(),
                     solutions: vec![
-                        "Restart AIProxy so it recreates the control descriptor and local socket.",
+                        "Keep capture running. Check get_app_status again after the desktop restores the local control channel.",
                         "Update AIProxy and the MCP sidecar together when their control protocol differs.",
                     ],
                 });
@@ -716,7 +716,7 @@ fn analyze(
             ),
             solutions: match code {
                 "CONTROL_UNAVAILABLE" => vec![
-                    "Restart the current AIProxy build, then check get_app_status before retrying.",
+                    "Check get_app_status after allowing a few seconds for the desktop to restore its local control channel.",
                     "Update the desktop app and sidecar together if their versions differ.",
                 ],
                 "PERMISSION_DENIED" | "CONTROL_PERMISSION_DENIED" => vec![

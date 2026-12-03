@@ -21,6 +21,7 @@ use crate::context::TOOL_TIMEOUT;
 use crate::protocol::ToolError;
 use crate::status::read_capture_status;
 
+const CONTROL_REPAIR_TIMEOUT: Duration = Duration::from_secs(3);
 const APP_LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 const APP_LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(150);
 // Status reads enrich other tools but must never make a read-only MCP call
@@ -248,22 +249,30 @@ async fn resolve_descriptor(
     paths: &AppPaths,
     allow_launch: bool,
 ) -> Result<ControlDescriptor, ToolError> {
-    match read_descriptor(&paths.data_dir) {
-        Ok(descriptor) => {
-            validate_descriptor(&descriptor)?;
-            Ok(descriptor)
-        }
-        Err(error) if descriptor_file_exists(paths) => Err(descriptor_unreadable_error(&error)),
-        Err(_) if allow_launch => {
-            if desktop_is_already_running(paths) {
-                return Err(already_running_without_control_error());
+    let deadline = tokio::time::Instant::now() + CONTROL_REPAIR_TIMEOUT;
+    loop {
+        match read_descriptor(&paths.data_dir) {
+            Ok(descriptor) => {
+                validate_descriptor(&descriptor)?;
+                return Ok(descriptor);
             }
-            launch_desktop(paths).await
+            Err(error) if descriptor_file_exists(paths) => {
+                return Err(descriptor_unreadable_error(&error))
+            }
+            Err(_) if desktop_is_already_running(paths) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(already_running_without_control_error());
+                }
+                tokio::time::sleep(APP_LAUNCH_POLL_INTERVAL).await;
+            }
+            Err(_) if allow_launch => return launch_desktop(paths).await,
+            Err(_) => {
+                return Err(ToolError::new(
+                    "CONTROL_UNAVAILABLE",
+                    "AIProxy's local Agent control channel is unavailable.",
+                ))
+            }
         }
-        Err(_) => Err(ToolError::new(
-            "CONTROL_UNAVAILABLE",
-            "AIProxy is not running or its local Agent control channel is unavailable. Start AIProxy, then retry.",
-        )),
     }
 }
 
@@ -592,26 +601,7 @@ pub async fn call_control(
     allow_launch: bool,
     caller: ControlCaller<'_>,
 ) -> Result<Value, ToolError> {
-    let descriptor = match read_descriptor(&paths.data_dir) {
-        Ok(descriptor) => descriptor,
-        Err(error) if descriptor_file_exists(paths) => {
-            return Err(descriptor_unreadable_error(&error));
-        }
-        Err(_) if allow_launch => {
-            if desktop_is_already_running(paths) {
-                return Err(already_running_without_control_error());
-            }
-            launch_desktop(paths).await?
-        }
-        Err(_) => {
-            return Err(ToolError::new(
-                "CONTROL_UNAVAILABLE",
-                "AIProxy is not running or its local Agent control channel is unavailable. Start AIProxy, then retry.",
-            ))
-        }
-    };
-    validate_descriptor(&descriptor)?;
-
+    let descriptor = resolve_descriptor(paths, allow_launch).await?;
     let auth = prepare_control_auth(paths, &descriptor, &operation, caller).await?;
 
     let first = call_once(
@@ -730,7 +720,12 @@ async fn call_once(
     let endpoint = descriptor.endpoint;
 
     let result = tokio::time::timeout(
-        Duration::from_secs(timeout_secs + 2),
+        Duration::from_secs(timeout_secs + 2)
+            + if is_write {
+                CONTROL_REPAIR_TIMEOUT
+            } else {
+                Duration::ZERO
+            },
         tokio::task::spawn_blocking(move || send_request(&endpoint, &request, timeout_secs)),
     )
     .await;
@@ -822,14 +817,32 @@ fn send_request(
             )
         })?;
 
-    let mut stream = Stream::connect(name).map_err(|error| {
-        control_io_error(
-            "Could not connect to the AIProxy control channel",
-            error,
-            timeout_secs,
-        )
-        .retryable(true)
-    })?;
+    // Retry only the connect syscall. No bytes, grants or actions have been delivered yet.
+    // Once connected, every failure keeps its original (possibly unknown) outcome.
+    let deadline = Instant::now() + CONTROL_REPAIR_TIMEOUT;
+    let mut stream = loop {
+        match Stream::connect(name.borrow()) {
+            Ok(stream) => break stream,
+            Err(error)
+                if request.operation.is_write()
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    )
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(APP_LAUNCH_POLL_INTERVAL)
+            }
+            Err(error) => {
+                return Err(control_io_error(
+                    "Could not connect to the AIProxy control channel",
+                    error,
+                    timeout_secs,
+                )
+                .retryable(true))
+            }
+        }
+    };
     stream
         .set_recv_timeout(Some(Duration::from_secs(timeout_secs)))
         .map_err(|error| {
@@ -1000,7 +1013,7 @@ fn desktop_is_already_running(paths: &AppPaths) -> bool {
 fn already_running_without_control_error() -> ToolError {
     ToolError::new(
         "CONTROL_UNAVAILABLE",
-        "AIProxy appears to be running, but its Agent control channel is unavailable. Restart AIProxy; if it keeps happening, make sure the desktop app and MCP sidecar are the same version before retrying a write tool.",
+        "AIProxy appears to be running, but its local Agent control channel is unavailable. Check get_app_status and the desktop log. If the channel does not recover, confirm that the desktop app and sidecar use the same version.",
     )
 }
 

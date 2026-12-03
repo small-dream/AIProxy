@@ -314,7 +314,7 @@ If the Agent says it cannot see response bodies, confirm that you connected with
 | `APPROVAL_REQUIRED` / `APPROVAL_INVALID` | This action needs approval, or the grant no longer matches the sidecar instance, client, capability, fingerprint, or remaining quota. Start the specific action again and wait for approval. |
 | `APPROVAL_FINGERPRINT_MISMATCH` | The action parameters changed, so the previous approval cannot be reused. Ask the user to approve the current action again. |
 | `APPROVAL_DENIED` / `APPROVAL_TIMEOUT` / `APPROVAL_CANCELLED` | The user denied the action, the 30-second approval window expired, or the grant was revoked. Do not retry in a loop; let the user decide again. |
-| `CONTROL_UNAVAILABLE` | The desktop app is not running, the control channel is unavailable, or versions differ. Open or update AIProxy, then retry. |
+| `CONTROL_UNAVAILABLE` | When capture is running, AIProxy automatically restores a missing local control endpoint or descriptor. Check `get_app_status` again after a few seconds. If control stays unavailable, check the desktop log and that the desktop and MCP versions match. Open AIProxy if it is closed. |
 | `AUDIT_UNAVAILABLE` | The audit log is not writable, so the sensitive action was rejected. Fix data-directory permissions; do not retry in a loop. |
 | `FEATURE_NOT_AVAILABLE` | This resource or operation is not enabled in the first release, including Map Remote, DNS, Script, Throttle, Breakpoint, global scope, and activation. Enabling a reserved permission does not bypass it. |
 | `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT` | The plan or scope changed. Re-read resources and run `validate_automation_plan` again instead of reusing stale hashes. |

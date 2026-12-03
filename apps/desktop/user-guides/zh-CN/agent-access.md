@@ -313,7 +313,7 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 | `APPROVAL_REQUIRED` / `APPROVAL_INVALID` | 当前动作需要审批，或已有授权与实例、客户端、能力、指纹或剩余次数不匹配。重新发起具体动作并等待审批。 |
 | `APPROVAL_FINGERPRINT_MISMATCH` | 动作参数已经变化，旧批准不能复用。请用户重新批准当前动作。 |
 | `APPROVAL_DENIED` / `APPROVAL_TIMEOUT` / `APPROVAL_CANCELLED` | 用户拒绝、30 秒内未审批，或授权被撤销。不要自动循环重试；让用户重新决定。 |
-| `CONTROL_UNAVAILABLE` | 桌面端未运行、控制通道不可用或版本不匹配。打开或更新 AIProxy 后重试。 |
+| `CONTROL_UNAVAILABLE` | 抓包期间若本地控制入口或描述文件丢失，桌面端会自动恢复。几秒后用 `get_app_status` 检查；如仍不可用，检查桌面日志及桌面端与 MCP 版本。若应用已关闭，请先打开。 |
 | `AUDIT_UNAVAILABLE` | 审计日志不可写，敏感操作已被拒绝。检查数据目录权限，不要反复重试。 |
 | `FEATURE_NOT_AVAILABLE` | 首版尚未开放该资源类型或操作，例如远程映射、DNS、脚本、弱网、断点、global scope 或 activation。不要通过开启预留权限绕过。 |
 | `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT` | 计划或作用域已经变化。重新读取资源、执行 `validate_automation_plan`，不要手工沿用旧哈希。 |

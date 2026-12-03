@@ -24,6 +24,7 @@ extern crate rust_i18n;
 rust_i18n::i18n!("locales", fallback = "en");
 
 mod agent_control;
+mod agent_control_listener;
 mod agent_grants;
 mod agent_replay;
 mod agent_rules;
@@ -330,6 +331,14 @@ pub fn run() {
             commands::set_menu_locale,
         ])
         .setup(|app| {
+            // Two simultaneous launches can both pass the platform single-instance check.
+            // Claim the data directory before resetting grants, sessions or IPC discovery.
+            let directory = aiproxy_db::connection::resolve_db_dir()?;
+            let Some(owner) = agent_control_listener::DesktopOwner::claim(&directory)? else {
+                tracing::info!(event = "desktop_already_running", "desktop_already_running");
+                std::process::exit(0);
+            };
+            app.manage(owner);
             let app_state = initialize_app_state().map_err(std::io::Error::other)?;
             if let Err(error) = aiproxy_db::connection::resolve_db_dir()
                 .map_err(|error| error.to_string())

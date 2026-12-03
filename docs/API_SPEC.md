@@ -2344,7 +2344,7 @@ Agent Access 让 Codex、Claude Code、Cursor 等本地 Agent 通过 `aiproxy-mc
 - `agent-grants.json`：进程级临时授权存储；Unix `0600`，Windows 仅当前用户 ACL。应用启动时清空，授权不跨重启恢复。
 - `agent-status.json`：桌面端心跳（`appRunning`、`capturing`、`proxyPort`、`workspaceId`、`captureStartedAt`、`updatedAt`），每 30 秒刷新，不含流量数据；sidecar 用它生成 `meta.captureStatus`。
 - `agent-control.json`：桌面端 Agent 控制描述文件，包含控制协议版本 v4（桌面端与 sidecar 须匹配）、本地端点、随机 token、PID、应用版本与启动时间；Unix `0600`，Windows 仅当前用户 ACL，应用退出时删除。
-- Unix 控制端点为 `<data-dir>/agent-control.sock`（`0600`）；Windows 使用当前用户 ACL 的 Named Pipe。两种平台都不开放 TCP 端口。
+- Unix 控制端点为 `<data-dir>/agent-control.sock`（`0600`）；Windows 使用当前用户 ACL 的 Named Pipe。两种平台都不开放 TCP 端口。持续抓包时，桌面端自动重新发布丢失的描述文件并重建缺失的 Unix 套接字。MCP 写工具在发送前短暂等待入口恢复；已发送但结果未知的写操作仍须查询结果后再决定是否重试。
 
 ### `get_agent_access_settings`
 

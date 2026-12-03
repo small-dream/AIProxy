@@ -431,9 +431,9 @@ TLS 证书缓存机制：
 
 控制通道：
 
-- Unix：`<data-dir>/agent-control.sock`，权限 `0600`；Windows：仅当前用户 ACL 的 Named Pipe。两种平台均不开放 TCP 端口。
+- Unix：`<data-dir>/agent-control.sock`，权限 `0600`；Windows：仅当前用户 ACL 的 Named Pipe。两种平台均不开放 TCP 端口。桌面端在初始化工作区、权限和抓包状态前取得数据目录的进程锁，并持有至退出。控制监听器定期检查发现文件；描述文件或 Unix 套接字丢失时，原进程恢复对应入口，继续使用原有权限、规则和代理实例。
 - 描述文件：`<data-dir>/agent-control.json`，包含协议版本、端点、随机 token、PID、应用版本与启动时间；Unix `0600`，应用退出时删除。
-- 只读 `get_app_status` 不自动启动应用；写工具在控制通道不可用时自动拉起桌面端。控制通道不可用时，只读工具仍按原有数据库/心跳路径工作。
+- 只读 `get_app_status` 不自动启动应用；应用未运行时，可按权限由写工具拉起桌面端。应用运行时，写工具等待原进程恢复入口。控制通道不可用时，只读工具仍按原有数据库/心跳路径工作。
 - 控制协议 v4 的 `ControlRequest` 包含 `clientName`、`clientVersion`、`agentInstanceId`、`grantIds` 与 `actionFingerprint`，并新增 `RequestAgentGrant` / `ConsumeAgentGrant`。桌面端与 sidecar 必须同步升级；未知操作和版本不一致返回带升级/重启提示的 `CONTROL_UNAVAILABLE`。
 - 操作 `readDiagnosticLogs` 复用本地控制协议，不新增权限。桌面端只读取当前日志前缀下最近 15 个日滚动文件与 `agent-audit.jsonl`，单次最多 120 行 / 64 KiB / 40 条审计；sidecar 再执行脱敏与单行截断，不开放任意路径。
 - additive 写操作 `replaySession`、`createAgentRule`、`listAgentRules`、`removeAgentRules` 同样复用本地控制协议 v4，分别要求 `sendRequests` 与 `manageRules`；自动化操作 `listAutomationResources`、`getAutomationResource`、`validateAutomationPlan`、`applyAutomationPlan`、`verifyAutomationChange`、`getAutomationChange`、`rollbackAutomationChange`、`clearAgentAutomation` 复用本地控制协议 v4 并要求 `manageAutomation`，目标资源与代理验证在桌面端继续做细粒度权限检查。

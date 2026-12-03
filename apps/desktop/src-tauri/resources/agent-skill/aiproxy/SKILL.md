@@ -199,7 +199,7 @@ Before concluding, compare `latestSessionAt` with the user's time window. When t
 - `RULE_LIMIT_EXCEEDED`: remove an existing temporary Agent rule before creating another. Do not delete unrelated user rules.
 - `RULE_READ_ONLY`: temporary Agent rules cannot be edited, enabled/disabled, or reordered from the Rules page. Use `remove_agent_rules`, or ask the user to duplicate it as a persistent rule.
 - `REPLAY_FAILED`: no response session was created because the outbound replay failed. Report the original session ID and host from `details`; check connectivity before asking whether to retry.
-- `CONTROL_UNAVAILABLE`: the desktop app or control channel is unavailable or versions differ. Ask the user to open/update AIProxy, then retry only when they agree.
+- `CONTROL_UNAVAILABLE`: the desktop app or control channel is unavailable or versions differ. When capture is running, allow a few seconds for automatic endpoint recovery, then check `get_app_status`. If still unavailable, check the desktop log and matching versions. If the app is closed, ask the user to open it. Before repeating a non-idempotent write with an unknown outcome, inspect its result.
 - `CONTROL_TIMEOUT`: report that the action was not confirmed. Do not blindly repeat a non-idempotent certificate or deletion action; check status first.
 - `APP_LAUNCH_FAILED`: explain that AIProxy could not be located or launched and ask the user to start it manually.
 - `AUDIT_UNAVAILABLE`: the control action was not executed because its audit entry could not be written. Tell the user to fix the data-directory permissions; do not retry the action in a loop.

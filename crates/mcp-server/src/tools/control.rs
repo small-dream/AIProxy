@@ -460,7 +460,7 @@ fn unavailable_status(state: &AppContext, control_error: Option<&ToolError>) -> 
         },
         "nextSteps": [
             if capture.app_running {
-                "Restart AIProxy to restore access to its local control channel."
+                "Keep capture running and check get_app_status again in a few seconds. If control remains unavailable, check the desktop control logs and the desktop and sidecar versions."
             } else {
                 "Start AIProxy to enable certificate, workspace, and proxy status checks."
             },
