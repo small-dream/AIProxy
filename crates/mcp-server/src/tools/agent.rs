@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use aiproxy_agent_control::{
     AgentRuleAction, ControlOperation, CreateAgentRuleParams, HeaderOverride, QueryParamOverride,
-    RemoveAgentRulesParams, ReplaySessionParams,
+    RemoveAgentRulesParams, ReplaySessionParams, SendRequestParams,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -19,6 +20,8 @@ const MAX_OVERRIDE_ENTRIES: usize = 100;
 const MAX_JSON_SET_FIELDS: usize = 50;
 const MAX_JSON_SET_PATH_BYTES: usize = 512;
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_SEND_BODY_BYTES: usize = 1024 * 1024;
+const MAX_SEND_URL_BYTES: usize = 8192;
 const MAX_PATTERN_BYTES: usize = 2048;
 const MAX_AGENT_RULES: usize = 20;
 const MAX_METHODS: usize = 16;
@@ -45,6 +48,20 @@ pub struct ReplaySessionRequest {
     /// JSON fields to set in the request body, addressed as data.items[0].id. Requires a JSON body after `body` or the original body is applied.
     #[serde(default)]
     pub json_set: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SendRequestRequest {
+    /// HTTP method, for example GET or POST. CONNECT is not allowed.
+    pub method: String,
+    /// Absolute http:// or https:// URL without embedded credentials or a fragment.
+    pub url: String,
+    /// Request headers. Host, framing, hop-by-hop, and internal x-aiproxy-* headers are rejected.
+    #[serde(default)]
+    pub headers: Vec<HeaderOverrideRequest>,
+    /// UTF-8 request body, at most 1 MiB. Omit for a bodyless request.
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -176,6 +193,19 @@ pub async fn replay_session(
     Ok((value, ToolMeta::new(false, false, None)))
 }
 
+pub async fn send_request(
+    state: &AppContext,
+    request: SendRequestRequest,
+    caller: ControlCaller<'_>,
+) -> ToolResult {
+    let params = validate_send_request_request(request)?;
+    let operation = ControlOperation::SendRequest(params);
+    ensure_control_permission(state, &operation)?;
+    ensure_audit(state)?;
+    let value = call_control(&state.paths, operation, true, caller).await?;
+    Ok((value, ToolMeta::new(false, false, None)))
+}
+
 pub async fn create_agent_rule(
     state: &AppContext,
     request: CreateAgentRuleRequest,
@@ -215,6 +245,124 @@ fn ensure_control_permission(
 ) -> Result<(), ToolError> {
     let config = state.config()?;
     ensure_permission(&config, operation)
+}
+
+fn validate_send_request_request(
+    request: SendRequestRequest,
+) -> Result<SendRequestParams, ToolError> {
+    let method = request.method.trim().to_ascii_uppercase();
+    if method.is_empty() || method.len() > 32 || !is_http_token(&method) {
+        return Err(ToolError::invalid("method must be a valid HTTP method."));
+    }
+    if method == "CONNECT" {
+        return Err(ToolError::invalid(
+            "CONNECT is a tunnel method and cannot be sent with send_request.",
+        ));
+    }
+
+    let url_text = request.url.trim().to_string();
+    if url_text.is_empty() || url_text.len() > MAX_SEND_URL_BYTES {
+        return Err(ToolError::invalid(format!(
+            "url must be 1-{MAX_SEND_URL_BYTES} bytes."
+        )));
+    }
+    let url = Url::parse(&url_text)
+        .map_err(|error| ToolError::invalid(format!("url is invalid: {error}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ToolError::invalid("url must use http or https."));
+    }
+    if url.host_str().is_none() {
+        return Err(ToolError::invalid("url must contain a host."));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ToolError::invalid(
+            "url must not contain embedded credentials; send them in headers.",
+        ));
+    }
+    if url.fragment().is_some() {
+        return Err(ToolError::invalid("url must not contain a fragment."));
+    }
+    if url.host_str().is_some_and(|host| {
+        host.trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .ok()
+            .is_some_and(is_link_local_address)
+    }) {
+        return Err(ToolError::invalid(
+            "link-local and cloud metadata addresses cannot be targeted by send_request.",
+        ));
+    }
+
+    if request.headers.len() > MAX_OVERRIDE_ENTRIES {
+        return Err(ToolError::invalid(format!(
+            "headers accepts at most {MAX_OVERRIDE_ENTRIES} entries."
+        )));
+    }
+    let headers = request
+        .headers
+        .into_iter()
+        .map(|header| {
+            Ok(HeaderOverride {
+                name: validate_send_header_name(&header.name)?,
+                value: validate_header_value(&header.value, "Header")?,
+            })
+        })
+        .collect::<Result<Vec<_>, ToolError>>()?;
+
+    if request
+        .body
+        .as_ref()
+        .is_some_and(|body| body.len() > MAX_SEND_BODY_BYTES)
+    {
+        return Err(ToolError::invalid(format!(
+            "body must be at most {MAX_SEND_BODY_BYTES} bytes."
+        )));
+    }
+
+    Ok(SendRequestParams {
+        method,
+        url: url_text,
+        headers,
+        body: request.body,
+    })
+}
+
+fn is_link_local_address(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(ipv6) => ipv6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(ipv6)),
+        ip => ip,
+    };
+    match ip {
+        IpAddr::V4(ip) => ip.octets()[0] == 169 && ip.octets()[1] == 254,
+        IpAddr::V6(ip) => (ip.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn validate_send_header_name(value: &str) -> Result<String, ToolError> {
+    let name = validate_header_name(value)?;
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "proxy-connection"
+            | "proxy-authorization"
+            | "proxy-authenticate"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    ) || lower.starts_with("x-aiproxy-")
+    {
+        return Err(ToolError::invalid(format!(
+            "Header '{name}' is managed by the proxy and cannot be set."
+        )));
+    }
+    Ok(name)
 }
 
 fn validate_replay_request(
@@ -630,6 +778,78 @@ mod tests {
             validate_replay_request(request).unwrap_err().code,
             "INVALID_ARGUMENT"
         );
+    }
+
+    #[test]
+    fn send_request_validation_rejects_unsafe_targets_and_headers() {
+        let request = SendRequestRequest {
+            method: "CONNECT".to_string(),
+            url: "https://example.com/".to_string(),
+            headers: Vec::new(),
+            body: None,
+        };
+        assert_eq!(
+            validate_send_request_request(request).unwrap_err().code,
+            "INVALID_ARGUMENT"
+        );
+
+        for url in [
+            "ftp://example.com/",
+            "https://user:pass@example.com/",
+            "https://example.com/#frag",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            let request = SendRequestRequest {
+                method: "GET".to_string(),
+                url: url.to_string(),
+                headers: Vec::new(),
+                body: None,
+            };
+            assert_eq!(
+                validate_send_request_request(request).unwrap_err().code,
+                "INVALID_ARGUMENT",
+                "{url}"
+            );
+        }
+
+        for name in [
+            "Host",
+            "Content-Length",
+            "Transfer-Encoding",
+            "x-aiproxy-agent-request",
+        ] {
+            let request = SendRequestRequest {
+                method: "GET".to_string(),
+                url: "https://example.com/".to_string(),
+                headers: vec![HeaderOverrideRequest {
+                    name: name.to_string(),
+                    value: "1".to_string(),
+                }],
+                body: None,
+            };
+            assert_eq!(
+                validate_send_request_request(request).unwrap_err().code,
+                "INVALID_ARGUMENT",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn send_request_validation_normalizes_method_and_url() {
+        let request = SendRequestRequest {
+            method: " post ".to_string(),
+            url: " https://example.com/v1/items?x=1 ".to_string(),
+            headers: vec![HeaderOverrideRequest {
+                name: "x-trace".to_string(),
+                value: "abc".to_string(),
+            }],
+            body: Some("{}".to_string()),
+        };
+        let params = validate_send_request_request(request).expect("valid request");
+        assert_eq!(params.method, "POST");
+        assert_eq!(params.url, "https://example.com/v1/items?x=1");
+        assert_eq!(params.headers.len(), 1);
     }
 
     #[test]

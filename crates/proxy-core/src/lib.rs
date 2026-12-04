@@ -50,6 +50,11 @@ const UDP_ROUTE_PROBE_ADDRESS: &str = "8.8.8.8:80";
 /// Internal marker for controlled proxy verification requests.
 pub const AUTOMATION_VERIFICATION_HEADER: &str = "x-aiproxy-automation-verification";
 
+/// Internal marker carried by Agent `send_request` calls. The desktop uses the
+/// value to correlate the captured session with the request it just sent; the
+/// proxy strips the header before forwarding so it never reaches upstream.
+pub const AGENT_REQUEST_MARKER_HEADER: &str = "x-aiproxy-agent-request";
+
 mod breakpoints;
 mod connect;
 mod connection;

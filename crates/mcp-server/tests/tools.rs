@@ -19,8 +19,9 @@ use aiproxy_mcp::config::{
 use aiproxy_mcp::control_client::ControlCaller;
 use aiproxy_mcp::protocol::{ToolError, ToolMeta, MCP_TOOL_SCHEMA_VERSION};
 use aiproxy_mcp::tools::agent::{
-    create_agent_rule, list_agent_rules, remove_agent_rules, replay_session,
+    create_agent_rule, list_agent_rules, remove_agent_rules, replay_session, send_request,
     AgentRuleActionRequest, CreateAgentRuleRequest, RemoveAgentRulesRequest, ReplaySessionRequest,
+    SendRequestRequest,
 };
 use aiproxy_mcp::tools::automation::{
     apply_automation_plan, clear_agent_automation, get_automation_change, get_automation_resource,
@@ -287,6 +288,20 @@ async fn agent_write_tools_fail_closed_when_permissions_are_disabled() {
     .await
     .unwrap_err();
     assert_eq!(replay_error.code, "CONTROL_PERMISSION_DENIED");
+
+    let send_error = send_request(
+        &context,
+        SendRequestRequest {
+            method: "GET".to_string(),
+            url: "https://api.example.com/v1/items".to_string(),
+            headers: Vec::new(),
+            body: None,
+        },
+        caller,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(send_error.code, "CONTROL_PERMISSION_DENIED");
 
     let create_error = create_agent_rule(
         &context,
@@ -1758,6 +1773,7 @@ fn sidecar_handles_mcp_initialize_and_tools_list() {
     }
     assert!(tools.contains(&"clear_sessions".to_string()));
     assert!(tools.contains(&"replay_session".to_string()));
+    assert!(tools.contains(&"send_request".to_string()));
     assert!(tools.contains(&"create_agent_rule".to_string()));
     assert!(tools.contains(&"list_agent_rules".to_string()));
     assert!(tools.contains(&"remove_agent_rules".to_string()));
@@ -1917,6 +1933,14 @@ fn sidecar_handles_mcp_initialize_and_tools_list() {
     assert_eq!(replay["annotations"]["destructiveHint"], false);
     assert_eq!(replay["annotations"]["idempotentHint"], false);
     assert_eq!(replay["annotations"]["openWorldHint"], true);
+    let send = tool_values
+        .iter()
+        .find(|tool| tool["name"] == "send_request")
+        .unwrap();
+    assert_eq!(send["annotations"]["readOnlyHint"], false);
+    assert_eq!(send["annotations"]["destructiveHint"], false);
+    assert_eq!(send["annotations"]["idempotentHint"], false);
+    assert_eq!(send["annotations"]["openWorldHint"], true);
     let create = tool_values
         .iter()
         .find(|tool| tool["name"] == "create_agent_rule")

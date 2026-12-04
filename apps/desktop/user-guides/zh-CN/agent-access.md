@@ -1,6 +1,6 @@
 # Agent 接入（MCP）使用指南
 
-Agent 接入让 Codex、Claude Code 和 Cursor 通过本地 MCP 服务查询 AIProxy 已保存的抓包数据，并可在用户明确授权后完成首次安装、证书、SSL、抓包启停、系统代理、会话清理、请求重放、有限时间的临时规则，以及带证据记录的改写 / 本地映射自动化实验。适合让编码 Agent 结合真实请求、响应和时序定位问题，不必先手工导出 HAR 或逐条复制请求。
+Agent 接入让 Codex、Claude Code 和 Cursor 通过本地 MCP 服务查询 AIProxy 已保存的抓包数据，并可在用户明确授权后完成首次安装、证书、SSL、抓包启停、系统代理、会话清理、请求重放或经代理发送构造的请求、有限时间的临时规则，以及带证据记录的改写 / 本地映射自动化实验。适合让编码 Agent 结合真实请求、响应和时序定位问题，不必先手工导出 HAR 或逐条复制请求。
 
 当 AIProxy 自身出现设置、证书、抓包、系统代理或 Agent 接入故障时，也可以让 Agent 调用 `diagnose_ai_proxy_issue`，获取受限的状态与日志摘要、可能原因和解决步骤。该能力用于 AIProxy 故障诊断，不替代应用流量的会话分析。
 
@@ -127,7 +127,8 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 | 控制系统代理 | 启用或交还系统代理；启用前代理必须已运行 |
 | 管理根证书 | 生成或轮换证书、打开系统安装入口、撤销信任并删除证书 |
 | 删除会话 | 清空全部会话与消息体，或按 session ID 批量删除（单次最多 200 个） |
-| 重放已捕获请求 | 直连原请求的主机重新发送一次 HTTP 请求，并把结果保存为新会话 |
+| 重放已捕获请求 | 直连原请求的主机重新发送一次 HTTP 请求，并把结果保存为新会话；重放不执行任何规则 |
+| 通过 AIProxy 发送构造请求 | 自行构造请求并通过本地 AIProxy 监听端口发送，经过 Rewrite、Map、DNS、弱网和断点；可访问任意主机 |
 | 创建临时规则 | 创建、列出和删除白名单内的临时 Agent 规则；不能编辑用户规则；仍只使用旧的 `manageRules` 授权 |
 
 自动化权限：
@@ -174,6 +175,19 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 - URL 只能通过查询参数覆盖修改，目标主机与原会话严格一致。Agent 不能借重放把请求发到另一个主机。
 
 重放同一时刻只允许一个请求，每分钟最多 10 次；超过限制会返回 `RATE_LIMITED`。成功时结果保存为 `timingSource=agentReplay` 的新会话；如果发送前失败，返回 `REPLAY_FAILED`，不会伪造新会话。原始请求体已被捕获截断时，Agent 必须提供完整的 `body` 覆盖，不能静默发送不完整内容。
+
+### 通过代理发送请求
+
+`send_request` 让 Agent 直接构造 `method`、`url`、`headers` 和 `body`，由桌面端把请求发往本地 AIProxy 监听端口，而不是直连上游。请求会经过 Rewrite、Map、DNS、弱网和断点，并作为普通会话持久化；工具返回 `newSessionId`，Agent 再用 `get_session` 读取 headers、body、Timing 和 `ruleTraces`。**发送成功不等于规则命中**，必须查看新会话的规则追踪。
+
+使用前需要满足：
+
+- 已开启独立的 `composeRequests` 权限，并且 AIProxy 正在抓包；代理未运行返回 `PROXY_NOT_RUNNING`。重放权限 `sendRequests` 不会自动开启该权限。
+- HTTPS 还需要开启 SSL 拦截并已生成根证书；否则返回 `SSL_INTERCEPTION_DISABLED` 或 `CERTIFICATE_UNAVAILABLE`。
+- 请求体最多 1 MiB，不支持二进制文件上传；`Host`、`Content-Length`、`Transfer-Encoding`、`Proxy-*`、HTTP/2 伪头和 `x-aiproxy-*` 内部头不能由 Agent 设置。
+- 拒绝链路本地/云元数据地址（`169.254.0.0/16`、`fe80::/10`）；发送前还会解析目标，拒绝指向 AIProxy 自身监听端口的别名，防止递归。工具不跟随重定向，3xx 原样返回。
+
+同一时刻只允许一个 `send_request`，每分钟最多 20 次；超过限制返回 `RATE_LIMITED`。它会产生真实外部请求，非幂等方法必须由你在当前对话中明确要求。若请求被断点暂停，可能等待到超时。返回 `captured=false` 表示等待窗口内没有匹配到**已结束**的捕获会话，原因会写在 `limitations` 中。客户端最多等待 45 秒；返回 `SEND_REQUEST_OUTCOME_UNKNOWN` 表示请求可能仍在代理中执行，非幂等请求不得直接重试，应先检查最近的会话。
 
 ### 临时 Agent 规则
 

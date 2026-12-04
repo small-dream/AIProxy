@@ -7,7 +7,7 @@ use aiproxy_agent_control::{
 use aiproxy_db::sessions::load_session_summary;
 use aiproxy_proxy_core::{
     session_rewrite_url_matches, supports_response_body_rewrite, ProxySessionSummary,
-    SESSION_REWRITE_MATCH_TYPE,
+    AGENT_REQUEST_MARKER_HEADER, AUTOMATION_VERIFICATION_HEADER, SESSION_REWRITE_MATCH_TYPE,
 };
 use chrono::{DateTime, Utc};
 use url::Url;
@@ -346,8 +346,21 @@ impl SessionPatchService<'_> {
                 .state
                 .read_session_detail(&session.id)
                 .map_err(AutomationError::internal)?;
-            if detail.is_some_and(|value| value.timing_source.as_deref() != Some("agentReplay")) {
-                return Ok(Some(session));
+            if let Some(value) = detail {
+                let agent_generated = matches!(
+                    value.timing_source.as_deref(),
+                    Some("compose" | "agentReplay")
+                ) || value.request_headers.iter().any(|header| {
+                    header
+                        .name
+                        .eq_ignore_ascii_case(AGENT_REQUEST_MARKER_HEADER)
+                        || header
+                            .name
+                            .eq_ignore_ascii_case(AUTOMATION_VERIFICATION_HEADER)
+                });
+                if !agent_generated {
+                    return Ok(Some(session));
+                }
             }
         }
         Ok(None)

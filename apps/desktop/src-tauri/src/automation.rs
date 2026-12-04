@@ -3001,10 +3001,21 @@ impl AppState {
                 .ok_or_else(|| {
                     AutomationError::new("NOT_FOUND", format!("session {session_id} not found"))
                 })?;
-            if detail.timing_source.as_deref() == Some("agentReplay") {
+            let agent_generated = matches!(
+                detail.timing_source.as_deref(),
+                Some("compose" | "agentReplay")
+            ) || detail.request_headers.iter().any(|header| {
+                header
+                    .name
+                    .eq_ignore_ascii_case(aiproxy_proxy_core::AGENT_REQUEST_MARKER_HEADER)
+                    || header
+                        .name
+                        .eq_ignore_ascii_case(aiproxy_proxy_core::AUTOMATION_VERIFICATION_HEADER)
+            });
+            if agent_generated {
                 return Err(AutomationError::new(
                     "INSUFFICIENT_EVIDENCE",
-                    "replay_session sessions bypass rules and cannot prove rule effects",
+                    "Agent-generated requests (replay_session, send_request, or proxy verification) cannot be used as external client evidence",
                 ));
             }
             if let Some(activated_at) = change.activated_at.as_deref() {

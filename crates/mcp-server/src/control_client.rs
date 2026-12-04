@@ -15,6 +15,7 @@ use aiproxy_agent_control::{
 };
 use interprocess::local_socket::{prelude::*, Stream};
 use serde_json::Value;
+use url::Url;
 
 use crate::config::{AgentAccessConfig, AppPaths};
 use crate::context::TOOL_TIMEOUT;
@@ -68,6 +69,7 @@ pub fn operation_has_permission(config: &AgentAccessConfig, permission: ControlP
         ControlPermission::ManageCertificates => config.permissions.manage_certificates,
         ControlPermission::DeleteSessions => config.permissions.delete_sessions,
         ControlPermission::SendRequests => config.permissions.send_requests,
+        ControlPermission::ComposeRequests => config.permissions.compose_requests,
         ControlPermission::ManageRules => config.permissions.manage_rules,
         ControlPermission::ManageAutomation => config.permissions.manage_automation,
         ControlPermission::ManageUserAutomation => config.permissions.manage_user_automation,
@@ -89,6 +91,7 @@ pub fn permission_label(permission: ControlPermission) -> &'static str {
         ControlPermission::ManageCertificates => "manageCertificates",
         ControlPermission::DeleteSessions => "deleteSessions",
         ControlPermission::SendRequests => "sendRequests",
+        ControlPermission::ComposeRequests => "composeRequests",
         ControlPermission::ManageRules => "manageRules",
         ControlPermission::ManageAutomation => "manageAutomation",
         ControlPermission::ManageUserAutomation => "manageUserAutomation",
@@ -357,6 +360,7 @@ pub fn capability_for_permission(permission: ControlPermission) -> AgentCapabili
         ControlPermission::ManageCertificates => AgentCapability::ManageCertificates,
         ControlPermission::DeleteSessions => AgentCapability::DeleteSessions,
         ControlPermission::SendRequests => AgentCapability::SendRequests,
+        ControlPermission::ComposeRequests => AgentCapability::ComposeRequests,
         ControlPermission::ManageRules => AgentCapability::ManageRules,
         ControlPermission::ManageAutomation => AgentCapability::ManageAutomation,
         ControlPermission::ManageUserAutomation => AgentCapability::ManageUserAutomation,
@@ -416,6 +420,10 @@ fn operation_non_idempotent(operation: &ControlOperation) -> bool {
                 )
             })
             .unwrap_or(true),
+        ControlOperation::SendRequest(params) => !matches!(
+            params.method.to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "OPTIONS"
+        ),
         ControlOperation::DeleteSessions(_)
         | ControlOperation::ClearSessions
         | ControlOperation::RemoveCertificateTrust
@@ -434,6 +442,21 @@ fn operation_scope(operation: &ControlOperation) -> AgentGrantScope {
             session_ids: params.session_ids.clone(),
             ..AgentGrantScope::default()
         },
+        ControlOperation::SendRequest(params) => {
+            let parsed = Url::parse(params.url.trim()).ok();
+            AgentGrantScope {
+                host: parsed
+                    .as_ref()
+                    .and_then(|url| url.host_str())
+                    .map(str::to_string),
+                path_prefix: parsed
+                    .as_ref()
+                    .map(|url| url.path().to_string())
+                    .filter(|path| !path.is_empty()),
+                methods: vec![params.method.trim().to_ascii_uppercase()],
+                ..AgentGrantScope::default()
+            }
+        }
         ControlOperation::ConfigureWorkspace(params) => AgentGrantScope {
             workspace_id: params.workspace_id.clone(),
             ..AgentGrantScope::default()

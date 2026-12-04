@@ -210,6 +210,7 @@ pub(crate) fn is_standard_hop_by_hop_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("proxy-authenticate")
         || name.eq_ignore_ascii_case("proxy-authorization")
         || name.eq_ignore_ascii_case(crate::AUTOMATION_VERIFICATION_HEADER)
+        || name.eq_ignore_ascii_case(crate::AGENT_REQUEST_MARKER_HEADER)
 }
 
 /// Parse the comma-separated token list carried by a `Connection` header value
@@ -266,6 +267,7 @@ where
         "proxy-authenticate",
         "proxy-authorization",
         crate::AUTOMATION_VERIFICATION_HEADER,
+        crate::AGENT_REQUEST_MARKER_HEADER,
     ] {
         set.insert(standard.to_string());
     }
@@ -873,6 +875,17 @@ mod tests {
         };
         let outgoing = build_upstream_headers_from_entries(&[header]).unwrap();
         assert!(!outgoing.contains_key(crate::AUTOMATION_VERIFICATION_HEADER));
+    }
+
+    #[test]
+    fn agent_request_marker_is_local_to_the_proxy() {
+        let header = ProxyHeaderEntry {
+            name: crate::AGENT_REQUEST_MARKER_HEADER.to_owned(),
+            value: "request-1".to_owned(),
+            is_pseudo: None,
+        };
+        let outgoing = build_upstream_headers_from_entries(&[header]).unwrap();
+        assert!(!outgoing.contains_key(crate::AGENT_REQUEST_MARKER_HEADER));
     }
 
     #[test]

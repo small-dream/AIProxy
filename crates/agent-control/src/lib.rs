@@ -78,6 +78,7 @@ pub enum ControlOperation {
     ClearSessions,
     DeleteSessions(DeleteSessionsParams),
     ReplaySession(ReplaySessionParams),
+    SendRequest(SendRequestParams),
     CreateAgentRule(CreateAgentRuleParams),
     ListAgentRules,
     RemoveAgentRules(RemoveAgentRulesParams),
@@ -126,6 +127,7 @@ impl ControlOperation {
                 vec![ControlPermission::DeleteSessions]
             }
             Self::ReplaySession(_) => vec![ControlPermission::SendRequests],
+            Self::SendRequest(_) => vec![ControlPermission::ComposeRequests],
             Self::CreateAgentRule(_) | Self::ListAgentRules | Self::RemoveAgentRules(_) => {
                 vec![ControlPermission::ManageRules]
             }
@@ -200,6 +202,7 @@ impl ControlOperation {
             Self::ClearSessions => "clearSessions",
             Self::DeleteSessions(_) => "deleteSessions",
             Self::ReplaySession(_) => "replaySession",
+            Self::SendRequest(_) => "sendRequest",
             Self::CreateAgentRule(_) => "createAgentRule",
             Self::ListAgentRules => "listAgentRules",
             Self::RemoveAgentRules(_) => "removeAgentRules",
@@ -240,6 +243,7 @@ impl ControlOperation {
             Self::ClearSessions => "clear_sessions",
             Self::DeleteSessions(_) => "delete_sessions",
             Self::ReplaySession(_) => "replay_session",
+            Self::SendRequest(_) => "send_request",
             Self::CreateAgentRule(_) => "create_agent_rule",
             Self::ListAgentRules => "list_agent_rules",
             Self::RemoveAgentRules(_) => "remove_agent_rules",
@@ -321,6 +325,27 @@ impl ControlOperation {
                 format!(
                     "Replay session {} directly to its original upstream (overrides={field_summary})",
                     params.session_id
+                )
+            }
+            Self::SendRequest(params) => {
+                // Drop the query string so credentials or one-time tokens in
+                // URLs never reach the audit log or approval dialog.
+                let target = params.url.split('?').next().unwrap_or(&params.url);
+                let mut target = target.chars().take(240).collect::<String>();
+                if params.url.split('?').next().unwrap_or("").chars().count() > 240 {
+                    target.push('…');
+                }
+                let body = params
+                    .body
+                    .as_ref()
+                    .map(|body| format!(", body={} bytes", body.len()))
+                    .unwrap_or_default();
+                format!(
+                    "Send {} {} through the AIProxy proxy (headers={}{})",
+                    params.method.to_ascii_uppercase(),
+                    target,
+                    params.headers.len(),
+                    body
                 )
             }
             Self::CreateAgentRule(params) => format!(
@@ -405,6 +430,7 @@ pub enum ControlPermission {
     ManageCertificates,
     DeleteSessions,
     SendRequests,
+    ComposeRequests,
     ManageRules,
     ManageAutomation,
     ManageUserAutomation,
@@ -528,6 +554,20 @@ pub struct ReplaySessionParams {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub json_set: BTreeMap<String, Value>,
+}
+
+/// One request composed by an Agent and sent through the local AIProxy
+/// listener, so the live rule pipeline (Rewrite, Map, DNS, Throttle,
+/// Breakpoints) applies and the request is captured as a normal session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SendRequestParams {
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<HeaderOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 fn replay_override_fields(params: &ReplaySessionParams) -> Vec<&'static str> {
@@ -1058,6 +1098,25 @@ mod tests {
             Some(ControlPermission::SendRequests)
         );
         assert_eq!(
+            ControlOperation::SendRequest(SendRequestParams {
+                method: "POST".to_string(),
+                url: "https://api.example.com/v1/items".to_string(),
+                headers: Vec::new(),
+                body: None,
+            })
+            .required_permission(),
+            Some(ControlPermission::ComposeRequests)
+        );
+        let send = ControlOperation::SendRequest(SendRequestParams {
+            method: "POST".to_string(),
+            url: "https://api.example.com/v1/items".to_string(),
+            headers: Vec::new(),
+            body: None,
+        });
+        assert!(send.is_write());
+        assert_eq!(send.method_name(), "sendRequest");
+        assert_eq!(send.audit_tool_name(), "send_request");
+        assert_eq!(
             ControlOperation::CreateAgentRule(CreateAgentRuleParams {
                 url_pattern: "https://api.example.com/*".to_string(),
                 methods: Vec::new(),
@@ -1120,6 +1179,12 @@ mod tests {
                 body: None,
                 json_set: BTreeMap::new(),
             }),
+            ControlOperation::SendRequest(SendRequestParams {
+                method: "POST".to_string(),
+                url: "https://api.example.com/v1/items".to_string(),
+                headers: Vec::new(),
+                body: None,
+            }),
             ControlOperation::CreateAgentRule(CreateAgentRuleParams {
                 url_pattern: "https://api.example.com/*".to_string(),
                 methods: Vec::new(),
@@ -1153,6 +1218,7 @@ mod tests {
                 "clear_sessions",
                 "delete_sessions",
                 "replay_session",
+                "send_request",
                 "create_agent_rule",
                 "list_agent_rules",
                 "remove_agent_rules",
@@ -1201,6 +1267,22 @@ mod tests {
         .action_summary();
         assert!(rule.contains("setRequestHeader"));
         assert!(!rule.contains("RULE_SECRET"));
+
+        let send = ControlOperation::SendRequest(SendRequestParams {
+            method: "post".to_string(),
+            url: "https://api.example.com/v1/items?token=QUERY_SECRET".to_string(),
+            headers: vec![HeaderOverride {
+                name: "Authorization".to_string(),
+                value: "Bearer HEADER_SECRET".to_string(),
+            }],
+            body: Some("BODY_SECRET".to_string()),
+        })
+        .action_summary();
+        assert!(send.contains("POST"));
+        assert!(send.contains("https://api.example.com/v1/items"));
+        assert!(!send.contains("QUERY_SECRET"));
+        assert!(!send.contains("HEADER_SECRET"));
+        assert!(!send.contains("BODY_SECRET"));
     }
 
     #[test]

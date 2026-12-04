@@ -1583,6 +1583,21 @@ export function AgentAccessSection({
                   />
                 </SettingsRow>
                 <SettingsRow
+                  itemId="agent-compose-requests"
+                  label={t("settingsPage.agentAccess.composeRequestsLabel")}
+                  description={t("settingsPage.agentAccess.composeRequestsDescription")}
+                >
+                  <AgentCapabilityModeSelect
+                    capability="composeRequests"
+                    mode={capabilityMode(
+                      draft.permissions,
+                      draft.grantRequestPolicy,
+                      "composeRequests",
+                    )}
+                    onChange={(mode) => updateCapabilityMode("composeRequests", mode)}
+                  />
+                </SettingsRow>
+                <SettingsRow
                   itemId="agent-manage-rules"
                   label={t("settingsPage.agentAccess.manageRulesLabel")}
                   description={t("settingsPage.agentAccess.manageRulesDescription")}

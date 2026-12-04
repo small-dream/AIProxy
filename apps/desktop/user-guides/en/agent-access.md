@@ -1,6 +1,6 @@
 # Agent Access (MCP) Guide
 
-Agent Access lets Codex, Claude Code, and Cursor query captured traffic from AIProxy through a local MCP service. With explicit permission, the Agent can also complete first-time setup, manage certificates and SSL, start or stop capture, control the system proxy, clean sessions, replay requests, create short-lived temporary rules, and run Rewrite / Map Local automation experiments with recorded evidence. It is useful when a coding agent should reason from real requests, responses, and timing data without exporting HAR files or copying requests one by one.
+Agent Access lets Codex, Claude Code, and Cursor query captured traffic from AIProxy through a local MCP service. With explicit permission, the Agent can also complete first-time setup, manage certificates and SSL, start or stop capture, control the system proxy, clean sessions, replay requests or send composed requests through the proxy, create short-lived temporary rules, and run Rewrite / Map Local automation experiments with recorded evidence. It is useful when a coding agent should reason from real requests, responses, and timing data without exporting HAR files or copying requests one by one.
 
 When AIProxy itself has a setup, certificate, capture, system-proxy, or Agent Access failure, the Agent can call `diagnose_ai_proxy_issue` for bounded status and log evidence, likely causes, and concrete fixes. This diagnoses AIProxy, not application traffic; use the session tools for request and response analysis.
 
@@ -128,7 +128,8 @@ Base control permissions:
 | Control the system proxy | Enable or release the system proxy; the proxy must already be running before it is enabled |
 | Manage the root certificate | Generate or rotate the certificate, open the platform installer, revoke trust, and delete the certificate |
 | Delete sessions | Clear every session and body, or delete up to 200 sessions by ID in one call |
-| Replay captured requests | Resend one captured HTTP request directly to its original host and save the result as a new session |
+| Replay captured requests | Resend one captured HTTP request directly to its original host and save the result as a new session; replays bypass all rules |
+| Send composed requests through AIProxy | Compose a new request and send it through the local AIProxy listener so Rewrite, Map, DNS, throttling, and breakpoints apply; this can target arbitrary hosts |
 | Create temporary rules | Create, list, and remove whitelisted temporary Agent rules; user-defined rules remain read-only; this still uses only the legacy `manageRules` grant |
 
 Automation permissions:
@@ -175,6 +176,19 @@ Two limits matter:
 - Only query parameters may change the URL; the target host must exactly match the original session. The Agent cannot use replay to send traffic to a different host.
 
 Only one replay may run at a time, with at most 10 per minute; exceeding the budget returns `RATE_LIMITED`. A successful replay is saved as a new session with `timingSource=agentReplay`. If sending fails before a response session exists, it returns `REPLAY_FAILED` and does not fabricate a session. If the captured request body was truncated, the Agent must provide a complete `body` override rather than silently sending incomplete content.
+
+### Send a request through the proxy
+
+`send_request` lets the Agent compose `method`, `url`, `headers`, and `body`; the desktop app sends the request to the local AIProxy listener instead of dialing upstream directly. The request traverses Rewrite, Map, DNS, throttling, and breakpoints, and is persisted as a normal session. The tool returns `newSessionId`; call `get_session` for headers, body, timing, and `ruleTraces`. **A successful response does not prove a rule matched** — inspect the new session's rule traces.
+
+Prerequisites:
+
+- `composeRequests` is enabled and AIProxy is capturing; a stopped proxy returns `PROXY_NOT_RUNNING`. This permission is independent of `sendRequests` and is not enabled by replay access.
+- HTTPS also requires SSL interception and a root certificate; otherwise the tool returns `SSL_INTERCEPTION_DISABLED` or `CERTIFICATE_UNAVAILABLE`.
+- The body is limited to 1 MiB and binary file uploads are not supported. The Agent cannot set `Host`, `Content-Length`, `Transfer-Encoding`, `Proxy-*`, HTTP/2 pseudo-headers, or internal `x-aiproxy-*` headers.
+- Link-local and cloud-metadata addresses (`169.254.0.0/16`, `fe80::/10`) are rejected. The target is also resolved before sending; aliases of AIProxy's own listener port are rejected to prevent recursion. Redirects are not followed; 3xx responses are returned as-is.
+
+Only one `send_request` may run at a time, with at most 20 per minute; exceeding the budget returns `RATE_LIMITED`. It creates a real outbound request, so non-idempotent methods must be explicitly requested by you. A breakpoint can pause the request until it times out. `captured=false` means no finalized captured session was correlated within the wait window; the reason is listed in `limitations`. The client waits up to 45 seconds. If it returns `SEND_REQUEST_OUTCOME_UNKNOWN`, the proxy may still be processing the request: do not retry a non-idempotent request; inspect the latest sessions first.
 
 ### Temporary Agent rules
 

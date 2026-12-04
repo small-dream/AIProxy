@@ -138,6 +138,7 @@ export const enMessages = {
     agentControlRemoveCertificateTrust: "removed the root certificate",
     agentControlRemoveAgentRules: "removed temporary Agent rules",
     agentControlReplaySession: "replayed a captured request",
+    agentControlSendRequest: "sent a request through AIProxy",
     agentControlSetSystemProxy: "changed the system proxy",
     agentControlSetThrottleProfile: "changed workspace-wide throttling",
     agentControlSetThrottleEndpoint: "changed endpoint throttling",
@@ -386,6 +387,9 @@ export const enMessages = {
       sendRequestsLabel: "Replay captured requests",
       sendRequestsDescription:
         "Let the Agent resend a captured request to its original host with edited headers, query parameters, or body. Replays go directly to the upstream and do not run AIProxy rules.",
+      composeRequestsLabel: "Send composed requests through AIProxy",
+      composeRequestsDescription:
+        "Let the Agent compose a new request and send it through the local AIProxy listener, where Rewrite, Map, DNS, throttling, and breakpoints apply. This is separate from replay and can target arbitrary hosts.",
       manageRulesLabel: "Create temporary rules",
       manageRulesDescription:
         "Let the Agent create short-lived request or response rules for this running AIProxy instance. Rules expire automatically, disappear after restart, and are marked on the Rules page.",
@@ -419,7 +423,7 @@ export const enMessages = {
       permissionGroupDangerousDescription: "Actions that delete data or cannot be undone.",
       permissionGroupModifyRequests: "Modify requests",
       permissionGroupModifyRequestsDescription:
-        "Send requests upstream, create temporary rules, or run proxy verification.",
+        "Send requests directly or through AIProxy, create temporary rules, or run proxy verification.",
       permissionGroupReadData: "Read data",
       permissionGroupReadDataDescription:
         "Traffic metadata, bodies, WebSocket messages, and exports.",

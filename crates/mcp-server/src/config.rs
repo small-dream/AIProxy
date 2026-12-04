@@ -67,6 +67,11 @@ pub struct AgentAccessPermissions {
     /// Allow replaying captured requests against their original upstream host.
     #[serde(default)]
     pub send_requests: bool,
+    /// Allow composing and sending new requests through the local AIProxy
+    /// listener. Separate from replay so a host-locked replay grant never
+    /// authorizes arbitrary composed targets.
+    #[serde(default)]
+    pub compose_requests: bool,
     /// Allow creating and removing temporary in-memory Agent rules.
     #[serde(default)]
     pub manage_rules: bool,
@@ -106,6 +111,7 @@ impl Default for AgentAccessPermissions {
             manage_certificates: false,
             delete_sessions: false,
             send_requests: false,
+            compose_requests: false,
             manage_rules: false,
             manage_automation: false,
             manage_user_automation: false,
@@ -131,6 +137,7 @@ impl AgentAccessPermissions {
             AgentCapability::ManageCertificates => self.manage_certificates,
             AgentCapability::DeleteSessions => self.delete_sessions,
             AgentCapability::SendRequests => self.send_requests,
+            AgentCapability::ComposeRequests => self.compose_requests,
             AgentCapability::ManageRules => self.manage_rules,
             AgentCapability::ManageAutomation => self.manage_automation,
             AgentCapability::ManageUserAutomation => self.manage_user_automation,
@@ -241,7 +248,7 @@ impl Default for AgentAccessConfig {
 
 fn default_grant_request_policy(
 ) -> std::collections::BTreeMap<AgentCapability, AgentGrantRequestPolicy> {
-    const CAPABILITIES: [AgentCapability; 18] = [
+    const CAPABILITIES: [AgentCapability; 19] = [
         AgentCapability::ReadSessions,
         AgentCapability::ReadBodies,
         AgentCapability::ReadRawBodies,
@@ -253,6 +260,7 @@ fn default_grant_request_policy(
         AgentCapability::ManageCertificates,
         AgentCapability::DeleteSessions,
         AgentCapability::SendRequests,
+        AgentCapability::ComposeRequests,
         AgentCapability::ManageRules,
         AgentCapability::ManageAutomation,
         AgentCapability::ManageUserAutomation,
@@ -689,6 +697,7 @@ mod tests {
         assert!(!loaded.permissions.manage_cross_host_mappings);
         assert!(!loaded.permissions.manage_proxied_verification);
         assert!(!loaded.permissions.manage_global_automation);
+        assert!(!loaded.permissions.compose_requests);
         assert!(!loaded.permissions.manage_throttling);
     }
 

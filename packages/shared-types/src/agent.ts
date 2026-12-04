@@ -12,6 +12,7 @@ export type AgentAccessPermissions = {
   manageCertificates: boolean;
   deleteSessions: boolean;
   sendRequests: boolean;
+  composeRequests: boolean;
   manageRules: boolean;
   manageAutomation: boolean;
   manageUserAutomation: boolean;

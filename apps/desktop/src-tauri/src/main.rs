@@ -28,6 +28,7 @@ mod agent_control_listener;
 mod agent_grants;
 mod agent_replay;
 mod agent_rules;
+mod agent_send;
 mod agent_status;
 mod agent_throttling;
 mod automation;

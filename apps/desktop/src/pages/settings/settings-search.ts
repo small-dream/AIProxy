@@ -37,6 +37,7 @@ const AGENT_PERMISSION_SEARCH_KEYWORDS: Partial<Record<AgentPermissionKey, reado
   ],
   deleteSessions: ["delete", "clear", "sessions", "bodies", "删除", "清空", "会话", "响应体"],
   sendRequests: ["replay", "request", "upstream", "重放", "请求", "上游"],
+  composeRequests: ["compose", "send", "request", "proxy", "发送", "构造", "请求", "代理"],
   manageRules: ["rule", "rewrite", "map", "temporary", "规则", "改写", "映射", "临时"],
   manageAutomation: ["automation", "rewrite", "map", "mock", "自动化", "改写", "映射"],
   manageUserAutomation: ["user", "automation", "rollback", "用户", "自动化", "回滚"],

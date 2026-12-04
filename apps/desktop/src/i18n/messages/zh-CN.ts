@@ -140,6 +140,7 @@ export const zhCNMessages: Messages = {
     agentControlRemoveCertificateTrust: "移除根证书",
     agentControlRemoveAgentRules: "移除临时 Agent 规则",
     agentControlReplaySession: "重放已捕获请求",
+    agentControlSendRequest: "通过 AIProxy 发送请求",
     agentControlSetSystemProxy: "修改系统代理",
     agentControlSetThrottleProfile: "修改工作区全局弱网",
     agentControlSetThrottleEndpoint: "修改接口弱网模拟",
@@ -381,6 +382,9 @@ export const zhCNMessages: Messages = {
       sendRequestsLabel: "重放已捕获请求",
       sendRequestsDescription:
         "允许 Agent 修改消息头、查询参数或消息体后，把已捕获请求重新发送到原始主机。重放会直连上游，不执行 AIProxy 规则。",
+      composeRequestsLabel: "通过 AIProxy 发送构造请求",
+      composeRequestsDescription:
+        "允许 Agent 自行构造请求并通过本地 AIProxy 监听端口发送，经过 Rewrite、Map、DNS、弱网和断点。它与重放分开授权，可访问任意主机。",
       manageRulesLabel: "创建临时规则",
       manageRulesDescription:
         "允许 Agent 为当前运行的 AIProxy 创建短期请求或响应规则。规则会自动过期，应用重启后消失，并会在规则页标记来源。",
@@ -411,7 +415,8 @@ export const zhCNMessages: Messages = {
       permissionGroupDangerous: "危险操作",
       permissionGroupDangerousDescription: "会删除数据或无法撤销的操作。",
       permissionGroupModifyRequests: "修改请求",
-      permissionGroupModifyRequestsDescription: "向真实上游发送请求、创建临时规则或执行代理验证。",
+      permissionGroupModifyRequestsDescription:
+        "向真实上游直连发送、经 AIProxy 发送请求、创建临时规则或执行代理验证。",
       permissionGroupReadData: "读取数据",
       permissionGroupReadDataDescription: "流量元数据、消息体、WebSocket 消息与导出。",
       permissionMatrixDescription:

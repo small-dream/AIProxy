@@ -31,6 +31,7 @@ const ACTION_LABEL_KEYS: Record<string, TranslationKey> = {
   removeAgentRules: "appShell.agentControlRemoveAgentRules",
   removeCertificateTrust: "appShell.agentControlRemoveCertificateTrust",
   replaySession: "appShell.agentControlReplaySession",
+  sendRequest: "appShell.agentControlSendRequest",
   setSystemProxy: "appShell.agentControlSetSystemProxy",
   setThrottleProfile: "appShell.agentControlSetThrottleProfile",
   setThrottleEndpoint: "appShell.agentControlSetThrottleEndpoint",

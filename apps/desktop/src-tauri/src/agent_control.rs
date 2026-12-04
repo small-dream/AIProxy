@@ -705,8 +705,10 @@ fn preflight_request_with_extra(
         ));
     }
     ensure_permission(&config, &request.operation, extra_permissions)?;
-    let grants = ensure_approved_grants(&config, request, extra_permissions)?;
+    // Validate parameters before asking the user to approve anything, so an
+    // invalid or impossible action never consumes an approval.
     validate_operation(&request.operation)?;
+    let grants = ensure_approved_grants(&config, request, extra_permissions)?;
 
     if request.operation.is_write() {
         let audit = AuditLog::new(data_dir.join("agent-audit.jsonl"));
@@ -1030,6 +1032,15 @@ async fn dispatch(
                 ControlError::new(
                     "INTERNAL_ERROR",
                     format!("serialize replay result: {error}"),
+                )
+            })
+        }
+        ControlOperation::SendRequest(params) => {
+            let result = crate::agent_send::send_request(Arc::clone(&state), params).await?;
+            serde_json::to_value(result).map_err(|error| {
+                ControlError::new(
+                    "INTERNAL_ERROR",
+                    format!("serialize send_request result: {error}"),
                 )
             })
         }
@@ -1757,6 +1768,7 @@ fn control_permission_enabled(config: &AgentAccessConfig, permission: ControlPer
         ControlPermission::ManageCertificates => config.permissions.manage_certificates,
         ControlPermission::DeleteSessions => config.permissions.delete_sessions,
         ControlPermission::SendRequests => config.permissions.send_requests,
+        ControlPermission::ComposeRequests => config.permissions.compose_requests,
         ControlPermission::ManageRules => config.permissions.manage_rules,
         ControlPermission::ManageAutomation => config.permissions.manage_automation,
         ControlPermission::ManageUserAutomation => config.permissions.manage_user_automation,
@@ -1778,6 +1790,7 @@ fn capability_for_control_permission(permission: ControlPermission) -> AgentCapa
         ControlPermission::ManageCertificates => AgentCapability::ManageCertificates,
         ControlPermission::DeleteSessions => AgentCapability::DeleteSessions,
         ControlPermission::SendRequests => AgentCapability::SendRequests,
+        ControlPermission::ComposeRequests => AgentCapability::ComposeRequests,
         ControlPermission::ManageRules => AgentCapability::ManageRules,
         ControlPermission::ManageAutomation => AgentCapability::ManageAutomation,
         ControlPermission::ManageUserAutomation => AgentCapability::ManageUserAutomation,
@@ -1797,6 +1810,7 @@ fn permission_name(permission: ControlPermission) -> &'static str {
         ControlPermission::ManageCertificates => "manageCertificates",
         ControlPermission::DeleteSessions => "deleteSessions",
         ControlPermission::SendRequests => "sendRequests",
+        ControlPermission::ComposeRequests => "composeRequests",
         ControlPermission::ManageRules => "manageRules",
         ControlPermission::ManageAutomation => "manageAutomation",
         ControlPermission::ManageUserAutomation => "manageUserAutomation",
@@ -1809,6 +1823,7 @@ fn permission_name(permission: ControlPermission) -> &'static str {
 
 fn validate_operation(operation: &ControlOperation) -> Result<(), ControlError> {
     match operation {
+        ControlOperation::SendRequest(params) => crate::agent_send::validate_params(params)?,
         ControlOperation::GetThrottleStatus(params) => {
             if let Some(id) = &params.workspace_id {
                 validate_id(id, "workspaceId")?;

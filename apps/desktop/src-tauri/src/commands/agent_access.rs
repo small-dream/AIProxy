@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 const SKILL_MARKER: &str = "<!-- aiproxy-managed-skill: v1 -->";
-const AGENT_SKILL_VERSION: &str = "4.1";
+const AGENT_SKILL_VERSION: &str = "4.2";
 const SKILL_CONTENT: &str = include_str!("../../resources/agent-skill/aiproxy/SKILL.md");
 const MAX_AUDIT_ENTRIES: usize = 200;
 
@@ -353,6 +353,11 @@ pub async fn revoke_agent_control_permissions(
                 false,
             ),
             (
+                config.permissions.compose_requests,
+                AgentCapability::ComposeRequests,
+                false,
+            ),
+            (
                 config.permissions.manage_rules,
                 AgentCapability::ManageRules,
                 false,
@@ -404,6 +409,7 @@ pub async fn revoke_agent_control_permissions(
         config.permissions.manage_certificates = false;
         config.permissions.delete_sessions = false;
         config.permissions.send_requests = false;
+        config.permissions.compose_requests = false;
         config.permissions.manage_rules = false;
         config.permissions.manage_automation = false;
         config.permissions.manage_user_automation = false;
@@ -418,6 +424,7 @@ pub async fn revoke_agent_control_permissions(
             AgentCapability::ManageCertificates,
             AgentCapability::DeleteSessions,
             AgentCapability::SendRequests,
+            AgentCapability::ComposeRequests,
             AgentCapability::ManageRules,
             AgentCapability::ManageAutomation,
             AgentCapability::ManageUserAutomation,

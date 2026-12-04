@@ -38,6 +38,7 @@ const defaultPermissions = {
   manageCertificates: false,
   deleteSessions: false,
   sendRequests: false,
+  composeRequests: false,
   manageRules: false,
   manageAutomation: false,
   manageUserAutomation: false,
@@ -81,7 +82,7 @@ const fallbackClients: AgentAccessSettings["clients"] = [
     skillInstalled: false,
     skillManaged: false,
     skillVersion: null,
-    bundledSkillVersion: "3.6",
+    bundledSkillVersion: "4.2",
     configFormat: "toml",
     configSnippet:
       '[mcp_servers.aiproxy]\ncommand = "<path-to-aiproxy-mcp>"\nargs = ["--data-dir", "<path-to-aiproxy-data>"]\n',
@@ -95,7 +96,7 @@ const fallbackClients: AgentAccessSettings["clients"] = [
     skillInstalled: false,
     skillManaged: false,
     skillVersion: null,
-    bundledSkillVersion: "3.6",
+    bundledSkillVersion: "4.2",
     configFormat: "json",
     configSnippet: JSON.stringify(
       {
@@ -120,7 +121,7 @@ const fallbackClients: AgentAccessSettings["clients"] = [
     skillInstalled: false,
     skillManaged: false,
     skillVersion: null,
-    bundledSkillVersion: "3.6",
+    bundledSkillVersion: "4.2",
     configFormat: "json",
     configSnippet: JSON.stringify(
       {

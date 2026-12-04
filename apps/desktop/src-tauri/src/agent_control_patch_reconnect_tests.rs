@@ -87,7 +87,10 @@ async fn call_tool(
     let result = result.unwrap();
     let envelope = &result["structuredContent"];
     assert_eq!(envelope["ok"], true, "{result}");
-    assert_eq!(envelope["meta"]["schemaVersion"], "4.0");
+    assert_eq!(
+        envelope["meta"]["schemaVersion"],
+        aiproxy_mcp::protocol::MCP_TOOL_SCHEMA_VERSION
+    );
     envelope["data"].clone()
 }
 

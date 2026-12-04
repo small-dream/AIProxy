@@ -387,7 +387,7 @@ TLS 证书缓存机制：
 
 职责：
 
-- 通过 `aiproxy-mcp` stdio sidecar 向 Codex、Claude Code、Cursor 暴露 40 个工具（schema `4.0`），包括 3 个需要独立授权的弱网工具
+- 通过 `aiproxy-mcp` stdio sidecar 向 Codex、Claude Code、Cursor 暴露 41 个工具（schema `4.1`），包括 3 个需要独立授权的弱网工具
 - 复用 `aiproxy-db` 的会话检索、详情、Body、WebSocket、Insights 与规则 trace 查询
 - 在 sidecar 内强制执行 Agent Access 权限、统一脱敏、字段提取、返回上限、cursor 分页与审计
 - 新增共享 crate `aiproxy-agent-control`，定义本地控制协议 v4、请求/响应信封、操作 DTO、临时授权模型、权限、错误码和描述文件格式
@@ -438,7 +438,7 @@ TLS 证书缓存机制：
 - 只读 `get_app_status` 不自动启动应用；应用未运行时，可按权限由写工具拉起桌面端。应用运行时，写工具等待原进程恢复入口。控制通道不可用时，只读工具仍按原有数据库/心跳路径工作。
 - 控制协议 v4 的 `ControlRequest` 包含 `clientName`、`clientVersion`、`agentInstanceId`、`grantIds` 与 `actionFingerprint`，并新增 `RequestAgentGrant` / `ConsumeAgentGrant`。桌面端与 sidecar 必须同步升级；未知操作和版本不一致返回带升级/重启提示的 `CONTROL_UNAVAILABLE`。
 - 操作 `readDiagnosticLogs` 复用本地控制协议，不新增权限。桌面端只读取当前日志前缀下最近 15 个日滚动文件与 `agent-audit.jsonl`，单次最多 120 行 / 64 KiB / 40 条审计；sidecar 再执行脱敏与单行截断，不开放任意路径。
-- additive 写操作 `replaySession`、`createAgentRule`、`listAgentRules`、`removeAgentRules` 同样复用本地控制协议 v4，分别要求 `sendRequests` 与 `manageRules`；自动化操作 `listAutomationResources`、`getAutomationResource`、`validateAutomationPlan`、`applyAutomationPlan`、`verifyAutomationChange`、`getAutomationChange`、`rollbackAutomationChange`、`clearAgentAutomation` 复用本地控制协议 v4 并要求 `manageAutomation`，目标资源与代理验证在桌面端继续做细粒度权限检查。
+- additive 写操作 `replaySession`、`sendRequest`、`createAgentRule`、`listAgentRules`、`removeAgentRules` 同样复用本地控制协议 v4，分别要求 `sendRequests`、`composeRequests` 与 `manageRules`；自动化操作 `listAutomationResources`、`getAutomationResource`、`validateAutomationPlan`、`applyAutomationPlan`、`verifyAutomationChange`、`getAutomationChange`、`rollbackAutomationChange`、`clearAgentAutomation` 复用本地控制协议 v4 并要求 `manageAutomation`，目标资源与代理验证在桌面端继续做细粒度权限检查。
 - 审计日志在动作前确认可写，失败返回 `AUDIT_UNAVAILABLE` 且不执行；控制动作由桌面端作为权威写入点，成功与失败都记录工具、动作摘要、真实客户端身份、耗时和错误码，不记录凭据或 Body。sidecar 不重复记录已由桌面端执行的控制动作。
 - 撤回权限或授权只停止后续调用，不撤销已经执行的副作用。抓包、系统代理、证书信任、legacy Agent 规则和 Agent 自动化资源必须分别停止、恢复或清理；15 分钟授权到期也不会自动删除已经创建的持久资源。
 

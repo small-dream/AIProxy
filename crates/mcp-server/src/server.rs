@@ -17,8 +17,8 @@ use rmcp::{tool, tool_handler, tool_router, RoleServer, ServerHandler};
 use crate::context::AppContext;
 use crate::control_client::ControlCaller;
 use crate::tools::agent::{
-    create_agent_rule, list_agent_rules, remove_agent_rules, replay_session,
-    CreateAgentRuleRequest, RemoveAgentRulesRequest, ReplaySessionRequest,
+    create_agent_rule, list_agent_rules, remove_agent_rules, replay_session, send_request,
+    CreateAgentRuleRequest, RemoveAgentRulesRequest, ReplaySessionRequest, SendRequestRequest,
 };
 use crate::tools::automation::{
     apply_automation_plan, clear_agent_automation, get_automation_change, get_automation_resource,
@@ -1121,6 +1121,66 @@ impl AiProxyMcpServer {
                 &self.state,
                 &context,
                 "replay_session",
+                Some(&summary),
+                error,
+                started,
+            ),
+        }
+    }
+
+    #[tool(
+        name = "send_request",
+        title = "Send request through proxy",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        ),
+        output_schema = crate::protocol::envelope_output_schema(),
+        description = "Send one Agent-composed HTTP request through the live local AIProxy listener, then return the correlated captured session id. Unlike replay_session, the request traverses the proxy, so Rewrite, Map, DNS, throttling, and breakpoints may change the request or response. Requires composeRequests and a running proxy; HTTPS requires SSL interception and a root certificate. Only one request runs at a time and the limit is 20 per minute. Non-idempotent methods need an explicit user request in the current conversation. Use get_session with newSessionId for headers, body, timing, and rule traces."
+    )]
+    async fn send_request_tool(
+        &self,
+        Parameters(request): Parameters<SendRequestRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let started = Instant::now();
+        let target = request.url.split('?').next().unwrap_or(&request.url);
+        let mut target = target.chars().take(240).collect::<String>();
+        if request.url.split('?').next().unwrap_or("").chars().count() > 240 {
+            target.push('…');
+        }
+        let summary = format!(
+            "Send {} {} through the AIProxy proxy",
+            request.method.trim().to_ascii_uppercase(),
+            target
+        );
+        let (client_name, client_version) = client_identity(&context);
+        match send_request(
+            &self.state,
+            request,
+            ControlCaller {
+                name: &client_name,
+                version: &client_version,
+            },
+        )
+        .await
+        {
+            Ok((data, meta)) => finish_success_with_summary(
+                &self.state,
+                &context,
+                "send_request",
+                Some(&summary),
+                data,
+                meta,
+                started,
+                false,
+            ),
+            Err(error) => finish_error_with_summary(
+                &self.state,
+                &context,
+                "send_request",
                 Some(&summary),
                 error,
                 started,

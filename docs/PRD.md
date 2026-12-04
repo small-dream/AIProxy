@@ -403,13 +403,13 @@ flowchart LR
 - 批量执行集合内请求并展示逐条结果
 - 页面级结构见 `docs/PAGE_BLUEPRINTS.md` 第 10 节
 
-### 9.11 Agent Access / MCP — `已实现（读取 + 受控操作 + 受控诊断 + 自动化实验闭环）`
+### 9.11 Agent Access / MCP — `已实现（读取 + 受控操作 + 受控诊断 + 代理内发送 + 自动化实验闭环）`
 
 目标：
 
 - 让 Codex、Claude Code、Cursor 等本地 Agent 直接查询已持久化抓包，减少 HAR、cURL、Body 的人工搬运
 - 让 Agent 在用户授权后完成首次安装、证书、SSL、抓包启停、系统代理与 Session 清理，并复用桌面端业务逻辑
-- 让 Agent 在不经过代理与规则的前提下重放单条已捕获 HTTP 请求，并通过受控自动化计划创建、验证、回滚与清理 Rewrite / Map Local 资源
+- 让 Agent 在不经过代理与规则的前提下重放单条已捕获 HTTP 请求，也能构造新请求并通过本地代理发送，让 Rewrite / Map / DNS / 弱网 / 断点参与后再读取证据；通过受控自动化计划创建、验证、回滚与清理 Rewrite / Map Local 资源
 - 让自动化结果具备可核验的证据等级：离线变换、经过真实代理管线的受控请求、真实客户端会话，并明确每级证据能证明与不能证明的边界
 - 让 Agent 在 AIProxy 自身设置、证书、抓包、系统代理或控制通道出问题时，基于受限、脱敏的状态与日志摘要给出原因和解决步骤，而不是要求用户手工复制日志
 - 通过 Agent Skill 约束查询范围、证据引用、脱敏与提示注入防护
@@ -417,22 +417,23 @@ flowchart LR
 
 范围：
 
-- 工具契约 `4.0`，共 40 个工具，其中 3 个弱网工具使用独立的 `manageThrottling` 权限，该权限默认禁止
+- 工具契约 `4.1`，共 41 个工具，其中 3 个弱网工具使用独立的 `manageThrottling` 权限，该权限默认禁止
 - 11 个读取工具：`list_workspaces`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`get_insights`、`compare_sessions`、`export_session_as_curl`
 - 2 个只读诊断工具：`get_app_status` 返回应用/控制通道、抓包、证书、工作区与系统代理状态；`diagnose_ai_proxy_issue` 返回状态、受限应用日志摘要、元数据审计错误、`findings[]` 与 `nextActions[]`
 - 1 个 legacy 只读工具：`list_agent_rules` 只列内存临时 Agent 规则，不返回用户规则；与 `create_agent_rule`、`remove_agent_rules` 继续只使用旧 `manageRules` 权限
-- 12 个控制工具：`configure_workspace`、`start_capture`、`stop_capture`、`set_system_proxy`、`generate_certificate`、`open_certificate_installer`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`replay_session`、`create_agent_rule`、`remove_agent_rules`
+- 13 个控制工具：`configure_workspace`、`start_capture`、`stop_capture`、`set_system_proxy`、`generate_certificate`、`open_certificate_installer`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`replay_session`、`send_request`、`create_agent_rule`、`remove_agent_rules`
 - 11 个自动化工具：`list_automation_resources`、`get_automation_resource`、`validate_automation_plan`、`apply_automation_plan`、`verify_automation_change`、`get_automation_change`、`rollback_automation_change`、`clear_agent_automation`、`create_session_patch`、`extend_session_patch`、`wait_for_session_patch`
 - 会话 JSON 字段搜索支持按字段名发现路径、按 JSONPath 精确筛选及按类型比较标量；返回可见字段和扫描统计，并支持在固定完成水位内分页续查。
 - 会话等待按完成顺序交付，支持限量续查和超时后继续等待。历史搜索与改写验证共享完成水位，旧水位可通过补查保留会话过渡。
 - 支持从已有会话预览或创建临时 JSON 响应改写。字段查找、匹配范围推导和 HTTP/2 预检在写入前完成，结果包含规则到期时间及运行时证据。
 - 桌面端集中管理 Patch 的创建、续期与验证。MCP 断开后，保持桌面端运行，重连即可凭原 `changeId` 检查断线期间的会话或从上次水位继续。会话临时改写支持按规则 ID 幂等续期，或在到期后通过预检恢复。可等待真实客户端会话，并结合改写追踪和响应 JSON 字段自动保存外部证据。
-- 权限分为旧控制权限 `controlCapture`、`controlSystemProxy`、`manageCertificates`、`deleteSessions`、`sendRequests`、`manageRules`，新增自动化权限 `manageAutomation`、`manageUserAutomation`、`manageScripts`、`manageCrossHostMappings`、`manageProxiedVerification`、`manageGlobalAutomation`，以及独立弱网权限 `manageThrottling`；全部默认关闭
+- 权限分为旧控制权限 `controlCapture`、`controlSystemProxy`、`manageCertificates`、`deleteSessions`、`sendRequests`、`composeRequests`、`manageRules`，新增自动化权限 `manageAutomation`、`manageUserAutomation`、`manageScripts`、`manageCrossHostMappings`、`manageProxiedVerification`、`manageGlobalAutomation`，以及独立弱网权限 `manageThrottling`；全部默认关闭
 - 新权限与旧授权隔离：升级不会把 `manageRules` 推导为任何新权限；配置内存契约版本为 `5`，磁盘兼容信封仍为 `2`，缺失字段按 `false` 归一化
 - 可请求临时授权的能力使用 `禁止 / 请求时询问 / 始终允许` 三态；`readSessions` 没有独立 grant 消费链路，只提供 `禁止 / 始终允许`，旧配置中的 `ask` 会归一化为 `deny`。高风险能力默认禁止；`请求时询问` 只在具体动作上申请限时授权，不能绕过静态权限、根目录、origin、TTL 或频率限制
 - 限时授权绑定 sidecar 实例、客户端名称/版本、能力与动作指纹；一次性授权 60 秒内允许 1 次，可重复授权 15 分钟内最多 50 次，非幂等与高风险动作只允许一次。应用重启后临时授权全部失效
 - 支持全局审批对话框与系统通知、待审批/有效授权列表、单条撤销；多能力动作按缺失能力分别绑定授权，重放审批展示解析后的实际 host、path 和最终方法；立即收回控制会关闭全部控制与自动化权限、清除临时授权并返回仍在生效的抓包、系统代理、证书和 Agent 资源
 - `replay_session` 直连原始上游 host，严格锁定 host，串行发送且每分钟最多 10 次；它不经过抓包端口，也不执行用户或 Agent 规则。重放结果作为 `timingSource=agentReplay` 的新会话持久化，失败时返回结构化原因
+- `send_request` 由 Agent 构造 method / URL / headers / body，桌面端把它发往本地 AIProxy 监听端口，经 Rewrite / Map / DNS / 弱网 / 断点后持久化为新会话；串行执行且每分钟最多 20 次，HTTPS 需要 SSL 拦截与根证书。它使用独立的 `composeRequests` 权限，不复用重放的主机锁定授权；用于构造请求并验证规则，不替代 `replay_session` 的直连语义
 - 自动化计划先 `validate` 再 `apply`。客户端仅提交 `planId`，sidecar 展开计划与校验快照并保留原幂等键；计划最多 100 项、序列化不超过 3 MiB、scope 首版仅支持 workspace
 - 自动化计划支持 Rewrite 与 Map Local 常驻资源的创建、更新和删除，以及临时资源的创建。独立弱网工具支持开关和切换工作区全局预设，也可针对具体接口临时设置延迟、上下行带宽和丢包率并验证会话追踪。
 - 常驻 Agent 资源写入 SQLite，临时资源进入运行时并由 TTL 自动清理；临时 TTL 范围 60-3600 秒、默认 600 秒，且首版只能新建，不能修改或删除既有资源
@@ -461,7 +462,7 @@ flowchart LR
 - Codex / Claude Code / Cursor 三客户端配置指引；均使用用户级全局配置，Claude Code 写入 `.claude.json`（遵循 `CLAUDE_CONFIG_DIR`）
 - 连接前选择权限预设（只读分析（默认值）/ 完全控制 / 自定义），新配置默认“只读分析”；首次选择“自定义”复制只读分析，预设只填写权限草稿且必须精确匹配，Body 关闭时提示 Agent 无法分析响应体
 - MCP 结果 `meta` 返回 `latestSessionAt`、`captureStatus` 与 `captureUpdatedAt`，让 Agent 能说明“数据截止 12:03”而不是假装实时
-- Agent Skill 使用英文 canonical 正文 + 中英双语触发词，并在 frontmatter 中版本化；当前 Skill 版本为 `3.6`
+- Agent Skill 使用英文 canonical 正文 + 中英双语触发词，并在 frontmatter 中版本化；当前 Skill 版本为 `4.2`
 - AIProxy 管理的旧 Skill 在应用启动时自动升级；缺失文件不创建、自定义 Skill 不覆盖，旧版应用不会降级更新版 Skill
 - 默认脱敏，支持 JWT/PII/设备 ID 格式识别与稳定哈希关联；`readRawBodies` 为独立高风险开关
 - 明确数据流向：AIProxy 不上传抓包，但 Agent 读取后会把内容发送给对应模型服务商；`始终允许` 的控制操作不弹应用内确认，`请求时询问` 的控制必须先通过全局审批卡；删除类和撤销证书信任仍要求当前对话明确请求

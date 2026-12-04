@@ -2356,7 +2356,7 @@ type ShowLogFileOutput = string; // 日志文件的绝对路径
 - 调用时先确保日志目录与文件存在（不存在则创建），再通过 `tauri-plugin-opener` 的 `reveal_item_in_dir` 在文件管理器中定位该文件（macOS Finder / Windows Explorer / Linux 文件管理器）
 - 目录创建、文件准备或 reveal 失败时返回错误字符串，前端以 Snackbar 提示
 
-## 6.14 Agent Access / MCP Commands — `已实现（读取 + 受控操作 + 限时授权 + 受控诊断 + 自动化实验，工具契约 4.0）`
+## 6.14 Agent Access / MCP Commands — `已实现（读取 + 受控操作 + 限时授权 + 受控诊断 + 代理内发送 + 自动化实验，工具契约 4.1）`
 
 Agent Access 让 Codex、Claude Code、Cursor 等本地 Agent 通过 `aiproxy-mcp` stdio sidecar 读取已持久化流量，并按权限分组执行桌面控制。配置和审计文件位于 `aiproxy_db::connection::resolve_db_dir()`：
 
@@ -2390,6 +2390,7 @@ type AgentAccessSettings = {
     manageCertificates: boolean;
     deleteSessions: boolean;
     sendRequests: boolean;
+    composeRequests: boolean;
     manageRules: boolean;
     manageAutomation: boolean;
     manageUserAutomation: boolean;
@@ -2449,7 +2450,7 @@ type AgentClientInfo = {
 
 - 配置缺失时返回默认值（接入关闭；读取会话与脱敏 Body 开启，未脱敏 Body、WebSocket、导出、控制与自动化权限关闭），即新配置默认匹配“只读分析（默认值）”，不视为命令失败。
 - 内存配置契约版本为 `5`。为兼容旧只读 sidecar，磁盘文件仍使用 v2 信封；新增控制、自动化权限与 `grantRequestPolicy` 为 additive 字段，旧 sidecar 会忽略，新 desktop / sidecar 读取后在内存归一化为 v5。
-- 读取旧配置时会把缺失的控制与自动化权限补齐为 `false`，不产生隐式提权；旧 `manageRules` 不推导 `manageAutomation`、`manageUserAutomation`、`manageScripts`、`manageCrossHostMappings`、`manageProxiedVerification` 或 `manageGlobalAutomation`。`get_agent_access_settings.version` 返回归一化后的 `5`。
+- 读取旧配置时会把缺失的控制与自动化权限补齐为 `false`，不产生隐式提权；旧 `manageRules` 不推导 `manageAutomation`、`manageUserAutomation`、`manageScripts`、`manageCrossHostMappings`、`manageProxiedVerification` 或 `manageGlobalAutomation`；`sendRequests` 不推导 `composeRequests`。`get_agent_access_settings.version` 返回归一化后的 `5`。
 - `grantRequestPolicy` 为每项能力保存 `deny` 或 `ask`。UI 统一表达为 `禁止 / 请求时询问 / 始终允许`，其中 `始终允许` 映射到静态权限 `true`；高风险能力默认 `deny`。缺失策略按保守默认补齐，不改变已有静态权限。`readSessions` 没有独立的 grant 消费链路，其策略在读取时强制归一化为 `deny`，UI 只提供 `禁止 / 始终允许`；旧配置中的 `ask` 不会产生可执行的审批流程。
 - `automationApprovedRoots` 最多 10 个，只能通过 `pick_automation_approved_root` 的原生文件夹选择器添加；`automationApprovedRootStatuses` 返回路径当前是否存在且为目录，失效路径不会被静默删除。
 - `proxiedVerificationOrigins` 与 `automationCrossHostOrigins` 是两个独立的精确 origin 白名单；只接受 `http` / `https`，保存时规范化、排序、去重，每次最多 50 个。首版 `automationCrossHostOrigins` 仅预留给后续 Map Remote 写入。
@@ -2497,7 +2498,8 @@ type AgentCapability =
   | "readSessions" | "readBodies" | "readRawBodies" | "readWebSocket"
   | "exportSnapshots" | "controlCapture" | "controlSystemProxy"
   | "manageThrottling"
-  | "manageCertificates" | "deleteSessions" | "sendRequests" | "manageRules"
+  | "manageCertificates" | "deleteSessions" | "sendRequests" | "composeRequests"
+  | "manageRules"
   | "manageAutomation" | "manageUserAutomation" | "manageScripts"
   | "manageCrossHostMappings" | "manageProxiedVerification" | "manageGlobalAutomation";
 
@@ -2649,6 +2651,7 @@ type DoctorResult = {
       manageCertificates: boolean;
       deleteSessions: boolean;
       sendRequests: boolean;
+    composeRequests: boolean;
       manageRules: boolean;
       manageAutomation: boolean;
       manageUserAutomation: boolean;
@@ -2831,24 +2834,26 @@ type AgentAuditLog = {
 
 ### MCP stdio tool contract
 
-`aiproxy-mcp` 当前工具契约版本为 `4.0`，共 40 个工具：
+`aiproxy-mcp` 当前工具契约版本为 `4.1`，共 41 个工具：
 
 - 11 个读取工具：`list_workspaces`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`get_insights`、`compare_sessions`、`export_session_as_curl`。
 - 2 个只读诊断工具：`get_app_status`、`diagnose_ai_proxy_issue`。
 - 1 个受 `manageRules` 保护的 legacy 临时规则只读工具：`list_agent_rules`。
-- 12 个受权限保护的控制工具：`configure_workspace`、`start_capture`、`stop_capture`、`set_system_proxy`、`generate_certificate`、`open_certificate_installer`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`replay_session`、`create_agent_rule`、`remove_agent_rules`。
+- 13 个受权限保护的控制工具：`configure_workspace`、`start_capture`、`stop_capture`、`set_system_proxy`、`generate_certificate`、`open_certificate_installer`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`replay_session`、`send_request`、`create_agent_rule`、`remove_agent_rules`。
 - 11 个自动化工具（4 个只读、6 个写工具及 1 个支持预览与写入的工具）：`list_automation_resources`、`get_automation_resource`、`validate_automation_plan`、`apply_automation_plan`、`verify_automation_change`、`get_automation_change`、`rollback_automation_change`、`clear_agent_automation`、`create_session_patch`、`extend_session_patch`、`wait_for_session_patch`。
 - 3 个弱网工具：`get_throttle_status`、`set_throttle_profile`、`set_throttle_endpoint`。
 
-`v4.0` 是同步升级的破坏性工具合约：`apply_automation_plan` 只接受 `{planId}`，`create_session_patch` 同时承担单字段与多字段改写，`extend_session_patch` 与 `wait_for_session_patch` 取代旧续期 / 等待工具，退役的三个旧工具名不再注册。`get_session_body` 的 `findKeys` / `part="both"` 与 `compare_sessions.ignoreHeaders` 保持 v3.4 形态。
+`v4.0` 是同步升级的破坏性工具合约：`apply_automation_plan` 只接受 `{planId}`，`create_session_patch` 同时承担单字段与多字段改写，`extend_session_patch` 与 `wait_for_session_patch` 取代旧续期 / 等待工具，退役的三个旧工具名不再注册。`get_session_body` 的 `findKeys` / `part="both"` 与 `compare_sessions.ignoreHeaders` 保持 v3.4 形态。`v4.1` 是 additive 升级，只新增 `send_request`，不改变既有工具参数与结果。
 
-所有工具都声明 `title`、`description` 与 MCP annotations。读取工具为只读；配置、抓包、系统代理、证书和自动化写入关闭 `openWorldHint`；`generate_certificate`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`remove_agent_rules`、`rollback_automation_change` 与 `clear_agent_automation` 标记为破坏性；`replay_session` 标记为 `openWorldHint=true` 且非幂等，客户端应据此提示用户确认。`apply_automation_plan` 为幂等写操作，`verify_automation_change` 为非幂等写操作（代理模式会发起真实受控请求），但它不是破坏性操作。
+所有工具都声明 `title`、`description` 与 MCP annotations。读取工具为只读；配置、抓包、系统代理、证书和自动化写入关闭 `openWorldHint`；`generate_certificate`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`remove_agent_rules`、`rollback_automation_change` 与 `clear_agent_automation` 标记为破坏性；`replay_session` 与 `send_request` 标记为 `openWorldHint=true` 且非幂等，客户端应据此提示用户确认。`apply_automation_plan` 为幂等写操作，`verify_automation_change` 为非幂等写操作（代理模式会发起真实受控请求），但它不是破坏性操作。
 
 `replay_session` 产生的会话带 `timingSource=agentReplay`，继续直连原始上游并绕过全部规则，不能作为 Rewrite、Map 或任何规则已生效的证据。自动化证据必须来自 `verify_automation_change`，并明确标注 `offline` / `proxy` / `external` 证据等级及其限制。
 
+`send_request` 与 `replay_session` 是互补语义：`replay_session` 直连上游、绕过全部规则；`send_request` 由桌面端作为客户端，把 Agent 构造的请求发送到本地 AIProxy 监听端口，因此会经过 Rewrite、Map、DNS、弱网和断点，并由代理正常持久化为新会话（`timingSource=proxy`）。它用于“构造请求 → 验证规则/弱网/断点 → 读取证据”的闭环，而不是绕过规则复现。请求带内部关联头 `x-aiproxy-agent-request`，代理在转发上游前剥离；响应结果通过该关联头精确匹配新会话。
+
 以下控制权限默认关闭，`manageRules` 不推导任何其他权限：
 
-- 旧控制组：`controlCapture`、`controlSystemProxy`、`manageCertificates`、`deleteSessions`、`sendRequests`、`manageRules`。
+- 旧控制组：`controlCapture`、`controlSystemProxy`、`manageCertificates`、`deleteSessions`、`sendRequests`、`composeRequests`、`manageRules`。`composeRequests` 是 v4.1 新增的独立授权位，`sendRequests` 不推导它；旧配置缺失该字段时默认为 `false`。
 - 自动化组：`manageAutomation`、`manageUserAutomation`、`manageScripts`、`manageCrossHostMappings`、`manageProxiedVerification`、`manageGlobalAutomation`。首版只启用 `manageAutomation`、`manageUserAutomation` 与 `manageProxiedVerification` 的实际写路径；其余三个保留为后续能力的独立授权位，不因开启而开放额外写入口。
 - `manageThrottling` 独立授权三个弱网工具。该权限默认为 `deny`，设置为 `ask` 时每项操作仅可批准一次。
 
@@ -2862,7 +2867,7 @@ type AgentAuditLog = {
 
 接口 URL 为不含凭证、通配符、查询参数和片段的绝对 HTTP(S) URL，按原始请求的协议、主机、端口、路径和可选方法匹配。路径精确匹配，查询参数不参与。指定方法的规则优先于同接口的全方法规则。接口规则优先于全局预设和桌面端的普通弱网规则，且在全局关闭时仍可独立生效。延迟范围为 0–2000 毫秒，带宽为非负整数 kbps（`0` 不限速），丢包率范围为 0–100%。延迟与丢包按请求和响应阶段应用。接口规则最多同时生效 20 条，TTL 为 1–3600 秒，默认 900 秒，退出时清除。同一目标再次启用会更新配置并重置有效期。会话证据使用 `get_session` 的 `timing`、`ruleTraces.throttle`。
 
-所有工具成功时返回 `{ok:true,data,meta}`，业务失败时返回 `{ok:false,error,meta}`。`error` 包含 `code`、`message`、`retryable` 和可选的 `details`。两者的 `meta` 均包含 `schemaVersion="4.0"` 和非负耗时 `tookMs`。已注册工具的参数不符合 Schema 时返回工具错误 `INVALID_ARGUMENT`；未知工具名返回 JSON-RPC 错误。成功响应的 `meta` 包含 `schemaVersion`、`dataFreshness`、`latestSessionAt`、`captureStatus`、`captureUpdatedAt`、`truncated`、`redacted`、`nextCursor`、`tookMs`、`readAt`、`auditDegraded`；会话是全局的，不再返回恒为 `null` 的 `workspaceId`。稳定排序：
+所有工具成功时返回 `{ok:true,data,meta}`，业务失败时返回 `{ok:false,error,meta}`。`error` 包含 `code`、`message`、`retryable` 和可选的 `details`。两者的 `meta` 均包含 `schemaVersion="4.1"` 和非负耗时 `tookMs`。已注册工具的参数不符合 Schema 时返回工具错误 `INVALID_ARGUMENT`；未知工具名返回 JSON-RPC 错误。成功响应的 `meta` 包含 `schemaVersion`、`dataFreshness`、`latestSessionAt`、`captureStatus`、`captureUpdatedAt`、`truncated`、`redacted`、`nextCursor`、`tookMs`、`readAt`、`auditDegraded`；会话是全局的，不再返回恒为 `null` 的 `workspaceId`。稳定排序：
 
 - `latestSessionAt`：最新持久化会话的 `startedAt`，无会话时为 `null`；Agent 应据此说明数据截止时间。
 - `captureStatus`：`running` | `stopped` | `unknown`。来自 `agent-status.json` 心跳；文件缺失、解析失败或超过 120 秒未刷新时为 `unknown`，不得据此声称正在实时抓包。
@@ -2965,7 +2970,7 @@ type DiagnoseAiProxyIssueOutput = {
 
 行为与边界：
 
-- 先通过控制通道执行 `getStatus`，再执行新增的 `readDiagnosticLogs`。控制协议当前为 `v4`；`readDiagnosticLogs` 是 additive 操作，不需要新增控制权限。旧桌面端不识别该操作时返回 `CONTROL_UNAVAILABLE`，提示桌面端与 sidecar 一起升级。
+- 先通过控制通道执行 `getStatus`，再执行新增的 `readDiagnosticLogs`。控制协议当前为 `v4`；`readDiagnosticLogs` 与 `sendRequest` 都是 additive 操作，不需要提升控制协议版本。旧桌面端不识别该操作时返回 `CONTROL_UNAVAILABLE`，提示桌面端与 sidecar 一起升级。
 - 应用日志只读取 AIProxy 日志前缀下最近 15 个日滚动文件；不接受路径参数，不读取任意文件。审计只读取 `<data-dir>/agent-audit.jsonl`，只返回已有元数据字段。
 - 单次最多返回 120 行、64 KiB 应用日志和 40 条审计条目；默认最多 40 行。`maxLines=0` 或超过 120 返回 `INVALID_ARGUMENT`，不会静默钳制。单行证据超过 2000 字符时截断并标记。
 - 默认只返回 WARN/ERROR/panic 行；`errorsOnly=false` 才包含普通行。`query` 只做不区分大小写的文本匹配，不能作为任意 SQL 或路径读取入口。
@@ -3063,9 +3068,41 @@ Body 与字段提取：
 | `clear_sessions` | `deleteSessions` | 删除全部 Session 与 Body，返回删除数量 |
 | `delete_sessions` | `deleteSessions` | 按 session ID 批量删除，单次最多 200 个，返回 `deletedCount` 与 `missingSessionIds` |
 | `replay_session` | `sendRequests` | 从已持久化 HTTP 会话构造真实请求，直连原始上游 host 发送并把结果持久化为新会话；返回 `newSessionId`、`statusCode`、`durationMs`、可选 `failure`。不经过 AIProxy 监听端口，不执行任何用户或 Agent 规则 |
+| `send_request` | `composeRequests` | 把 Agent 构造的 method / url / headers / body 发送到本地 AIProxy 监听端口，经完整规则管线后返回关联的新会话；HTTPS 需要 SSL 拦截与根证书，单次仅允许一个请求且每分钟最多 20 次。返回 `requestId`、`newSessionId`、`captured`、`statusCode`、`durationMs`、`finalUrl`、`proxyPort`、可选 `failure` 与 `limitations` |
 | `create_agent_rule` | `manageRules` | 创建一条内存临时 Agent 规则；白名单动作、精确 host、匹配方式默认 `wildcard` 或显式 `exact`、TTL 默认 600 秒/最大 3600 秒、最多 20 条；返回 `ruleId`、动作、创建/过期时间 |
 | `list_agent_rules` | `manageRules` | 只列 Agent 注册表中的临时规则及到期时间，不返回用户规则 |
 | `remove_agent_rules` | `manageRules` | 按 1-20 个 `ruleId` 删除临时 Agent 规则，返回 `removedCount` 与 `missingRuleIds`；未知 ID 不算错误，不影响用户规则 |
+
+#### 代理内发送请求（send_request）
+
+`send_request` 是 additive 控制操作 `sendRequest`，需要独立的 `composeRequests` 权限（默认关闭，`sendRequests` 不推导它）。它与 `replay_session` 走完全不同的路径：请求由桌面端作为 HTTP 客户端发往 `127.0.0.1:<proxyPort>`，经过代理的完整规则管线后被正常持久化，因此可作为“规则/弱网/断点是否生效”的在线证据。
+
+| 入参 | 约定 |
+| --- | --- |
+| `method` | 必填。大小写不敏感的 HTTP token，服务端规范化为大写；`CONNECT` 拒绝。 |
+| `url` | 必填。绝对 `http://` 或 `https://` URL，最多 8192 字节；拒绝内嵌用户名/密码、fragment、链路本地/云元数据地址（`169.254.0.0/16`、`fe80::/10`），以及解析后指向 AIProxy 自身监听端口的地址（防止递归）。 |
+| `headers` | 可选，最多 100 项。拒绝 `Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-*`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、HTTP/2 伪头与 `x-aiproxy-*` 内部头。 |
+| `body` | 可选 UTF-8 请求体，最多 1 MiB；二进制上传暂不支持。 |
+
+执行前置条件：代理必须运行；HTTPS 还要求 SSL 拦截已开启且根证书存在。代理未运行返回 `PROXY_NOT_RUNNING`，HTTPS 不可拦截返回 `SSL_INTERCEPTION_DISABLED`，证书缺失返回 `CERTIFICATE_UNAVAILABLE`。同一时刻只允许一个 `send_request`，每分钟最多 20 次，超限返回 `RATE_LIMITED`；请求不再跟随重定向，3xx 原样返回。
+
+目标检查发生在规则执行之前：DNS 覆盖或 Map Remote 仍可能改变实际目的地，因此它只能阻止直接的字面量/解析别名，不能替代用户规则审查。客户端等待上限为 45 秒，但代理的上游超时（120 秒）和断点等待（300 秒）可能更长。客户端超时返回 `SEND_REQUEST_OUTCOME_UNKNOWN` 且 `retryable=false`：请求可能仍在代理中执行，非幂等请求不得直接重试，应先检查最近的会话。只有匹配到**已结束**的捕获会话（`statusCode > 0` 或带 `failure`）时才返回 `captured=true`；只有 `statusCode=0` 的 pending 会话不会被当作结果。
+
+```ts
+type SendRequestData = {
+  requestId: string;          // 关联头 x-aiproxy-agent-request 的值
+  newSessionId?: string;      // 捕获到会话时返回
+  captured: boolean;
+  statusCode: number;         // 无捕获时取 HTTP 客户端结果
+  durationMs: number;
+  finalUrl: string;
+  proxyPort: number;
+  failure?: SessionFailure;   // 代理捕获到上游/代理失败时
+  limitations: string[];
+};
+```
+
+请求携带 `x-aiproxy-agent-request: <requestId>`；代理在转发上游前剥离该头，桌面端用它在客户端缓存中精确匹配刚完成的会话。若在等待窗口内没有匹配会话，`captured=false`，`newSessionId` 省略，并在 `limitations` 说明原因。响应体不会被工具返回，Agent 应使用 `get_session` 的 `sessionId` 读取脱敏后的 headers、body、timing 与 `ruleTraces`。
 
 自动化工具：
 

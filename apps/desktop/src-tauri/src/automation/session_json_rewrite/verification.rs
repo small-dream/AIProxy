@@ -6,7 +6,10 @@ use aiproxy_db::session_completion::{
     read_completion_watermark, CompletionCursor, CompletionWatermark,
 };
 use aiproxy_db::session_search::{search_completed_sessions, SessionSearchFilter};
-use aiproxy_proxy_core::{read_json_field, ProxySessionDetail, AUTOMATION_VERIFICATION_HEADER};
+use aiproxy_proxy_core::{
+    read_json_field, ProxySessionDetail, AGENT_REQUEST_MARKER_HEADER,
+    AUTOMATION_VERIFICATION_HEADER,
+};
 
 use super::*;
 
@@ -427,6 +430,9 @@ fn is_external_capture(detail: &ProxySessionDetail) -> bool {
         header
             .name
             .eq_ignore_ascii_case(AUTOMATION_VERIFICATION_HEADER)
+            || header
+                .name
+                .eq_ignore_ascii_case(AGENT_REQUEST_MARKER_HEADER)
     })
 }
 

@@ -107,6 +107,7 @@ pub fn is_agent_control_tool(tool: &str) -> bool {
             | "clear_sessions"
             | "delete_sessions"
             | "replay_session"
+            | "send_request"
             | "create_agent_rule"
             | "remove_agent_rules"
             // Automation writes are audited by the desktop control channel.
