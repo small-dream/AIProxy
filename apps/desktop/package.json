@@ -2,7 +2,7 @@
   "name": "@aiproxy/desktop",
   "version": "0.10.0",
   "private": true,
-  "license": "MIT",
+  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

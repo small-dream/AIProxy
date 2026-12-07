@@ -3,7 +3,7 @@
   "version": "0.10.0",
   "private": true,
   "description": "A modern, cross-platform proxy debugging tool for developers",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "packageManager": "pnpm@10.0.0",
   "repository": {
     "type": "git",

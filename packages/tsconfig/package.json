@@ -2,6 +2,6 @@
   "name": "@aiproxy/tsconfig",
   "version": "0.1.0",
   "private": true,
-  "license": "MIT"
+  "license": "Apache-2.0"
 }
 

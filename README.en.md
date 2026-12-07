@@ -12,7 +12,7 @@ AIProxy is a cross-platform proxy debugging tool for developers. Built with Taur
 
 [![CI](https://github.com/small-dream/AIProxy/actions/workflows/ci.yml/badge.svg)](https://github.com/small-dream/AIProxy/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/small-dream/AIProxy?label=release&color=2ea44f)](https://github.com/small-dream/AIProxy/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#download)
 [![MCP](https://img.shields.io/badge/MCP-Agent%20Ready-6f42c1)](#ai-agent-access)
 [![Tauri](https://img.shields.io/badge/Tauri-2-orange)](https://tauri.app)
@@ -243,7 +243,7 @@ cargo test --workspace                     # Rust tests
 
 ## License
 
-[MIT](./LICENSE) © 2024-2026 small-dream
+[Apache-2.0](./LICENSE) © 2024-2026 small-dream
 
 ## Acknowledgments
 
