@@ -15,6 +15,7 @@ mod port_manager;
 mod proxy;
 mod rules;
 mod sessions;
+pub(crate) mod test_timelines;
 pub(crate) mod throttling;
 mod workspaces;
 mod ws;

@@ -11,6 +11,12 @@ The page has two panes: the session browser (tree list + filters) on the left, a
 
 While the proxy is running, the Sessions top bar shows **Recording** and the elapsed recording time. If the proxy is running with the system proxy off, the status bar warns that only traffic explicitly pointed at the proxy port will be captured; turn on the system proxy when applications should be routed automatically.
 
+## Test timelines (MCP)
+
+Test timelines are MCP-only; the desktop UI has no entry point. An MCP client with `controlCapture` can call `create_test_timeline` to name a run such as `FP US deeplink`, call `mark_test_case` before each action (for example `TMT / cold start`), and use `caseId`, `launch`, `app`, and `note` to record the case, cold/warm launch, and a note. Call `finish_test_timeline` after the last case.
+
+An MCP client with `readSessions` can call `list_test_timelines`, `list_test_case_markers`, and `list_test_case_requests` to see requests that started in each marker window. The request list contains summaries only; to read body fields such as `event`, `deeplink`, and `deeplink_source`, pass the returned session ids to `get_session_fields`. Other apps and background traffic captured during that time can appear in the results. Timelines are cleared with session storage and do not survive an app restart.
+
 ## Session containers
 
 The page supports multiple **session container** tabs. Each container keeps its own session set and filter state, so you can separate different scenarios (e.g. "Login flow", "Checkout debugging").

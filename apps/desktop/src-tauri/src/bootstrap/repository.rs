@@ -139,7 +139,9 @@ impl Repository {
         // skip the body clear with it.
         let db_started = Instant::now();
         let db_cleared = match self.lock_best_effort("session_clear") {
-            Ok(conn) => match aiproxy_db::sessions::clear_all_sessions(&conn) {
+            Ok(conn) => match aiproxy_db::sessions::clear_all_sessions(&conn)
+                .and_then(|()| aiproxy_db::test_timelines::clear_all(&conn))
+            {
                 Ok(()) => true,
                 Err(error) => {
                     tracing::error!(
@@ -271,6 +273,9 @@ impl Repository {
                 })? as usize;
             aiproxy_db::sessions::clear_all_sessions(&conn).map_err(|error| {
                 persistence_error("DB_ERROR", format!("clear sessions: {error}"))
+            })?;
+            aiproxy_db::test_timelines::clear_all(&conn).map_err(|error| {
+                persistence_error("DB_ERROR", format!("clear test timelines: {error}"))
             })?;
             let db_delete_ms = db_started.elapsed().as_millis() as u64;
             // Release the global DB lock before deleting potentially many

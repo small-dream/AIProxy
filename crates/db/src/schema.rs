@@ -138,6 +138,25 @@ CREATE INDEX IF NOT EXISTS idx_session_summaries_host ON session_summaries(host)
 -- scans and in-memory-sorts every host's rows on each insights refresh.
 CREATE INDEX IF NOT EXISTS idx_session_summaries_host_duration ON session_summaries(host, duration_ms);
 
+CREATE TABLE IF NOT EXISTS test_timelines (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    finished_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS test_case_markers (
+    sequence INTEGER PRIMARY KEY,
+    id TEXT UNIQUE NOT NULL,
+    timeline_id TEXT NOT NULL REFERENCES test_timelines(id) ON DELETE CASCADE,
+    case_name TEXT NOT NULL,
+    started_ms INTEGER NOT NULL,
+    case_id TEXT,
+    launch TEXT,
+    app TEXT,
+    note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_test_markers_timeline ON test_case_markers(timeline_id, sequence);
+
 CREATE TABLE IF NOT EXISTS session_details (
     id                 TEXT NOT NULL PRIMARY KEY,
     session_summary_id TEXT NOT NULL,
@@ -461,6 +480,11 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(CREATE_TABLES)
         .map_err(|e| DbError::query("create tables", e))?;
 
+    let request_time = crate::test_timelines::REQUEST_TIME_SQL;
+    conn.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS idx_session_summaries_timeline ON session_summaries({request_time}, id)"
+    )).map_err(|e| DbError::query("index request start times for test timelines", e))?;
+
     // Historical column migrations. All use the strict helper that ignores
     // only the idempotent "duplicate column name" error and propagates
     // everything else (disk full, missing table, permission denied). The
@@ -539,6 +563,11 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
         "failure_message",
         "TEXT DEFAULT NULL",
     )?;
+    // Case markers gained optional metadata for batch regression pairing.
+    // Existing rows keep NULL and remain readable.
+    for column in ["case_id", "launch", "app", "note"] {
+        migrate_add_column(conn, "test_case_markers", column, "TEXT DEFAULT NULL")?;
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_session_summaries_failure_kind \
          ON session_summaries(failure_kind)",

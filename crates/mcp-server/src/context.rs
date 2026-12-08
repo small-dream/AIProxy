@@ -403,6 +403,7 @@ fn capabilities_json(capabilities: SchemaCapabilities) -> Value {
         "ruleTraces": capabilities.rule_traces,
         "workspaces": capabilities.workspaces,
         "sessionCompletions": capabilities.session_completions,
+        "testTimelines": capabilities.test_timelines,
     })
 }
 
@@ -422,6 +423,12 @@ pub fn available_tools() -> Vec<&'static str> {
         "get_app_status",
         "diagnose_ai_proxy_issue",
         "configure_workspace",
+        "list_test_timelines",
+        "list_test_case_markers",
+        "list_test_case_requests",
+        "create_test_timeline",
+        "mark_test_case",
+        "finish_test_timeline",
         "start_capture",
         "stop_capture",
         "set_system_proxy",

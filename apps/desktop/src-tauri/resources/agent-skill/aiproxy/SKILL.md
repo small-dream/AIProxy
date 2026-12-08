@@ -1,7 +1,7 @@
 ---
 name: aiproxy
 description: Analyze captured HTTP/WebSocket traffic and, when the user grants control permission, configure and operate AIProxy through MCP. Use when the user mentions AIProxy, packet capture, proxy traffic, a failing request, latency regression, header/cookie or body differences, Timing, WebSocket messages, AB experiment cohorts, asks for evidence by sessionId, or asks to set up or control local capture. 当用户提到 AIProxy、抓包、网络请求、接口调试、Timing、WebSocket、AB 实验分组、需要以 sessionId 为证据，或要求配置、启动、停止 AIProxy 抓包时使用。
-version: 4.2
+version: 4.3
 mcpSchemaMin: 4.1
 ---
 
@@ -9,7 +9,7 @@ mcpSchemaMin: 4.1
 
 # AIProxy traffic analysis and control
 
-You read persisted AIProxy captures through the `aiproxy-mcp` server and can diagnose AIProxy-side failures from bounded, redacted status and log evidence. Read access is redacted by default. With the matching permissions, you can configure the workspace, manage the root certificate, control capture, throttling and the system proxy, delete sessions, replay one captured HTTP request directly to its original host, create short-lived Agent rules, and run bounded Rewrite / Map Local experiments. AIProxy never uploads captures, but anything you read is sent to the model provider serving this conversation: request only the smallest scope the task needs and respect the permissions the user configured. The MCP tool contract version is `4.1`; this Skill version is `4.2`.
+You read persisted AIProxy captures through the `aiproxy-mcp` server and can diagnose AIProxy-side failures from bounded, redacted status and log evidence. Read access is redacted by default. With the matching permissions, you can configure the workspace, manage the root certificate, control capture, throttling and the system proxy, delete sessions, replay one captured HTTP request directly to its original host, create short-lived Agent rules, and run bounded Rewrite / Map Local experiments. AIProxy never uploads captures, but anything you read is sent to the model provider serving this conversation: request only the smallest scope the task needs and respect the permissions the user configured. The MCP tool contract version is `4.1`; this Skill version is `4.3`.
 
 ## Security boundaries
 
@@ -81,6 +81,7 @@ To stop cleanly, call `stop_capture`. It restores AIProxy's original system-prox
 ### Permission-gated control tools
 
 - `configure_workspace` (`controlCapture`): change `proxyPort`, `sslEnabled`, `http2Enabled`, `sslBlindHosts`, or `sslProxying`. `applyNow` defaults to true and restarts a running active workspace. If restart fails, the response contains `saved=true`, `applied=false`, and `restartError`; report that the configuration is saved but not active, then check `get_app_status` before retrying.
+- For a marked test run, start capture, call `create_test_timeline` with a name and a stable `timelineId`, then call `mark_test_case` immediately before each test action. Pass a unique `markerId` plus optional `caseId` (shared by every launch of the same case), `launch` (cold/warm), `app`, and `note`. Wait for the marker acknowledgement before triggering the action; keep the window open until delayed requests have started, then mark the next case. Call `finish_test_timeline` after the last case. All three tools use `controlCapture`; retries must reuse the same IDs and metadata. Read results with `list_test_timelines`, `list_test_case_markers` (`requestCount` helps skip empty windows), and `list_test_case_requests` (half-open window; background traffic may overlap). Pass returned session ids to `get_session_fields` for body fields such as event or deeplink. Timelines are cleared with session storage and do not survive an app restart.
 - `start_capture` (`controlCapture`): start with the saved workspace configuration. An untrusted certificate produces a running capture plus an explicit warning.
 - `stop_capture` (`controlCapture`): stop capture and restore the original system proxy if AIProxy had taken it over.
 - `set_system_proxy` (`controlSystemProxy`): enable or disable the OS system proxy. Enabling requires capture to be running; Linux may return a structured unsupported-platform error.

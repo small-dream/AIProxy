@@ -78,7 +78,7 @@ If Agent session cleanup returns `BODY_DELETE_FAILED`, the database rows were de
 
 Common permissions include:
 
-- **Read session metadata**: session summaries, headers, query, cookies, timing, and rule traces. This capability supports only **Blocked / Always allow**; after blocking it, enable it directly rather than requesting a temporary grant.
+- **Read session metadata**: session summaries, headers, query, cookies, timing, test timelines, and rule traces. This capability supports only **Blocked / Always allow**; after blocking it, enable it directly rather than requesting a temporary grant.
 - **Read bodies**: scoped request and response body access, redacted by default.
 - **Read WebSocket messages**: cursor-based message history; binary payloads remain metadata-only.
 
@@ -124,7 +124,7 @@ Base control permissions:
 
 | Permission | What the Agent may do |
 |---|---|
-| Control capture and workspace settings | Change the port, SSL, HTTP2, SSL blind hosts, or SSL proxying policy; start or stop capture |
+| Control capture and workspace settings | Change the port, SSL, HTTP2, SSL blind hosts, or SSL proxying policy; start or stop capture; create test timelines and case markers |
 | Control the system proxy | Enable or release the system proxy; the proxy must already be running before it is enabled |
 | Manage the root certificate | Generate or rotate the certificate, open the platform installer, revoke trust, and delete the certificate |
 | Delete sessions | Clear every session and body, or delete up to 200 sessions by ID in one call |

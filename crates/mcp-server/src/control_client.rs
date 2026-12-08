@@ -410,6 +410,8 @@ fn capability_allows_repeat(capability: AgentCapability) -> bool {
 
 fn operation_non_idempotent(operation: &ControlOperation) -> bool {
     match operation {
+        ControlOperation::CreateTestTimeline(params) => params.timeline_id.is_none(),
+        ControlOperation::MarkTestCase(params) => params.marker_id.is_none(),
         ControlOperation::ReplaySession(params) => params
             .method
             .as_deref()
@@ -1420,6 +1422,26 @@ mod tests {
         assert_eq!(scope.methods, vec!["POST".to_string()]);
         assert_eq!(scope.host.as_deref(), Some("api.example.com"));
         assert_eq!(scope.path_prefix.as_deref(), Some("/v1/orders"));
+    }
+
+    #[test]
+    fn repeatable_marker_approval_requires_a_stable_id() {
+        let mut params = aiproxy_agent_control::MarkTestCaseParams {
+            timeline_id: "run".into(),
+            case_name: "TMT".into(),
+            marker_id: None,
+            case_id: None,
+            launch: None,
+            app: None,
+            note: None,
+        };
+        assert!(operation_non_idempotent(&ControlOperation::MarkTestCase(
+            params.clone()
+        )));
+        params.marker_id = Some("case-1".into());
+        assert!(!operation_non_idempotent(&ControlOperation::MarkTestCase(
+            params
+        )));
     }
 
     #[test]

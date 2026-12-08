@@ -909,6 +909,18 @@ async fn dispatch(
         ControlOperation::GetStatus => get_status(state).await,
         ControlOperation::ReadDiagnosticLogs(params) => read_diagnostic_logs(&data_dir, params),
         ControlOperation::ConfigureWorkspace(params) => configure_workspace(state, params).await,
+        ControlOperation::CreateTestTimeline(params) => {
+            let result = crate::commands::test_timelines::create(&state, params)?;
+            Ok(serde_json::json!(result))
+        }
+        ControlOperation::MarkTestCase(params) => {
+            let result = crate::commands::test_timelines::mark(&state, params)?;
+            Ok(serde_json::json!(result))
+        }
+        ControlOperation::FinishTestTimeline(params) => {
+            let result = crate::commands::test_timelines::finish(&state, params)?;
+            Ok(serde_json::json!(result))
+        }
         ControlOperation::StartCapture(params) => start_capture(state, params.workspace_id).await,
         ControlOperation::StopCapture(params) => stop_capture(state, params.workspace_id).await,
         ControlOperation::SetSystemProxy(params) => set_system_proxy(state, params.enabled).await,

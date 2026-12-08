@@ -155,6 +155,17 @@ pub async fn configure_workspace(
     Ok((value, ToolMeta::new(false, false, None)))
 }
 
+pub(crate) async fn write_timeline(
+    state: &AppContext,
+    operation: ControlOperation,
+    caller: ControlCaller<'_>,
+) -> ToolResult {
+    ensure_permission(&state.config()?, &operation)?;
+    ensure_audit(state)?;
+    let data = call_control(&state.paths, operation, true, caller).await?;
+    Ok((data, ToolMeta::new(false, false, None)))
+}
+
 pub async fn start_capture(
     state: &AppContext,
     request: CaptureRequest,

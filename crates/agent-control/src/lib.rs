@@ -7,10 +7,12 @@ use serde_json::Value;
 
 mod automation;
 mod grant;
+mod test_timelines;
 mod throttling;
 
 pub use automation::*;
 pub use grant::*;
+pub use test_timelines::*;
 pub use throttling::*;
 
 pub const CONTROL_PROTOCOL_VERSION: u16 = 4;
@@ -66,6 +68,9 @@ pub enum ControlOperation {
     GetStatus,
     ReadDiagnosticLogs(ReadDiagnosticLogsParams),
     ConfigureWorkspace(ConfigureWorkspaceParams),
+    CreateTestTimeline(CreateTestTimelineParams),
+    MarkTestCase(MarkTestCaseParams),
+    FinishTestTimeline(FinishTestTimelineParams),
     StartCapture(WorkspaceParams),
     StopCapture(WorkspaceParams),
     SetSystemProxy(SetSystemProxyParams),
@@ -111,7 +116,12 @@ impl ControlOperation {
             | Self::ReadDiagnosticLogs(_)
             | Self::RequestAgentGrant(_)
             | Self::ConsumeAgentGrant(_) => Vec::new(),
-            Self::ConfigureWorkspace(_) | Self::StartCapture(_) | Self::StopCapture(_) => {
+            Self::CreateTestTimeline(_)
+            | Self::MarkTestCase(_)
+            | Self::FinishTestTimeline(_)
+            | Self::ConfigureWorkspace(_)
+            | Self::StartCapture(_)
+            | Self::StopCapture(_) => {
                 vec![ControlPermission::ControlCapture]
             }
             Self::SetSystemProxy(_) => vec![ControlPermission::ControlSystemProxy],
@@ -190,6 +200,9 @@ impl ControlOperation {
             Self::GetStatus => "getStatus",
             Self::ReadDiagnosticLogs(_) => "readDiagnosticLogs",
             Self::ConfigureWorkspace(_) => "configureWorkspace",
+            Self::CreateTestTimeline(_) => "createTestTimeline",
+            Self::MarkTestCase(_) => "markTestCase",
+            Self::FinishTestTimeline(_) => "finishTestTimeline",
             Self::StartCapture(_) => "startCapture",
             Self::StopCapture(_) => "stopCapture",
             Self::SetSystemProxy(_) => "setSystemProxy",
@@ -231,6 +244,9 @@ impl ControlOperation {
             Self::GetStatus => "get_app_status",
             Self::ReadDiagnosticLogs(_) => "diagnose_ai_proxy_issue",
             Self::ConfigureWorkspace(_) => "configure_workspace",
+            Self::CreateTestTimeline(_) => "create_test_timeline",
+            Self::MarkTestCase(_) => "mark_test_case",
+            Self::FinishTestTimeline(_) => "finish_test_timeline",
             Self::StartCapture(_) => "start_capture",
             Self::StopCapture(_) => "stop_capture",
             Self::SetSystemProxy(_) => "set_system_proxy",
@@ -277,6 +293,9 @@ impl ControlOperation {
                 "Configure workspace {} (port/SSL/HTTP2 policy)",
                 params.workspace_id.as_deref().unwrap_or("active")
             ),
+            Self::CreateTestTimeline(_) => "Create a named test timeline".to_string(),
+            Self::MarkTestCase(_) => "Add a test case marker".to_string(),
+            Self::FinishTestTimeline(_) => "Finish a test timeline".to_string(),
             Self::StartCapture(params) => format!(
                 "Start capture for workspace {}",
                 params.workspace_id.as_deref().unwrap_or("active")

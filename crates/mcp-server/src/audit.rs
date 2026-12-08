@@ -96,6 +96,9 @@ pub fn is_agent_control_tool(tool: &str) -> bool {
     matches!(
         tool,
         "configure_workspace"
+            | "create_test_timeline"
+            | "mark_test_case"
+            | "finish_test_timeline"
             | "start_capture"
             | "stop_capture"
             | "set_system_proxy"

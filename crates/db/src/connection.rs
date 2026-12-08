@@ -55,6 +55,7 @@ pub struct SchemaCapabilities {
     pub workspaces: bool,
     pub session_failures: bool,
     pub session_completions: bool,
+    pub test_timelines: bool,
 }
 
 /// Inspect the database schema without mutating it.
@@ -159,6 +160,25 @@ pub fn inspect_schema(conn: &Connection) -> Result<SchemaCapabilities, DbError> 
         &["failure_origin", "failure_kind"],
     )? && table_has_columns(conn, "session_details", &["failure_message"])?;
 
+    let test_timelines = table_has_columns(
+        conn,
+        "test_timelines",
+        &["id", "name", "created_ms", "finished_ms"],
+    )? && table_has_columns(
+        conn,
+        "test_case_markers",
+        &[
+            "id",
+            "timeline_id",
+            "case_name",
+            "started_ms",
+            "case_id",
+            "launch",
+            "app",
+            "note",
+        ],
+    )?;
+
     Ok(SchemaCapabilities {
         core_sessions,
         session_details,
@@ -168,6 +188,7 @@ pub fn inspect_schema(conn: &Connection) -> Result<SchemaCapabilities, DbError> 
         workspaces,
         session_failures,
         session_completions: crate::session_completion::completion_schema_available(conn)?,
+        test_timelines,
     })
 }
 

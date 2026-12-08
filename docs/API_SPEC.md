@@ -978,6 +978,34 @@ type ListSessionsOutput = SessionSummary[];
 - 会话本身不跨启动持久：桌面端启动时会清空会话存储，因此上述上限是「单次运行」的保留窗口，而不是跨启动的历史配额。
 - 淘汰会在会话写入路径上同步完成（持会话生命周期锁），属低频事件；发生时会写入 `session_summary_evicted_and_deleted` 警告日志。
 
+### 测试时间线（MCP）
+
+测试时间线只通过 MCP 工具提供，不提供桌面 IPC 或界面入口。写操作由桌面端经本地控制通道执行，沿用 `controlCapture` 权限和操作审计；读操作由 sidecar 直接只读数据库，需要 `readSessions`，不要求桌面端正在运行。
+
+写工具：
+
+| 工具 | 返回 |
+| --- | --- |
+| `create_test_timeline({ name, timelineId? })` | `{ id, name, createdMs, finishedMs }` |
+| `mark_test_case({ timelineId, caseName, markerId?, caseId?, launch?, app?, note? })` | `{ id, timelineId, caseName, startedMs, caseId?, launch?, app?, note? }` |
+| `finish_test_timeline({ timelineId })` | 已结束的时间线 |
+
+读工具：
+
+| 工具 | 返回 |
+| --- | --- |
+| `list_test_timelines()` | `{ items }`，按创建时间倒序排列 |
+| `list_test_case_markers({ timelineId })` | `{ items }`，按写入顺序排列；每项带 `requestCount` 与可选元数据 |
+| `list_test_case_requests({ markerId, after?, limit? })` | `{ items, hasMore, nextAfter }`，每页最多 100 条。下一页的 `after` 取上一页的 `nextAfter` |
+
+`mark_test_case` 的 `caseId` 用于把同一用例的多次启动归为一组；`launch`、`app`、`note` 为可选标签，和名称一样去掉首尾空白，空字符串归一为缺省值。这些字段不参与时间窗计算，只用于调用方回写清单。
+
+时间戳取桌面时钟的 Unix 毫秒。请求按开始时间落入同一时间线的半开区间，从当前标记起，到下一标记或结束时间为止。同一毫秒的多个标记以最后写入者为准。结果来自本机已保存的会话，可能包含同时发生的后台流量。清理会话存储时，桌面端启动清理和全量 `clear_sessions` 都会同时清空时间线与标记。
+
+`list_test_case_requests` 只返回会话摘要。需要 `event`、`deeplink`、`deeplink_source` 等消息体字段时，用返回的 `id` 调用 `get_session_fields`；字段抽取沿用现有的脱敏、预算和分页规则。
+
+名称去掉首尾空白后为 1–256 字节。可选 ID 支持 1–128 个 ASCII 字母、数字、连字符和下划线，缺省时由桌面生成。同一 ID 和相同参数重试返回原记录；元数据不同则返回 `INVALID_ARGUMENT`。重复结束保留首次结束时间。
+
 ### `get_session_detail`
 
 请求：

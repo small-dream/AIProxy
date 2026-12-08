@@ -12,6 +12,7 @@ pub mod schema;
 pub mod session_completion;
 pub mod session_search;
 pub mod sessions;
+pub mod test_timelines;
 pub mod workspaces;
 
 #[cfg(test)]

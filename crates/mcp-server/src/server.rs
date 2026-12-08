@@ -47,6 +47,10 @@ use crate::tools::sessions::{
     get_session, search, wait_for_sessions, GetSessionRequest, RedactionMode,
     SearchSessionsRequest, WaitForSessionsRequest, WaitNotifier,
 };
+use crate::tools::test_timelines::{
+    list_markers, list_requests, list_timelines, ListTestMarkersRequest, ListTestRequestsRequest,
+    ListTestTimelinesRequest,
+};
 use crate::tools::throttling::control_throttling;
 use crate::tools::websocket::{get_messages, GetWebSocketMessagesRequest};
 use crate::tools::workspaces::{list_workspaces, ListWorkspacesRequest};
@@ -73,7 +77,7 @@ impl AiProxyMcpServer {
         &self.state
     }
 
-    async fn throttle_control_tool(
+    async fn run_control_tool(
         &self,
         operation: ControlOperation,
         context: RequestContext<RoleServer>,
@@ -86,7 +90,15 @@ impl AiProxyMcpServer {
             name: &client_name,
             version: &client_version,
         };
-        match control_throttling(&self.state, operation, caller).await {
+        let result = match &operation {
+            ControlOperation::CreateTestTimeline(_)
+            | ControlOperation::MarkTestCase(_)
+            | ControlOperation::FinishTestTimeline(_) => {
+                crate::tools::control::write_timeline(&self.state, operation, caller).await
+            }
+            _ => control_throttling(&self.state, operation, caller).await,
+        };
+        match result {
             Ok((data, meta)) => finish_success_with_summary(
                 &self.state,
                 &context,
@@ -123,6 +135,146 @@ impl AiProxyMcpServer {
 #[tool_router(router = tool_router)]
 impl AiProxyMcpServer {
     #[tool(
+        name = "list_test_timelines",
+        title = "List test timelines",
+        annotations(read_only_hint = true, open_world_hint = false),
+        output_schema = crate::protocol::envelope_output_schema(),
+        description = "List named test timelines, newest first, with creation and finish times. Timelines group captured requests by test case windows and are cleared together with session storage. Requires readSessions."
+    )]
+    async fn list_test_timelines_tool(
+        &self,
+        Parameters(_request): Parameters<ListTestTimelinesRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let started = Instant::now();
+        match list_timelines(&self.state).await {
+            Ok((data, meta)) => finish_success(
+                &self.state,
+                &context,
+                "list_test_timelines",
+                data,
+                meta,
+                started,
+                false,
+            ),
+            Err(error) => {
+                finish_error(&self.state, &context, "list_test_timelines", error, started)
+            }
+        }
+    }
+
+    #[tool(
+        name = "list_test_case_markers",
+        title = "List test case markers",
+        annotations(read_only_hint = true, open_world_hint = false),
+        output_schema = crate::protocol::envelope_output_schema(),
+        description = "List a timeline's case markers in write order. Each marker carries optional caseId, launch, app, and note metadata plus requestCount, so an Agent can pair batch launches without fetching empty windows. Requires readSessions."
+    )]
+    async fn list_test_case_markers_tool(
+        &self,
+        Parameters(request): Parameters<ListTestMarkersRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let started = Instant::now();
+        match list_markers(&self.state, request).await {
+            Ok((data, meta)) => finish_success(
+                &self.state,
+                &context,
+                "list_test_case_markers",
+                data,
+                meta,
+                started,
+                false,
+            ),
+            Err(error) => finish_error(
+                &self.state,
+                &context,
+                "list_test_case_markers",
+                error,
+                started,
+            ),
+        }
+    }
+
+    #[tool(
+        name = "list_test_case_requests",
+        title = "List test case requests",
+        annotations(read_only_hint = true, open_world_hint = false),
+        output_schema = crate::protocol::envelope_output_schema(),
+        description = "List captured sessions whose start time falls in a marker's half-open window, from the marker to the next marker or timeline finish. Returns summary rows with stable session ids and a nextAfter cursor. Use get_session_fields or get_session_body with those ids to extract JSON fields such as event, deeplink, and deeplink_source. Requires readSessions."
+    )]
+    async fn list_test_case_requests_tool(
+        &self,
+        Parameters(request): Parameters<ListTestRequestsRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let started = Instant::now();
+        match list_requests(&self.state, request).await {
+            Ok((data, meta)) => finish_success(
+                &self.state,
+                &context,
+                "list_test_case_requests",
+                data,
+                meta,
+                started,
+                false,
+            ),
+            Err(error) => finish_error(
+                &self.state,
+                &context,
+                "list_test_case_requests",
+                error,
+                started,
+            ),
+        }
+    }
+
+    #[tool(
+        name = "create_test_timeline", title = "Create a named test timeline",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false),
+        output_schema = crate::protocol::envelope_output_schema(),
+        description = "Create a local named test timeline. Save its returned id for mark_test_case and finish_test_timeline. Pass the same timelineId and name on retries to avoid duplicates. Does not start capture. Requires controlCapture."
+    )]
+    async fn create_test_timeline_tool(
+        &self,
+        Parameters(params): Parameters<aiproxy_agent_control::CreateTestTimelineParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        self.run_control_tool(ControlOperation::CreateTestTimeline(params), context)
+            .await
+    }
+
+    #[tool(
+        name = "mark_test_case", title = "Mark a test case",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false),
+        output_schema = crate::protocol::envelope_output_schema(),
+        description = "Record the desktop clock time immediately before triggering a test. Each marker opens a window ending at the next marker in that timeline or at finish. Reuse markerId on retries. Requires controlCapture."
+    )]
+    async fn mark_test_case_tool(
+        &self,
+        Parameters(params): Parameters<aiproxy_agent_control::MarkTestCaseParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        self.run_control_tool(ControlOperation::MarkTestCase(params), context)
+            .await
+    }
+
+    #[tool(
+        name = "finish_test_timeline", title = "Finish a test timeline",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
+        output_schema = crate::protocol::envelope_output_schema(),
+        description = "Close the final case window without stopping capture. Safe to retry. Requires controlCapture."
+    )]
+    async fn finish_test_timeline_tool(
+        &self,
+        Parameters(params): Parameters<aiproxy_agent_control::FinishTestTimelineParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        self.run_control_tool(ControlOperation::FinishTestTimeline(params), context)
+            .await
+    }
+
+    #[tool(
         name = "get_throttle_status",
         title = "Get throttling status",
         annotations(read_only_hint = true, open_world_hint = false),
@@ -134,7 +286,7 @@ impl AiProxyMcpServer {
         Parameters(params): Parameters<ThrottleStatusParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.throttle_control_tool(ControlOperation::GetThrottleStatus(params), context)
+        self.run_control_tool(ControlOperation::GetThrottleStatus(params), context)
             .await
     }
 
@@ -150,7 +302,7 @@ impl AiProxyMcpServer {
         Parameters(params): Parameters<SetThrottleProfileParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.throttle_control_tool(ControlOperation::SetThrottleProfile(params), context)
+        self.run_control_tool(ControlOperation::SetThrottleProfile(params), context)
             .await
     }
 
@@ -166,7 +318,7 @@ impl AiProxyMcpServer {
         Parameters(params): Parameters<SetThrottleEndpointParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.throttle_control_tool(ControlOperation::SetThrottleEndpoint(params), context)
+        self.run_control_tool(ControlOperation::SetThrottleEndpoint(params), context)
             .await
     }
 

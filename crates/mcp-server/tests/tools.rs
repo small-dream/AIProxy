@@ -46,6 +46,9 @@ use aiproxy_mcp::tools::sessions::{
     get_session, search, wait_for_sessions, GetSessionRequest, RedactionMode,
     SearchSessionsRequest, SessionInclude, WaitForSessionsRequest,
 };
+use aiproxy_mcp::tools::test_timelines::{
+    list_markers, list_requests, list_timelines, ListTestMarkersRequest, ListTestRequestsRequest,
+};
 use aiproxy_mcp::tools::websocket::{
     get_messages as get_messages_with_caller, GetWebSocketMessagesRequest,
 };
@@ -1761,6 +1764,12 @@ fn sidecar_handles_mcp_initialize_and_tools_list() {
     assert!(tools.contains(&"diagnose_ai_proxy_issue".to_string()));
     assert!(tools.contains(&"configure_workspace".to_string()));
     for (name, read_only) in [
+        ("list_test_timelines", true),
+        ("list_test_case_markers", true),
+        ("list_test_case_requests", true),
+        ("create_test_timeline", false),
+        ("mark_test_case", false),
+        ("finish_test_timeline", false),
         ("get_throttle_status", true),
         ("set_throttle_profile", false),
         ("set_throttle_endpoint", false),
@@ -2611,4 +2620,90 @@ async fn v4_body_queries_require_session_access_even_with_body_access() {
             "PERMISSION_DENIED"
         );
     }
+}
+
+fn epoch_ms(value: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .unwrap()
+        .timestamp_millis()
+}
+
+#[tokio::test]
+async fn test_timeline_reads_require_permission_and_pair_markers_with_requests() {
+    let (_, context) = create_fixture("timeline-reads");
+    {
+        let mut connection =
+            aiproxy_db::rusqlite::Connection::open(&context.paths.db_path).unwrap();
+        aiproxy_db::test_timelines::create(&connection, "run", "E2E timeline", 0).unwrap();
+        aiproxy_db::test_timelines::mark(
+            &mut connection,
+            "cold",
+            "run",
+            "cold start",
+            aiproxy_db::test_timelines::MarkerMetadata {
+                case_id: Some("TP-1".into()),
+                launch: Some("cold".into()),
+                app: Some("com.example.app".into()),
+                note: None,
+            },
+            epoch_ms("2026-10-17T10:00:00Z"),
+        )
+        .unwrap();
+        aiproxy_db::test_timelines::mark(
+            &mut connection,
+            "warm",
+            "run",
+            "warm start",
+            aiproxy_db::test_timelines::MarkerMetadata {
+                case_id: Some("TP-1".into()),
+                launch: Some("warm".into()),
+                app: None,
+                note: None,
+            },
+            epoch_ms("2026-10-17T10:00:01Z"),
+        )
+        .unwrap();
+        aiproxy_db::test_timelines::finish(&connection, "run", epoch_ms("2026-10-17T10:00:02Z"))
+            .unwrap();
+    }
+
+    let mut config = context.config().unwrap();
+    config.permissions.read_sessions = false;
+    write_config(&context.paths.config_path, &config).unwrap();
+    assert_eq!(
+        list_timelines(&context).await.unwrap_err().code,
+        "PERMISSION_DENIED"
+    );
+
+    config.permissions.read_sessions = true;
+    write_config(&context.paths.config_path, &config).unwrap();
+    let (timelines, _) = list_timelines(&context).await.unwrap();
+    assert_eq!(timelines["items"][0]["id"], "run");
+
+    let (markers, _) = list_markers(
+        &context,
+        ListTestMarkersRequest {
+            timeline_id: "run".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(markers["items"][0]["requestCount"], 1);
+    assert_eq!(markers["items"][0]["caseId"], "TP-1");
+    assert_eq!(markers["items"][0]["launch"], "cold");
+    assert_eq!(markers["items"][1]["requestCount"], 1);
+
+    let (requests, _) = list_requests(
+        &context,
+        ListTestRequestsRequest {
+            marker_id: "cold".into(),
+            after: None,
+            limit: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(requests["items"][0]["id"], "left");
+    assert_eq!(requests["hasMore"], false);
+    assert!(requests["nextAfter"].is_null());
 }

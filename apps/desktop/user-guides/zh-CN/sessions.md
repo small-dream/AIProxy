@@ -11,6 +11,12 @@
 
 代理运行后，会话页顶部会显示 **记录中** 和累计录制时长。若代理正在运行但系统代理未开启，状态栏会提示当前只会收到显式指向代理端口的流量；需要自动接管应用流量时，请打开系统代理。
 
+## 测试时间线（MCP）
+
+测试时间线只通过 MCP 提供，界面不提供入口。获得 `controlCapture` 权限的客户端可调用 `create_test_timeline` 创建一轮回归，例如 `FP US Deeplink`；在每次触发链接前调用 `mark_test_case` 打标记，例如 `TMT / cold start`，并可用 `caseId`、`launch`、`app`、`note` 记录用例、冷/热启动和备注；最后调用 `finish_test_timeline` 结束本轮。
+
+获得 `readSessions` 权限的客户端可调用 `list_test_timelines`、`list_test_case_markers` 和 `list_test_case_requests`，按标记查看期间开始的请求。请求结果只含摘要；需要 `event`、`deeplink`、`deeplink_source` 等消息体字段时，用返回的 session id 调用 `get_session_fields`。同期抓到的其他 App 和后台流量也可能出现在结果里。时间线随会话存储一起清理，应用重启后不会保留。
+
 ## 会话容器（会话 Container）
 
 页面支持多个「会话容器」标签页，每个容器独立维护自己的会话集合和筛选状态，方便你把不同场景的流量隔开（例如「登录流程」「支付联调」）。
