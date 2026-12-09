@@ -45,7 +45,7 @@ rust-i18n = "4"
 sys-locale = "0.3"
 base64 = "0.22"
 interprocess = { version = "2.4.7", features = ["tokio"] }
-aiproxy-agent-control = { version = "0.11.0", path = "../../../crates/agent-control" }
+aiproxy-agent-control = { version = "0.11.1", path = "../../../crates/agent-control" }
 tauri-plugin-single-instance = "2"
 
 [target.'cfg(unix)'.dependencies]
