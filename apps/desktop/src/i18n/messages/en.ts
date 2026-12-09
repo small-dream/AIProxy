@@ -1578,6 +1578,8 @@ export const enMessages = {
         "The certificate was copied to {{remotePath}} on {{deviceSerial}}, and Android Security settings were opened. Continue from the system certificate management screen, choose install from storage, then pick this file from Downloads.",
       adbSuccessTitle: "Certificate Pushed, Settings Opened",
       android: "Android",
+      androidEmulatorProxyHint:
+        'For Android Emulator capture, use "{{action}}" in Android Quick Actions without enabling the macOS system proxy.',
       certQrHint:
         "Scan the QR code on your phone to download the root CA certificate, then follow the guide below to install it.",
       copyProxyAddress: "Copy Proxy Address",
@@ -1625,6 +1627,7 @@ export const enMessages = {
       setupGuide: "Setup Guide",
       iosDeviceManualHint:
         "For physical iPhones, certificate install and proxy setup should still be done through Safari/profiles, Apple Configurator, or MDM rather than a local one-click command.",
+      iosDeviceStepsTitle: "Physical iPhone or iPad",
       iosQuickActionsDescription:
         "If an iOS Simulator is already booted, install the AIProxy root certificate here.",
       iosQuickActionsInfoTitle: "iOS Quick Action Notes",
@@ -1642,6 +1645,8 @@ export const enMessages = {
       iosSimulatorLoading: "Detecting booted iOS Simulators...",
       iosSimulatorNoDevices: "No booted iOS Simulator found yet. Start one from Xcode first.",
       iosSimulatorPlaceholder: "Select a booted Simulator",
+      iosSimulatorProxyHint:
+        'iOS Simulator capture requires the system proxy on macOS. If the AIProxy status bar shows "{{status}}", click it to turn the proxy on.',
       iosSimulatorRefreshAction: "Refresh Simulators",
       iosSimulatorRefreshing: "Refreshing...",
       iosSimulatorScanHint: 'Click "Refresh Simulators" to scan for iOS simulators.',

@@ -33,6 +33,26 @@ export function MobileDeviceGuide() {
           <Tab label={t("certificatesPage.mobile.harmony")} value="harmony" />
         </Tabs>
 
+        {activeTab === "ios" && (
+          <>
+            <Typography variant="body2" sx={{ fontWeight: 600 }}>
+              {t("certificatesPage.mobile.iosSimulatorProxyHint", {
+                status: t("appShell.systemProxyOff"),
+              })}
+            </Typography>
+            <Typography variant="subtitle2">
+              {t("certificatesPage.mobile.iosDeviceStepsTitle")}
+            </Typography>
+          </>
+        )}
+        {activeTab === "android" && (
+          <Typography variant="body2" sx={{ fontWeight: 600 }}>
+            {t("certificatesPage.mobile.androidEmulatorProxyHint", {
+              action: t("certificatesPage.mobile.adbSetProxyAction"),
+            })}
+          </Typography>
+        )}
+
         <Box
           component="ol"
           sx={{ maxHeight: { xl: 300 }, overflow: "auto", pl: 2.25, pr: 1, m: 0 }}
