@@ -264,6 +264,11 @@ export function IosQuickActionsPanel({ hasCert }: Props) {
                 <Typography variant="body2">
                   {t("certificatesPage.mobile.iosTrustStepsBody")}
                 </Typography>
+                <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                  {t("certificatesPage.mobile.iosSimulatorProxyHint", {
+                    status: t("appShell.systemProxyOff"),
+                  })}
+                </Typography>
 
                 {showTrustSteps ? (
                   <Box

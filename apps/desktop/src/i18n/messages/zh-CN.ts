@@ -1512,6 +1512,8 @@ export const zhCNMessages: Messages = {
         "证书已复制到 {{deviceSerial}} 的 {{remotePath}}，并已打开 Android 安全设置。请在系统证书管理入口中选择从存储设备安装，然后到 Downloads 里选中这个文件继续完成安装。",
       adbSuccessTitle: "已推送证书并打开系统设置",
       android: "Android",
+      androidEmulatorProxyHint:
+        "Android 模拟器抓包可在「Android 快捷操作」中使用「{{action}}」，无需启用 macOS 系统代理。",
       certQrHint: "用手机扫描二维码下载根 CA 证书，然后按照下方说明完成安装。",
       copyProxyAddress: "复制代理地址",
       downloadCertificate: "下载证书",
@@ -1554,6 +1556,7 @@ export const zhCNMessages: Messages = {
       setupGuide: "配置指南",
       iosDeviceManualHint:
         "iPhone 真机目前仍建议通过 Safari/描述文件、Apple Configurator 或 MDM 完成证书与代理配置，不提供本地命令一键写入。",
+      iosDeviceStepsTitle: "iPhone / iPad 真机",
       iosQuickActionsDescription:
         "如果已启动 iOS Simulator，可以在这里直接把 AIProxy 根证书装进去。",
       iosQuickActionsInfoTitle: "iOS 快捷操作说明",
@@ -1570,6 +1573,8 @@ export const zhCNMessages: Messages = {
       iosSimulatorLoading: "正在检测已启动的 iOS Simulator...",
       iosSimulatorNoDevices: "暂未发现已启动的 iOS Simulator。请先从 Xcode 启动一个模拟器。",
       iosSimulatorPlaceholder: "请选择已启动的 Simulator",
+      iosSimulatorProxyHint:
+        "iOS 模拟器抓包必须启用系统代理。如果 macOS 上的 AIProxy 底部状态栏显示「{{status}}」，点击该状态即可启用。",
       iosSimulatorRefreshAction: "刷新 Simulator",
       iosSimulatorRefreshing: "刷新中...",
       iosSimulatorScanHint: "点击「刷新 Simulator」以扫描 iOS 模拟器。",
