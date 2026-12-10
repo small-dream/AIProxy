@@ -322,6 +322,8 @@ WebSocket 注入（重放）实现机制：
 - macOS：通过 `/usr/bin/security verify-cert` 检查
 - Linux：扫描 `/usr/local/share/ca-certificates/`（Debian/Ubuntu）和 `/etc/pki/ca-trust/source/anchors/`（RHEL/Fedora），通过 SHA-1 fingerprint 比对
 
+动态站点证书携带 Authority Key Identifier（AKI），指向签发根 CA 的密钥标识，供严格 X.509 证书链校验使用。直接签发与 SNI 解析器签发采用相同设置。
+
 TLS 证书缓存机制：
 
 - `CertStorage::host_cache` 使用 LRU 缓存（容量 512）存储已签发的 host 证书，避免每次 TLS 握手重复签发
