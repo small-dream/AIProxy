@@ -1,11 +1,22 @@
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 
+import { coerceAppError } from "@aiproxy/shared-types";
+
+import { getUpdateProxy } from "@/services/commands/app";
 import { isTauriRuntime } from "@/services/commands/runtime";
+import { logDevWarn } from "@/services/logger/dev-logger";
 
 type PendingUpdate = NonNullable<Awaited<ReturnType<typeof check>>>;
 
 let pendingUpdate: PendingUpdate | null = null;
+
+// The updater reports progress once per network chunk (typically every few
+// kilobytes). Writing each one into the store re-renders the update dialog and
+// the settings row hundreds of times per second and starves the webview, which
+// made large downloads feel stalled even on a fast connection. Coalesce them to
+// a UI-friendly cadence; the byte counter itself stays exact.
+const UPDATE_PROGRESS_INTERVAL_MS = 200;
 
 // P2 4.3-6: single-flight guard for downloadAndInstall. Both the settings page
 // and the update dialog can trigger an install, and nothing else serializes
@@ -33,14 +44,39 @@ function createProgress(downloaded: number, contentLength?: number): AppUpdatePr
   };
 }
 
+/**
+ * Run the update check through the detected system proxy, falling back to a
+ * direct connection when the proxied attempt fails. A stale proxy setting (a
+ * VPN client that exited without restoring the system proxy, a proxy that
+ * needs credentials) must degrade to the previous behaviour instead of
+ * disabling update checks entirely.
+ */
+async function checkUpdate(proxy: string | null): Promise<Awaited<ReturnType<typeof check>>> {
+  try {
+    return await check({ timeout: 30_000, ...(proxy ? { proxy } : {}) });
+  } catch (error) {
+    if (!proxy) throw error;
+    logDevWarn("ui.updater", "update_check_proxy_failed", {
+      error: coerceAppError(error).message,
+    });
+    return await check({ timeout: 30_000 });
+  }
+}
+
 export async function checkForAppUpdate(): Promise<AppUpdateInfo | null> {
   if (!isTauriRuntime()) {
     throw new Error("Updates are available only in the desktop app.");
   }
 
+  // reqwest (the updater's HTTP client) ignores the Windows/macOS system proxy,
+  // so without this the download connects to GitHub directly while the browser
+  // takes the fast proxied route. The plugin applies the proxy supplied at
+  // check time to the later download of the same update handle.
+  const proxy = await getUpdateProxy();
+
   let update: Awaited<ReturnType<typeof check>>;
   try {
-    update = await check({ timeout: 30_000 });
+    update = await checkUpdate(proxy);
   } catch (error) {
     // P2 4.3-6: a failed check must drop any stale pending handle — keeping
     // it would let a later install target an update object that may already
@@ -84,19 +120,27 @@ export async function installPendingAppUpdate(
   let contentLength: number | undefined;
 
   const install = (async () => {
+    let lastProgressAt = 0;
+    const reportProgress = (force: boolean) => {
+      const now = Date.now();
+      if (!force && now - lastProgressAt < UPDATE_PROGRESS_INTERVAL_MS) return;
+      lastProgressAt = now;
+      onProgress?.(createProgress(downloaded, contentLength));
+    };
+
     await update.downloadAndInstall((event) => {
       switch (event.event) {
         case "Started":
           downloaded = 0;
           contentLength = event.data.contentLength ?? undefined;
-          onProgress?.(createProgress(downloaded, contentLength));
+          reportProgress(true);
           break;
         case "Progress":
           downloaded += event.data.chunkLength;
-          onProgress?.(createProgress(downloaded, contentLength));
+          reportProgress(false);
           break;
         case "Finished":
-          onProgress?.(createProgress(contentLength ?? downloaded, contentLength));
+          reportProgress(true);
           break;
       }
     });

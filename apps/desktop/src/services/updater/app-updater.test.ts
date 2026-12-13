@@ -2,11 +2,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 
+import { getUpdateProxy } from "@/services/commands/app";
+
 import { checkForAppUpdate, installPendingAppUpdate } from "./app-updater";
 
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: vi.fn() }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn() }));
 vi.mock("@/services/commands/runtime", () => ({ isTauriRuntime: () => true }));
+vi.mock("@/services/commands/app", () => ({ getUpdateProxy: vi.fn() }));
 
 type DownloadAndInstall = (onEvent?: (event: never) => void) => Promise<void>;
 
@@ -39,6 +42,10 @@ describe("app-updater", () => {
   beforeEach(() => {
     vi.mocked(relaunch).mockReset();
     vi.mocked(check).mockReset();
+    vi.mocked(getUpdateProxy).mockReset();
+    // Default: no explicit system proxy, so these cases exercise direct
+    // connections unless a test opts into a proxy.
+    vi.mocked(getUpdateProxy).mockResolvedValue(null);
   });
 
   // P2 4.3-6: a failed check must drop a previously captured pending update —
@@ -173,5 +180,98 @@ describe("app-updater", () => {
     // The handle is gone; a retry re-checks. With nothing available it refuses.
     vi.mocked(check).mockResolvedValueOnce(null);
     await expect(installPendingAppUpdate()).rejects.toThrow("No pending update");
+  });
+
+  // The updater's reqwest client ignores the Windows/macOS system proxy, so the
+  // detected proxy has to travel through the plugin's check options (the same
+  // update handle then downloads through it). Without this the download goes
+  // direct to GitHub while the browser uses the fast proxied route.
+  it("routes the update check through the detected system proxy", async () => {
+    vi.mocked(getUpdateProxy).mockResolvedValueOnce("http://127.0.0.1:7897");
+    vi.mocked(check).mockResolvedValueOnce(null);
+
+    await checkForAppUpdate();
+
+    expect(check).toHaveBeenCalledWith({
+      timeout: 30_000,
+      proxy: "http://127.0.0.1:7897",
+    });
+  });
+
+  it("checks directly when no system proxy is detected", async () => {
+    vi.mocked(getUpdateProxy).mockResolvedValueOnce(null);
+    vi.mocked(check).mockResolvedValueOnce(null);
+
+    await checkForAppUpdate();
+
+    expect(check).toHaveBeenCalledWith({ timeout: 30_000 });
+  });
+
+  // A stale proxy setting (VPN client quit without restoring the system proxy,
+  // proxy now demands credentials) must not disable update checks entirely.
+  it("falls back to a direct check when the proxied check fails", async () => {
+    vi.mocked(getUpdateProxy).mockResolvedValueOnce("http://127.0.0.1:7897");
+    vi.mocked(check)
+      .mockRejectedValueOnce(new Error("proxy unreachable"))
+      .mockResolvedValueOnce(null);
+
+    await expect(checkForAppUpdate()).resolves.toBeNull();
+
+    expect(check).toHaveBeenNthCalledWith(1, {
+      timeout: 30_000,
+      proxy: "http://127.0.0.1:7897",
+    });
+    expect(check).toHaveBeenNthCalledWith(2, { timeout: 30_000 });
+  });
+
+  // A download emits one event per network chunk. Forwarding every one to the
+  // store re-renders the dialog hundreds of times per second; coalescing keeps
+  // the byte count exact while bounding UI work.
+  it("coalesces per-chunk download progress before it reaches the store", async () => {
+    const progress = vi.fn();
+    let emit: ((event: unknown) => void) | undefined;
+    let finish!: () => void;
+    const download = vi.fn((onEvent?: (event: unknown) => void) => {
+      emit = onEvent;
+      return new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+    });
+    vi.mocked(check).mockResolvedValueOnce(makePendingUpdate(download as never));
+    await checkForAppUpdate();
+
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    try {
+      const install = installPendingAppUpdate(progress);
+      await vi.waitFor(() => expect(emit).toBeTypeOf("function"));
+
+      emit?.({ event: "Started", data: { contentLength: 1_000_000 } });
+      for (let index = 0; index < 50; index += 1) {
+        emit?.({ event: "Progress", data: { chunkLength: 10_000 } });
+      }
+      // Started is force-reported; the 50 chunks inside the 200 ms window are
+      // collapsed into it.
+      expect(progress).toHaveBeenCalledTimes(1);
+      expect(progress).toHaveBeenLastCalledWith({
+        downloaded: 0,
+        contentLength: 1_000_000,
+      });
+
+      now.mockReturnValue(1_300);
+      emit?.({ event: "Progress", data: { chunkLength: 10_000 } });
+      expect(progress).toHaveBeenCalledTimes(2);
+      expect(progress).toHaveBeenLastCalledWith({
+        downloaded: 510_000,
+        contentLength: 1_000_000,
+      });
+
+      emit?.({ event: "Finished" });
+      expect(progress).toHaveBeenCalledTimes(3);
+
+      finish();
+      await install;
+    } finally {
+      now.mockRestore();
+    }
   });
 });

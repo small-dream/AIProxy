@@ -98,6 +98,8 @@
 
 - **检查更新（Check for Updates）**：手动检查 GitHub Releases 是否有新版本；顶部栏的更新图标按钮和菜单栏 **帮助 → 检查更新**（Windows/Linux）也可以进入
 - 有新版本时可点 **安装并重启（Install & Restart）**，下载已签名更新包并自动重启应用，过程中显示下载进度；下载或安装失败时会显示错误提示（含失败原因），可再次点击重试
+- 检查与下载会沿用**系统显式代理**：Windows「Internet 选项」中启用的代理服务器、macOS 网络设置里的 HTTP/HTTPS 代理、Linux 的 `https_proxy` / `http_proxy` 环境变量，让应用内下载和浏览器访问 GitHub 走同一条线路。没有显式代理、使用 PAC 自动配置脚本，或代理指向 AIProxy 自己的监听端口时，更新改为直接连接
+- 如果应用内下载明显慢于浏览器直接下载同一份 GitHub 资源，通常是应用没走代理线路：确认系统代理已启用（Linux 可为终端导出 `https_proxy`）后重新检查更新；也可以从 GitHub Releases 手动下载安装包
 
 ## 关于
 

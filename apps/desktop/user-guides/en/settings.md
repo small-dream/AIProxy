@@ -98,6 +98,8 @@ The exclude list ships with recommended entries for services that commonly use c
 
 - **Check for Updates**: manually check GitHub Releases for a new version — also reachable from the update icon button in the top bar and **Help → Check for Updates** (Windows/Linux menu)
 - With a new version available, click **Install & Restart** to download a signed update and auto-restart; download progress is shown. If the download or install fails, an error message with the failure reason is shown and you can click again to retry
+- Checks and downloads follow the **explicit system proxy**: the proxy server enabled in Windows Internet Options, the HTTP/HTTPS proxy in macOS network settings, or the `https_proxy` / `http_proxy` environment variables on Linux. This keeps the in-app route to GitHub identical to the browser's. Without an explicit proxy, with a PAC script, or when the proxy points at AIProxy's own listener port, updates connect directly
+- If in-app downloads are much slower than downloading the same GitHub asset in a browser, the app is usually not taking the proxy route: confirm the system proxy is enabled (on Linux, export `https_proxy` for the session), then check for updates again — or download the installer from GitHub Releases manually
 
 ## About
 

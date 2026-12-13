@@ -2384,6 +2384,33 @@ type ShowLogFileOutput = string; // 日志文件的绝对路径
 - 调用时先确保日志目录与文件存在（不存在则创建），再通过 `tauri-plugin-opener` 的 `reveal_item_in_dir` 在文件管理器中定位该文件（macOS Finder / Windows Explorer / Linux 文件管理器）
 - 目录创建、文件准备或 reveal 失败时返回错误字符串，前端以 Snackbar 提示
 
+### `get_update_proxy`
+
+解析应用内更新应使用的系统显式代理，供 `tauri-plugin-updater` 的 `check({ proxy })` 使用。
+
+`tauri-plugin-updater` 自建的 `reqwest` 客户端只读取 `HTTP(S)_PROXY` 环境变量，不会自动沿用 Windows/macOS 的系统代理。在必须经系统代理才能访问 GitHub 的网络里（典型如本机 Clash 类客户端把系统代理设为 `127.0.0.1:7897`），浏览器下载很快，而应用内更新直连 GitHub 会慢到几乎不可用。前端在每次检查更新前调用本命令，把返回值作为 `proxy` 传给 updater；同一次 `check` 产出的更新句柄在后续下载时复用它。
+
+请求：无参数。
+
+响应：
+
+```ts
+type GetUpdateProxyOutput = string | null; // 例如 "http://127.0.0.1:7897"；null 表示直连
+```
+
+平台实现：
+
+- Windows：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyEnable` / `ProxyServer`，支持 `host:port` 与 `http=...;https=...` 两种写法（优先 `https=`）；`ProxyEnable=0`、仅配置 `AutoConfigURL`（PAC）、仅 `socks=` 时返回 `null`。
+- macOS：解析 `scutil --proxy` 的 `HTTPEnable`/`HTTPProxy`/`HTTPPort` 与 `HTTPSEnable`/`HTTPSProxy`/`HTTPSPort`（优先 HTTPS）；仅 SOCKS 或仅 PAC 时返回 `null`。
+- Linux：依次读取 `https_proxy`、`HTTPS_PROXY`、`http_proxy`、`HTTP_PROXY`、`all_proxy`、`ALL_PROXY` 环境变量。
+
+约束：
+
+- 返回值一定是 `http`/`https` 代理 URL。updater 的 reqwest 构建未启用 SOCKS 传输，返回 SOCKS 地址只会让下载失败，因此视为直连。
+- 当代理是回环地址且端口等于当前工作区代理端口（即 AIProxy 自身监听端口）时返回 `null`：updater 只信任 WebPKI 根证书，AIProxy 动态签发的站点证书会让下载失败，而且绕回自身没有意义。
+- 代理 URL 含凭据时，日志只记录脱敏后的值。
+- 探测失败（注册表 / `scutil` / 环境变量不可读）返回 `null`，不得阻塞或报错中断更新流程。
+
 ## 6.14 Agent Access / MCP Commands — `已实现（读取 + 受控操作 + 限时授权 + 受控诊断 + 代理内发送 + 自动化实验，工具契约 4.1）`
 
 Agent Access 让 Codex、Claude Code、Cursor 等本地 Agent 通过 `aiproxy-mcp` stdio sidecar 读取已持久化流量，并按权限分组执行桌面控制。配置和审计文件位于 `aiproxy_db::connection::resolve_db_dir()`：

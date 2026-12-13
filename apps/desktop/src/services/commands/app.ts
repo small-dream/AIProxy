@@ -46,3 +46,27 @@ export async function showLogFile(): Promise<string> {
     throw coerceAppError(error);
   }
 }
+
+/**
+ * Explicit system proxy the updater should route its check/download through,
+ * so it follows the same path to GitHub as the user's browser. Returns null
+ * when updates should connect directly (no explicit proxy, a PAC script, or
+ * the proxy is AIProxy's own listener) and on detection failure — proxy
+ * discovery must never block an update.
+ */
+export async function getUpdateProxy(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  try {
+    const proxy = await invoke<string | null>("get_update_proxy");
+    logDevDebug("ui.commands", "get_update_proxy_resolved", {
+      proxy: proxy ?? "direct",
+    });
+    return proxy ?? null;
+  } catch (error) {
+    reportCommandFailure("get_update_proxy", error);
+    return null;
+  }
+}

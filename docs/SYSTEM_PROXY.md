@@ -238,3 +238,12 @@ Windows 当前实现基于：
 2. 增加”恢复系统代理失败”的用户提示和手动恢复说明
 3. 持续加强 HTTPS 解密失败诊断与证书状态联动
 4. 考虑支持 Linux 环境变量 `http_proxy`/`https_proxy` 设置
+
+## 12. 应用内更新与系统代理
+
+`tauri-plugin-updater` 的 `reqwest` 客户端只读取 `HTTP(S)_PROXY` 环境变量，不会自动沿用系统代理，因此浏览器能经代理快速访问 GitHub 时，应用内更新仍会直连而变得极慢。桌面端在每次检查更新前调用 `get_update_proxy`（实现见 `apps/desktop/src-tauri/src/update_proxy.rs`），把「系统显式代理」作为 `proxy` 传给 updater，使检查与下载走与浏览器相同的线路：
+
+- Windows 读取 `Internet Settings` 的 `ProxyEnable` / `ProxyServer`；macOS 解析 `scutil --proxy`；Linux 读取 `https_proxy` / `http_proxy` 等环境变量。
+- 仅接受 HTTP(S) 代理：updater 的 reqwest 未启用 SOCKS 传输，PAC 脚本也无法在进程内求值，两种情况都退回直连。
+- 若系统代理就是 AIProxy 自己的监听端口，则不传给 updater：updater 只信任 WebPKI 根证书，AIProxy 动态签发的证书会导致下载失败，绕回自身也没有意义。
+- 代理检查失败（含代理不可用或需要认证）时，前端自动回退为直连复查，避免过期代理设置让「检查更新」整体失效。

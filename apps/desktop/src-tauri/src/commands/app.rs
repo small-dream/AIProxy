@@ -36,6 +36,18 @@ pub fn get_app_build_info() -> AppBuildInfo {
     }
 }
 
+/// Proxy the in-app updater should use for its next check/download.
+///
+/// `None` means "connect directly": either no explicit system proxy is
+/// configured (or it is a PAC script we cannot evaluate), or the detected proxy
+/// is AIProxy's own listener. See `crate::update_proxy` for why the updater has
+/// to be told explicitly instead of inheriting the browser's route to GitHub.
+#[tauri::command]
+pub fn get_update_proxy(state: State<'_, Arc<AppState>>) -> Option<String> {
+    let own_port = state.read_status().port;
+    crate::update_proxy::updater_proxy(own_port)
+}
+
 #[tauri::command]
 pub fn show_log_file(app: tauri::AppHandle) -> Result<String, String> {
     let log_file_path = crate::dev_logger::current_log_file_path();

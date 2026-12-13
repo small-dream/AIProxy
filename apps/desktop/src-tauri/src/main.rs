@@ -40,6 +40,7 @@ mod port_manager;
 mod session_stats;
 mod system_proxy;
 mod system_proxy_recovery;
+mod update_proxy;
 mod window_state;
 mod workspace;
 
@@ -332,6 +333,7 @@ pub fn run() {
             commands::get_agent_audit_log,
             commands::summarize_session_diff,
             commands::get_app_build_info,
+            commands::get_update_proxy,
             commands::show_log_file,
             commands::set_menu_locale,
         ])
@@ -396,6 +398,22 @@ pub fn run() {
             let window = app
                 .get_webview_window("main")
                 .expect("main window should exist");
+            // Tauri derives the default window icon from the FIRST frame of
+            // `icons/icon.ico` (see tauri-codegen's `CachedIcon::new_ico`), which
+            // is 16x16. Windows upscales that HICON to the 24/36/48 px taskbar
+            // and Alt+Tab sizes and renders a blurry icon on anything above 100%
+            // display scaling (tauri-apps/tauri#14596). Apply a 48 px source
+            // explicitly so the shell only ever scales DOWN at the common DPIs;
+            // the multi-size .ico stays as the executable/Explorer icon.
+            // Cosmetic only: never let an icon failure abort startup.
+            if let Err(error) = window.set_icon(tauri::include_image!("icons/48x48.png")) {
+                tracing::warn!(
+                    component = "desktop.app",
+                    event = "window_icon_apply_failed",
+                    error = %error,
+                    "window_icon_apply_failed"
+                );
+            }
             #[cfg(not(target_os = "macos"))]
             window.set_decorations(false)?;
             register_main_window_state_tracking(&window);
