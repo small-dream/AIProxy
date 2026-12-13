@@ -282,6 +282,7 @@ pub fn sign_host_certificate(
     hostname: &str,
 ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), TlsManagerError> {
     let mut params = CertificateParams::default();
+    params.use_authority_key_identifier_extension = true;
     params.distinguished_name.push(DnType::CommonName, hostname);
     params.subject_alt_names.push(host_san(hostname)?);
     params.key_usages.push(KeyUsagePurpose::DigitalSignature);
@@ -312,6 +313,7 @@ pub fn sign_host_certificate_from_data(
     hostname: &str,
 ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), TlsManagerError> {
     let mut params = CertificateParams::default();
+    params.use_authority_key_identifier_extension = true;
     params.distinguished_name.push(DnType::CommonName, hostname);
     params.subject_alt_names.push(host_san(hostname)?);
     params.key_usages.push(KeyUsagePurpose::DigitalSignature);

@@ -16,6 +16,8 @@ HTTPS capture only works when **all** of the following are true (the setup check
 
 A trusted certificate alone is not enough. Make sure SSL decryption is on, the proxy is running, and traffic is routed.
 
+Dynamically issued site certificates include an Authority Key Identifier (AKI) for strict X.509 chain validation. After upgrading to a version with this fix, restart AIProxy so subsequent connections receive certificates with AKI. The existing root certificate and its trust settings remain in use.
+
 ## Agent-assisted installation
 
 If **Manage the root certificate** is set to **Always allow** under **Settings → Agent Access → Control permissions**, the Agent can use MCP to perform the following actions. With **Ask**, AIProxy first shows a time-limited approval card for each specific action:
