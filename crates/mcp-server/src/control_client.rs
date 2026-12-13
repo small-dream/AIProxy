@@ -835,6 +835,38 @@ async fn call_once(
     Err(tool_error)
 }
 
+/// Socket-level timeouts make a stalled read/write surface as `CONTROL_TIMEOUT`
+/// instead of blocking the tool call. Windows named pipes do not implement
+/// them — interprocess returns `Unsupported` for both setters — so that one
+/// error kind means "timeout unavailable", not "channel broken": `call_once`
+/// still bounds the whole exchange with its own tokio timeout. Every other
+/// error stays fatal so a genuinely unusable channel is reported instead of
+/// hanging.
+fn configure_stream_timeouts(stream: &Stream, timeout_secs: u64) -> Result<(), ToolError> {
+    let timeout = Some(Duration::from_secs(timeout_secs));
+    for (context, result) in [
+        ("receive", stream.set_recv_timeout(timeout)),
+        ("send", stream.set_send_timeout(timeout)),
+    ] {
+        match result {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                tracing::debug!(
+                    context,
+                    "control channel does not support socket-level I/O timeouts"
+                );
+            }
+            Err(error) => {
+                return Err(ToolError::new(
+                    "CONTROL_UNAVAILABLE",
+                    format!("Configure the AIProxy control {context} timeout: {error}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn send_request(
     endpoint: &str,
     request: &ControlRequest,
@@ -885,22 +917,7 @@ fn send_request(
             }
         }
     };
-    stream
-        .set_recv_timeout(Some(Duration::from_secs(timeout_secs)))
-        .map_err(|error| {
-            ToolError::new(
-                "CONTROL_UNAVAILABLE",
-                format!("Configure the AIProxy control receive timeout: {error}"),
-            )
-        })?;
-    stream
-        .set_send_timeout(Some(Duration::from_secs(timeout_secs)))
-        .map_err(|error| {
-            ToolError::new(
-                "CONTROL_UNAVAILABLE",
-                format!("Configure the AIProxy control send timeout: {error}"),
-            )
-        })?;
+    configure_stream_timeouts(&stream, timeout_secs)?;
 
     let request_bytes = serde_json::to_vec(request).map_err(|error| {
         ToolError::new(
