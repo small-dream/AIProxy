@@ -413,6 +413,67 @@ mod tests {
         }
     }
 
+    /// Read the Subject Key Identifier (SKI) extension, if present.
+    fn subject_key_identifier(der: &[u8]) -> Option<Vec<u8>> {
+        let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+        cert.extensions()
+            .iter()
+            .find_map(|ext| match ext.parsed_extension() {
+                x509_parser::extensions::ParsedExtension::SubjectKeyIdentifier(id) => {
+                    Some(id.0.to_vec())
+                }
+                _ => None,
+            })
+    }
+
+    /// Read the Authority Key Identifier (AKI) extension, if present.
+    fn authority_key_identifier(der: &[u8]) -> Option<Vec<u8>> {
+        let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+        cert.extensions()
+            .iter()
+            .find_map(|ext| match ext.parsed_extension() {
+                x509_parser::extensions::ParsedExtension::AuthorityKeyIdentifier(aki) => {
+                    aki.key_identifier.as_ref().map(|id| id.0.to_vec())
+                }
+                _ => None,
+            })
+    }
+
+    // Strict X.509 chain validation (Android 14+, several enterprise TLS
+    // inspectors) rejects a leaf whose AKI does not match the issuing CA's
+    // SKI. Both signing paths must emit the AKI, including the reload-from-disk
+    // path the app actually uses at startup.
+    #[test]
+    fn leaf_certificates_carry_the_issuer_authority_key_identifier() {
+        let root_ca = RootCaPair::generate().unwrap();
+        let ca_ski = subject_key_identifier(root_ca.cert_der())
+            .expect("root CA certificate should carry a subject key identifier");
+
+        let (direct_der, _host_key) = sign_host_certificate(&root_ca, "example.com").unwrap();
+        assert_eq!(
+            authority_key_identifier(&direct_der),
+            Some(ca_ski.clone()),
+            "direct signing must point the leaf AKI at the issuing CA"
+        );
+
+        let sign_data = root_ca.create_sign_data();
+        let (resolver_der, _host_key) =
+            sign_host_certificate_from_data(&sign_data, "example.com").unwrap();
+        assert_eq!(
+            authority_key_identifier(&resolver_der),
+            Some(ca_ski.clone()),
+            "resolver signing must point the leaf AKI at the issuing CA"
+        );
+
+        let loaded = RootCaPair::load_from_pem(root_ca.cert_pem(), root_ca.key_pem()).unwrap();
+        let (loaded_der, _host_key) = sign_host_certificate(&loaded, "example.com").unwrap();
+        assert_eq!(
+            authority_key_identifier(&loaded_der),
+            Some(ca_ski),
+            "signing with a CA reloaded from disk must reuse the persisted SKI"
+        );
+    }
+
     #[test]
     fn computes_a_stable_sha256_fingerprint() {
         let root_ca = RootCaPair::generate().unwrap();
