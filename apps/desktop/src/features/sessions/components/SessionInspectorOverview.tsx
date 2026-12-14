@@ -29,7 +29,7 @@ import {
   type TimingPhaseId,
 } from "./WaterfallChart";
 
-type OverviewItem = [label: string, value: string, phase?: TimingPhaseId];
+export type OverviewItem = [label: string, value: string, phase?: TimingPhaseId];
 
 /** Contributes rows only when `condition` holds, so conditional rows keep their
  * place in the list without pushing the rest of the list around. */
@@ -172,7 +172,7 @@ export function SessionInspectorOverview({
   );
 }
 
-function OverviewTreeHeader({
+export function OverviewTreeHeader({
   expanded,
   indent = 0,
   onClick,
@@ -241,7 +241,7 @@ function OverviewTimingSection({
   );
 }
 
-function OverviewDefinitionList({
+export function OverviewDefinitionList({
   indent = 0,
   items,
   onRowHover,

@@ -4,6 +4,7 @@ import type { PointerEvent as ReactPointerEvent, RefObject } from "react";
 import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 
 import { SessionContainerTabs } from "@/features/sessions/components/SessionContainerTabs";
+import { EncryptedTunnelOverview } from "@/features/sessions/components/EncryptedTunnelOverview";
 import { SessionExplorerPane } from "@/features/sessions/components/SessionExplorerPane";
 import { SessionInspectorWorkspace } from "@/features/sessions/components/SessionInspectorWorkspace";
 import type { WorkspaceHandle } from "@/features/sessions/components/SessionInspectorWorkspace";
@@ -11,6 +12,7 @@ import type {
   RequestInspectorTab,
   ResponseInspectorTab,
 } from "@/features/sessions/components/session-inspector.helpers";
+import type { EncryptedTunnelGroup } from "@/features/sessions/encrypted-tunnels.helpers";
 import type {
   SessionHostGroup,
   SessionPathBranch,
@@ -23,6 +25,7 @@ type SessionsWorkspacePanelProps = {
     labelNumber: number;
   }>;
   detailErrorMessage: string | undefined;
+  encryptedGroups: EncryptedTunnelGroup[];
   errorMessage: string | undefined;
   expandedHosts: string[];
   explorerWidth: number;
@@ -38,6 +41,7 @@ type SessionsWorkspacePanelProps = {
   onClearMultiSelection: () => void;
   onContextMenuFolder: (node: SessionPathBranch, event: React.MouseEvent) => void;
   onContextMenuHost: (host: string, event: React.MouseEvent) => void;
+  onContextMenuEncryptedTunnel: (group: EncryptedTunnelGroup, event: React.MouseEvent) => void;
   onContextMenuSession: (session: SessionSummary, event: React.MouseEvent) => void;
   onCopyCurl: (() => void) | undefined;
   onCopyUrl: (() => void) | undefined;
@@ -54,6 +58,7 @@ type SessionsWorkspacePanelProps = {
   onSearchValueChange: (value: string) => void;
   onSelectContainer: (containerId: string) => void;
   onSelectSession: (sessionId: string, options?: { additive?: boolean; range?: boolean }) => void;
+  onSelectEncryptedTunnel: (groupKey: string) => void;
   onStopIgnoringHost: (host: string) => void;
   onToggleHost: (host: string) => void;
   onUnfocusHost: (host: string) => void;
@@ -66,6 +71,8 @@ type SessionsWorkspacePanelProps = {
   selectedSession: SessionSummary | undefined;
   selectedSessionDetail: SessionDetail | undefined;
   selectedSessionId: string | undefined;
+  selectedEncryptedTunnelGroup: EncryptedTunnelGroup | undefined;
+  selectedEncryptedTunnelKey: string | undefined;
   showOnlyThrottled: boolean;
   visibleSessionOrder: string[];
   workspaceRef: RefObject<WorkspaceHandle | null>;
@@ -75,6 +82,7 @@ export function SessionsWorkspacePanel({
   activeContainerId,
   containerTabs,
   detailErrorMessage,
+  encryptedGroups,
   errorMessage,
   expandedHosts,
   explorerWidth,
@@ -90,6 +98,7 @@ export function SessionsWorkspacePanel({
   onClearMultiSelection,
   onContextMenuFolder,
   onContextMenuHost,
+  onContextMenuEncryptedTunnel,
   onContextMenuSession,
   onCopyCurl,
   onCopyUrl,
@@ -106,6 +115,7 @@ export function SessionsWorkspacePanel({
   onSearchValueChange,
   onSelectContainer,
   onSelectSession,
+  onSelectEncryptedTunnel,
   onStopIgnoringHost,
   onToggleHost,
   onUnfocusHost,
@@ -117,6 +127,8 @@ export function SessionsWorkspacePanel({
   runtimeErrorMessage,
   selectedSession,
   selectedSessionDetail,
+  selectedEncryptedTunnelGroup,
+  selectedEncryptedTunnelKey,
   selectedSessionId,
   showOnlyThrottled,
   visibleSessionOrder,
@@ -180,6 +192,7 @@ export function SessionsWorkspacePanel({
             />
 
             <SessionExplorerPane
+              encryptedGroups={encryptedGroups}
               errorMessage={errorMessage}
               expandedHosts={expandedHosts}
               focusedHosts={focusedHosts}
@@ -193,15 +206,18 @@ export function SessionsWorkspacePanel({
               onExportSelected={onExportSelected}
               onContextMenuFolder={onContextMenuFolder}
               onContextMenuHost={onContextMenuHost}
+              onContextMenuEncryptedTunnel={onContextMenuEncryptedTunnel}
               onContextMenuSession={onContextMenuSession}
               onSaveSelectedResponses={onSaveSelectedResponses}
               onSelectSession={onSelectSession}
+              onSelectEncryptedTunnel={onSelectEncryptedTunnel}
               onSearchValueChange={onSearchValueChange}
               onStopIgnoringHost={onStopIgnoringHost}
               onToggleHost={onToggleHost}
               onUnfocusHost={onUnfocusHost}
               searchValue={searchValue}
               selectedSessionId={selectedSessionId}
+              selectedEncryptedTunnelKey={selectedEncryptedTunnelKey}
               showOnlyThrottled={showOnlyThrottled}
               visibleSessionOrder={visibleSessionOrder}
             />
@@ -240,25 +256,29 @@ export function SessionsWorkspacePanel({
             }}
           />
 
-          <SessionInspectorWorkspace
-            ref={workspaceRef}
-            detailErrorMessage={detailErrorMessage}
-            inspectorSplitRatio={inspectorSplitRatio}
-            isDetailLoading={isDetailLoading}
-            onCopyCurl={onCopyCurl}
-            onCopyUrl={onCopyUrl}
-            onInspectorResizeStart={onInspectorResizeStart}
-            onRepeat={onRepeat}
-            onRequestCollapsedChange={onRequestCollapsedChange}
-            onRequestTabChange={onRequestTabChange}
-            onResponseTabChange={onResponseTabChange}
-            requestCollapsed={requestCollapsed}
-            requestTab={requestTab}
-            responseTab={responseTab}
-            sessionSelectionNonce={sessionSelectionNonce}
-            selectedSessionDetail={selectedSessionDetail}
-            selectedSession={selectedSession}
-          />
+          {selectedEncryptedTunnelGroup ? (
+            <EncryptedTunnelOverview group={selectedEncryptedTunnelGroup} />
+          ) : (
+            <SessionInspectorWorkspace
+              ref={workspaceRef}
+              detailErrorMessage={detailErrorMessage}
+              inspectorSplitRatio={inspectorSplitRatio}
+              isDetailLoading={isDetailLoading}
+              onCopyCurl={onCopyCurl}
+              onCopyUrl={onCopyUrl}
+              onInspectorResizeStart={onInspectorResizeStart}
+              onRepeat={onRepeat}
+              onRequestCollapsedChange={onRequestCollapsedChange}
+              onRequestTabChange={onRequestTabChange}
+              onResponseTabChange={onResponseTabChange}
+              requestCollapsed={requestCollapsed}
+              requestTab={requestTab}
+              responseTab={responseTab}
+              sessionSelectionNonce={sessionSelectionNonce}
+              selectedSessionDetail={selectedSessionDetail}
+              selectedSession={selectedSession}
+            />
+          )}
         </Box>
       </Paper>
     </Stack>

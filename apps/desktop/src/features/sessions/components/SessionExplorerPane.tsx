@@ -7,6 +7,7 @@ import FolderRoundedIcon from "@mui/icons-material/FolderRounded";
 import ImageOutlinedIcon from "@mui/icons-material/ImageOutlined";
 import InsertDriveFileOutlinedIcon from "@mui/icons-material/InsertDriveFileOutlined";
 import LanguageRoundedIcon from "@mui/icons-material/LanguageRounded";
+import LockRoundedIcon from "@mui/icons-material/LockRounded";
 import PauseCircleRoundedIcon from "@mui/icons-material/PauseCircleRounded";
 import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
 import {
@@ -32,6 +33,7 @@ import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { useBreakpointStore } from "@/features/breakpoints/breakpoint.store";
 import { SessionFilterChips } from "./SessionFilterChips";
 import { getWorkbenchFontSize } from "./SessionInspectorShared";
+import { ENCRYPTED_GROUP_KEY, type EncryptedTunnelGroup } from "../encrypted-tunnels.helpers";
 import {
   getSessionQuerySuffix,
   getSessionResourceKind,
@@ -42,6 +44,7 @@ import {
 } from "../session-explorer.helpers";
 
 type SessionExplorerPaneProps = {
+  encryptedGroups: EncryptedTunnelGroup[];
   errorMessage: string | undefined;
   expandedHosts: string[];
   focusedHosts: ReadonlySet<string>;
@@ -55,15 +58,20 @@ type SessionExplorerPaneProps = {
   onExportSelected: () => void;
   onContextMenuFolder?: ((node: SessionPathBranch, event: React.MouseEvent) => void) | undefined;
   onContextMenuHost?: ((host: string, event: React.MouseEvent) => void) | undefined;
+  onContextMenuEncryptedTunnel?:
+    | ((group: EncryptedTunnelGroup, event: React.MouseEvent) => void)
+    | undefined;
   onContextMenuSession?: ((session: SessionSummary, event: React.MouseEvent) => void) | undefined;
   onSaveSelectedResponses: () => void;
   onSelectSession: (sessionId: string, options?: { additive?: boolean; range?: boolean }) => void;
+  onSelectEncryptedTunnel: (groupKey: string) => void;
   onSearchValueChange: (value: string) => void;
   onStopIgnoringHost: (host: string) => void;
   onToggleHost: (host: string) => void;
   onUnfocusHost: (host: string) => void;
   searchValue: string;
   selectedSessionId: string | undefined;
+  selectedEncryptedTunnelKey: string | undefined;
   showOnlyThrottled: boolean;
   visibleSessionOrder: string[];
 };
@@ -118,6 +126,8 @@ function BatchActionButton({
 
 type SessionExplorerVisibleRow =
   | { kind: "host"; group: SessionHostGroup }
+  | { kind: "encrypted-group" }
+  | { kind: "encrypted-tunnel"; group: EncryptedTunnelGroup }
   | { depth: number; groupKey: string; kind: "node"; node: SessionPathNode };
 
 function getSessionTreeTextSx(theme: Theme) {
@@ -131,6 +141,7 @@ function getSessionTreeTextSx(theme: Theme) {
 }
 
 export function SessionExplorerPane({
+  encryptedGroups,
   errorMessage,
   expandedHosts,
   focusedHosts,
@@ -144,15 +155,18 @@ export function SessionExplorerPane({
   onExportSelected,
   onContextMenuFolder,
   onContextMenuHost,
+  onContextMenuEncryptedTunnel,
   onContextMenuSession,
   onSaveSelectedResponses,
   onSelectSession,
+  onSelectEncryptedTunnel,
   onSearchValueChange,
   onStopIgnoringHost,
   onToggleHost,
   onUnfocusHost,
   searchValue,
   selectedSessionId,
+  selectedEncryptedTunnelKey,
   showOnlyThrottled,
   visibleSessionOrder,
 }: SessionExplorerPaneProps) {
@@ -199,8 +213,17 @@ export function SessionExplorerPane({
       }
     }
 
+    if (encryptedGroups.length > 0 && !showOnlyThrottled) {
+      rows.push({ kind: "encrypted-group" });
+      if (expandedHostSet.has(ENCRYPTED_GROUP_KEY)) {
+        for (const group of encryptedGroups) {
+          rows.push({ group, kind: "encrypted-tunnel" });
+        }
+      }
+    }
+
     return rows;
-  }, [expandedHostSet, groups]);
+  }, [encryptedGroups, expandedHostSet, groups, showOnlyThrottled]);
 
   const virtualizer = useVirtualizer({
     count: visibleRows.length,
@@ -209,37 +232,68 @@ export function SessionExplorerPane({
     overscan: SESSION_EXPLORER_OVERSCAN,
   });
 
+  // Arrow/Home/End navigation follows the same visible order as the tree:
+  // regular session leaves first, then expanded Encrypted host entries.
+  const keyboardNavigationItems = useMemo(() => {
+    const items: Array<{ kind: "session"; id: string } | { kind: "encrypted"; key: string }> =
+      visibleSessionOrder.map((id) => ({ kind: "session", id }));
+    if (encryptedGroups.length > 0 && expandedHostSet.has(ENCRYPTED_GROUP_KEY)) {
+      for (const group of encryptedGroups) {
+        items.push({ kind: "encrypted", key: group.key });
+      }
+    }
+    return items;
+  }, [encryptedGroups, expandedHostSet, visibleSessionOrder]);
+
   const navigateWithKeyboard = useMemo(
     () => (direction: "up" | "down" | "home" | "end") => {
-      if (visibleSessionOrder.length === 0) return;
+      if (keyboardNavigationItems.length === 0) return;
 
-      const currentIndex = visibleSessionOrder.indexOf(selectedSessionId ?? "");
+      const currentIndex = keyboardNavigationItems.findIndex((item) =>
+        item.kind === "session"
+          ? item.id === selectedSessionId
+          : item.key === selectedEncryptedTunnelKey,
+      );
       let nextIndex: number;
 
       if (direction === "home") {
         nextIndex = 0;
       } else if (direction === "end") {
-        nextIndex = visibleSessionOrder.length - 1;
+        nextIndex = keyboardNavigationItems.length - 1;
       } else if (currentIndex === -1) {
         nextIndex = 0;
       } else if (direction === "down") {
-        nextIndex = Math.min(currentIndex + 1, visibleSessionOrder.length - 1);
+        nextIndex = Math.min(currentIndex + 1, keyboardNavigationItems.length - 1);
       } else {
         nextIndex = Math.max(currentIndex - 1, 0);
       }
 
-      const nextSessionId = visibleSessionOrder[nextIndex];
-      if (!nextSessionId || nextSessionId === selectedSessionId) return;
+      const nextItem = keyboardNavigationItems[nextIndex];
+      if (!nextItem) return;
+      if (nextItem.kind === "session") {
+        if (nextItem.id === selectedSessionId) return;
+        onSelectSession(nextItem.id);
+      } else {
+        if (nextItem.key === selectedEncryptedTunnelKey) return;
+        onSelectEncryptedTunnel(nextItem.key);
+      }
 
-      onSelectSession(nextSessionId);
       window.requestAnimationFrame(() => {
-        const element = scrollContainerRef.current?.querySelector<HTMLElement>(
-          `[data-session-id="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(nextSessionId) : nextSessionId}"]`,
-        );
+        const selector =
+          nextItem.kind === "session"
+            ? `[data-session-id="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(nextItem.id) : nextItem.id}"]`
+            : `[data-encrypted-key="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(nextItem.key) : nextItem.key}"]`;
+        const element = scrollContainerRef.current?.querySelector<HTMLElement>(selector);
         element?.scrollIntoView?.({ block: "nearest" });
       });
     },
-    [onSelectSession, selectedSessionId, visibleSessionOrder],
+    [
+      keyboardNavigationItems,
+      onSelectEncryptedTunnel,
+      onSelectSession,
+      selectedEncryptedTunnelKey,
+      selectedSessionId,
+    ],
   );
 
   const handleExplorerKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -375,11 +429,11 @@ export function SessionExplorerPane({
               {t("sessionExplorer.loading")}
             </Typography>
           </Stack>
-        ) : errorMessage ? (
+        ) : errorMessage && encryptedGroups.length === 0 ? (
           <Box sx={{ p: 1.5 }}>
             <Alert severity="error">{errorMessage}</Alert>
           </Box>
-        ) : groups.length === 0 ? (
+        ) : groups.length === 0 && encryptedGroups.length === 0 ? (
           <Stack
             spacing={1.25}
             sx={{
@@ -441,27 +495,109 @@ export function SessionExplorerPane({
             </Typography>
           </Stack>
         ) : (
-          <Box
-            sx={{
-              height: virtualizer.getTotalSize(),
-              minWidth: "100%",
-              position: "relative",
-              width: "max-content",
-            }}
-          >
-            {virtualizer.getVirtualItems().map((virtualItem) => {
-              const row = visibleRows[virtualItem.index];
-              if (!row) return null;
+          <>
+            {errorMessage ? (
+              <Box sx={{ p: 1.5, pb: 0.75 }}>
+                <Alert severity="error">{errorMessage}</Alert>
+              </Box>
+            ) : null}
+            <Box
+              sx={{
+                height: virtualizer.getTotalSize(),
+                minWidth: "100%",
+                position: "relative",
+                width: "max-content",
+              }}
+            >
+              {virtualizer.getVirtualItems().map((virtualItem) => {
+                const row = visibleRows[virtualItem.index];
+                if (!row) return null;
 
-              if (row.kind === "host") {
-                const expanded = expandedHostSet.has(row.group.key);
-                const hostContextMenu = row.group.host
-                  ? (event: React.MouseEvent) => onContextMenuHost?.(row.group.host!, event)
-                  : undefined;
+                if (row.kind === "host") {
+                  const expanded = expandedHostSet.has(row.group.key);
+                  const hostContextMenu = row.group.host
+                    ? (event: React.MouseEvent) => onContextMenuHost?.(row.group.host!, event)
+                    : undefined;
+
+                  return (
+                    <Box
+                      key={virtualItem.key}
+                      data-index={virtualItem.index}
+                      style={{
+                        position: "absolute",
+                        top: virtualItem.start,
+                        left: 0,
+                        width: "100%",
+                        height: virtualItem.size,
+                      }}
+                    >
+                      <HostRow
+                        expanded={expanded}
+                        group={row.group}
+                        onContextMenu={hostContextMenu}
+                        onToggle={() => onToggleHost(row.group.key)}
+                      />
+                    </Box>
+                  );
+                }
+
+                if (row.kind === "encrypted-group") {
+                  return (
+                    <Box
+                      key={virtualItem.key}
+                      data-index={virtualItem.index}
+                      style={{
+                        position: "absolute",
+                        top: virtualItem.start,
+                        left: 0,
+                        width: "100%",
+                        height: virtualItem.size,
+                      }}
+                    >
+                      <EncryptedGroupRow
+                        count={encryptedGroups.length}
+                        expanded={expandedHostSet.has(ENCRYPTED_GROUP_KEY)}
+                        onToggle={() => onToggleHost(ENCRYPTED_GROUP_KEY)}
+                      />
+                    </Box>
+                  );
+                }
+
+                if (row.kind === "encrypted-tunnel") {
+                  return (
+                    <Box
+                      key={virtualItem.key}
+                      data-encrypted-key={row.group.key}
+                      data-index={virtualItem.index}
+                      style={{
+                        position: "absolute",
+                        top: virtualItem.start,
+                        left: 0,
+                        width: "100%",
+                        height: virtualItem.size,
+                      }}
+                    >
+                      <EncryptedTunnelRow
+                        group={row.group}
+                        onContextMenu={
+                          onContextMenuEncryptedTunnel
+                            ? (event) => {
+                                event.preventDefault();
+                                onContextMenuEncryptedTunnel(row.group, event);
+                              }
+                            : undefined
+                        }
+                        onSelect={() => onSelectEncryptedTunnel(row.group.key)}
+                        selected={selectedEncryptedTunnelKey === row.group.key}
+                      />
+                    </Box>
+                  );
+                }
 
                 return (
                   <Box
                     key={virtualItem.key}
+                    data-session-id={row.node.kind === "leaf" ? row.node.session.id : undefined}
                     data-index={virtualItem.index}
                     style={{
                       position: "absolute",
@@ -471,51 +607,31 @@ export function SessionExplorerPane({
                       height: virtualItem.size,
                     }}
                   >
-                    <HostRow
-                      expanded={expanded}
-                      group={row.group}
-                      onContextMenu={hostContextMenu}
-                      onToggle={() => onToggleHost(row.group.key)}
+                    <SessionTreeFlatNode
+                      depth={row.depth}
+                      expanded={
+                        row.node.kind === "branch" &&
+                        expandedHostSet.has(`${row.groupKey}::${row.node.pathKey}`)
+                      }
+                      getResourceTooltip={(resourceKind) =>
+                        getResourceTooltipLabel(resourceKind, t)
+                      }
+                      groupKey={row.groupKey}
+                      multiSelectedSessionIds={multiSelectedSessionIds}
+                      node={row.node}
+                      onContextMenuFolder={onContextMenuFolder}
+                      onContextMenuHost={onContextMenuHost}
+                      onContextMenuSession={onContextMenuSession}
+                      onSelectSession={onSelectSession}
+                      onToggleHost={onToggleHost}
+                      pendingBreakpointSessionIds={pendingBreakpointSessionIds}
+                      selectedSessionId={selectedSessionId}
                     />
                   </Box>
                 );
-              }
-
-              return (
-                <Box
-                  key={virtualItem.key}
-                  data-session-id={row.node.kind === "leaf" ? row.node.session.id : undefined}
-                  data-index={virtualItem.index}
-                  style={{
-                    position: "absolute",
-                    top: virtualItem.start,
-                    left: 0,
-                    width: "100%",
-                    height: virtualItem.size,
-                  }}
-                >
-                  <SessionTreeFlatNode
-                    depth={row.depth}
-                    expanded={
-                      row.node.kind === "branch" &&
-                      expandedHostSet.has(`${row.groupKey}::${row.node.pathKey}`)
-                    }
-                    getResourceTooltip={(resourceKind) => getResourceTooltipLabel(resourceKind, t)}
-                    groupKey={row.groupKey}
-                    multiSelectedSessionIds={multiSelectedSessionIds}
-                    node={row.node}
-                    onContextMenuFolder={onContextMenuFolder}
-                    onContextMenuHost={onContextMenuHost}
-                    onContextMenuSession={onContextMenuSession}
-                    onSelectSession={onSelectSession}
-                    onToggleHost={onToggleHost}
-                    pendingBreakpointSessionIds={pendingBreakpointSessionIds}
-                    selectedSessionId={selectedSessionId}
-                  />
-                </Box>
-              );
-            })}
-          </Box>
+              })}
+            </Box>
+          </>
         )}
       </Box>
       <Box
@@ -612,6 +728,7 @@ function HostRowImpl({ expanded, group, onContextMenu, onToggle }: HostRowProps)
 
   return (
     <ListItemButton
+      aria-expanded={expanded}
       dense
       onClick={onToggle}
       onContextMenu={onContextMenu}
@@ -817,6 +934,144 @@ type SessionLeafNodeProps = {
 };
 
 const HostRow = memo(HostRowImpl);
+
+function EncryptedGroupRowImpl({
+  count,
+  expanded,
+  onToggle,
+}: {
+  count: number;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const { t } = useI18n();
+
+  return (
+    <ListItemButton
+      aria-expanded={expanded}
+      dense
+      onClick={onToggle}
+      sx={{
+        borderRadius: 1,
+        minHeight: 26,
+        minWidth: "100%",
+        overflow: "hidden",
+        px: 1,
+        py: 0.25,
+        width: "100%",
+        "&:hover": {
+          bgcolor: "action.hover",
+        },
+      }}
+    >
+      {expanded ? (
+        <ExpandMoreRoundedIcon fontSize="small" />
+      ) : (
+        <ChevronRightRoundedIcon fontSize="small" />
+      )}
+      <Box
+        sx={{
+          alignItems: "center",
+          color: "warning.main",
+          display: "flex",
+          flex: "0 0 auto",
+          ml: 0.125,
+          mr: 0.375,
+        }}
+      >
+        <LockRoundedIcon sx={{ fontSize: 17 }} />
+      </Box>
+      <Typography noWrap sx={(theme) => getSessionTreeTextSx(theme)} variant="body2">
+        {t("sessionExplorer.encryptedGroup", { count })}
+      </Typography>
+    </ListItemButton>
+  );
+}
+
+function EncryptedTunnelRowImpl({
+  group,
+  onContextMenu,
+  onSelect,
+  selected,
+}: {
+  group: EncryptedTunnelGroup;
+  onContextMenu?: ((event: React.MouseEvent) => void) | undefined;
+  onSelect: () => void;
+  selected: boolean;
+}) {
+  const { t } = useI18n();
+
+  return (
+    <ListItemButton
+      aria-selected={selected}
+      dense
+      onClick={onSelect}
+      onContextMenu={onContextMenu}
+      role="option"
+      selected={selected}
+      sx={(theme) => ({
+        borderRadius: 1,
+        minHeight: 22,
+        minWidth: "100%",
+        pl: 3.75,
+        position: "relative",
+        pr: 1,
+        py: 0.125,
+        transition: "background-color 140ms ease",
+        width: "max-content",
+        "&:hover": {
+          bgcolor: "action.hover",
+        },
+        "&.Mui-selected": {
+          bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.24 : 0.12),
+          color: "text.primary",
+        },
+        "&.Mui-selected::before": {
+          bgcolor: "primary.main",
+          borderRadius: 999,
+          content: '""',
+          height: 16,
+          left: 2,
+          position: "absolute",
+          top: "50%",
+          transform: "translateY(-50%)",
+          width: 3,
+        },
+        "&.Mui-selected:hover": {
+          bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.3 : 0.16),
+        },
+      })}
+    >
+      <Tooltip
+        arrow
+        placement="top"
+        title={t("sessionExplorer.encryptedTooltip", {
+          count: group.total,
+          host: group.host,
+          port: group.port,
+        })}
+      >
+        <Box
+          sx={{
+            alignItems: "center",
+            color: "warning.main",
+            display: "flex",
+            flex: "0 0 auto",
+            mr: 0.375,
+          }}
+        >
+          <LockRoundedIcon sx={{ fontSize: 14 }} />
+        </Box>
+      </Tooltip>
+      <Typography noWrap sx={(theme) => getSessionTreeTextSx(theme)} variant="body2">
+        {`${group.host}:${group.port}`}
+      </Typography>
+    </ListItemButton>
+  );
+}
+
+const EncryptedGroupRow = memo(EncryptedGroupRowImpl);
+const EncryptedTunnelRow = memo(EncryptedTunnelRowImpl);
 
 function SessionLeafNodeImpl({
   depth,

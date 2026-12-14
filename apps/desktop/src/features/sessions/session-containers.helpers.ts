@@ -1,10 +1,11 @@
-import type { SessionSummary } from "@aiproxy/shared-types";
+import type { EncryptedTunnelSummary, SessionSummary } from "@aiproxy/shared-types";
 
 import {
   DEFAULT_REQUEST_SPLIT_RATIO,
   type RequestInspectorTab,
   type ResponseInspectorTab,
 } from "./components/session-inspector.helpers";
+import { isEncryptedTunnelBeforeCutoff, mergeEncryptedTunnel } from "./encrypted-tunnels.helpers";
 
 export type SessionContainer = {
   expandedHosts: string[];
@@ -15,6 +16,8 @@ export type SessionContainer = {
   requestTab: RequestInspectorTab;
   responseTab: ResponseInspectorTab;
   searchValue: string;
+  /** Selected Encrypted host group key (`host:port`); exclusive with session selection. */
+  selectedEncryptedTunnelKey?: string;
   selectedSessionId?: string;
   sessionIds: string[];
 };
@@ -22,6 +25,9 @@ export type SessionContainer = {
 export type SessionContainerState = {
   activeContainerId: string;
   containers: SessionContainer[];
+  /** Blind-relayed tunnels by connection id; owner is the first container that saw it. */
+  encryptedTunnelById: Record<string, EncryptedTunnelSummary>;
+  encryptedTunnelOwnerById: Record<string, string>;
   hydrated: boolean;
   nextContainerNumber: number;
   sessionOwnerById: Record<string, string>;
@@ -82,6 +88,8 @@ export function createInitialSessionContainerState(
   return {
     activeContainerId: initialContainer.id,
     containers: [initialContainer],
+    encryptedTunnelById: {},
+    encryptedTunnelOwnerById: {},
     hydrated: false,
     nextContainerNumber: 2,
     sessionOwnerById: {},
@@ -136,16 +144,27 @@ export function closeSessionContainer(
 
   const nextOwnerById = { ...state.sessionOwnerById };
   const nextSummaryById = { ...state.sessionSummaryById };
+  const nextEncryptedTunnelById = { ...state.encryptedTunnelById };
+  const nextEncryptedOwnerById = { ...state.encryptedTunnelOwnerById };
 
   for (const sessionId of removedContainer.sessionIds) {
     delete nextOwnerById[sessionId];
     delete nextSummaryById[sessionId];
+  }
+  for (const [tunnelId, ownerId] of Object.entries(nextEncryptedOwnerById)) {
+    if (ownerId !== containerId) {
+      continue;
+    }
+    delete nextEncryptedOwnerById[tunnelId];
+    delete nextEncryptedTunnelById[tunnelId];
   }
 
   return {
     ...state,
     activeContainerId: nextActiveContainerId,
     containers: nextContainers,
+    encryptedTunnelById: nextEncryptedTunnelById,
+    encryptedTunnelOwnerById: nextEncryptedOwnerById,
     sessionOwnerById: nextOwnerById,
     sessionSummaryById: nextSummaryById,
   };
@@ -203,6 +222,125 @@ export function seedSessionContainers(
     sessionOwnerById: nextOwnerById,
     sessionSummaryById: nextSummaryById,
   };
+}
+
+/**
+ * Merge a command snapshot into the store. A tunnel already bound to a
+ * container keeps that owner; unseen tunnels bind to the active container.
+ * Existing records win when the snapshot is older (see `mergeEncryptedTunnel`).
+ */
+export function seedEncryptedTunnels(
+  state: SessionContainerState,
+  tunnels: EncryptedTunnelSummary[],
+  removedIds: ReadonlySet<string> = new Set(),
+  cutoff = "",
+): SessionContainerState {
+  if (tunnels.length === 0) {
+    return state;
+  }
+
+  const nextTunnelById = { ...state.encryptedTunnelById };
+  const nextOwnerById = { ...state.encryptedTunnelOwnerById };
+
+  for (const tunnel of tunnels) {
+    if (removedIds.has(tunnel.id) || isEncryptedTunnelBeforeCutoff(tunnel, cutoff)) {
+      continue;
+    }
+    nextTunnelById[tunnel.id] = mergeEncryptedTunnel(nextTunnelById[tunnel.id], tunnel);
+    nextOwnerById[tunnel.id] = nextOwnerById[tunnel.id] ?? state.activeContainerId;
+  }
+
+  return {
+    ...state,
+    encryptedTunnelById: nextTunnelById,
+    encryptedTunnelOwnerById: nextOwnerById,
+  };
+}
+
+/**
+ * Apply a live tunnel snapshot. The owner is bound on first receipt and kept
+ * afterwards, so switching containers never moves traffic between containers.
+ */
+export function upsertEncryptedTunnelSummary(
+  state: SessionContainerState,
+  tunnel: EncryptedTunnelSummary,
+  removedIds: ReadonlySet<string> = new Set(),
+  cutoff = "",
+): SessionContainerState {
+  if (removedIds.has(tunnel.id) || isEncryptedTunnelBeforeCutoff(tunnel, cutoff)) {
+    return state;
+  }
+  const existingOwner = state.encryptedTunnelOwnerById[tunnel.id];
+  const ownerContainerId =
+    existingOwner !== undefined &&
+    state.containers.some((container) => container.id === existingOwner)
+      ? existingOwner
+      : state.activeContainerId;
+
+  return {
+    ...state,
+    encryptedTunnelById: {
+      ...state.encryptedTunnelById,
+      [tunnel.id]: mergeEncryptedTunnel(state.encryptedTunnelById[tunnel.id], tunnel),
+    },
+    // Keep the owner map reference stable for the common progress-update path;
+    // otherwise every update invalidates the derived active-tunnel cache.
+    ...(ownerContainerId === existingOwner
+      ? {}
+      : {
+          encryptedTunnelOwnerById: {
+            ...state.encryptedTunnelOwnerById,
+            [tunnel.id]: ownerContainerId,
+          },
+        }),
+  };
+}
+
+export function removeEncryptedTunnelSummaries(
+  state: SessionContainerState,
+  tunnelIds: Iterable<string>,
+): SessionContainerState {
+  const ids = new Set(tunnelIds);
+  if (ids.size === 0) {
+    return state;
+  }
+
+  const nextTunnelById = { ...state.encryptedTunnelById };
+  const nextOwnerById = { ...state.encryptedTunnelOwnerById };
+  let changed = false;
+
+  for (const id of ids) {
+    if (id in nextTunnelById) {
+      delete nextTunnelById[id];
+      changed = true;
+    }
+    if (id in nextOwnerById) {
+      delete nextOwnerById[id];
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return state;
+  }
+
+  return {
+    ...state,
+    encryptedTunnelById: nextTunnelById,
+    encryptedTunnelOwnerById: nextOwnerById,
+  };
+}
+
+/** Select an Encrypted host group in the active container, clearing session selection. */
+export function selectEncryptedTunnelGroup(
+  state: SessionContainerState,
+  groupKey: string,
+): SessionContainerState {
+  return updateSessionContainerById(state, state.activeContainerId, (container) => {
+    const next = { ...container, selectedEncryptedTunnelKey: groupKey };
+    delete next.selectedSessionId;
+    return next;
+  });
 }
 
 export function upsertSessionContainerSummary(
@@ -390,7 +528,16 @@ function updateSessionContainerById(
     }
 
     hasUpdated = true;
-    return updater(container);
+    const updated = updater(container);
+    // Session selection and Encrypted selection are mutually exclusive.
+    // Enforce that invariant for every caller (import, repeat, menu actions),
+    // not only the two primary click handlers.
+    if (!updated.selectedSessionId || !updated.selectedEncryptedTunnelKey) {
+      return updated;
+    }
+    const next = { ...updated };
+    delete next.selectedEncryptedTunnelKey;
+    return next;
   });
 
   if (!hasUpdated) {

@@ -102,8 +102,11 @@ export const enMessages = {
     tech: {
       bytes: "{{value}} bytes",
       bytesPerSecond: "{{value}} B/s",
+      gigabytes: "{{value}} GB",
+      kilobytes: "{{value}} KB",
       kilobytesPerSecond: "{{value}} KB/s",
       lessThanMillisecond: "<1 ms",
+      megabytes: "{{value}} MB",
       megabytesPerSecond: "{{value}} MB/s",
       milliseconds: "{{value}} ms",
       noBody: "No body",
@@ -1852,11 +1855,52 @@ export const enMessages = {
       "Added {{host}} to the Include list — only matching hosts are now decrypted.",
     addToIncludeListExcluded:
       "{{host}} is in the Exclude list, so adding it to Include would have no effect. Remove it from Exclude first.",
-    addedToIncludeListFailed: "Failed to add host to the Include list",
+    addToIncludeListAlready: "{{host}} is already enabled in the Include list.",
+    addToIncludeListSaveFailed: "Could not save the Include list change for {{host}}.",
+    addToIncludeListRestartFailed:
+      "{{host}} was added to the Include list, but the proxy could not restart. Restart the proxy to apply the change.",
     compareBaseSet: "Compare base set to {{method}} {{path}}.",
     filterAllSessions: "All Sessions",
     filterThrottled: "Throttled",
     title: "Sessions",
+  },
+  encryptedOverview: {
+    title: "Encrypted Tunnel",
+    fallback: "—",
+    protocol: "CONNECT / TCP",
+    connectionCount: "{{count}} connection(s)",
+    reason: {
+      includeMiss:
+        "When this connection was established, the host did not match an enabled Include rule.",
+    },
+    sections: {
+      connections: "Connections",
+      general: "General",
+      size: "Size",
+      timing: "Timing",
+    },
+    fields: {
+      active: "Active",
+      averageConnect: "Average Connect",
+      combined: "Combined",
+      completed: "Completed",
+      failed: "Failed",
+      host: "Host",
+      interrupted: "Interrupted",
+      lastActivity: "Last Activity",
+      notes: "Notes",
+      protocol: "Protocol",
+      received: "Received",
+      sent: "Sent",
+      start: "Start",
+      timespan: "Timespan",
+      total: "Total",
+    },
+    duration: {
+      hoursMinutes: "{{hours}} h {{minutes}} min",
+      minutesSeconds: "{{minutes}} min {{seconds}} s",
+      seconds: "{{seconds}} s",
+    },
   },
   comparePage: {
     diffText: {
@@ -2207,6 +2251,8 @@ export const enMessages = {
     emptyTip:
       "Tip: plain HTTP is the fastest way to verify capture before turning on SSL interception.",
     emptyTitle: "No captured sessions yet.",
+    encryptedGroup: "Encrypted ({{count}})",
+    encryptedTooltip: "{{host}}:{{port}} · {{count}} connections · not decrypted",
     filterPlaceholder: "Search URL, method, status, MIME…",
     focusedHostsSummary: "Focused ({{count}})",
     ignoredHostsSummary: "Ignored ({{count}})",
@@ -2501,6 +2547,7 @@ export const enMessages = {
     copiedToClipboard: "Copied to clipboard",
     copyFailed: "Copy failed",
     copyHostUrl: "Copy Host URL",
+    copyHost: "Copy Host",
     search: "Search",
     copyRequest: "Copy Request",
     copyResponse: "Copy Response",

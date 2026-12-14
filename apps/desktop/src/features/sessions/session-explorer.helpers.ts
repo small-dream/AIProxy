@@ -145,9 +145,14 @@ export function resolveSessionHostUrl(
 export function reconcileExpandedKeys(
   expandedKeys: string[],
   groups: SessionHostGroup[],
+  additionalKeys: Iterable<string> = [],
 ): string[] {
   const availableKeys = new Set<string>();
   const expansionAliases = new Map<string, string[]>();
+
+  for (const key of additionalKeys) {
+    availableKeys.add(key);
+  }
 
   for (const group of groups) {
     availableKeys.add(group.key);

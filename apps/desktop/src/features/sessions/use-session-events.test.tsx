@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, waitFor } from "@testing-library/react";
-import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
+import type { EncryptedTunnelSummary, SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -9,6 +9,8 @@ import { SESSION_DETAIL_QUERY_KEY } from "./use-session-detail";
 import { useSessionEvents } from "./use-session-events";
 import { SESSIONS_QUERY_KEY } from "./use-sessions";
 import {
+  onEncryptedTunnelUpsert,
+  onEncryptedTunnelsRemoved,
   onSessionRemove,
   onSessionUpsert,
   onSessionsCleared,
@@ -17,6 +19,8 @@ import {
 } from "@/services/events";
 
 vi.mock("@/services/events", () => ({
+  onEncryptedTunnelUpsert: vi.fn(async () => () => {}),
+  onEncryptedTunnelsRemoved: vi.fn(async () => () => {}),
   onSessionUpsert: vi.fn(async () => () => {}),
   onSessionRemove: vi.fn(async () => () => {}),
   onSessionsCleared: vi.fn(async () => () => {}),
@@ -63,6 +67,34 @@ function buildDetail(summary: SessionSummary): SessionDetail {
   };
 }
 
+function buildTunnel(overrides: Partial<EncryptedTunnelSummary> = {}): EncryptedTunnelSummary {
+  return {
+    id: "tunnel-1",
+    workspaceId: "default",
+    host: "graph.facebook.com",
+    port: 443,
+    reason: "includeMiss",
+    status: "active",
+    startedAt: "2026-12-14T05:59:38.000Z",
+    lastActivityAt: "2026-12-14T05:59:39.000Z",
+    sentBytes: 0,
+    receivedBytes: 0,
+    ...overrides,
+  };
+}
+
+async function emitEncryptedUpsert(tunnel: EncryptedTunnelSummary) {
+  const [handler] = vi.mocked(onEncryptedTunnelUpsert).mock.calls.at(-1) ?? [];
+  expect(handler).toBeDefined();
+  (handler as (tunnel: EncryptedTunnelSummary) => void)(tunnel);
+
+  await waitFor(() => {
+    expect(useSessionContainerStore.getState().encryptedTunnelById[tunnel.id]?.lastActivityAt).toBe(
+      tunnel.lastActivityAt,
+    );
+  });
+}
+
 /** Emit an upsert through the registered event handler and wait for the flush. */
 async function emitUpsert(summary: SessionSummary) {
   const [handler] = vi.mocked(onSessionUpsert).mock.calls.at(-1) ?? [];
@@ -82,17 +114,23 @@ function latestHandlers() {
   const [removed] = vi.mocked(onSessionsRemoved).mock.calls.at(-1) ?? [];
   const [cleared] = vi.mocked(onSessionsCleared).mock.calls.at(-1) ?? [];
   const [restored] = vi.mocked(onSessionsRestored).mock.calls.at(-1) ?? [];
+  const [encryptedUpsert] = vi.mocked(onEncryptedTunnelUpsert).mock.calls.at(-1) ?? [];
+  const [encryptedRemoved] = vi.mocked(onEncryptedTunnelsRemoved).mock.calls.at(-1) ?? [];
   expect(upsert).toBeDefined();
   expect(remove).toBeDefined();
   expect(removed).toBeDefined();
   expect(cleared).toBeDefined();
   expect(restored).toBeDefined();
+  expect(encryptedUpsert).toBeDefined();
+  expect(encryptedRemoved).toBeDefined();
   return {
     upsert: upsert as (summary: SessionSummary) => void,
     remove: remove as (sessionId: string) => void,
     removed: removed as (ids: string[]) => void,
-    cleared: cleared as () => void,
+    cleared: cleared as (cutoff: string) => void,
     restored: restored as (summaries: SessionSummary[]) => void,
+    encryptedUpsert: encryptedUpsert as (tunnel: EncryptedTunnelSummary) => void,
+    encryptedRemoved: encryptedRemoved as (ids: string[]) => void,
   };
 }
 
@@ -102,6 +140,8 @@ describe("useSessionEvents", () => {
   // 100ms flush timer has even fired.
   beforeEach(() => {
     useSessionContainerStore.getState().clearSessions();
+    useSessionContainerStore.getState().clearEncryptedTunnelTombstones();
+    useSessionContainerStore.getState().setEncryptedTunnelCutoff("");
   });
 
   it("mounts without throwing", () => {
@@ -270,7 +310,7 @@ describe("useSessionEvents", () => {
     const handlers = latestHandlers();
 
     handlers.upsert(buildSummary("s-clear-race"));
-    handlers.cleared();
+    handlers.cleared("2026-12-14T06:00:00.000Z");
     await new Promise((resolve) => setTimeout(resolve, 150));
 
     expect(useSessionContainerStore.getState().activeSessionIds).not.toContain("s-clear-race");
@@ -290,12 +330,167 @@ describe("useSessionEvents", () => {
       expect(useSessionContainerStore.getState().activeSessionIds).toContain("s-restore");
     });
 
-    handlers.cleared();
+    handlers.cleared("2026-12-14T06:00:00.000Z");
     expect(useSessionContainerStore.getState().activeSessionIds).not.toContain("s-restore");
 
     handlers.restored([buildSummary("s-restore")]);
     expect(useSessionContainerStore.getState().activeSessionIds).toContain("s-restore");
     const sessions = queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY) ?? [];
     expect(sessions.some((s) => s.id === "s-restore")).toBe(true);
+  });
+
+  it("flushes encrypted tunnel upserts into the container store", async () => {
+    const wrapper = createWrapper(new QueryClient());
+    renderHook(() => useSessionEvents(), { wrapper });
+
+    await emitEncryptedUpsert(buildTunnel());
+    expect(useSessionContainerStore.getState().activeEncryptedTunnels).toHaveLength(1);
+
+    await emitEncryptedUpsert(
+      buildTunnel({
+        status: "completed",
+        sentBytes: 42,
+        lastActivityAt: "2026-12-14T05:59:41.000Z",
+      }),
+    );
+    expect(useSessionContainerStore.getState().encryptedTunnelById["tunnel-1"]).toMatchObject({
+      sentBytes: 42,
+      status: "completed",
+    });
+  });
+
+  it("mirrors retention removals and ignores later snapshots for removed tunnels", async () => {
+    const wrapper = createWrapper(new QueryClient());
+    renderHook(() => useSessionEvents(), { wrapper });
+    const handlers = latestHandlers();
+
+    await emitEncryptedUpsert(buildTunnel());
+    handlers.encryptedRemoved(["tunnel-1"]);
+    expect(useSessionContainerStore.getState().encryptedTunnelById["tunnel-1"]).toBeUndefined();
+
+    // Clear the pending buffer window, then a late snapshot must stay gone.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    handlers.encryptedUpsert(buildTunnel({ sentBytes: 1 }));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    expect(useSessionContainerStore.getState().encryptedTunnelById["tunnel-1"]).toBeUndefined();
+  });
+
+  it("clears encrypted tunnels with sessions and restores them on a failed clear", async () => {
+    const wrapper = createWrapper(new QueryClient());
+    renderHook(() => useSessionEvents(), { wrapper });
+    const handlers = latestHandlers();
+
+    await emitEncryptedUpsert(buildTunnel());
+    handlers.cleared("2026-12-14T06:00:00.000Z");
+    expect(useSessionContainerStore.getState().encryptedTunnelById["tunnel-1"]).toBeUndefined();
+
+    // A failed clear re-emits the tunnel snapshot right after sessions-restored;
+    // its optimistic tombstone must have been dropped by then.
+    handlers.restored([]);
+    await emitEncryptedUpsert(buildTunnel());
+    expect(useSessionContainerStore.getState().encryptedTunnelById["tunnel-1"]).toBeDefined();
+  });
+
+  it("uses the backend clear cutoff instead of the local event receipt time", async () => {
+    const wrapper = createWrapper(new QueryClient());
+    renderHook(() => useSessionEvents(), { wrapper });
+    const handlers = latestHandlers();
+
+    const cutoff = "2026-12-14T06:00:00.000Z";
+    handlers.cleared(cutoff);
+    expect(useSessionContainerStore.getState().encryptedTunnelCutoff).toBe(cutoff);
+
+    handlers.encryptedUpsert(
+      buildTunnel({
+        id: "never-seen",
+        startedAt: "2026-12-14T05:59:59.999Z",
+        lastActivityAt: "2026-12-14T06:00:00.000Z",
+      }),
+    );
+    handlers.encryptedUpsert(
+      buildTunnel({
+        id: "started-after-clear",
+        startedAt: cutoff,
+        lastActivityAt: cutoff,
+      }),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(useSessionContainerStore.getState().encryptedTunnelById["never-seen"]).toBeUndefined();
+    expect(
+      useSessionContainerStore.getState().encryptedTunnelById["started-after-clear"],
+    ).toBeDefined();
+  });
+
+  it("keeps post-cutoff tunnels that reach the UI before the clear event", async () => {
+    const wrapper = createWrapper(new QueryClient());
+    renderHook(() => useSessionEvents(), { wrapper });
+    const handlers = latestHandlers();
+    const cutoff = "2026-12-14T06:00:00.000Z";
+
+    await emitEncryptedUpsert(buildTunnel({ id: "cleared-tunnel" }));
+    await emitEncryptedUpsert(
+      buildTunnel({
+        id: "new-in-store",
+        startedAt: cutoff,
+        lastActivityAt: cutoff,
+        status: "completed",
+        sentBytes: 42,
+      }),
+    );
+    handlers.encryptedUpsert(
+      buildTunnel({
+        id: "new-in-buffer",
+        startedAt: cutoff,
+        lastActivityAt: cutoff,
+      }),
+    );
+
+    handlers.cleared(cutoff);
+
+    expect(
+      useSessionContainerStore.getState().encryptedTunnelById["cleared-tunnel"],
+    ).toBeUndefined();
+    expect(useSessionContainerStore.getState().encryptedTunnelById["new-in-store"]).toMatchObject({
+      status: "completed",
+      sentBytes: 42,
+    });
+
+    await waitFor(() => {
+      expect(
+        useSessionContainerStore.getState().encryptedTunnelById["new-in-buffer"],
+      ).toBeDefined();
+    });
+  });
+
+  it("rolls back to the previous cutoff and keeps older tombstones after a failed clear", async () => {
+    const wrapper = createWrapper(new QueryClient());
+    renderHook(() => useSessionEvents(), { wrapper });
+    const handlers = latestHandlers();
+    const earlierCutoff = "2026-12-14T06:00:00.000Z";
+    const failedClearCutoff = "2026-12-14T06:05:00.000Z";
+
+    handlers.cleared(earlierCutoff);
+    useSessionContainerStore.getState().rememberRemovedEncryptedTunnels(["evicted-earlier"]);
+    handlers.cleared(failedClearCutoff);
+    handlers.restored([]);
+
+    expect(useSessionContainerStore.getState().encryptedTunnelCutoff).toBe(earlierCutoff);
+    expect(useSessionContainerStore.getState().removedEncryptedTunnelIds).toContain(
+      "evicted-earlier",
+    );
+
+    handlers.encryptedUpsert(
+      buildTunnel({
+        id: "from-an-older-generation",
+        startedAt: "2026-12-14T05:59:59.000Z",
+        lastActivityAt: "2026-12-14T06:00:00.000Z",
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(
+      useSessionContainerStore.getState().encryptedTunnelById["from-an-older-generation"],
+    ).toBeUndefined();
   });
 });

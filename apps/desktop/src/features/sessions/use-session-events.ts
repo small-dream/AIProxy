@@ -1,16 +1,20 @@
-import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
+import type { EncryptedTunnelSummary, SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useSessionContainerStore } from "./session-container.store";
+import { isEncryptedTunnelBeforeCutoff } from "./encrypted-tunnels.helpers";
 import {
   upsertSessionSummary,
   removeSessionSummary,
   removeSessionSummaries,
 } from "./session-cache.helpers";
 import { SESSIONS_QUERY_KEY } from "./use-sessions";
+import { ENCRYPTED_TUNNELS_QUERY_KEY } from "./use-encrypted-tunnels";
 import { SESSION_DETAIL_QUERY_KEY } from "./use-session-detail";
 import {
+  onEncryptedTunnelUpsert,
+  onEncryptedTunnelsRemoved,
   onSessionUpsert,
   onSessionRemove,
   onSessionsCleared,
@@ -56,10 +60,17 @@ export function useSessionEvents() {
     const unlistenFns: Array<() => void> = [];
     let upsertBuffer: SessionSummary[] = [];
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let encryptedBuffer: EncryptedTunnelSummary[] = [];
+    let encryptedFlushTimer: ReturnType<typeof setTimeout> | null = null;
+    let encryptedClearRollback: { cutoff: string; addedTombstoneIds: string[] } | null = null;
     // Session IDs are UUIDs and are never reused. Keep tombstones for IDs
     // removed by a destructive operation so an already-queued backend upsert
     // cannot resurrect the deleted session after the remove/clear event.
     const removedSessionIds = new Set<string>();
+    // Tunnels are keyed by a per-connection UUID, so the same tombstone
+    // approach protects against a queued snapshot resurrecting a record the
+    // retention cap or a clear already removed.
+    const removedEncryptedTunnelIds = new Set<string>();
 
     function flushUpsertBuffer() {
       // The timer may fire after a remove/clear emptied the buffer. Clear the
@@ -109,6 +120,18 @@ export function useSessionEvents() {
       }
     }
 
+    function flushEncryptedBuffer() {
+      encryptedFlushTimer = null;
+      if (encryptedBuffer.length === 0) return;
+      const batch = encryptedBuffer;
+      encryptedBuffer = [];
+
+      for (const tunnel of batch) {
+        if (removedEncryptedTunnelIds.has(tunnel.id)) continue;
+        useSessionContainerStore.getState().upsertEncryptedTunnel(tunnel);
+      }
+    }
+
     onSessionUpsert((summary) => {
       if (cancelled) return;
       if (removedSessionIds.has(summary.id)) return;
@@ -140,23 +163,57 @@ export function useSessionEvents() {
       else fn();
     });
 
-    onSessionsCleared(() => {
+    onSessionsCleared((encryptedTunnelCutoff) => {
       if (cancelled) return;
+      // A missing cutoff only happens with a malformed/legacy payload; keep the
+      // old clear-all behavior in that case rather than resurrecting records.
+      const clearedByCutoff = (tunnel: EncryptedTunnelSummary) =>
+        encryptedTunnelCutoff.length === 0 ||
+        isEncryptedTunnelBeforeCutoff(tunnel, encryptedTunnelCutoff);
+      const currentStore = useSessionContainerStore.getState();
+      const knownTunnels = Object.values(currentStore.encryptedTunnelById);
+      const clearedTunnelIds = knownTunnels.filter(clearedByCutoff).map((tunnel) => tunnel.id);
+      const addedTombstoneIds = clearedTunnelIds.filter((id) => !removedEncryptedTunnelIds.has(id));
+      encryptedClearRollback = {
+        cutoff: currentStore.encryptedTunnelCutoff,
+        addedTombstoneIds,
+      };
+      const retainedTunnelsFromStore = knownTunnels.filter((tunnel) => !clearedByCutoff(tunnel));
       const currentIds = new Set([
-        ...useSessionContainerStore.getState().activeSessionIds,
+        ...currentStore.activeSessionIds,
         ...upsertBuffer.map((summary) => summary.id),
         ...(queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY) ?? []).map(
           (summary) => summary.id,
         ),
       ]);
       rememberRemovedSessionIds(removedSessionIds, currentIds);
+      rememberRemovedSessionIds(removedEncryptedTunnelIds, clearedTunnelIds);
+      currentStore.rememberRemovedEncryptedTunnels(clearedTunnelIds);
+      // Use the backend's cutoff. A receipt-time cutoff is later than the
+      // clear itself and would permanently hide tunnels started in between.
+      currentStore.setEncryptedTunnelCutoff(encryptedTunnelCutoff);
       upsertBuffer = [];
+      // The backend orders sessions-cleared before post-cutoff upserts. Keep
+      // any newer buffered/store records anyway so a transport reorder cannot
+      // permanently hide a tunnel that started after the clear.
+      encryptedBuffer = encryptedBuffer.filter((tunnel) => !clearedByCutoff(tunnel));
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
       }
-      useSessionContainerStore.getState().clearSessions();
+      if (encryptedBuffer.length === 0 && encryptedFlushTimer) {
+        clearTimeout(encryptedFlushTimer);
+        encryptedFlushTimer = null;
+      }
+      currentStore.clearSessions();
+      if (retainedTunnelsFromStore.length > 0) {
+        useSessionContainerStore.getState().seedEncryptedTunnels(retainedTunnelsFromStore);
+      }
       queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, []);
+      queryClient.setQueryData<EncryptedTunnelSummary[]>(
+        ENCRYPTED_TUNNELS_QUERY_KEY,
+        (currentTunnels = []) => currentTunnels.filter((tunnel) => !clearedByCutoff(tunnel)),
+      );
       queryClient.removeQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY] });
     }).then((fn) => {
       if (!cancelled) unlistenFns.push(fn);
@@ -169,6 +226,26 @@ export function useSessionEvents() {
     // those ids are alive again because nothing was actually deleted.
     onSessionsRestored((summaries) => {
       if (cancelled) return;
+      // The clear failed, so its optimistic tunnel tombstones must not block
+      // the snapshots the backend re-emits right after this event.
+      const rollback = encryptedClearRollback;
+      encryptedClearRollback = null;
+      if (rollback) {
+        for (const id of rollback.addedTombstoneIds) {
+          removedEncryptedTunnelIds.delete(id);
+        }
+        useSessionContainerStore
+          .getState()
+          .forgetRemovedEncryptedTunnels(rollback.addedTombstoneIds);
+        // The backend restores its previous cutoff too. Keep the earlier
+        // generation boundary and eviction tombstones instead of widening the
+        // accepted set to everything.
+        useSessionContainerStore.getState().setEncryptedTunnelCutoff(rollback.cutoff);
+      } else {
+        removedEncryptedTunnelIds.clear();
+        useSessionContainerStore.getState().clearEncryptedTunnelTombstones();
+        useSessionContainerStore.getState().setEncryptedTunnelCutoff("");
+      }
       for (const summary of summaries) {
         useSessionContainerStore.getState().upsertSummary(summary);
       }
@@ -199,11 +276,43 @@ export function useSessionEvents() {
       else fn();
     });
 
+    onEncryptedTunnelUpsert((tunnel) => {
+      if (cancelled) return;
+      if (removedEncryptedTunnelIds.has(tunnel.id)) return;
+      encryptedBuffer.push(tunnel);
+      if (!encryptedFlushTimer) {
+        encryptedFlushTimer = setTimeout(flushEncryptedBuffer, FLUSH_INTERVAL_MS);
+      }
+    }).then((fn) => {
+      if (!cancelled) unlistenFns.push(fn);
+      else fn();
+    });
+
+    onEncryptedTunnelsRemoved((ids) => {
+      if (cancelled) return;
+      rememberRemovedSessionIds(removedEncryptedTunnelIds, ids);
+      useSessionContainerStore.getState().rememberRemovedEncryptedTunnels(ids);
+      const removedIds = new Set(ids);
+      encryptedBuffer = encryptedBuffer.filter((tunnel) => !removedIds.has(tunnel.id));
+      useSessionContainerStore.getState().removeEncryptedTunnels(ids);
+      queryClient.setQueryData<EncryptedTunnelSummary[]>(
+        ENCRYPTED_TUNNELS_QUERY_KEY,
+        (currentTunnels = []) => currentTunnels.filter((tunnel) => !removedIds.has(tunnel.id)),
+      );
+    }).then((fn) => {
+      if (!cancelled) unlistenFns.push(fn);
+      else fn();
+    });
+
     return () => {
       cancelled = true;
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushUpsertBuffer();
+      }
+      if (encryptedFlushTimer) {
+        clearTimeout(encryptedFlushTimer);
+        flushEncryptedBuffer();
       }
       for (const fn of unlistenFns) {
         fn();

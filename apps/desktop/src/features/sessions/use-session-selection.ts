@@ -84,10 +84,13 @@ export function useSessionSelection({
   const handleSelectedSessionChange = useCallback(
     (sessionId: string, options?: { additive?: boolean; range?: boolean }) => {
       setSessionSelectionNonce((currentValue) => currentValue + 1);
-      updateContainer((container: SessionContainer) => ({
-        ...container,
-        selectedSessionId: sessionId,
-      }));
+      updateContainer((container: SessionContainer) => {
+        // Session and Encrypted selections are mutually exclusive: picking a
+        // captured request must bring the normal Inspector back.
+        const next = { ...container, selectedSessionId: sessionId };
+        delete next.selectedEncryptedTunnelKey;
+        return next;
+      });
       writeStorageValue(SELECTED_SESSION_ID_STORAGE_KEY, sessionId);
 
       if (options?.additive) {

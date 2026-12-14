@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { SessionSummary } from "@aiproxy/shared-types";
+import type { EncryptedTunnelSummary, SessionSummary } from "@aiproxy/shared-types";
 
 import {
   type SessionContainer,
@@ -10,10 +10,14 @@ import {
   createAdditionalSessionContainer as addContainerHelper,
   createInitialSessionContainerState,
   getSessionContainerById,
+  removeEncryptedTunnelSummaries as removeEncryptedTunnelsHelper,
   removeSessionContainerSummary as removeSummaryHelper,
+  seedEncryptedTunnels as seedEncryptedTunnelsHelper,
   seedSessionContainers as seedHelper,
+  selectEncryptedTunnelGroup as selectEncryptedTunnelGroupHelper,
   setActiveSessionContainer as selectContainerHelper,
   updateActiveSessionContainer as updateActiveHelper,
+  upsertEncryptedTunnelSummary as upsertEncryptedTunnelHelper,
   upsertSessionContainerSummary as upsertSummaryHelper,
 } from "./session-containers.helpers";
 
@@ -22,6 +26,7 @@ import {
 // ---------------------------------------------------------------------------
 
 type DerivedActiveData = {
+  activeEncryptedTunnels: EncryptedTunnelSummary[];
   activeSessionIds: string[];
   activeSessionSummaries: SessionSummary[];
 };
@@ -38,8 +43,11 @@ type DerivedActiveData = {
  */
 let derivedActiveDataCache:
   | ({
+      sourceActiveContainerId: string;
       sourceSessionIds: string[];
       sourceSummariesById: SessionContainerState["sessionSummaryById"];
+      sourceEncryptedTunnelById: SessionContainerState["encryptedTunnelById"];
+      sourceEncryptedTunnelOwnerById: SessionContainerState["encryptedTunnelOwnerById"];
     } & DerivedActiveData)
   | null = null;
 
@@ -47,17 +55,23 @@ export function deriveActiveData(state: SessionContainerState): DerivedActiveDat
   const activeContainer = getSessionContainerById(state, state.activeContainerId);
   const nextSessionIds = activeContainer?.sessionIds ?? [];
   const nextSummariesById = state.sessionSummaryById;
+  const nextEncryptedTunnelById = state.encryptedTunnelById;
+  const nextEncryptedTunnelOwnerById = state.encryptedTunnelOwnerById;
 
   const cached = derivedActiveDataCache;
   if (
     cached !== null &&
+    cached.sourceActiveContainerId === state.activeContainerId &&
     cached.sourceSummariesById === nextSummariesById &&
+    cached.sourceEncryptedTunnelById === nextEncryptedTunnelById &&
+    cached.sourceEncryptedTunnelOwnerById === nextEncryptedTunnelOwnerById &&
     areIdenticalStringArrays(cached.sourceSessionIds, nextSessionIds)
   ) {
     // Same content — reuse the previous references but remember the new
     // source array so subsequent comparisons hit the cheap reference path.
     derivedActiveDataCache = { ...cached, sourceSessionIds: nextSessionIds };
     return {
+      activeEncryptedTunnels: cached.activeEncryptedTunnels,
       activeSessionIds: cached.activeSessionIds,
       activeSessionSummaries: cached.activeSessionSummaries,
     };
@@ -66,14 +80,22 @@ export function deriveActiveData(state: SessionContainerState): DerivedActiveDat
   const activeSessionSummaries = nextSessionIds
     .map((id) => nextSummariesById[id])
     .filter((s): s is SessionSummary => Boolean(s));
+  const activeEncryptedTunnels = Object.entries(nextEncryptedTunnelOwnerById)
+    .filter(([, ownerId]) => ownerId === state.activeContainerId)
+    .map(([id]) => nextEncryptedTunnelById[id])
+    .filter((tunnel): tunnel is EncryptedTunnelSummary => Boolean(tunnel));
   derivedActiveDataCache = {
+    activeEncryptedTunnels,
+    sourceActiveContainerId: state.activeContainerId,
     sourceSessionIds: nextSessionIds,
     sourceSummariesById: nextSummariesById,
+    sourceEncryptedTunnelById: nextEncryptedTunnelById,
+    sourceEncryptedTunnelOwnerById: nextEncryptedTunnelOwnerById,
     activeSessionIds: nextSessionIds,
     activeSessionSummaries,
   };
 
-  return { activeSessionIds: nextSessionIds, activeSessionSummaries };
+  return { activeEncryptedTunnels, activeSessionIds: nextSessionIds, activeSessionSummaries };
 }
 
 /** Length + element-wise string comparison (arrays are short; O(n) is fine). */
@@ -96,6 +118,20 @@ function areIdenticalStringArrays(left: string[], right: string[]): boolean {
 type InitOptions = Parameters<typeof createInitialSessionContainerState>[0];
 
 export type SessionContainerStoreState = SessionContainerState & {
+  activeEncryptedTunnels: EncryptedTunnelSummary[];
+  /**
+   * Connection ids removed by the retention cap or a session clear. They are
+   * kept so a command snapshot that was already in flight cannot resurrect a
+   * record the event stream has explicitly removed. Bounded by
+   * `ENCRYPTED_TOMBSTONE_LIMIT`.
+   */
+  removedEncryptedTunnelIds: string[];
+  /**
+   * RFC 3339 timestamp of the last session clear. Tunnel snapshots that started
+   * before it belong to the cleared generation and are dropped, so a delayed
+   * event or an in-flight command response cannot resurrect them.
+   */
+  encryptedTunnelCutoff: string;
   activeSessionIds: string[];
   activeSessionSummaries: SessionSummary[];
   hydrated: boolean;
@@ -116,13 +152,24 @@ export type SessionContainerStoreState = SessionContainerState & {
   clearSessions: (options?: InitOptions) => void;
   clearOtherSessions: (keepSessionId: string) => void;
   clearActiveContainerSessions: () => void;
+  seedEncryptedTunnels: (tunnels: EncryptedTunnelSummary[]) => void;
+  upsertEncryptedTunnel: (tunnel: EncryptedTunnelSummary) => void;
+  removeEncryptedTunnels: (tunnelIds: Iterable<string>) => void;
+  selectEncryptedTunnel: (groupKey: string) => void;
+  rememberRemovedEncryptedTunnels: (tunnelIds: Iterable<string>) => void;
+  forgetRemovedEncryptedTunnels: (tunnelIds: Iterable<string>) => void;
+  clearEncryptedTunnelTombstones: () => void;
+  setEncryptedTunnelCutoff: (cutoff: string) => void;
 };
+
+const ENCRYPTED_TOMBSTONE_LIMIT = 5000;
 
 // ---------------------------------------------------------------------------
 // Legacy filter-only state type (kept for backward compatibility)
 // ---------------------------------------------------------------------------
 
 export type SessionContainerFilterState = {
+  activeEncryptedTunnels: EncryptedTunnelSummary[];
   activeSessionIds: string[];
   activeSessionSummaries: SessionSummary[];
   setActiveSessionIds: (ids: string[]) => void;
@@ -140,6 +187,8 @@ export const useSessionContainerStore = create<SessionContainerStoreState>((set,
   return {
     ...initialState,
     ...derived,
+    removedEncryptedTunnelIds: [],
+    encryptedTunnelCutoff: "",
 
     setActiveSessionIds(ids: string[]) {
       set({ activeSessionIds: ids });
@@ -203,6 +252,74 @@ export const useSessionContainerStore = create<SessionContainerStoreState>((set,
     clearActiveContainerSessions() {
       const next = clearActiveContainerHelper(get());
       set({ ...next, ...deriveActiveData(next) });
+    },
+
+    seedEncryptedTunnels(tunnels: EncryptedTunnelSummary[]) {
+      const next = seedEncryptedTunnelsHelper(
+        get(),
+        tunnels,
+        new Set(get().removedEncryptedTunnelIds),
+        get().encryptedTunnelCutoff,
+      );
+      set({ ...next, ...deriveActiveData(next) });
+    },
+
+    upsertEncryptedTunnel(tunnel: EncryptedTunnelSummary) {
+      const next = upsertEncryptedTunnelHelper(
+        get(),
+        tunnel,
+        new Set(get().removedEncryptedTunnelIds),
+        get().encryptedTunnelCutoff,
+      );
+      set({ ...next, ...deriveActiveData(next) });
+    },
+
+    removeEncryptedTunnels(tunnelIds: Iterable<string>) {
+      const next = removeEncryptedTunnelsHelper(get(), tunnelIds);
+      set({ ...next, ...deriveActiveData(next) });
+    },
+
+    selectEncryptedTunnel(groupKey: string) {
+      const next = selectEncryptedTunnelGroupHelper(get(), groupKey);
+      set({ ...next, ...deriveActiveData(next) });
+    },
+
+    rememberRemovedEncryptedTunnels(tunnelIds: Iterable<string>) {
+      const next = new Set(get().removedEncryptedTunnelIds);
+      for (const id of tunnelIds) {
+        next.add(id);
+      }
+      if (next.size > ENCRYPTED_TOMBSTONE_LIMIT) {
+        for (const id of next) {
+          if (next.size <= ENCRYPTED_TOMBSTONE_LIMIT) break;
+          next.delete(id);
+        }
+      }
+      set({ removedEncryptedTunnelIds: Array.from(next) });
+    },
+
+    forgetRemovedEncryptedTunnels(tunnelIds: Iterable<string>) {
+      const forget = new Set(tunnelIds);
+      if (forget.size === 0) return;
+      const current = get().removedEncryptedTunnelIds;
+      const next = current.filter((id) => !forget.has(id));
+      if (next.length !== current.length) {
+        set({ removedEncryptedTunnelIds: next });
+      }
+    },
+
+    clearEncryptedTunnelTombstones() {
+      if (get().removedEncryptedTunnelIds.length === 0) {
+        return;
+      }
+      set({ removedEncryptedTunnelIds: [] });
+    },
+
+    setEncryptedTunnelCutoff(cutoff: string) {
+      if (get().encryptedTunnelCutoff === cutoff) {
+        return;
+      }
+      set({ encryptedTunnelCutoff: cutoff });
     },
   };
 });

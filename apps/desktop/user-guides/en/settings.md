@@ -94,6 +94,8 @@ A caption under the title reflects the active mode ("Decrypting everything excep
 
 The exclude list ships with recommended entries for services that commonly use certificate binding (for example iCloud and TikTok). Workspaces that never configured SSL proxying start with those recommendations enabled, and **Save** stays disabled until the recommendations have loaded — so built-in protections can't be dropped by accident. Click **Restore Recommended** to restore them (it also re-enables the exclude list). Long lists scroll inside a fixed-height container. Click **Save** to apply; a running proxy restarts automatically.
 
+While "Intercept only the Include list" is on, hosts that match no enabled Include entry appear in the **Encrypted** group on the [Sessions](./sessions.md) page (aggregated by `host:port`, with an Overview showing connection counters and why they were not decrypted); right-click an entry to **Add to Include list**. Hosts covered by Exclude, disabled through per-host SSL decryption, or captured with global SSL decryption off do not appear there. Policy changes only affect new connections; existing Encrypted statistics are kept.
+
 ## Software updates
 
 - **Check for Updates**: manually check GitHub Releases for a new version — also reachable from the update icon button in the top bar and **Help → Check for Updates** (Windows/Linux menu)

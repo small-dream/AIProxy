@@ -5816,6 +5816,127 @@ async fn ssl_proxying_policy_routes_excluded_connect_to_blind_relay() {
     started_proxy.server_handle.shutdown().await;
 }
 
+#[tokio::test]
+async fn include_miss_tunnel_reports_complete_lifecycle_and_forwarded_bytes() {
+    fn test_tls_manager() -> Arc<crate::types::TlsManager> {
+        let root_ca = aiproxy_tls_manager::RootCaPair::generate().unwrap();
+        let storage = Arc::new(aiproxy_tls_manager::CertStorage::new_in_temp_dir());
+        let server_config = root_ca.create_server_config(&storage, None).unwrap();
+        Arc::new(crate::types::TlsManager {
+            root_ca,
+            storage,
+            server_config,
+            http2_enabled: false,
+        })
+    }
+
+    let echo_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        let (mut stream, _) = echo_listener.accept().await.unwrap();
+        let mut buffer = [0_u8; 64];
+        while let Ok(read) = stream.read(&mut buffer).await {
+            if read == 0 {
+                break;
+            }
+            stream.write_all(&buffer[..read]).await.unwrap();
+        }
+    });
+
+    let proxy_port = allocate_unused_port();
+    let mut started_proxy = start_proxy_server(
+        ProxyConfig {
+            runtime: ProxyRuntimeConfig {
+                port: proxy_port,
+                ssl_enabled: true,
+                http2_enabled: None,
+                verify_upstream_tls: false,
+                tls_verify_hosts: Arc::from(Vec::<String>::new()),
+                ssl_blind_hosts: Arc::from(Vec::<String>::new()),
+                upstream_proxy: None,
+                ssl_proxying: Some(Arc::new(
+                    crate::ssl_proxying::SslProxyingSettings {
+                        include_enabled: true,
+                        exclude_enabled: true,
+                        // The localhost test target intentionally misses this
+                        // allowlist, which is the Encrypted-group trigger.
+                        include: vec![crate::ssl_proxying::SslProxyEntry {
+                            pattern: "allowed.example".to_string(),
+                            enabled: true,
+                        }],
+                        exclude: Vec::new(),
+                    }
+                    .to_runtime_config(),
+                )),
+            },
+            workspace_id: Some("ws-encrypted".to_string()),
+            event_emitter: None,
+        },
+        ProxyManagers {
+            tls: Some(test_tls_manager()),
+            breakpoint: None,
+            rewrite: None,
+            map: None,
+            script: None,
+            throttle: None,
+            dns: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    client
+        .write_all(format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut head = [0_u8; 128];
+    let head_len = timeout(Duration::from_secs(2), client.read(&mut head))
+        .await
+        .expect("CONNECT response timed out")
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&head[..head_len]).starts_with("HTTP/1.1 200"),
+        "Include miss must stay a working blind tunnel"
+    );
+
+    client.write_all(b"PING").await.unwrap();
+    let mut echoed = vec![0_u8; 4];
+    timeout(Duration::from_secs(2), client.read_exact(&mut echoed))
+        .await
+        .expect("blind relay did not return the echoed bytes")
+        .unwrap();
+    assert_eq!(&echoed, b"PING");
+    client.shutdown().await.unwrap();
+    drop(client);
+
+    let terminal = loop {
+        let update = timeout(
+            Duration::from_secs(2),
+            started_proxy.encrypted_tunnel_receiver.recv(),
+        )
+        .await
+        .expect("encrypted tunnel update timed out")
+        .expect("encrypted tunnel channel closed before a terminal update");
+        assert_eq!(update.workspace_id, "ws-encrypted");
+        assert_eq!(update.host, "127.0.0.1");
+        assert_eq!(update.port, echo_port);
+        assert_eq!(update.reason, crate::EncryptedTunnelReason::IncludeMiss);
+        if update.status != crate::EncryptedTunnelStatus::Active {
+            break update;
+        }
+    };
+    assert_eq!(terminal.status, crate::EncryptedTunnelStatus::Completed);
+    assert!(terminal.connect_ms.is_some());
+    assert!(terminal.finished_at.is_some());
+    assert!(terminal.sent_bytes >= 4);
+    assert!(terminal.received_bytes >= 4);
+    assert!(terminal.last_activity_at <= terminal.finished_at.clone().unwrap());
+
+    started_proxy.server_handle.shutdown().await;
+    echo_task.await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // H9: WebSocket relay must terminate after Close even without peer closeback
 // ---------------------------------------------------------------------------

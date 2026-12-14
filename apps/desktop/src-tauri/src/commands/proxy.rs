@@ -423,6 +423,7 @@ pub(crate) async fn start_proxy_impl(
 
     let mut session_receiver = started_proxy_server.session_receiver;
     let mut ws_message_receiver = started_proxy_server.ws_message_receiver;
+    let mut encrypted_tunnel_receiver = started_proxy_server.encrypted_tunnel_receiver;
     let state_for_collector = Arc::clone(&state);
     let state_for_ws = Arc::clone(&state);
     let collector_handle = tauri::async_runtime::spawn(async move {
@@ -442,9 +443,10 @@ pub(crate) async fn start_proxy_impl(
         // polling only the one that ended.
         let mut session_open = true;
         let mut ws_open = true;
+        let mut encrypted_tunnels_open = true;
 
         loop {
-            if !session_open && !ws_open {
+            if !session_open && !ws_open && !encrypted_tunnels_open {
                 break;
             }
             let session_generation = state_for_collector.session_generation();
@@ -516,6 +518,14 @@ pub(crate) async fn start_proxy_impl(
                             }
                         }
                         None => ws_open = false,
+                    }
+                }
+                encrypted_tunnel = encrypted_tunnel_receiver.recv(), if encrypted_tunnels_open => {
+                    match encrypted_tunnel {
+                        Some(update) => {
+                            state_for_collector.apply_encrypted_tunnel_update(update);
+                        }
+                        None => encrypted_tunnels_open = false,
                     }
                 }
             }
@@ -746,11 +756,16 @@ pub(crate) async fn shutdown_proxy_runtime_with_grace(
     // the channels are not guaranteed to be closed yet. Give the collector a
     // bounded grace period to persist what it already has, then abort it so Stop
     // cannot hang on a peer that never drains.
-    let collector = runtime_handles.collector_handle;
+    let mut collector = runtime_handles.collector_handle;
     let collector_abort = collector.inner().abort_handle();
     if collector_grace.is_zero() {
         collector_abort.abort();
-    } else if tokio::time::timeout(collector_grace, collector)
+        // Wait until the task is actually gone before the caller marks
+        // remaining tunnels interrupted. `abort()` only requests cancellation;
+        // a concurrently polled collector could otherwise apply one last
+        // snapshot and overwrite the interrupted state.
+        let _ = collector.await;
+    } else if tokio::time::timeout(collector_grace, &mut collector)
         .await
         .is_err()
     {
@@ -761,7 +776,15 @@ pub(crate) async fn shutdown_proxy_runtime_with_grace(
             "collector still running after the drain grace period; aborting it"
         );
         collector_abort.abort();
+        // Join the cancelled task for the same reason as the zero-grace path:
+        // no old-runtime tunnel update may land after the interruption pass.
+        let _ = collector.await;
     }
+
+    // The tunnel collector is gone, so no further relay update can arrive. Any
+    // tunnel still marked active belongs to a connection this stop just cut
+    // off; report it as interrupted with its byte counters preserved.
+    state.interrupt_active_encrypted_tunnels();
 
     true
 }

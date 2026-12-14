@@ -44,6 +44,18 @@ Each row shows:
 - **Resource-type icon**: auto-detected from the response, e.g. JSON, JavaScript, CSS, HTML, image, text, WebSocket, file — color-coded
 - **Status**: "Pending" while in flight, the status code once complete; cancelled requests, HTTP errors, and connection failures use distinct indicators. DNS failures, refused connections, and TLS handshake failures that never produced an HTTP response remain visible as **Connection failed** instead of spinning forever.
 
+### Encrypted (undecrypted hosts)
+
+When SSL decryption is on and the Include allowlist narrows what is decrypted, hosts that match no enabled Include rule are relayed blind. So those hosts are not hidden by the allowlist, the session tree adds an **Encrypted** group after normal hosts and **Unfocused**:
+
+- The group is collapsed by default; the number in its title is the visible `host:port` count, and the group disappears when nothing is visible
+- Only tunnels from the active workspace are shown; switching workspaces does not mix their statistics
+- Each entry aggregates by `host:port` (different ports stay on separate rows) and shows a lock icon meaning the connection was not TLS-decrypted. It appears as soon as the first connection is established, not when the tunnel ends
+- Selecting an entry replaces the right side with the **Encrypted Tunnel Overview**: why it was not decrypted, total / completed / active / failed / interrupted connections, start and last-activity times, timespan, average connect time, and sent / received / combined traffic. It never shows headers, bodies, or request paths inside the tunnel
+- Right-click an entry for **Add to Include list**, **Copy Host**, or **Ignore Host**. Adding to Include only affects new connections; existing Encrypted statistics stay so you do not mistake old traffic for decrypted traffic
+- Only Include misses are listed. Hosts covered by Exclude, disabled through per-host "Disable SSL Decryption", or captured with global SSL decryption off do not appear here
+- Encrypted records live only for the current app run and are cleared with **Clear Session**. Connections still open when the proxy stops are marked **Interrupted** with their forwarded bytes preserved
+
 ### Multi-select & keyboard navigation
 
 `Ctrl/Cmd`+click adds a session to the selection, `Shift`+click selects a visual range; `↑`/`↓` move the selection, `Home`/`End` jump to the first/last row, `Esc` clears it. With rows selected, a batch bar appears offering Export (HAR), Save responses, Delete (with confirmation), and Clear. Selection applies to the sessions visible under the current filter.
@@ -122,6 +134,8 @@ Right-clicking a session offers actions grouped roughly as:
 - **Clear others**: keep only the current session
 
 Right-clicking a host group also lets you **Copy Host URL** (the protocol + host + explicit port, without the path or query string), **Export Host**, or Focus / Ignore that host. Path folder nodes offer **Save All Files…** (see [Import & export](#import--export)).
+
+Right-clicking an Encrypted entry offers **Add to Include list**, **Copy Host** (without the port), and **Ignore Host / Stop Ignoring Host**. Adding to Include saves the workspace and restarts the proxy; if the host matches an enabled Exclude rule, the change is refused with a prompt to remove it from Exclude first.
 
 ## Import & export
 

@@ -103,8 +103,9 @@
 │ │   ▸ /api/list?a=1   │      ├───────────────────────────────────────────┤ │
 │ │ ▸ assets.example.com│      │ Request: <Overview> <Query> <Headers>     │ │
 │ │ ...                 │      │          <Body> <Form> <Raw>              │ │
-│ └─────────────────────┘      │ Response: <Overview> <Preview> <Headers> <Text>     │ │
-│                               │           <JSON> <JSON Text> <Raw>      │ │
+│ │ ▸ 🔒 Encrypted (2)  │      │ Response: <Overview> <Preview> <Headers> <Text>     │ │
+│ │   🔒 graph...:443   │      │           <JSON> <JSON Text> <Raw>      │ │
+│ └─────────────────────┘      │                                           │ │
 │                               │ [Inspector content / search / repeat]     │ │
 │                               └───────────────────────────────────────────┘ │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -135,10 +136,12 @@ SessionsPage
 │  │  ├─ SessionFilterChips（生效中的 focus / ignore / throttled 过滤 chips，点 × 移除；无过滤不渲染）
 │  │  ├─ MultiSelectBatchBar（多选后出现：Export / Save responses / Delete / Clear）
 │  │  ├─ HostRow
+│  │  ├─ EncryptedGroupRow（普通域名与 Unfocused 之后，默认折叠）
+│  │  ├─ EncryptedTunnelRow（host:port，Lock 图标）
 │  │  ├─ SessionTreeNode
 │  │  └─ SessionLeafNode
 │  ├─ Split Resize Handle
-│  └─ SessionInspectorWorkspace
+│  ├─ SessionInspectorWorkspace
 │     ├─ InspectorSummaryBar
 │     ├─ SessionInspectorRequestPane
 │     └─ SessionInspectorResponsePane
@@ -149,9 +152,13 @@ SessionsPage
 │           ├─ Message List + Detail Split
 │           ├─ MessageRow（含 Replay 按钮）
 │           └─ Compose Panel（方向/操作码/内容/发送）
+│  └─ EncryptedTunnelOverview（选中 Encrypted 时替换整个 Inspector）
+│     ├─ Host 摘要条
+│     ├─ General / Connections / Timing / Size 可折叠分区
 ├─ SessionExportDialog
 ├─ SessionContextMenu
 ├─ DomainContextMenu
+├─ EncryptedTunnelContextMenu
 ├─ SessionFolderContextMenu
 ├─ SaveResponseFilesDialog
 └─ Snackbar
@@ -168,10 +175,13 @@ SessionsPage
 | `features/sessions/components/SessionInspectorMediaPreview.tsx` | 响应体多媒体预览（图片/音频/视频），按 MIME 类型动态显示，支持右键复制图片/另存为/复制地址/在浏览器中打开 |
 | `features/sessions/components/SessionContextMenu.tsx` | 会话右键菜单，承载复制、导出、重放、Host 操作、规则跳转（含 Map Local 直达） |
 | `features/sessions/components/DomainContextMenu.tsx` | Host 节点右键菜单：复制 Host URL、保存该 host 下所有文件、导出 HAR、Focus / Ignore、加入包含列表、停用/启用 SSL 解密 |
+| `features/sessions/components/EncryptedTunnelContextMenu.tsx` | Encrypted 子项右键菜单：加入包含列表、复制 Host、忽略/取消忽略 |
+| `features/sessions/components/EncryptedTunnelOverview.tsx` | Encrypted 域名详情：未解密原因、连接计数、开始/最近活动/时间跨度/平均连接与双向流量 |
 | `features/sessions/components/SessionFolderContextMenu.tsx` | URL 路径目录节点右键菜单，当前承载「保存所有文件」 |
 | `features/sessions/components/SaveResponseFilesDialog.tsx` | 保存抓包文件的策略对话框（同名冲突：只保留最后一次 / 全部保留），无冲突时不出现 |
 | `features/sessions/session-save-files.helpers.ts` | 可保存会话过滤（排除 WebSocket）与同名冲突检测 |
 | `features/sessions/components/SessionExportDialog.tsx` | Selected / Filtered / All 导出范围与格式选择 |
+| `features/sessions/encrypted-tunnels.helpers.ts` | Encrypted 聚组、快照合并（防回退）、Include 变更规划与字节/时长展示辅助 |
 
 ### 4.5 页面状态模型
 
@@ -187,10 +197,11 @@ type SessionsPageState = {
   };
   selection: {
     selectedSessionId?: string;
+    selectedEncryptedTunnelKey?: string; // 与 selectedSessionId 互斥
     contextMenuSessionId?: string;
   };
   tree: {
-    expandedKeys: string[]; // host key + host::path branch key
+    expandedKeys: string[]; // host key + host::path branch key + "__encrypted__"
   };
   hostFilters: {
     focusedHost: string | null;
@@ -211,8 +222,21 @@ type SessionsPageState = {
     explorerWidth: number;
     exportDialogOpen: boolean;
     contextMenuAnchor?: { left: number; top: number };
+    encryptedContextMenu?: { groupKey: string; anchor: { left: number; top: number } };
     snackbarMessage: string | null;
   };
+  // SessionContainerStore 顶层状态（按连接 ID 保存）
+  encryptedStore: {
+    encryptedTunnelById: Record<string, EncryptedTunnelSummary>;
+    encryptedTunnelOwnerById: Record<string, string>; // owner 绑定首次接收的容器
+    removedEncryptedTunnelIds: string[]; // 已回收/已清空的连接 ID，阻止迟到快照复活
+    encryptedTunnelCutoff: string; // 来自后端 sessions-cleared 的 RFC 3339 cutoff
+  };
+  // SessionsPage 的派生视图；groups 由 useMemo 计算，不是 store 字段
+  encryptedDerived: {
+    encryptedGroups: EncryptedTunnelGroup[]; // 当前活动工作区，按 host:port 聚合，受搜索/忽略/限速过滤
+  };
+  // SessionContainer 内：selectedEncryptedTunnelKey 与 selectedSessionId 互斥
 };
 ```
 
@@ -222,10 +246,14 @@ type SessionsPageState = {
 Sessions polling returns captured sessions
 -> SessionsPage filters ignored hosts
 -> SessionExplorerPane groups remaining sessions by host and path
+-> Encrypted tunnel events/snapshot merge into the active container, then filter to the
+   active workspace and group by host:port
 -> SessionFilterChips renders one removable chip per focused/ignored host
    and a throttled-only toggle chip (renders nothing when no filter active)
 -> user searches / expands host / selects session
 -> SessionInspectorWorkspace renders selected summary and tabs
+-> selecting an Encrypted host clears the session selection/multi-select and
+   renders EncryptedTunnelOverview instead; selecting a session restores the Inspector
 -> user drags split handle
 -> explorer width updates and persists to localStorage
 -> user toggles request panel collapse
@@ -235,6 +263,7 @@ Sessions polling returns captured sessions
    in which case clearing fires immediately; opt-out is only offered in this dialog and can be
    re-enabled in Settings)
 -> clear_sessions mutation succeeds -> sessions cache cleared + Snackbar
+   (Encrypted tunnels are cleared with sessions in the same operation)
 ```
 
 **事件批处理（M1）：** `SessionsPage` 现在直接订阅会话事件，使用 100ms 批处理缓冲区。`useSessionEvents` hook 已废弃。单次批处理刷新中，容器状态和 React Query 缓存同时更新。
@@ -244,6 +273,8 @@ Sessions polling returns captured sessions
 **键盘与多选（P1）：** 会话树支持 `↑/↓`、`Home/End`、`Esc`；`⌘/Ctrl+点击` 多选、`Shift+点击` 范围选择（按树可见顺序，`collectVisibleSessionIds` 与键盘导航共用同一顺序源）；多选批量条支持导出 / 保存响应 / 删除（删除需确认）。
 
 **SSL 按 host 解密（P1）：** host 右键菜单可对 host 停用/启用 SSL 解密，写入 `Workspace.sslBlindHosts`（DB `ssl_blind_hosts` 列），代理运行时对列表内 host 直接盲通（`is_ssl_blind_tunnel` / `host_in_allowlist`），修改后自动重启代理生效。host 右键的 `Add to Include list` 会把 host 加入 `Workspace.sslProxying.include`（启用条目、打开 `includeEnabled`、并移除其 `sslBlindHosts` 盲通项），同样在代理运行时自动重启生效；若 host 已命中启用的 Exclude 条目则不得写入并提示冲突，避免白名单范围已收缩但目标仍不解密。
+
+**Encrypted 分组（P1，2026-12）：** `useSessionEvents` 在 100ms 窗口内按连接 ID 合并 `encrypted-tunnel-upsert`，首次收到记录时绑定当前活动容器，之后切换容器仍更新原容器；`encrypted-tunnels-removed` 同步移除被容量上限回收的记录。`SessionsPage` 用 `listEncryptedTunnels()` 快照补齐页面挂载前的记录，只取当前活动工作区并在容器内按 `host:port` 聚合、应用搜索与忽略过滤；`Show only throttled` 开启时整组隐藏。选中 Encrypted 子项会清空普通会话选择与多选，右侧改为 `EncryptedTunnelOverview`；任何路径选回普通会话都会清除 Encrypted 选中并恢复 Inspector。清空会话会同时清空后端隧道缓存；后端在 `sessions-cleared` 中携带清空时记录的 cutoff，并在同一临界区先发清空事件再发任何清空后更新，早于 cutoff 的迟到事件被丢弃。清空窗口内针对旧隧道的更新会暂存，数据库清空失败时与快照合并后恢复，避免丢失终态或字节；成功则丢弃暂存。停止/重启代理会把仍活跃的隧道标记为 `interrupted`。
 
 ### 4.7 上下文菜单事件流
 

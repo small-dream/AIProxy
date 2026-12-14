@@ -141,6 +141,7 @@ vi.mock("@/services/events", () => ({
 
 vi.mock("@/services/commands", () => ({
   isCapturedSessionNotFoundError: () => false,
+  listEncryptedTunnels: () => Promise.resolve([]),
   setFocusedHosts: () => Promise.resolve(),
   setMenuLocale: () => Promise.resolve(),
 }));

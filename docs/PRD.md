@@ -259,6 +259,7 @@ flowchart LR
 - 支持 HTTP/2 捕获 — `已实现`：TLS ALPN 协商 `h2` 后将 HTTP/2 stream 映射为 Session，Inspector 展示 pseudo headers（斜体 + 标签）与 trailers；HAR 导出记录真实 HTTP version；设置页可关闭 HTTP/2 回退 HTTP/1.1 排障
 - 支持上游（链式）代理：将抓包流量经由 HTTP CONNECT / HTTPS / SOCKS5 上游代理出网，适配「手机连 AIProxy 抓包、由本机规则代理负责实际出网」的场景；提供绕行列表与连通性测试，会话详情标注每条请求是直连还是经由上游代理
 - 支持逐域名的 SSL 代理策略（对标 Charles SSL Proxying Settings）：include / exclude 两级列表决定哪些域名解密，未解密的域名仍正常盲转发。每个列表带总开关、每条规则带独立开关，可随时在「只看某个域名」与「解密全部」之间切换而无需删除/重加规则。默认解密全部并预置一份已知使用证书绑定的域名排除表，使 TikTok、iCloud 等 App 在开启抓包时仍可正常使用
+- 支持发现被 Include 白名单挡在解密之外的域名 — `已实现`：开启 Include 总开关后，未命中启用规则的盲转发 CONNECT 会在 Sessions 左侧进入独立的 **Encrypted** 分组（按规范化 `host:port` 聚合），右侧 Overview 展示未解密原因、连接状态与双向流量，并可通过右键菜单将该域名加入 Include。该能力只覆盖 Include 未命中，Exclude、`sslBlindHosts` 与全局关闭 SSL 解密仍刻意排除在外。记录仅保留在本次应用运行期间，随会话清空一起清除
 
 ### 9.2 会话列表
 
@@ -268,6 +269,7 @@ flowchart LR
 - 分组节点支持展开 / 收起，并显示该分组下的请求数量
 - 组内请求项至少展示：方法、路径、状态码、耗时、协议、时间
 - 在分组展开视图之外，预留切换到表格 / 平铺列表视图的扩展位
+- Encrypted 分组位于普通域名与 Unfocused 之后，默认折叠；无可见记录时隐藏，仅有加密连接时仍可清空会话。加密域名选中态与普通会话选择互斥，右侧切换为隧道 Overview
 
 - 测试者可给一轮回归命名，由 MCP 在每条用例开始前打标记。测试者可按标记回看当时发起的请求及请求详情；时间线与本机会话一起清理，不单独持久化。
 

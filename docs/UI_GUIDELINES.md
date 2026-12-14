@@ -402,6 +402,10 @@ Sessions Page
 - Host 分组节点与 host 分支支持右键打开 `DomainContextMenu`
 - URL 路径分支节点（树中的「目录」）支持右键打开 `SessionFolderContextMenu`
 - Host 被聚焦时，其他 Host 以降透明度形式退场，而不是完全隐藏
+- **Encrypted 分组**：位于普通域名与 `Unfocused` 之后、默认折叠；无可见记录时隐藏，仅有加密连接时仍显示并允许清空会话。只展示当前活动工作区的记录（切换工作区不串数据）；组标题为「Encrypted (N)」，N 为当前可见的 `host:port` 组合数（不是连接数）；`Show only throttled` 开启时整组隐藏
+- Encrypted 子项在同一工作区、同一会话容器内按规范化的小写 `host:port` 聚合，行首使用 `LockRounded` 警告色图标，label 为 `host:port`，tooltip 显示连接数与“未解密”说明；搜索可匹配 host、port 或 `host:port`，`Ignored` 过滤同样生效
+- Encrypted 选中态与普通会话选中态**互斥**：选中加密域名会清空普通会话选择与多选，右侧整个详情区切换为隧道 Overview；选回普通会话时恢复原 Inspector。清空、过滤或缓存回收导致选中项消失时必须移除过期详情
+- Encrypted 组展开状态复用容器的 `expandedHosts`（键 `__encrypted__`），不新增独立持久化字段
 
 #### `Session Filter Input`（全字段搜索）
 
@@ -449,9 +453,25 @@ Sessions Page
 - 提供 `Save All Files...`（该 host 下所有响应体落盘）、`Export Host`（导出 HAR）
 - Host 视图状态：`Focus / Unfocus Host`、`Ignore / Stop Ignoring Host`（与会话叶子菜单一致）
 - SSL 解密策略：
-  - `Add to Include list`：把 host 加入 `Workspace.sslProxying.include`（启用条目并打开 `includeEnabled`，同时从 `sslBlindHosts` 移除该 host），代理运行时自动重启使白名单生效；若 host 命中已启用的 Exclude 条目，则必须中止本次修改并提示用户先移除排除项，不能出现“已加入但完全不生效”的静默结果
+  - `Add to Include list`：把 host 加入 `Workspace.sslProxying.include`（启用条目并打开 `includeEnabled`，同时从 `sslBlindHosts` 移除该 host），代理运行时自动重启使白名单生效；若已有同名条目则复用并重新启用，不得追加重复项；若 host 命中已启用的 Exclude 条目，则必须中止本次修改并提示用户先移除排除项，不能出现“已加入但完全不生效”的静默结果；保存失败与保存成功但重启失败必须分阶段提示
   - `Disable / Enable SSL Decryption`：写 `Workspace.sslBlindHosts` 并重启代理生效
 - Host 级 SSL 策略只出现在 `DomainContextMenu`，会话叶子菜单不再重复提供
+
+#### `Encrypted Context Menu`
+
+- 触发方式：右键 Encrypted 子项
+- 组内动作分块：`Add to Include list`、`Copy Host`、`Ignore Host / Stop Ignoring Host`
+- `Add to Include list` 复用 Domain Context Menu 的工作区保存 + 代理重启流程：已有同名禁用条目时必须重新启用而不是重复追加；命中有效 Exclude 时必须中止并提示先移除排除项；保存失败与“保存成功但重启失败”必须使用不同提示，不能把两阶段失败混为一条
+- 成功加入 Include 后只影响后续新连接；历史 Encrypted 统计保留，不因加入白名单而消失
+
+#### `Encrypted Tunnel Overview`
+
+- 使用整个右侧详情区，沿用 Inspector 的键值网格；General 固定展示，Connections / Timing / Size 可折叠；不显示 Request / Response / Repeat / Summary / Chart
+- General：`Host`（`host:port`）、`Notes`（未解密原因，首版为 Include 未命中）、`Protocol`（`CONNECT / TCP`）
+- Connections：`Total / Completed / Active / Failed`，`Interrupted` 仅在大于 0 时单列；每次连接尝试只计一次
+- Timing：`Start`、`Last Activity`、`Timespan`、`Average Connect`；平均连接只统计拨号成功且带 `connectMs` 的连接，缺失时显示 `—`
+- Size：`Sent / Received / Combined`，小于 1 KB 时以字节显示，否则以 KB / MB / GB 显示并保留两位小数
+- 不推断隧道内的请求路径、HTTP 版本、请求次数、DNS 或 TLS 握手耗时，也不展示任何明文头部或正文
 
 #### `Session Folder Context Menu`
 
