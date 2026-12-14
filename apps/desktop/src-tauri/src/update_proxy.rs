@@ -151,6 +151,7 @@ fn parse_windows_proxy_server(raw: &str) -> Option<String> {
 ///   HTTPSProxy : 127.0.0.1
 /// }
 /// ```
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_macos_scutil_proxy(output: &str) -> Option<String> {
     let mut values = std::collections::HashMap::new();
     for line in output.lines() {

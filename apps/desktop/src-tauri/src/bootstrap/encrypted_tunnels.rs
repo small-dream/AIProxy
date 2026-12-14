@@ -52,7 +52,7 @@ pub(crate) fn merge_clear_rollback_snapshot(
 
 #[derive(Debug, Default)]
 pub(crate) struct CacheApplyOutcome {
-    /// False when the update predates a session clear and was discarded.
+    /// False when the update predates a session clear or its id was evicted.
     pub accepted: bool,
     pub upserted: Option<EncryptedTunnelSummary>,
     pub removed: Vec<String>,

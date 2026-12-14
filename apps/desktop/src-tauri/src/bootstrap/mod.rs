@@ -355,6 +355,15 @@ impl AppState {
             return;
         }
         let outcome = self.encrypted_tunnels.apply(update, &clear.cutoff);
+        if !outcome.accepted {
+            tracing::debug!(
+                component = "desktop.sessions",
+                event = "encrypted_tunnel_update_dropped",
+                reason = "connection_id_was_evicted",
+                "encrypted_tunnel_update_dropped"
+            );
+            return;
+        }
 
         // Keep the clear-state guard until the event is emitted: a clear running
         // concurrently waits for this guard, so it cannot clear the cache and
