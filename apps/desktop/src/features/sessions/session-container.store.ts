@@ -11,6 +11,7 @@ import {
   createInitialSessionContainerState,
   getSessionContainerById,
   removeEncryptedTunnelSummaries as removeEncryptedTunnelsHelper,
+  removeSessionContainerSummaries as removeSummariesHelper,
   removeSessionContainerSummary as removeSummaryHelper,
   seedEncryptedTunnels as seedEncryptedTunnelsHelper,
   seedSessionContainers as seedHelper,
@@ -18,6 +19,7 @@ import {
   setActiveSessionContainer as selectContainerHelper,
   updateActiveSessionContainer as updateActiveHelper,
   upsertEncryptedTunnelSummary as upsertEncryptedTunnelHelper,
+  upsertSessionContainerSummaries as upsertSummariesHelper,
   upsertSessionContainerSummary as upsertSummaryHelper,
 } from "./session-containers.helpers";
 
@@ -144,7 +146,11 @@ export type SessionContainerStoreState = SessionContainerState & {
   init: (options?: InitOptions) => void;
   seedSessions: (sessions: SessionSummary[]) => void;
   upsertSummary: (summary: SessionSummary) => void;
+  /** One store update for a whole event flush. */
+  upsertSummaries: (summaries: SessionSummary[]) => void;
   removeSummary: (sessionId: string) => void;
+  /** One store update for a whole event flush. */
+  removeSummaries: (sessionIds: string[]) => void;
   addContainer: () => void;
   closeContainer: (containerId: string) => void;
   selectContainer: (containerId: string) => void;
@@ -214,8 +220,18 @@ export const useSessionContainerStore = create<SessionContainerStoreState>((set,
       set({ ...next, ...deriveActiveData(next) });
     },
 
+    upsertSummaries(summaries: SessionSummary[]) {
+      const next = upsertSummariesHelper(get(), summaries);
+      set({ ...next, ...deriveActiveData(next) });
+    },
+
     removeSummary(sessionId: string) {
       const next = removeSummaryHelper(get(), sessionId);
+      set({ ...next, ...deriveActiveData(next) });
+    },
+
+    removeSummaries(sessionIds: string[]) {
+      const next = removeSummariesHelper(get(), sessionIds);
       set({ ...next, ...deriveActiveData(next) });
     },
 

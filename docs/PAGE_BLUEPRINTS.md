@@ -266,7 +266,7 @@ Sessions polling returns captured sessions
    (Encrypted tunnels are cleared with sessions in the same operation)
 ```
 
-**事件批处理（M1）：** `SessionsPage` 现在直接订阅会话事件，使用 100ms 批处理缓冲区。`useSessionEvents` hook 已废弃。单次批处理刷新中，容器状态和 React Query 缓存同时更新。
+**事件批处理（M1）：** `useSessionEvents`（由 `AppShell` 挂载）订阅会话事件，`session-upsert` 与 `session-remove` 共用 100ms 批处理缓冲区。单次批处理刷新中，容器状态和 React Query 缓存同时更新。
 
 **搜索/筛选防抖（M1）：** SessionExplorer 全字段搜索输入和 WS Messages 搜索输入均使用 `useDebouncedValue` hook（150ms 延迟），避免高频输入触发不必要的重新渲染或查询。全字段搜索词随会话容器存储（`searchValue`），切换容器各自保留。
 

@@ -339,6 +339,52 @@ describe("useSessionEvents", () => {
     expect(sessions.some((s) => s.id === "s-restore")).toBe(true);
   });
 
+  // Once the backend summary cap is reached every captured request evicts the
+  // oldest session with its own session-remove event. Applying each remove
+  // immediately copied the whole store and re-rendered the Sessions page per
+  // event; under sustained capture the WebView fell behind and its memory grew
+  // until macOS paused the app. A burst must cost one store update per flush.
+  it("coalesces a burst of evictions and upserts into one update per flush", async () => {
+    const queryClient = new QueryClient();
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(queryClient) });
+    const handlers = latestHandlers();
+
+    const initial = Array.from({ length: 200 }, (_, index) => buildSummary(`s-${index}`));
+    useSessionContainerStore.getState().seedSessions(initial);
+    queryClient.setQueryData(SESSIONS_QUERY_KEY, initial);
+    queryClient.setQueryData([SESSION_DETAIL_QUERY_KEY, "s-0"], buildDetail(initial[0]!));
+
+    let storeUpdates = 0;
+    const unsubscribe = useSessionContainerStore.subscribe(() => {
+      storeUpdates += 1;
+    });
+    const setQueryDataSpy = vi.spyOn(queryClient, "setQueryData");
+
+    for (let index = 0; index < 50; index += 1) {
+      handlers.remove(`s-${index}`);
+      handlers.upsert(buildSummary(`s-${200 + index}`));
+    }
+
+    await waitFor(() => {
+      expect(useSessionContainerStore.getState().activeSessionIds).toContain("s-249");
+    });
+    unsubscribe();
+
+    const ids = useSessionContainerStore.getState().activeSessionIds;
+    expect(ids).toHaveLength(200);
+    expect(ids[0]).toBe("s-50");
+    expect(ids).not.toContain("s-0");
+    const sessions = queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY) ?? [];
+    expect(sessions.map((session) => session.id)).toEqual(ids);
+    expect(queryClient.getQueryData([SESSION_DETAIL_QUERY_KEY, "s-0"])).toBeUndefined();
+
+    expect(storeUpdates).toBeLessThanOrEqual(2);
+    const sessionListWrites = setQueryDataSpy.mock.calls.filter(
+      ([key]) => JSON.stringify(key) === JSON.stringify(SESSIONS_QUERY_KEY),
+    );
+    expect(sessionListWrites.length).toBeLessThanOrEqual(2);
+  });
+
   it("flushes encrypted tunnel upserts into the container store", async () => {
     const wrapper = createWrapper(new QueryClient());
     renderHook(() => useSessionEvents(), { wrapper });

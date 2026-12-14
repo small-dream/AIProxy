@@ -523,9 +523,9 @@ TLS 证书缓存机制：
 
 ## 7.4 前端事件批处理
 
-- `session-upsert` 事件在前端经过批处理合并：`SessionsPage` 使用 100ms 缓冲区（buffer）合并连续的 session-upsert 事件，在每个批处理周期内统一执行 React Query 缓存更新与容器状态更新，避免高频事件导致的重复渲染
+- `session-upsert` 与 `session-remove` 事件在前端经过批处理合并：`useSessionEvents`（由 `AppShell` 挂载）使用 100ms 缓冲区（buffer）合并连续事件，在每个批处理周期内统一执行 React Query 缓存更新与容器状态更新，避免高频事件导致的重复渲染
 - `encrypted-tunnel-upsert` 使用同一个 100ms 缓冲周期按连接 ID 合并；快照与事件交错时以 `lastActivityAt`、终态粘滞和字节计数单调性为准，避免迟到的命令快照覆盖较新状态
-- 旧的 `useSessionEvents` hook 已废弃，替换为带批处理逻辑的新订阅方式
+- 摘要缓存达到上限后，每条新请求都会触发一次淘汰事件；Tauri 事件没有背压，逐事件做整表拷贝和重渲染会让 WebView 积压事件、内存持续上涨，因此淘汰也必须走批处理
 
 ## 8. 数据流
 

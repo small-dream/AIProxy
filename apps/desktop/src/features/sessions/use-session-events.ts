@@ -4,11 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 
 import { useSessionContainerStore } from "./session-container.store";
 import { isEncryptedTunnelBeforeCutoff } from "./encrypted-tunnels.helpers";
-import {
-  upsertSessionSummary,
-  removeSessionSummary,
-  removeSessionSummaries,
-} from "./session-cache.helpers";
+import { removeSessionSummaries, upsertSessionSummaries } from "./session-cache.helpers";
 import { SESSIONS_QUERY_KEY } from "./use-sessions";
 import { ENCRYPTED_TUNNELS_QUERY_KEY } from "./use-encrypted-tunnels";
 import { SESSION_DETAIL_QUERY_KEY } from "./use-session-detail";
@@ -59,6 +55,13 @@ export function useSessionEvents() {
     let cancelled = false;
     const unlistenFns: Array<() => void> = [];
     let upsertBuffer: SessionSummary[] = [];
+    // Once the backend summary cap is reached, every captured request evicts
+    // the oldest session with its own session-remove event. Applying each one
+    // on arrival copied the whole store and re-rendered the Sessions page per
+    // event; under sustained capture the WebView fell behind the event stream
+    // and its memory grew until the OS paused the app. Removes therefore join
+    // the upsert flush so a burst costs one update per interval.
+    let removeBuffer = new Set<string>();
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
     let encryptedBuffer: EncryptedTunnelSummary[] = [];
     let encryptedFlushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -72,25 +75,43 @@ export function useSessionEvents() {
     // retention cap or a clear already removed.
     const removedEncryptedTunnelIds = new Set<string>();
 
-    function flushUpsertBuffer() {
-      // The timer may fire after a remove/clear emptied the buffer. Clear the
-      // handle first so a later upsert can schedule a fresh flush.
+    function scheduleFlush() {
+      if (!flushTimer) {
+        flushTimer = setTimeout(flushBuffers, FLUSH_INTERVAL_MS);
+      }
+    }
+
+    function applyRemovals(ids: string[]) {
+      useSessionContainerStore.getState().removeSummaries(ids);
+      queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (currentSessions = []) =>
+        removeSessionSummaries(currentSessions, ids),
+      );
+      for (const id of ids) {
+        queryClient.removeQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY, id] });
+      }
+    }
+
+    function flushBuffers() {
+      // The timer may fire after a clear emptied the buffers. Clear the handle
+      // first so a later event can schedule a fresh flush.
       flushTimer = null;
-      if (upsertBuffer.length === 0) return;
-      const batch = upsertBuffer;
+      const removedIds = removeBuffer;
+      removeBuffer = new Set();
+      // P1-15: an upsert buffered BEFORE its session's remove must not
+      // resurrect it; upserts arriving after the remove are already dropped
+      // by the tombstone check.
+      const batch = upsertBuffer.filter((summary) => !removedIds.has(summary.id));
       upsertBuffer = [];
 
-      for (const summary of batch) {
-        useSessionContainerStore.getState().upsertSummary(summary);
+      if (removedIds.size > 0) {
+        applyRemovals([...removedIds]);
       }
+      if (batch.length === 0) return;
 
-      queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (currentSessions = []) => {
-        let updated = currentSessions;
-        for (const summary of batch) {
-          updated = upsertSessionSummary(updated, summary);
-        }
-        return updated;
-      });
+      useSessionContainerStore.getState().upsertSummaries(batch);
+      queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (currentSessions = []) =>
+        upsertSessionSummaries(currentSessions, batch),
+      );
 
       for (const summary of batch) {
         // P1-18: merge the fresh summary into an already-cached detail instead
@@ -136,9 +157,7 @@ export function useSessionEvents() {
       if (cancelled) return;
       if (removedSessionIds.has(summary.id)) return;
       upsertBuffer.push(summary);
-      if (!flushTimer) {
-        flushTimer = setTimeout(flushUpsertBuffer, FLUSH_INTERVAL_MS);
-      }
+      scheduleFlush();
     }).then((fn) => {
       if (!cancelled) unlistenFns.push(fn);
       else fn();
@@ -147,17 +166,8 @@ export function useSessionEvents() {
     onSessionRemove((sessionId) => {
       if (cancelled) return;
       rememberRemovedSessionIds(removedSessionIds, [sessionId]);
-      // P1-15: drop any still-buffered upsert for this id. Upserts flush on a
-      // 100ms timer while removes apply immediately, so without this a summary
-      // buffered BEFORE the remove would flush AFTER it and resurrect the
-      // session. Filtering by id (not clearing) preserves upserts for other
-      // sessions and any upsert the backend emits after the remove.
-      upsertBuffer = upsertBuffer.filter((summary) => summary.id !== sessionId);
-      useSessionContainerStore.getState().removeSummary(sessionId);
-      queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (currentSessions = []) =>
-        removeSessionSummary(currentSessions, sessionId),
-      );
-      queryClient.removeQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY, sessionId] });
+      removeBuffer.add(sessionId);
+      scheduleFlush();
     }).then((fn) => {
       if (!cancelled) unlistenFns.push(fn);
       else fn();
@@ -193,6 +203,7 @@ export function useSessionEvents() {
       // clear itself and would permanently hide tunnels started in between.
       currentStore.setEncryptedTunnelCutoff(encryptedTunnelCutoff);
       upsertBuffer = [];
+      removeBuffer = new Set();
       // The backend orders sessions-cleared before post-cutoff upserts. Keep
       // any newer buffered/store records anyway so a transport reorder cannot
       // permanently hide a tunnel that started after the clear.
@@ -246,9 +257,7 @@ export function useSessionEvents() {
         useSessionContainerStore.getState().clearEncryptedTunnelTombstones();
         useSessionContainerStore.getState().setEncryptedTunnelCutoff("");
       }
-      for (const summary of summaries) {
-        useSessionContainerStore.getState().upsertSummary(summary);
-      }
+      useSessionContainerStore.getState().upsertSummaries(summaries);
       queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, summaries);
     }).then((fn) => {
       if (!cancelled) unlistenFns.push(fn);
@@ -262,15 +271,7 @@ export function useSessionEvents() {
       const removedIds = new Set(ids);
       rememberRemovedSessionIds(removedSessionIds, removedIds);
       upsertBuffer = upsertBuffer.filter((summary) => !removedIds.has(summary.id));
-      for (const id of ids) {
-        useSessionContainerStore.getState().removeSummary(id);
-      }
-      queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (currentSessions = []) =>
-        removeSessionSummaries(currentSessions, ids),
-      );
-      for (const id of ids) {
-        queryClient.removeQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY, id] });
-      }
+      applyRemovals(ids);
     }).then((fn) => {
       if (!cancelled) unlistenFns.push(fn);
       else fn();
@@ -308,7 +309,7 @@ export function useSessionEvents() {
       cancelled = true;
       if (flushTimer) {
         clearTimeout(flushTimer);
-        flushUpsertBuffer();
+        flushBuffers();
       }
       if (encryptedFlushTimer) {
         clearTimeout(encryptedFlushTimer);

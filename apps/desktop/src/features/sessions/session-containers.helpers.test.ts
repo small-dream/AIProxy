@@ -7,9 +7,11 @@ import {
   closeSessionContainer,
   createAdditionalSessionContainer,
   createInitialSessionContainerState,
+  removeSessionContainerSummaries,
   removeSessionContainerSummary,
   seedSessionContainers,
   setActiveSessionContainer,
+  upsertSessionContainerSummaries,
   upsertSessionContainerSummary,
 } from "./session-containers.helpers";
 
@@ -212,5 +214,64 @@ describe("session-containers.helpers", () => {
     expect(state.activeContainerId).toBe("session-container-1");
     expect(state.sessionSummaryById["session-a"]).toBeDefined();
     expect(state.sessionSummaryById["session-b"]).toBeUndefined();
+  });
+
+  // Batch variants back the event flush: one state copy per flush instead of
+  // one per session. They must land on exactly the state a run of single
+  // calls produces, including owner routing and the selection fallback.
+  it("batch upsert matches a run of single upserts", () => {
+    let base = createInitialSessionContainerState();
+    base = seedSessionContainers(base, [createSessionSummary({ id: "session-a" })]);
+    base = createAdditionalSessionContainer(base);
+    const batch = [
+      createSessionSummary({ id: "session-b", statusCode: 0 }),
+      createSessionSummary({ id: "session-a", statusCode: 500 }),
+      createSessionSummary({ id: "session-c" }),
+      createSessionSummary({ id: "session-b", statusCode: 204 }),
+    ];
+
+    const expected = batch.reduce(upsertSessionContainerSummary, base);
+    const actual = upsertSessionContainerSummaries(base, batch);
+
+    expect(actual).toEqual(expected);
+    expect(actual.containers[0]?.sessionIds).toEqual(["session-a"]);
+    expect(actual.containers[1]?.sessionIds).toEqual(["session-b", "session-c"]);
+  });
+
+  it.each([
+    { removed: ["session-b", "session-c"], selected: "session-b" },
+    { removed: ["session-e", "session-d"], selected: "session-e" },
+    { removed: ["session-a", "session-c", "session-missing"], selected: "session-b" },
+    {
+      removed: ["session-a", "session-b", "session-c", "session-d", "session-e"],
+      selected: "session-c",
+    },
+  ])("batch remove of $removed matches a run of single removes", ({ removed, selected }) => {
+    let base = createInitialSessionContainerState();
+    base = seedSessionContainers(
+      base,
+      ["a", "b", "c", "d", "e"].map((suffix) => createSessionSummary({ id: `session-${suffix}` })),
+    );
+    base = {
+      ...base,
+      containers: base.containers.map((container) => ({
+        ...container,
+        selectedSessionId: selected,
+      })),
+    };
+
+    const expected = removed.reduce(removeSessionContainerSummary, base);
+
+    expect(removeSessionContainerSummaries(base, removed)).toEqual(expected);
+  });
+
+  it("drops the selection once no session is left to fall back to", () => {
+    let state = createInitialSessionContainerState({ selectedSessionId: "session-a" });
+    state = seedSessionContainers(state, [createSessionSummary({ id: "session-a" })]);
+
+    state = removeSessionContainerSummary(state, "session-a");
+
+    expect(state.containers[0]?.sessionIds).toEqual([]);
+    expect(state.containers[0]?.selectedSessionId).toBeUndefined();
   });
 });

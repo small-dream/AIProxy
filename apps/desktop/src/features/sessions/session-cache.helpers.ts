@@ -24,6 +24,28 @@ export function upsertSessionSummary(
   return sessions.map((session, index) => (index === existingIndex ? nextSession : session));
 }
 
+/** Same result as folding `upsertSessionSummary` over the batch, in one pass. */
+export function upsertSessionSummaries(
+  sessions: SessionSummary[],
+  nextSessions: SessionSummary[],
+): SessionSummary[] {
+  if (nextSessions.length === 0) {
+    return sessions;
+  }
+
+  // A Map keeps each id at its first position with its last value, which is
+  // exactly where sequential upserts would append it.
+  const pendingById = new Map(nextSessions.map((session) => [session.id, session]));
+  const updated = sessions.map((session) => {
+    const nextSession = pendingById.get(session.id);
+    if (!nextSession) return session;
+    pendingById.delete(session.id);
+    return nextSession;
+  });
+
+  return pendingById.size === 0 ? updated : [...updated, ...pendingById.values()];
+}
+
 export function removeSessionSummary(
   sessions: SessionSummary[],
   sessionId: string,

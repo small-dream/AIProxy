@@ -347,75 +347,123 @@ export function upsertSessionContainerSummary(
   state: SessionContainerState,
   summary: SessionSummary,
 ): SessionContainerState {
-  const ownerContainerId = state.sessionOwnerById[summary.id] ?? state.activeContainerId;
-  const nextSummaryById = {
-    ...state.sessionSummaryById,
-    [summary.id]: summary,
-  };
+  return upsertSessionContainerSummaries(state, [summary]);
+}
 
-  const nextState = {
+/**
+ * Batch upsert: copies the lookup maps once per batch instead of once per
+ * session, so a flush stays O(sessions + batch) at the 15 000-session cap.
+ */
+export function upsertSessionContainerSummaries(
+  state: SessionContainerState,
+  summaries: SessionSummary[],
+): SessionContainerState {
+  if (summaries.length === 0) {
+    return state;
+  }
+
+  const nextOwnerById = { ...state.sessionOwnerById };
+  const nextSummaryById = { ...state.sessionSummaryById };
+  const knownIdsByContainer = new Map<string, Set<string>>();
+  const appendedIdsByContainer = new Map<string, string[]>();
+
+  for (const summary of summaries) {
+    const ownerContainerId = nextOwnerById[summary.id] ?? state.activeContainerId;
+    nextOwnerById[summary.id] = ownerContainerId;
+    nextSummaryById[summary.id] = summary;
+
+    let knownIds = knownIdsByContainer.get(ownerContainerId);
+    if (!knownIds) {
+      knownIds = new Set(getSessionContainerById(state, ownerContainerId)?.sessionIds);
+      knownIdsByContainer.set(ownerContainerId, knownIds);
+    }
+    if (knownIds.has(summary.id)) {
+      continue;
+    }
+    knownIds.add(summary.id);
+    const appendedIds = appendedIdsByContainer.get(ownerContainerId) ?? [];
+    appendedIds.push(summary.id);
+    appendedIdsByContainer.set(ownerContainerId, appendedIds);
+  }
+
+  let nextState: SessionContainerState = {
     ...state,
-    sessionOwnerById: {
-      ...state.sessionOwnerById,
-      [summary.id]: ownerContainerId,
-    },
+    sessionOwnerById: nextOwnerById,
     sessionSummaryById: nextSummaryById,
   };
-
-  return updateSessionContainerById(nextState, ownerContainerId, (container) => {
-    if (container.sessionIds.includes(summary.id)) {
-      return container;
-    }
-
-    return {
+  for (const [containerId, appendedIds] of appendedIdsByContainer) {
+    nextState = updateSessionContainerById(nextState, containerId, (container) => ({
       ...container,
-      sessionIds: [...container.sessionIds, summary.id],
-    };
-  });
+      sessionIds: [...container.sessionIds, ...appendedIds],
+    }));
+  }
+  return nextState;
 }
 
 export function removeSessionContainerSummary(
   state: SessionContainerState,
   sessionId: string,
 ): SessionContainerState {
-  const ownerContainerId = state.sessionOwnerById[sessionId];
+  return removeSessionContainerSummaries(state, [sessionId]);
+}
+
+/** Batch remove with the same selection fallback as a run of single removes. */
+export function removeSessionContainerSummaries(
+  state: SessionContainerState,
+  sessionIds: string[],
+): SessionContainerState {
   const nextOwnerById = { ...state.sessionOwnerById };
   const nextSummaryById = { ...state.sessionSummaryById };
+  const removedIdsByContainer = new Map<string, Set<string>>();
 
-  delete nextOwnerById[sessionId];
-  delete nextSummaryById[sessionId];
-
-  if (!ownerContainerId) {
-    return {
-      ...state,
-      sessionOwnerById: nextOwnerById,
-      sessionSummaryById: nextSummaryById,
-    };
+  for (const sessionId of sessionIds) {
+    const ownerContainerId = state.sessionOwnerById[sessionId];
+    delete nextOwnerById[sessionId];
+    delete nextSummaryById[sessionId];
+    if (!ownerContainerId) {
+      continue;
+    }
+    const removedIds = removedIdsByContainer.get(ownerContainerId) ?? new Set<string>();
+    removedIds.add(sessionId);
+    removedIdsByContainer.set(ownerContainerId, removedIds);
   }
 
-  return updateSessionContainerById(
-    {
-      ...state,
-      sessionOwnerById: nextOwnerById,
-      sessionSummaryById: nextSummaryById,
-    },
-    ownerContainerId,
-    (container) => {
-      const removedIndex = container.sessionIds.indexOf(sessionId);
+  let nextState: SessionContainerState = {
+    ...state,
+    sessionOwnerById: nextOwnerById,
+    sessionSummaryById: nextSummaryById,
+  };
+  for (const [containerId, removedIds] of removedIdsByContainer) {
+    nextState = updateSessionContainerById(nextState, containerId, (container) => {
+      const nextSessionIds = container.sessionIds.filter((id) => !removedIds.has(id));
 
-      if (removedIndex === -1) {
+      if (nextSessionIds.length === container.sessionIds.length) {
         return container;
       }
 
-      const nextSessionIds = container.sessionIds.filter((id) => id !== sessionId);
       const nextSelectedSessionId =
-        container.selectedSessionId === sessionId
-          ? nextSessionIds[Math.min(removedIndex, nextSessionIds.length - 1)]
+        container.selectedSessionId && removedIds.has(container.selectedSessionId)
+          ? findNearestRemainingSessionId(
+              container.sessionIds,
+              removedIds,
+              container.selectedSessionId,
+            )
           : container.selectedSessionId;
 
-      return buildContainerWithSelection(container, nextSessionIds, nextSelectedSessionId);
-    },
-  );
+      const nextContainer = buildContainerWithSelection(
+        container,
+        nextSessionIds,
+        nextSelectedSessionId,
+      );
+      // Nothing left to fall back to: drop the selection instead of keeping a
+      // removed id, so batch and one-by-one removal end in the same state.
+      if (!nextSelectedSessionId) {
+        delete nextContainer.selectedSessionId;
+      }
+      return nextContainer;
+    });
+  }
+  return nextState;
 }
 
 export function clearActiveSessionContainer(state: SessionContainerState): SessionContainerState {
@@ -563,4 +611,17 @@ function buildContainerWithSelection(
     sessionIds,
     ...(selectedSessionId ? { selectedSessionId } : {}),
   };
+}
+
+/** First remaining id after the removed selection, else the last one before it. */
+function findNearestRemainingSessionId(
+  sessionIds: string[],
+  removedIds: Set<string>,
+  selectedSessionId: string,
+): string | undefined {
+  const selectedIndex = sessionIds.indexOf(selectedSessionId);
+  const after = sessionIds.slice(selectedIndex + 1).find((id) => !removedIds.has(id));
+  return (
+    after ?? [...sessionIds.slice(0, selectedIndex)].reverse().find((id) => !removedIds.has(id))
+  );
 }
