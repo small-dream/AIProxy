@@ -1289,7 +1289,15 @@ export function AgentAccessSection({
               key={info.client}
               busy={busy}
               info={info}
-              itemId={info.client === "cursor" ? "agent-cursor" : undefined}
+              itemId={
+                info.client === "cursor"
+                  ? "agent-cursor"
+                  : info.client === "antigravity"
+                    ? "agent-antigravity"
+                    : info.client === "deepseekHarness"
+                      ? "agent-deepseek-harness"
+                      : undefined
+              }
               pendingAction={activeClient === info.client ? activeAction : null}
               onConnect={(client) => openConnectDialog(client)}
               onCopyText={(value) => void copyText(value)}
@@ -2705,6 +2713,10 @@ function clientName(client: AgentClientInfo["client"], t: ReturnType<typeof useI
       return t("settingsPage.agentAccess.clientClaude");
     case "cursor":
       return t("settingsPage.agentAccess.clientCursor");
+    case "antigravity":
+      return t("settingsPage.agentAccess.clientAntigravity");
+    case "deepseekHarness":
+      return t("settingsPage.agentAccess.clientDeepSeekHarness");
   }
 }
 

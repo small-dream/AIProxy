@@ -488,6 +488,15 @@ export const enMessages = {
       clientCodexMeta: "User-level configuration",
       clientCursor: "Cursor",
       clientCursorMeta: "User-level configuration · reload Cursor after connecting",
+      clientAntigravity: "Google Antigravity",
+      clientAntigravityHint:
+        "Google Antigravity uses the shared user-level MCP configuration at ~/.gemini/config/mcp_config.json for its App, CLI, and IDE. One-click setup merges the aiproxy entry; reload Antigravity afterwards.",
+      clientAntigravityMeta: "User-level configuration · reload Antigravity after connecting",
+      clientDeepSeekHarness: "DeepSeek Harness",
+      clientDeepSeekHarnessHint:
+        "DeepSeek Harness reads MCP servers from $DSH_HOME/cordis.patch.yml (default ~/.dsh/cordis.patch.yml). One-click setup adds an AIProxy-managed insert block and leaves other patches and comments intact; reload DeepSeek Harness afterwards.",
+      clientDeepSeekHarnessMeta:
+        "User-level configuration · reload DeepSeek Harness after connecting",
       clientStatusConnected: "Configured",
       clientStatusNeedsUpdate: "Update needed",
       clientStatusNotConnected: "Not configured",

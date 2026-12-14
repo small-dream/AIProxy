@@ -1,6 +1,6 @@
 # Agent Access (MCP) Guide
 
-Agent Access lets Codex, Claude Code, and Cursor query captured traffic from AIProxy through a local MCP service. With explicit permission, the Agent can also complete first-time setup, manage certificates and SSL, start or stop capture, control the system proxy, clean sessions, replay requests or send composed requests through the proxy, create short-lived temporary rules, and run Rewrite / Map Local automation experiments with recorded evidence. It is useful when a coding agent should reason from real requests, responses, and timing data without exporting HAR files or copying requests one by one.
+Agent Access lets Codex, Claude Code, Cursor, Google Antigravity, and DeepSeek Harness query captured traffic from AIProxy through a local MCP service. With explicit permission, the Agent can also complete first-time setup, manage certificates and SSL, start or stop capture, control the system proxy, clean sessions, replay requests or send composed requests through the proxy, create short-lived temporary rules, and run Rewrite / Map Local automation experiments with recorded evidence. It is useful when a coding agent should reason from real requests, responses, and timing data without exporting HAR files or copying requests one by one.
 
 When AIProxy itself has a setup, certificate, capture, system-proxy, or Agent Access failure, the Agent can call `diagnose_ai_proxy_issue` for bounded status and log evidence, likely causes, and concrete fixes. This diagnoses AIProxy, not application traffic; use the session tools for request and response analysis.
 
@@ -37,12 +37,28 @@ For the complete local log, use **Help → Show log file**.
 
 1. Open **Settings → Agent Access**.
 2. Enable **Local Agent Access**, then click **Save changes**.
-3. Under **Connect an Agent client**, choose Codex, Claude Code, or Cursor and click **Connect**.
+3. Under **Connect an Agent client**, choose Codex, Claude Code, Cursor, Google Antigravity, or DeepSeek Harness and click **Connect**.
 4. Select **Read-only analysis (default)**, **Full control**, or **Custom**. New configurations select **Read-only analysis** by default, and the first **Custom** selection copies it. Review the target configuration path and backup note before continuing. Selecting **Full control**, or connecting while the draft contains unsaved high-risk permissions, asks for a separate high-risk confirmation before anything is written. Reconnecting with **Read-only analysis** keeps existing "ask when requested" policies instead of silently switching them to deny.
 5. Click **Connect and write**. AIProxy saves the permissions, writes the MCP configuration, and installs the current AIProxy Skill.
 6. Restart or reload the client as prompted so it discovers the new MCP server.
 
 > A successful connection means the configuration and Skill were written; it does not mean the client completed a handshake. Expand **Diagnostics** and click **Verify connection** to check the sidecar, database schema, MCP handshake, and tool call.
+
+### Supported clients and configuration locations
+
+All five clients use user-level configuration only; project directories are not modified:
+
+| Client | MCP configuration | Skill |
+|---|---|---|
+| Codex | `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) | `$CODEX_HOME/skills/aiproxy/SKILL.md` |
+| Claude Code | Top-level `mcpServers` in `CLAUDE_CONFIG_DIR/.claude.json` (default `~/.claude.json`) | `CLAUDE_CONFIG_DIR/skills/aiproxy/SKILL.md` (default `~/.claude/skills/aiproxy/SKILL.md`) |
+| Cursor | `~/.cursor/mcp.json` | `~/.cursor/skills/aiproxy/SKILL.md` |
+| Google Antigravity | `~/.gemini/config/mcp_config.json` (shared by App, CLI, and IDE) | `~/.gemini/config/skills/aiproxy/SKILL.md` |
+| DeepSeek Harness | `$DSH_HOME/cordis.patch.yml` (default `~/.dsh/cordis.patch.yml`) | `$DSH_HOME/skills/aiproxy/SKILL.md` |
+
+- Google replaced Gemini CLI with Antigravity. This release configures Antigravity's shared user-level files, which its App, CLI, and IDE read for both MCP servers and Skills.
+- The DeepSeek Harness user patch layer must be a top-level YAML sequence. AIProxy only adds or updates the `insert` block between `# >>> AIProxy managed MCP server: aiproxy` and `# <<< AIProxy managed MCP server: aiproxy` (`id: mcp-aiproxy`, plugin `@deepseek-ai/dsh-mcp-client`, `serverName: aiproxy`, `transport: stdio`). Other patches, comments, and `!!js` custom tags are preserved. If the file already contains an aiproxy entry without these markers, AIProxy refuses to overwrite it; remove that manual entry from the DeepSeek Harness configuration before connecting. Disconnecting removes only the managed block.
+- The Google Antigravity entry omits `type`. Reload the client as prompted after writing or disconnecting; DeepSeek Harness can reload its configuration or be restarted.
 
 ## Permission presets
 
@@ -421,6 +437,6 @@ Rollback targets one persistent change set and restores it through resource-leve
 
 ### Q: What does disconnecting remove?
 
-It removes the aiproxy MCP entry from the client configuration and deletes the Skill installed by AIProxy. The original configuration is backed up first; custom Skills not managed by AIProxy are preserved.
+It removes the aiproxy MCP entry from the client configuration and deletes the Skill installed by AIProxy. The original configuration is backed up first; custom Skills not managed by AIProxy are preserved. For DeepSeek Harness, only the managed `insert` block between the two AIProxy markers is removed; other YAML patches and comments remain untouched.
 
 Chinese diagnostics use **MCP 后台服务** for the sidecar, **数据库结构** for the database schema, and **站点来源白名单** for origin allowlists. Automation UI summaries use **变更集**, **运行时版本**, and **执行记录**; MCP field names, origin values, identifiers, and permissions remain unchanged.

@@ -1,6 +1,6 @@
 # Agent 接入（MCP）使用指南
 
-Agent 接入让 Codex、Claude Code 和 Cursor 通过本地 MCP 服务查询 AIProxy 已保存的抓包数据，并可在用户明确授权后完成首次安装、证书、SSL、抓包启停、系统代理、会话清理、请求重放或经代理发送构造的请求、有限时间的临时规则，以及带证据记录的改写 / 本地映射自动化实验。适合让编码 Agent 结合真实请求、响应和时序定位问题，不必先手工导出 HAR 或逐条复制请求。
+Agent 接入让 Codex、Claude Code、Cursor、Google Antigravity 和 DeepSeek Harness 通过本地 MCP 服务查询 AIProxy 已保存的抓包数据，并可在用户明确授权后完成首次安装、证书、SSL、抓包启停、系统代理、会话清理、请求重放或经代理发送构造的请求、有限时间的临时规则，以及带证据记录的改写 / 本地映射自动化实验。适合让编码 Agent 结合真实请求、响应和时序定位问题，不必先手工导出 HAR 或逐条复制请求。
 
 当 AIProxy 自身出现设置、证书、抓包、系统代理或 Agent 接入故障时，也可以让 Agent 调用 `diagnose_ai_proxy_issue`，获取受限的状态与日志摘要、可能原因和解决步骤。该能力用于 AIProxy 故障诊断，不替代应用流量的会话分析。
 
@@ -37,12 +37,28 @@ Agent 接入让 Codex、Claude Code 和 Cursor 通过本地 MCP 服务查询 AIP
 
 1. 打开 **设置 → Agent 接入**。
 2. 打开 **启用本地 Agent 接入**，然后点击 **保存更改**。
-3. 在 **连接 Agent 客户端** 中选择 Codex、Claude Code 或 Cursor，点击 **连接**。
+3. 在 **连接 Agent 客户端** 中选择 Codex、Claude Code、Cursor、Google Antigravity 或 DeepSeek Harness，点击 **连接**。
 4. 在连接对话框中选择 **只读分析（默认值）**、**完全控制** 或 **自定义**。新配置默认选中“只读分析”；首次选择“自定义”会复制只读分析，并确认将写入的配置路径与备份说明。选择“完全控制”或当前草稿包含未保存的高风险权限时，连接前会再弹出一次高风险确认；确认后才会写入权限与客户端配置。已有“请求时询问”策略时，用“只读分析”重连会保留这些策略，不会静默改为“禁止”。
 5. 点击 **连接并写入**。AIProxy 会先保存权限，再写入 MCP 配置并安装当前版本的 AIProxy Skill。
 6. 按客户端提示重新启动或重新加载客户端，让新的 MCP 服务生效。
 
 > 连接成功只表示配置与 Skill 已写入，不表示客户端已经完成握手。可回到 **诊断信息** 点击 **验证连接**，确认后台服务、数据库结构、MCP 握手和工具调用均通过。
+
+### 支持的客户端与配置位置
+
+五个客户端都只写当前用户的全局配置，不会修改项目目录：
+
+| 客户端 | MCP 配置 | Skill |
+|---|---|---|
+| Codex | `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`） | `$CODEX_HOME/skills/aiproxy/SKILL.md` |
+| Claude Code | `CLAUDE_CONFIG_DIR/.claude.json`（默认 `~/.claude.json`）顶层 `mcpServers` | `CLAUDE_CONFIG_DIR/skills/aiproxy/SKILL.md`（默认 `~/.claude/skills/aiproxy/SKILL.md`） |
+| Cursor | `~/.cursor/mcp.json` | `~/.cursor/skills/aiproxy/SKILL.md` |
+| Google Antigravity | `~/.gemini/config/mcp_config.json`（App、CLI、IDE 共享） | `~/.gemini/config/skills/aiproxy/SKILL.md` |
+| DeepSeek Harness | `$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh/cordis.patch.yml`） | `$DSH_HOME/skills/aiproxy/SKILL.md` |
+
+- Google 已将 Gemini CLI 迁移为 Antigravity；本版接入的是 Antigravity 的共享用户级配置，其 App、CLI 和 IDE 读取同一份 MCP 配置与 Skill。
+- DeepSeek Harness 的用户 patch 层需保持顶层 YAML 序列。AIProxy 只在 `# >>> AIProxy managed MCP server: aiproxy` 与 `# <<< AIProxy managed MCP server: aiproxy` 之间追加或更新一个 `insert` 段（`id: mcp-aiproxy`、插件 `@deepseek-ai/dsh-mcp-client`、`serverName: aiproxy`、`transport: stdio`），其他 patch、注释和 `!!js` 自定义标签都会保留。若文件已经包含未带这些标记的 aiproxy 条目，AIProxy 会拒绝覆盖；请先在 DeepSeek Harness 配置中移除该手工条目再连接。断开连接只删除这个受管段。
+- Google Antigravity 的配置不含 `type` 字段。写入或断开后按客户端提示重新加载；DeepSeek Harness 可重新加载配置或重启应用。
 
 ## 权限预设
 
@@ -419,4 +435,4 @@ AIProxy 启动时会自动升级带管理标记的旧 Skill，因此正常升级
 
 ### Q: 断开连接会删除什么？
 
-会移除客户端配置中的 aiproxy MCP 条目，并删除由 AIProxy 安装的 Skill。原配置文件会先备份；不是 AIProxy 管理的自定义 Skill 会保留。
+会移除客户端配置中的 aiproxy MCP 条目，并删除由 AIProxy 安装的 Skill。原配置文件会先备份；不是 AIProxy 管理的自定义 Skill 会保留。对 DeepSeek Harness，只会删除两条 AIProxy 标记之间的受管 `insert` 段，其他 YAML patch 与注释保持不变。

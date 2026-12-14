@@ -480,6 +480,14 @@ export const zhCNMessages: Messages = {
       clientCodexMeta: "用户级配置",
       clientCursor: "Cursor",
       clientCursorMeta: "用户级配置 · 连接后重新加载 Cursor",
+      clientAntigravity: "Google Antigravity",
+      clientAntigravityHint:
+        "Google Antigravity 的 App、CLI 和 IDE 共用用户级 MCP 配置 ~/.gemini/config/mcp_config.json。一键配置会合并 aiproxy 条目，完成后重新加载 Antigravity 即可。",
+      clientAntigravityMeta: "用户级配置 · 连接后重新加载 Antigravity",
+      clientDeepSeekHarness: "DeepSeek Harness",
+      clientDeepSeekHarnessHint:
+        "DeepSeek Harness 从 $DSH_HOME/cordis.patch.yml（默认 ~/.dsh/cordis.patch.yml）读取 MCP 服务。一键配置会追加由 AIProxy 管理的 insert 段，并保留其他 patch 与注释；完成后重新加载 DeepSeek Harness 即可。",
+      clientDeepSeekHarnessMeta: "用户级配置 · 连接后重新加载 DeepSeek Harness",
       clientStatusConnected: "已配置",
       clientStatusNeedsUpdate: "需更新",
       clientStatusNotConnected: "未配置",

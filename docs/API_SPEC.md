@@ -2481,7 +2481,7 @@ type GetUpdateProxyOutput = string | null; // 例如 "http://127.0.0.1:7897"；n
 
 ## 6.14 Agent Access / MCP Commands — `已实现（读取 + 受控操作 + 限时授权 + 受控诊断 + 代理内发送 + 自动化实验，工具契约 4.1）`
 
-Agent Access 让 Codex、Claude Code、Cursor 等本地 Agent 通过 `aiproxy-mcp` stdio sidecar 读取已持久化流量，并按权限分组执行桌面控制。配置和审计文件位于 `aiproxy_db::connection::resolve_db_dir()`：
+Agent Access 让 Codex、Claude Code、Cursor、Google Antigravity、DeepSeek Harness 等本地 Agent 通过 `aiproxy-mcp` stdio sidecar 读取已持久化流量，并按权限分组执行桌面控制。配置和审计文件位于 `aiproxy_db::connection::resolve_db_dir()`：
 
 - `agent-access.json`：权限与限制，Unix `0600`，Windows 仅当前用户 ACL。
 - `agent-audit.jsonl`：仅记录工具名、动作摘要、Agent 控制标记、客户端、耗时、字节数、脱敏/截断状态和错误码；不记录载荷。
@@ -2555,7 +2555,7 @@ type AgentAccessSettings = {
 };
 
 type AgentClientInfo = {
-  client: "codex" | "claude" | "cursor";
+  client: "codex" | "claude" | "cursor" | "antigravity" | "deepseekHarness";
   configPath: string;
   configExists: boolean;
   configInstalled: boolean;
@@ -2564,7 +2564,7 @@ type AgentClientInfo = {
   skillManaged: boolean;
   skillVersion?: string | null; // 已安装 Skill 的 frontmatter 版本
   bundledSkillVersion: string; // 应用内置 Skill 版本
-  configFormat: "json" | "toml";
+  configFormat: "json" | "toml" | "yaml";
   configSnippet: string;
 };
 ```
@@ -2582,6 +2582,8 @@ type AgentClientInfo = {
 - Cursor 目标为 `~/.cursor/mcp.json`，使用标准 `mcpServers` 结构且不写 `type` 字段。
 - Codex 目标为 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）。
 - Claude Code 展示用户级 `.claude.json` 顶层 `mcpServers` 片段；目录优先使用 `CLAUDE_CONFIG_DIR`，默认 `~/.claude.json`。
+- Google Antigravity 展示 `~/.gemini/config/mcp_config.json` 顶层 `mcpServers.aiproxy`（不写 `type`），Skill 目标为 `~/.gemini/config/skills/aiproxy/SKILL.md`；该用户级配置由 Antigravity App、CLI 与 IDE 共享。
+- DeepSeek Harness 展示 `$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh/cordis.patch.yml`）的 `aiproxy` 受管 `insert` 段，`configFormat` 为 `yaml`；Skill 目标为 `$DSH_HOME/skills/aiproxy/SKILL.md`。该文件是所有 DSH profile 共用的用户 patch 层。
 
 ### `update_agent_access_settings`
 
@@ -2797,7 +2799,7 @@ type DoctorResult = {
 
 ```ts
 type RemoveAgentClientConfigInput = {
-  client: "codex" | "claude" | "cursor";
+  client: "codex" | "claude" | "cursor" | "antigravity" | "deepseekHarness";
   removeSkill?: boolean; // 默认 false
 };
 ```
@@ -2807,7 +2809,7 @@ type RemoveAgentClientConfigInput = {
 ```ts
 type RemoveAgentClientConfigResult = {
   status: "removed" | "notInstalled";
-  client: "codex" | "claude" | "cursor";
+  client: "codex" | "claude" | "cursor" | "antigravity" | "deepseekHarness";
   path: string;
   backupPath?: string | null;
   skillRemoved: boolean;
@@ -2818,7 +2820,7 @@ type RemoveAgentClientConfigResult = {
 
 说明：
 
-- 仅移除 `aiproxy` 条目，保留客户端中的其他 MCP 服务与用户配置；写入前备份原文件，目标是符号链接时拒绝。
+- 仅移除 `aiproxy` 条目，保留客户端中的其他 MCP 服务与用户配置；写入前备份原文件，目标是符号链接时拒绝。DeepSeek Harness 只移除 AIProxy 标记包围的受管段，不解析并重写其他 YAML patch 或注释。
 - 移除后若 `mcp_servers` / `mcpServers` 为空，会一并移除空容器。
 - `removeSkill=true` 时只删除含 `<!-- aiproxy-managed-skill: v1 -->` 标记的 Skill；自定义 Skill 不删除，返回 `skillSkipped=true`。
 - 配置已移除但 Skill 删除失败时仍返回 `status="removed"`，通过 `skillError` 报告失败原因，避免整体回滚误报。
@@ -2829,7 +2831,10 @@ type RemoveAgentClientConfigResult = {
 请求：
 
 ```ts
-type InstallAgentSkillInput = { client: "codex" | "claude" | "cursor"; overwrite?: boolean };
+type InstallAgentSkillInput = {
+  client: "codex" | "claude" | "cursor" | "antigravity" | "deepseekHarness";
+  overwrite?: boolean;
+};
 ```
 
 响应：
@@ -2837,7 +2842,7 @@ type InstallAgentSkillInput = { client: "codex" | "claude" | "cursor"; overwrite
 ```ts
 type InstallAgentSkillResult = {
   status: "installed" | "upToDate" | "overwriteRequired";
-  client: "codex" | "claude" | "cursor";
+  client: "codex" | "claude" | "cursor" | "antigravity" | "deepseekHarness";
   path: string;
   managedExisting: boolean;
 };
@@ -2848,6 +2853,8 @@ type InstallAgentSkillResult = {
 - Codex：`$CODEX_HOME/skills/aiproxy/SKILL.md`。
 - Claude Code：`CLAUDE_CONFIG_DIR/skills/aiproxy/SKILL.md`（默认 `~/.claude/skills/aiproxy/SKILL.md`）。
 - Cursor：`~/.cursor/skills/aiproxy/SKILL.md`。
+- Google Antigravity：`~/.gemini/config/skills/aiproxy/SKILL.md`（App、CLI、IDE 共享的用户级目录）。
+- DeepSeek Harness：`$DSH_HOME/skills/aiproxy/SKILL.md`（默认 `~/.dsh/skills/aiproxy/SKILL.md`）。
 - 文件含 `<!-- aiproxy-managed-skill: v1 -->` 标记。AIProxy 管理的旧版本可自动升级；非管理文件必须 `overwrite=true` 才会替换。
 
 ### `install_agent_client_config`
@@ -2856,7 +2863,7 @@ type InstallAgentSkillResult = {
 
 ```ts
 type InstallAgentClientConfigInput = {
-  client: "codex" | "claude" | "cursor";
+  client: "codex" | "claude" | "cursor" | "antigravity" | "deepseekHarness";
 };
 ```
 
@@ -2865,7 +2872,7 @@ type InstallAgentClientConfigInput = {
 ```ts
 type InstallAgentClientConfigResult = {
   status: "installed" | "upToDate";
-  client: "codex" | "claude" | "cursor";
+  client: "codex" | "claude" | "cursor" | "antigravity" | "deepseekHarness";
   path: string;
   backupPath?: string | null;
 };
@@ -2876,7 +2883,9 @@ type InstallAgentClientConfigResult = {
 - Codex 使用 `toml_edit` 合并 `$CODEX_HOME/config.toml` 的 `[mcp_servers.aiproxy]`，保留其他配置、注释与既有 `aiproxy` 扩展字段。
 - Cursor 合并 `~/.cursor/mcp.json` 的 `mcpServers.aiproxy`，保留其他服务并移除 `type` 字段。
 - Claude Code 合并 `CLAUDE_CONFIG_DIR/.claude.json`（默认 `~/.claude.json`）顶层的 `mcpServers.aiproxy`，保留其他用户配置，并写入 `type: "stdio"`。
-- 目标文件已存在且内容将变化时，先写入同目录 `.aiproxy-backup-<timestamp>` 备份，再原子替换；解析失败、根结构不是对象或目标是符号链接时拒绝写入。
+- Google Antigravity 合并 `~/.gemini/config/mcp_config.json` 的 `mcpServers.aiproxy`，保留其他服务并移除 `type` 字段。
+- DeepSeek Harness 合并 `$DSH_HOME/cordis.patch.yml`：校验 YAML 根为序列后，追加或仅更新 `# >>> AIProxy managed MCP server: aiproxy` 与 `# <<< AIProxy managed MCP server: aiproxy` 之间的受管段。该段包含 `- insert:` 行，写入 id 为 `mcp-aiproxy`、插件为 `@deepseek-ai/dsh-mcp-client`、`serverName` 为 `aiproxy` 的 stdio 配置，保留其他 patch、注释和自定义 YAML tag；若存在未带 AIProxy 标记的 aiproxy 条目则拒绝覆盖，提示先移除该条目。重复写入相同路径时返回 `upToDate`。
+- 目标文件已存在且内容将变化时，先写入同目录 `.aiproxy-backup-<timestamp>` 备份，再原子替换；解析失败、根结构不符合该客户端格式或目标是符号链接时拒绝写入。
 
 ### `get_recent_agent_control_actions`
 

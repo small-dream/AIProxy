@@ -82,7 +82,7 @@ const fallbackClients: AgentAccessSettings["clients"] = [
     skillInstalled: false,
     skillManaged: false,
     skillVersion: null,
-    bundledSkillVersion: "4.2",
+    bundledSkillVersion: "4.3",
     configFormat: "toml",
     configSnippet:
       '[mcp_servers.aiproxy]\ncommand = "<path-to-aiproxy-mcp>"\nargs = ["--data-dir", "<path-to-aiproxy-data>"]\n',
@@ -96,7 +96,7 @@ const fallbackClients: AgentAccessSettings["clients"] = [
     skillInstalled: false,
     skillManaged: false,
     skillVersion: null,
-    bundledSkillVersion: "4.2",
+    bundledSkillVersion: "4.3",
     configFormat: "json",
     configSnippet: JSON.stringify(
       {
@@ -121,7 +121,7 @@ const fallbackClients: AgentAccessSettings["clients"] = [
     skillInstalled: false,
     skillManaged: false,
     skillVersion: null,
-    bundledSkillVersion: "4.2",
+    bundledSkillVersion: "4.3",
     configFormat: "json",
     configSnippet: JSON.stringify(
       {
@@ -135,6 +135,57 @@ const fallbackClients: AgentAccessSettings["clients"] = [
       null,
       2,
     ),
+  },
+  {
+    client: "antigravity",
+    configPath: "~/.gemini/config/mcp_config.json",
+    configExists: false,
+    configInstalled: false,
+    skillPath: "~/.gemini/config/skills/aiproxy/SKILL.md",
+    skillInstalled: false,
+    skillManaged: false,
+    skillVersion: null,
+    bundledSkillVersion: "4.3",
+    configFormat: "json",
+    configSnippet: JSON.stringify(
+      {
+        mcpServers: {
+          aiproxy: {
+            command: "<path-to-aiproxy-mcp>",
+            args: ["--data-dir", "<path-to-aiproxy-data>"],
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  },
+  {
+    client: "deepseekHarness",
+    configPath: "~/.dsh/cordis.patch.yml",
+    configExists: false,
+    configInstalled: false,
+    skillPath: "~/.dsh/skills/aiproxy/SKILL.md",
+    skillInstalled: false,
+    skillManaged: false,
+    skillVersion: null,
+    bundledSkillVersion: "4.3",
+    configFormat: "yaml",
+    configSnippet: [
+      "# >>> AIProxy managed MCP server: aiproxy",
+      "- insert:",
+      "    - id: mcp-aiproxy",
+      "      name: '@deepseek-ai/dsh-mcp-client'",
+      "      config:",
+      "        serverName: aiproxy",
+      "        transport: stdio",
+      "        command: '<path-to-aiproxy-mcp>'",
+      "        args:",
+      "          - '--data-dir'",
+      "          - '<path-to-aiproxy-data>'",
+      "# <<< AIProxy managed MCP server: aiproxy",
+      "",
+    ].join("\n"),
   },
 ];
 
@@ -408,5 +459,11 @@ export async function pickAutomationApprovedRoot(title: string): Promise<string 
 }
 
 export function isAgentClient(value: string): value is AgentClient {
-  return value === "codex" || value === "claude" || value === "cursor";
+  return (
+    value === "codex" ||
+    value === "claude" ||
+    value === "cursor" ||
+    value === "antigravity" ||
+    value === "deepseekHarness"
+  );
 }

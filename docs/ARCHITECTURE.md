@@ -94,7 +94,7 @@ flowchart LR
     L[浏览器 / App / 系统流量] --> D
     M[手机 / iOS / Android / HarmonyOS] --> D
     D --> N[目标服务器]
-    O[Codex / Claude Code / Cursor] -->|MCP stdio| P[aiproxy-mcp sidecar]
+    O[Codex / Claude Code / Cursor / Google Antigravity / DeepSeek Harness] -->|MCP stdio| P[aiproxy-mcp sidecar]
     P -->|read-only SQL / body range| I
     P --> Q[agent-access.json / agent-audit.jsonl]
     P -->|local IPC| R[desktop Agent control]
@@ -391,7 +391,7 @@ TLS 证书缓存机制：
 
 职责：
 
-- 通过 `aiproxy-mcp` stdio sidecar 向 Codex、Claude Code、Cursor 暴露 41 个工具（schema `4.1`），包括 3 个需要独立授权的弱网工具
+- 通过 `aiproxy-mcp` stdio sidecar 向 Codex、Claude Code、Cursor、Google Antigravity 与 DeepSeek Harness 暴露 41 个工具（schema `4.1`），包括 3 个需要独立授权的弱网工具
 - 复用 `aiproxy-db` 的会话检索、详情、Body、WebSocket、Insights 与规则 trace 查询
 - 在 sidecar 内强制执行 Agent Access 权限、统一脱敏、字段提取、返回上限、cursor 分页与审计
 - 新增共享 crate `aiproxy-agent-control`，定义本地控制协议 v4、请求/响应信封、操作 DTO、临时授权模型、权限、错误码和描述文件格式
@@ -451,8 +451,10 @@ TLS 证书缓存机制：
 - Codex：`~/.codex/config.toml`（或 `$CODEX_HOME/config.toml`），Skill 位于 `$CODEX_HOME/skills/aiproxy/SKILL.md`
 - Claude Code：`CLAUDE_CONFIG_DIR/.claude.json`（默认 `~/.claude.json`）顶层 `mcpServers`，Skill 位于 `CLAUDE_CONFIG_DIR/skills/aiproxy/SKILL.md`（默认 `~/.claude/skills`）
 - Cursor：`~/.cursor/mcp.json`，Skill 位于 `~/.cursor/skills/aiproxy/SKILL.md`
+- Google Antigravity：`~/.gemini/config/mcp_config.json` 用户级共享配置（不写 `type`；App、CLI、IDE 共用），Skill 位于 `~/.gemini/config/skills/aiproxy/SKILL.md`
+- DeepSeek Harness：`$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh/cordis.patch.yml`）用户 patch 层，Skill 位于 `$DSH_HOME/skills/aiproxy/SKILL.md`。桌面端先校验根为 YAML 序列，然后只在 AIProxy 标记之间追加或更新 `- insert:` 段（id `mcp-aiproxy`，插件 `@deepseek-ai/dsh-mcp-client`，`serverName: aiproxy`），保留其他 patch、注释与自定义 tag；未带标记的同名 aiproxy 条目视为冲突并拒绝覆盖，断开时只移除受管段
 
-应用在用户确认后合并写入客户端配置、先备份原文件，并在启动时自动升级带管理标记的 Skill；缺失文件不创建、自定义 Skill 不覆盖，安装版本高于内置版本时也不会降级。应用支持从客户端移除 `aiproxy` 条目与受管 Skill，复制片段保留为兜底。Sidecar 通过 Tauri `externalBin` 与桌面安装包一起分发。
+应用在用户确认后合并写入客户端配置、先备份原文件，并在启动时自动升级带管理标记的 Skill；缺失文件不创建、自定义 Skill 不覆盖，安装版本高于内置版本时也不会降级。应用支持从客户端移除 `aiproxy` 条目与受管 Skill，复制片段保留为兜底。Google 已将 Gemini CLI 迁移为 Antigravity；本版接入的是 Antigravity 的当前用户级配置。Sidecar 通过 Tauri `externalBin` 与桌面安装包一起分发。
 
 详细契约见 `docs/MCP_AGENT_SKILL_ARCHITECTURE.md`、`docs/DECISIONS/ADR-006-local-mcp-agent-access.md`、`docs/DECISIONS/ADR-007-agent-control-ipc.md`、`docs/DECISIONS/ADR-008-bounded-diagnostic-log-access.md`、`docs/DECISIONS/ADR-009-agent-replay-and-temporary-rules.md`、`docs/DECISIONS/ADR-010-automation-runtime-and-evidence.md`、`docs/DECISIONS/ADR-011-agent-access-limited-grants.md` 与 `docs/API_SPEC.md` 6.14。
 

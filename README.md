@@ -4,7 +4,7 @@
 
 **抓包、改写、对比，把真实流量变成 AI Agent 能用的证据。**
 
-AIProxy 是面向开发者的跨平台代理调试工具。基于 Tauri 2 + Rust 构建，在本地完成 HTTP / HTTPS / WebSocket 抓包、请求重放、规则改写、断点与弱网模拟，并通过 MCP 让 Codex、Claude Code、Cursor 直接分析真实会话。
+AIProxy 是面向开发者的跨平台代理调试工具。基于 Tauri 2 + Rust 构建，在本地完成 HTTP / HTTPS / WebSocket 抓包、请求重放、规则改写、断点与弱网模拟，并通过 MCP 让 Codex、Claude Code、Cursor、Google Antigravity、DeepSeek Harness 直接分析真实会话。
 
 [下载最新版本](https://github.com/small-dream/AIProxy/releases/latest) · [功能特性](#功能特性) · [从源码运行](#从源码运行)
 
@@ -39,7 +39,7 @@ AIProxy 是面向开发者的跨平台代理调试工具。基于 Tauri 2 + Rust
 
 ## AI Agent 接入
 
-把 AI 从「猜接口」变成「看证据」。在 **设置 → Agent 接入** 中启用本地 MCP 服务，一键写入 Codex、Claude Code 或 Cursor 的客户端配置，之后就可以围绕真实抓包工作。
+把 AI 从「猜接口」变成「看证据」。在 **设置 → Agent 接入** 中启用本地 MCP 服务，一键写入 Codex、Claude Code、Cursor、Google Antigravity 或 DeepSeek Harness 的客户端配置，之后就可以围绕真实抓包工作。
 
 - **检索与检查**：按主机、路径、状态码、失败类型或关键词定位 HTTP / WebSocket 会话。
 - **深入字段**：读取请求头、请求体、响应头、响应体与时序；大型 JSON 可按路径提取，减少无效上下文。

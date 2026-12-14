@@ -1210,7 +1210,7 @@ type SettingsPageState = {
 - 让 Agent 在具体动作发生时请求限时授权，并让用户随时查看、撤销或立即收回控制
 - 让用户管理 Map Local 批准根目录与两个独立的精确 origin 白名单
 - 让用户配置格式识别、稳定哈希和自定义敏感字段
-- 为 Codex、Claude Code、Cursor 提供一键连接（写 MCP 配置 + 安装 Skill）与断开
+- 为 Codex、Claude Code、Cursor、Google Antigravity、DeepSeek Harness 提供一键连接（写 MCP 配置 + 安装 Skill）与断开
 - 提供「验证连接」：真实 MCP 握手、工具调用与逐项检查结果
 - 展示仅含元数据的审计日志
 
@@ -1232,7 +1232,9 @@ AgentAccessSection
 │  ├─ BodyDisabledNotice (已连接且 readBodies 关闭时)
 │  ├─ AgentClientRow Codex
 │  ├─ AgentClientRow Claude Code
-│  └─ AgentClientRow Cursor
+│  ├─ AgentClientRow Cursor
+│  ├─ AgentClientRow Google Antigravity
+│  └─ AgentClientRow DeepSeek Harness
 │     ├─ primary Connect / Update / Reconnect
 │     └─ overflow menu (config only / Skill only / manual setup / disconnect)
 ├─ PermissionsCard

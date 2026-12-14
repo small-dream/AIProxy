@@ -3,6 +3,8 @@ import CodeRoundedIcon from "@mui/icons-material/CodeRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import EditNoteRoundedIcon from "@mui/icons-material/EditNoteRounded";
+import ExploreRoundedIcon from "@mui/icons-material/ExploreRounded";
+import HubRoundedIcon from "@mui/icons-material/HubRounded";
 import MoreHorizRoundedIcon from "@mui/icons-material/MoreHorizRounded";
 import MouseRoundedIcon from "@mui/icons-material/MouseRounded";
 import TerminalRoundedIcon from "@mui/icons-material/TerminalRounded";
@@ -76,7 +78,11 @@ export function AgentClientRow({
   }
 
   return (
-    <Box id={itemId} data-settings-item={itemId} sx={{ py: 1.5, scrollMarginTop: 24 }}>
+    <Box
+      id={itemId ? `settings-item-${itemId}` : undefined}
+      data-settings-item={itemId}
+      sx={{ py: 1.5, scrollMarginTop: 24 }}
+    >
       <Stack
         direction={{ sm: "row", xs: "column" }}
         spacing={1.5}
@@ -336,6 +342,10 @@ function clientMeta(client: AgentClientInfo["client"], t: ReturnType<typeof useI
       return t("settingsPage.agentAccess.clientClaudeMeta");
     case "cursor":
       return t("settingsPage.agentAccess.clientCursorMeta");
+    case "antigravity":
+      return t("settingsPage.agentAccess.clientAntigravityMeta");
+    case "deepseekHarness":
+      return t("settingsPage.agentAccess.clientDeepSeekHarnessMeta");
   }
 }
 
@@ -347,6 +357,10 @@ function clientHint(client: AgentClientInfo["client"], t: ReturnType<typeof useI
       return t("settingsPage.agentAccess.clientClaudeHint");
     case "cursor":
       return t("settingsPage.agentAccess.cursorHint");
+    case "antigravity":
+      return t("settingsPage.agentAccess.clientAntigravityHint");
+    case "deepseekHarness":
+      return t("settingsPage.agentAccess.clientDeepSeekHarnessHint");
   }
 }
 
@@ -358,6 +372,10 @@ function clientName(client: AgentClientInfo["client"], t: ReturnType<typeof useI
       return t("settingsPage.agentAccess.clientClaude");
     case "cursor":
       return t("settingsPage.agentAccess.clientCursor");
+    case "antigravity":
+      return t("settingsPage.agentAccess.clientAntigravity");
+    case "deepseekHarness":
+      return t("settingsPage.agentAccess.clientDeepSeekHarness");
   }
 }
 
@@ -369,5 +387,9 @@ function clientIcon(client: AgentClientInfo["client"]) {
       return <AutoAwesomeRoundedIcon fontSize="small" />;
     case "cursor":
       return <MouseRoundedIcon fontSize="small" />;
+    case "antigravity":
+      return <ExploreRoundedIcon fontSize="small" />;
+    case "deepseekHarness":
+      return <HubRoundedIcon fontSize="small" />;
   }
 }

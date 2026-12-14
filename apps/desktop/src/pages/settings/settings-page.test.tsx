@@ -203,8 +203,10 @@ describe("SettingsPage navigation", () => {
     expect(await screen.findByText("Cursor")).toBeInTheDocument();
     expect(screen.getByText("Codex")).toBeInTheDocument();
     expect(screen.getByText("Claude Code")).toBeInTheDocument();
-    expect(screen.getAllByText("Not configured")).toHaveLength(3);
-    expect(screen.getAllByRole("button", { name: "Connect" })).toHaveLength(3);
+    expect(screen.getByText("Google Antigravity")).toBeInTheDocument();
+    expect(screen.getByText("DeepSeek Harness")).toBeInTheDocument();
+    expect(screen.getAllByText("Not configured")).toHaveLength(5);
+    expect(screen.getAllByRole("button", { name: "Connect" })).toHaveLength(5);
     expect(screen.queryByText("Per project")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Connect project" })).not.toBeInTheDocument();
     expect(screen.queryByText("Copy MCP config")).not.toBeInTheDocument();
@@ -266,6 +268,29 @@ describe("SettingsPage navigation", () => {
     expect(screen.getAllByText("Configured")).toHaveLength(1);
   });
 
+  it("connects Google Antigravity and DeepSeek Harness through the same flow", async () => {
+    renderSettings("/settings?section=agent");
+
+    const connectButtons = await screen.findAllByRole("button", { name: "Connect" });
+    fireEvent.click(connectButtons[3]!);
+    fireEvent.click(await screen.findByRole("button", { name: "Connect and write" }));
+    expect(
+      await screen.findByText(
+        "MCP configuration written for Google Antigravity. Restart or reload Google Antigravity to activate it; the Skill is installed.",
+      ),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Connect" })[3]!);
+    fireEvent.click(await screen.findByRole("button", { name: "Connect and write" }));
+    expect(
+      await screen.findByText(
+        "MCP configuration written for DeepSeek Harness. Restart or reload DeepSeek Harness to activate it; the Skill is installed.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText("Configured")).toHaveLength(2);
+  });
+
   it("applies a permission preset when connecting and clears the body warning", async () => {
     const saved = await commands.getAgentAccessSettings();
     vi.spyOn(commands, "getAgentAccessSettings").mockResolvedValue({
@@ -323,7 +348,26 @@ describe("SettingsPage navigation", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
     expect(await screen.findByText(/Disconnected Codex/)).toBeInTheDocument();
-    expect(screen.getAllByText("Not configured")).toHaveLength(3);
+    expect(screen.getAllByText("Not configured")).toHaveLength(5);
+  });
+
+  it("finds Google Antigravity and DeepSeek Harness from settings search", async () => {
+    renderSettings();
+
+    const search = screen.getByLabelText("Search settings");
+    fireEvent.change(search, { target: { value: "antigravity" } });
+    fireEvent.click(screen.getAllByText("Google Antigravity")[0]!);
+    await waitFor(() =>
+      expect(document.getElementById("settings-item-agent-antigravity")).toBeInTheDocument(),
+    );
+    expect(await screen.findByText("Google Antigravity")).toBeInTheDocument();
+
+    fireEvent.change(search, { target: { value: "deepseek" } });
+    fireEvent.click(screen.getAllByText("DeepSeek Harness")[0]!);
+    await waitFor(() =>
+      expect(document.getElementById("settings-item-agent-deepseek-harness")).toBeInTheDocument(),
+    );
+    expect(await screen.findByText("DeepSeek Harness")).toBeInTheDocument();
   });
 
   it("keeps the Agent permission matrix and advanced settings collapsed until requested", async () => {

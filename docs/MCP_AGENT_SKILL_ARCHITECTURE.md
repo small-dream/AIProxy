@@ -8,7 +8,7 @@
 > 历史说明：本文最初记录 v1 只读架构。v3.0 通过 ADR-007 引入受权限约束的本地 IPC 控制，v3.1 通过 ADR-008 引入受限诊断，v3.2 通过 ADR-009 引入直连重放、结构化失败原因与内存临时 Agent 规则，v3.3 通过 ADR-010 引入数据库权威自动化状态、统一运行时快照、资源级回滚与三级证据。当前工具契约、权限与错误码以 `docs/API_SPEC.md`、ADR-007、ADR-008、ADR-009 与 `docs/DECISIONS/ADR-010-automation-runtime-and-evidence.md` 为准；下文的“只读”“写操作后置”等描述仅保留为历史基线。
 > 实现说明：2026-10-18 已落地 schema 2.1、字段提取、批量字段读取、结构化比较与可配置脱敏；2026-10-29 已落地 schema 3.1、受控诊断工具与白名单日志读取；2026-10-30 已落地 schema 3.2、`wait_for_sessions`、cURL 导出、失败原因、请求重放、临时 Agent 规则，以及 Skill 3.3 的大 JSON 流式按需提取；2026-11-04 已落地 schema 3.3、8 个自动化工具、Rewrite + Map Local 实验闭环、资源级回滚，以及加入三态权限与限时授权语义的 Skill 3.5；2026-11-05 已将 `textQuery` 升级为 16 MiB 流式脱敏搜索并发布 Skill 3.6。实际模块、命令、客户端路径与验证结果见文末「实现状态」。
 - 更新日期：`2026-11-04`
-- 适用范围：AIProxy Desktop、Rust 核心、`aiproxy-mcp` sidecar、Codex / Claude Code / Cursor 等 Agent 客户端
+- 适用范围：AIProxy Desktop、Rust 核心、`aiproxy-mcp` sidecar、Codex / Claude Code / Cursor / Google Antigravity / DeepSeek Harness 等 Agent 客户端
 - 配套产品规划：`docs/MCP_AGENT_SKILL_PLAN.md`
 - 关联事实源：
   - `docs/PRD.md`
@@ -68,7 +68,7 @@
 | Tauri command 层 | 前端命令、事件、平台能力 | 新增 Agent Access 配置与 Skill 安装命令 |
 | Rust 领域层 | Proxy Core、Rule Engine、TLS、DB | MCP 不直接依赖代理运行时；只读取持久化结果 |
 | 基础设施层 | SQLite、Body Store、文件与日志 | MCP sidecar 以只读方式复用 |
-| Agent 客户端 | Codex / Claude / Cursor | 负责启动 sidecar、选择工具、组织回答 |
+| Agent 客户端 | Codex / Claude / Cursor / Google Antigravity / DeepSeek Harness | 负责启动 sidecar、选择工具、组织回答 |
 
 ### 4.2 现有数据面
 
@@ -96,7 +96,7 @@
 
 ```mermaid
 flowchart LR
-    A[Codex / Claude / Cursor] -->|MCP stdio JSON-RPC| B[aiproxy-mcp sidecar]
+    A[Codex / Claude / Cursor / Google Antigravity / DeepSeek Harness] -->|MCP stdio JSON-RPC| B[aiproxy-mcp sidecar]
     A2[Agent Skill] -.->|workflow & guardrails| A
 
     subgraph MCP[MCP 适配层]
@@ -1030,6 +1030,9 @@ Agent 回答建议固定为：
 
 - Codex：`$CODEX_HOME/skills/aiproxy/SKILL.md`，默认 `~/.codex/skills`。
 - Claude Code：`CLAUDE_CONFIG_DIR/skills/aiproxy/SKILL.md`（默认 `~/.claude/skills/aiproxy/SKILL.md`）。
+- Cursor：`~/.cursor/skills/aiproxy/SKILL.md`。
+- Google Antigravity：`~/.gemini/config/skills/aiproxy/SKILL.md`（App、CLI、IDE 共享）。
+- DeepSeek Harness：`$DSH_HOME/skills/aiproxy/SKILL.md`（默认 `~/.dsh/skills/aiproxy/SKILL.md`）。
 - 其他客户端：提供等价规则文件或复制到项目提示词。
 - 应用内先展示目标路径和文件摘要，再由用户确认写入。
 - 不静默修改全局配置；提供“复制内容”作为无写入路径。
@@ -1062,7 +1065,7 @@ apps/desktop/src/features/agent-access/
 `Agent Access` 区块从上到下：
 
 1. **紧凑状态头**：总开关、单行 sidecar 状态与版本；路径、诊断与连通性测试收进默认折叠区。
-2. **客户端连接列表**：Codex、Claude Code、Cursor 统一使用单行客户端行；主操作一次完成“写 MCP 配置 + 安装 Skill”，更多菜单提供仅写配置、仅安装 Skill 和手动配置。
+2. **客户端连接列表**：Codex、Claude Code、Cursor、Google Antigravity、DeepSeek Harness 统一使用单行客户端行；主操作一次完成“写 MCP 配置 + 安装 Skill”，更多菜单提供仅写配置、仅安装 Skill 和手动配置。
 3. **权限卡**：常规权限直接展示；未脱敏 Body 与查询上限放入默认折叠的高级权限。所有草稿修改显式标记未保存，并提供保存 / 放弃。
 4. **审计卡**：默认只展示最近调用数量摘要；展开后展示结果、耗时、返回字节数，不展示敏感值。
 5. **安全说明**：说明数据留在本机，并将抓包内容视为不可信证据。
@@ -1082,9 +1085,9 @@ apps/desktop/src/features/agent-access/
 | `get_agent_access_settings` | 读取配置、sidecar 路径、数据目录和默认值 |
 | `update_agent_access_settings` | 更新开关、权限和预算，原子写入配置文件 |
 | `test_agent_access` | 检查 sidecar 存在、可执行、数据库可读、配置可读；可选调用 `--doctor` |
-| `get_agent_client_config` | 生成 Codex / Claude 的绝对路径配置片段 |
+| `get_agent_client_config` | 生成各已支持客户端的绝对路径配置片段 |
 | `install_agent_skill` | 安装或更新 Skill；先返回目标路径与摘要，再写入 |
-| `install_agent_client_config` | 安全合并客户端 MCP 配置并自动备份；Claude Code 写入用户级 `.claude.json`（遵循 `CLAUDE_CONFIG_DIR`） |
+| `install_agent_client_config` | 安全合并客户端 MCP 配置并自动备份；支持 Codex、Claude Code、Cursor、Google Antigravity 与 DeepSeek Harness 的用户级配置，DeepSeek Harness 只更新 AIProxy 注释标记之间的受管 YAML `insert` 段 |
 | `get_agent_audit_log` | 分页读取审计 JSONL，默认最近 50 条 |
 
 建议共享类型：
@@ -1382,6 +1385,8 @@ sequenceDiagram
 - Codex CLI / IDE。
 - Claude Code / Claude Desktop。
 - Cursor（已支持用户级 `~/.cursor/mcp.json`）。
+- Google Antigravity（App、CLI、IDE 共用 `~/.gemini/config/mcp_config.json`）。
+- DeepSeek Harness（`$DSH_HOME/cordis.patch.yml` 受管 `insert` 段）。
 - 每个客户端完成：启动、列工具、`search_sessions`、`get_session`、必要时 `get_session_body`、输出带证据结论。
 
 ### 14.6 性能目标
@@ -1406,7 +1411,7 @@ sequenceDiagram
 - [ ] Skill 可安装，工作流、护栏、证据模板完整。
 - [ ] 审计日志可查看且不包含敏感 Body。
 - [ ] 三端 sidecar 打包、签名/安装路径验证通过。
-- [ ] Codex / Claude / Cursor 至少各完成一次端到端冒烟。
+- [ ] Codex / Claude / Cursor / Google Antigravity / DeepSeek Harness 至少各完成一次端到端冒烟。
 
 ## 15. 实施阶段
 
@@ -1523,7 +1528,7 @@ MVP 预计修改：
 - [ ] 确认三端发布矩阵和签名要求。
 
 
-## 20. 实现状态（2026-11-05）
+## 20. 实现状态（2026-12-14）
 
 已落地模块：
 
@@ -1538,6 +1543,8 @@ MVP 预计修改：
 - Cursor：`~/.cursor/mcp.json`；Skill：`~/.cursor/skills/aiproxy/SKILL.md`。
 - Codex：`$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）；Skill：`$CODEX_HOME/skills/aiproxy/SKILL.md`。
 - Claude Code：`CLAUDE_CONFIG_DIR/.claude.json`（默认 `~/.claude.json`）顶层 `mcpServers`；Skill：`CLAUDE_CONFIG_DIR/skills/aiproxy/SKILL.md`（默认 `~/.claude/skills`）。
+- Google Antigravity：`~/.gemini/config/mcp_config.json`（不写 `type`）；Skill：`~/.gemini/config/skills/aiproxy/SKILL.md`。
+- DeepSeek Harness：`$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh/cordis.patch.yml`）中由 AIProxy 标记管理的 `insert` 段；Skill：`$DSH_HOME/skills/aiproxy/SKILL.md`。
 
 验证：
 
@@ -1567,8 +1574,9 @@ MVP 预计修改：
 - 4.0 Diff 降噪：`compare_sessions.ignoreHeaders`（最多 30 项，大小写不敏感完整名称）只过滤请求/响应 Header 差异，默认结果不变。
 - Skill 3.6 textQuery 流式扩展：新增 `crates/mcp-server/src/tools/text_search.rs`，JSON Body 使用 serde token 流式脱敏与分块搜索（16 MiB），非 JSON 文本走有界行级脱敏；超过上限返回 `BODY_TOO_LARGE`，并通过 `recommendedAction="useJsonPaths"`、`recommendedTool="get_session_body"` 明确建议改用 `jsonPaths`。验证：`cargo test -p aiproxy-mcp`、`cargo clippy -p aiproxy-mcp --all-targets -- -D warnings`、桌面端 typecheck / lint、文档导航测试与 `cargo test -p aiproxy-desktop skill_version_is_read_from_frontmatter` 均通过。
 - macOS `.app` 已生成，`Contents/MacOS/aiproxy-mcp` 与 `Contents/Resources/resources/agent-skill/aiproxy/SKILL.md` 均存在；当前 headless 环境下 DMG 的 `bundle_dmg.sh` 失败，需在原生桌面会话复验。
+- 2026-12-14 新增 Google Antigravity 与 DeepSeek Harness 客户端接入：前者的用户级 MCP JSON 合并其他服务并省略 `type`；后者只追加或更新 AIProxy 注释标记之间的 YAML `insert` 段，保留其他 patch、注释与自定义 tag，未标记的同名 aiproxy 条目拒绝覆盖。新增 Rust 单元测试覆盖配置片段、路径、合并、备份、断开和拒绝冲突；桌面端设置页覆盖连接与搜索。
 
 未完成：
 
-- Windows / Linux 原生安装包验证，以及 Cursor / Codex / Claude 在真实客户端中的端到端冒烟。
+- Windows / Linux 原生安装包验证，以及 Cursor / Codex / Claude / Google Antigravity / DeepSeek Harness 在真实客户端中的端到端冒烟。
 - 实时流量与 Snapshot 导出；Map Remote / DNS / Script / Throttle / Breakpoint 的通用计划资源写入仍按独立权限、审计、证据和回滚路径评审。

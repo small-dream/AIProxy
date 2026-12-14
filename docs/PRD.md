@@ -411,7 +411,7 @@ flowchart LR
 
 目标：
 
-- 让 Codex、Claude Code、Cursor 等本地 Agent 直接查询已持久化抓包，减少 HAR、cURL、Body 的人工搬运
+- 让 Codex、Claude Code、Cursor、Google Antigravity、DeepSeek Harness 等本地 Agent 直接查询已持久化抓包，减少 HAR、cURL、Body 的人工搬运
 - 让 Agent 在用户授权后完成首次安装、证书、SSL、抓包启停、系统代理与 Session 清理，并复用桌面端业务逻辑
 - 让 Agent 在不经过代理与规则的前提下重放单条已捕获 HTTP 请求，也能构造新请求并通过本地代理发送，让 Rewrite / Map / DNS / 弱网 / 断点参与后再读取证据；通过受控自动化计划创建、验证、回滚与清理 Rewrite / Map Local 资源
 - 让自动化结果具备可核验的证据等级：离线变换、经过真实代理管线的受控请求、真实客户端会话，并明确每级证据能证明与不能证明的边界
@@ -463,10 +463,10 @@ flowchart LR
 - 连接后提供「验证连接」：真实 MCP 握手 + `tools/list` + 一次 `search_sessions`，分项展示 sidecar、数据库、schema、启用状态、Body 权限与客户端连接
 - 验证连接同时检查控制通道协议版本、启用中的控制权限分组和工具数量
 - 支持从客户端移除 `aiproxy` 条目并删除 AIProxy 安装的 Skill；原配置先备份，自定义 Skill 不删除
-- Codex / Claude Code / Cursor 三客户端配置指引；均使用用户级全局配置，Claude Code 写入 `.claude.json`（遵循 `CLAUDE_CONFIG_DIR`）
+- Codex / Claude Code / Cursor / Google Antigravity / DeepSeek Harness 五客户端配置指引；均使用用户级全局配置，Claude Code 写入 `.claude.json`（遵循 `CLAUDE_CONFIG_DIR`），Antigravity 写入 `~/.gemini/config/mcp_config.json`，DeepSeek Harness 写入 `$DSH_HOME/cordis.patch.yml` 的受管 insert 段（默认 `~/.dsh/cordis.patch.yml`，遵循 `DSH_HOME`）
 - 连接前选择权限预设（只读分析（默认值）/ 完全控制 / 自定义），新配置默认“只读分析”；首次选择“自定义”复制只读分析，预设只填写权限草稿且必须精确匹配，Body 关闭时提示 Agent 无法分析响应体
 - MCP 结果 `meta` 返回 `latestSessionAt`、`captureStatus` 与 `captureUpdatedAt`，让 Agent 能说明“数据截止 12:03”而不是假装实时
-- Agent Skill 使用英文 canonical 正文 + 中英双语触发词，并在 frontmatter 中版本化；当前 Skill 版本为 `4.2`
+- Agent Skill 使用英文 canonical 正文 + 中英双语触发词，并在 frontmatter 中版本化；当前 Skill 版本为 `4.3`
 - AIProxy 管理的旧 Skill 在应用启动时自动升级；缺失文件不创建、自定义 Skill 不覆盖，旧版应用不会降级更新版 Skill
 - 默认脱敏，支持 JWT/PII/设备 ID 格式识别与稳定哈希关联；`readRawBodies` 为独立高风险开关
 - 明确数据流向：AIProxy 不上传抓包，但 Agent 读取后会把内容发送给对应模型服务商；`始终允许` 的控制操作不弹应用内确认，`请求时询问` 的控制必须先通过全局审批卡；删除类和撤销证书信任仍要求当前对话明确请求

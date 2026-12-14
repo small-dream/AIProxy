@@ -4,7 +4,7 @@
 
 **Capture, rewrite, compare — and turn real traffic into evidence your AI agent can use.**
 
-AIProxy is a cross-platform proxy debugging tool for developers. Built with Tauri 2 + Rust, it captures HTTP / HTTPS / WebSocket traffic, replays requests, applies rewrite rules, breakpoints, and throttling locally — then lets Codex, Claude Code, or Cursor investigate real sessions through MCP.
+AIProxy is a cross-platform proxy debugging tool for developers. Built with Tauri 2 + Rust, it captures HTTP / HTTPS / WebSocket traffic, replays requests, applies rewrite rules, breakpoints, and throttling locally — then lets Codex, Claude Code, Cursor, Google Antigravity, or DeepSeek Harness investigate real sessions through MCP.
 
 [Download latest release](https://github.com/small-dream/AIProxy/releases/latest) · [Features](#features) · [Build from source](#build-from-source)
 
@@ -39,7 +39,7 @@ AIProxy is a cross-platform proxy debugging tool for developers. Built with Taur
 
 ## AI Agent Access
 
-Turn guessing into evidence. Enable the local MCP service in **Settings → Agent Access**, write the client configuration for Codex, Claude Code, or Cursor, and let your agent work directly with real captured traffic.
+Turn guessing into evidence. Enable the local MCP service in **Settings → Agent Access**, write the client configuration for Codex, Claude Code, Cursor, Google Antigravity, or DeepSeek Harness, and let your agent work directly on real captured traffic.
 
 - **Search and inspect** HTTP / WebSocket sessions by host, path, status, failure kind, or keyword.
 - **Go deeper into fields** with request and response headers, bodies, timing, and path-based extraction from large JSON payloads.

@@ -1,4 +1,4 @@
-export type AgentClient = "codex" | "claude" | "cursor";
+export type AgentClient = "codex" | "claude" | "cursor" | "antigravity" | "deepseekHarness";
 
 export type AgentAccessPermissions = {
   readSessions: boolean;
@@ -163,7 +163,7 @@ export type AgentClientInfo = {
   skillManaged: boolean;
   skillVersion?: string | null;
   bundledSkillVersion: string;
-  configFormat: "json" | "toml";
+  configFormat: "json" | "toml" | "yaml";
   configSnippet: string;
 };
 

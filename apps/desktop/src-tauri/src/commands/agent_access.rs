@@ -21,6 +21,11 @@ const SKILL_MARKER: &str = "<!-- aiproxy-managed-skill: v1 -->";
 const AGENT_SKILL_VERSION: &str = "4.3";
 const SKILL_CONTENT: &str = include_str!("../../resources/agent-skill/aiproxy/SKILL.md");
 const MAX_AUDIT_ENTRIES: usize = 200;
+const DEEPSEEK_HARNESS_MCP_ID: &str = "mcp-aiproxy";
+const DEEPSEEK_HARNESS_MCP_SERVER_NAME: &str = "aiproxy";
+const DEEPSEEK_HARNESS_MCP_PLUGIN: &str = "@deepseek-ai/dsh-mcp-client";
+const DEEPSEEK_HARNESS_MCP_MARKER_START: &str = "# >>> AIProxy managed MCP server: aiproxy";
+const DEEPSEEK_HARNESS_MCP_MARKER_END: &str = "# <<< AIProxy managed MCP server: aiproxy";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +33,8 @@ pub enum AgentClient {
     Codex,
     Claude,
     Cursor,
+    Antigravity,
+    DeepSeekHarness,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -828,7 +835,10 @@ fn test_agent_access_blocking() -> Result<AgentAccessTestResult, String> {
         push(check(
             "clients",
             if installed > 0 { "ok" } else { "warning" },
-            Some(format!("{installed}/3 clients configured")),
+            Some(format!(
+                "{installed}/{} clients configured",
+                settings.clients.len()
+            )),
         ));
     }
 
@@ -1135,7 +1145,10 @@ fn remove_client_config_at(
 fn strip_client_config(client: AgentClient, existing: &str) -> Result<(String, bool), String> {
     match client {
         AgentClient::Codex => strip_codex_config(existing),
-        AgentClient::Claude | AgentClient::Cursor => strip_json_config(existing),
+        AgentClient::Claude | AgentClient::Cursor | AgentClient::Antigravity => {
+            strip_json_config(existing)
+        }
+        AgentClient::DeepSeekHarness => strip_deepseek_harness_config(existing),
     }
 }
 
@@ -1291,10 +1304,16 @@ fn build_settings() -> Result<AgentAccessSettings, String> {
         .as_deref()
         .and_then(|path| run_sidecar(path, &["--version"]).version);
 
-    let clients = [AgentClient::Codex, AgentClient::Claude, AgentClient::Cursor]
-        .into_iter()
-        .map(|client| client_info(client, sidecar.path.as_deref(), &paths.data_dir))
-        .collect::<Result<Vec<_>, String>>()?;
+    let clients = [
+        AgentClient::Codex,
+        AgentClient::Claude,
+        AgentClient::Cursor,
+        AgentClient::Antigravity,
+        AgentClient::DeepSeekHarness,
+    ]
+    .into_iter()
+    .map(|client| client_info(client, sidecar.path.as_deref(), &paths.data_dir))
+    .collect::<Result<Vec<_>, String>>()?;
     let automation_approved_root_statuses = config
         .automation_approved_roots
         .iter()
@@ -1484,7 +1503,7 @@ fn client_info(
             }))
             .map_err(|error| app_error(ERR_INTERNAL, format!("serialize Agent config: {error}")))?,
         ),
-        AgentClient::Cursor => (
+        AgentClient::Cursor | AgentClient::Antigravity => (
             "json".to_string(),
             serde_json::to_string_pretty(&json!({
                 "mcpServers": {
@@ -1495,6 +1514,10 @@ fn client_info(
                 }
             }))
             .map_err(|error| app_error(ERR_INTERNAL, format!("serialize Agent config: {error}")))?,
+        ),
+        AgentClient::DeepSeekHarness => (
+            "yaml".to_string(),
+            deepseek_harness_patch_block(&command, &data_dir, "\n"),
         ),
     };
 
@@ -1518,6 +1541,8 @@ fn config_path(client: AgentClient) -> Result<PathBuf, String> {
         AgentClient::Codex => Ok(codex_home()?.join("config.toml")),
         AgentClient::Claude => claude_config_path(),
         AgentClient::Cursor => Ok(home_dir()?.join(".cursor").join("mcp.json")),
+        AgentClient::Antigravity => antigravity_config_path(),
+        AgentClient::DeepSeekHarness => Ok(deepseek_harness_home()?.join("cordis.patch.yml")),
     }
 }
 
@@ -1535,8 +1560,11 @@ fn render_client_config(
             data_dir,
             Some("stdio"),
         ),
-        AgentClient::Cursor => {
+        AgentClient::Cursor | AgentClient::Antigravity => {
             merge_json_config(existing.unwrap_or_default(), command, data_dir, None)
+        }
+        AgentClient::DeepSeekHarness => {
+            merge_deepseek_harness_config(existing.unwrap_or_default(), command, data_dir)
         }
     }
 }
@@ -1670,6 +1698,199 @@ fn merge_json_config(
     Ok((rendered, true))
 }
 
+fn merge_deepseek_harness_config(
+    existing: &str,
+    command: &str,
+    data_dir: &str,
+) -> Result<(String, bool), String> {
+    let eol = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let block = deepseek_harness_patch_block(command, data_dir, eol);
+    if let Some((start, end)) = find_managed_deepseek_harness_block(existing)? {
+        let mut rendered = String::with_capacity(existing.len() - (end - start) + block.len());
+        rendered.push_str(&existing[..start]);
+        rendered.push_str(&block);
+        rendered.push_str(&existing[end..]);
+        validate_deepseek_harness_patch(&rendered)?;
+        let root = parse_deepseek_harness_patch(&rendered)?.unwrap_or(serde_yaml_ng::Value::Null);
+        if deepseek_harness_aiproxy_count(&root) > 1 {
+            return Err(deepseek_harness_unmanaged_conflict());
+        }
+        if rendered == existing {
+            return Ok((existing.to_string(), false));
+        }
+        return Ok((rendered, true));
+    }
+
+    let root = parse_deepseek_harness_patch(existing)?;
+    if let Some(root) = root.as_ref() {
+        if deepseek_harness_aiproxy_count(root) > 0 {
+            return Err(deepseek_harness_unmanaged_conflict());
+        }
+        // An explicit empty sequence is valid user content, but appending a second
+        // root node would make the file invalid. Preserve comments and replace it
+        // with the managed insert block.
+        if root.as_sequence().is_some_and(|entries| entries.is_empty()) {
+            let mut rendered = String::new();
+            for line in existing.lines() {
+                let trimmed = line.trim_start();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    rendered.push_str(line);
+                    rendered.push_str(eol);
+                }
+            }
+            rendered.push_str(&block);
+            validate_deepseek_harness_patch(&rendered)?;
+            return Ok((rendered, true));
+        }
+    }
+
+    let mut rendered = existing.to_string();
+    if !rendered.is_empty() && !rendered.ends_with('\n') {
+        rendered.push_str(eol);
+    }
+    rendered.push_str(&block);
+    validate_deepseek_harness_patch(&rendered)?;
+    Ok((rendered, true))
+}
+
+fn strip_deepseek_harness_config(existing: &str) -> Result<(String, bool), String> {
+    let Some((start, end)) = find_managed_deepseek_harness_block(existing)? else {
+        return Ok((existing.to_string(), false));
+    };
+    let mut rendered = String::with_capacity(existing.len() - (end - start));
+    rendered.push_str(&existing[..start]);
+    rendered.push_str(&existing[end..]);
+    validate_deepseek_harness_patch(&rendered)?;
+    Ok((rendered, true))
+}
+
+fn parse_deepseek_harness_patch(existing: &str) -> Result<Option<serde_yaml_ng::Value>, String> {
+    let has_content = existing.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.is_empty() && !trimmed.starts_with('#')
+    });
+    if !has_content {
+        return Ok(None);
+    }
+    let root: serde_yaml_ng::Value = serde_yaml_ng::from_str(existing).map_err(|error| {
+        app_error(
+            ERR_INVALID_INPUT,
+            format!("parse DeepSeek Harness cordis.patch.yml: {error}"),
+        )
+    })?;
+    if !root.is_sequence() {
+        return Err(app_error(
+            ERR_INVALID_INPUT,
+            "DeepSeek Harness cordis.patch.yml root must be a YAML sequence",
+        ));
+    }
+    Ok(Some(root))
+}
+
+fn validate_deepseek_harness_patch(existing: &str) -> Result<(), String> {
+    parse_deepseek_harness_patch(existing).map(|_| ())
+}
+
+fn find_managed_deepseek_harness_block(existing: &str) -> Result<Option<(usize, usize)>, String> {
+    let starts = marker_line_positions(existing, DEEPSEEK_HARNESS_MCP_MARKER_START);
+    let ends = marker_line_positions(existing, DEEPSEEK_HARNESS_MCP_MARKER_END);
+    if starts.is_empty() && ends.is_empty() {
+        return Ok(None);
+    }
+    if starts.len() != 1 || ends.len() != 1 || starts[0].0 >= ends[0].0 {
+        return Err(app_error(
+            ERR_INVALID_INPUT,
+            "DeepSeek Harness cordis.patch.yml has unbalanced AIProxy MCP markers",
+        ));
+    }
+    Ok(Some((starts[0].0, ends[0].1)))
+}
+
+fn marker_line_positions(existing: &str, marker: &str) -> Vec<(usize, usize)> {
+    let mut positions = Vec::new();
+    let mut offset = 0;
+    for line in existing.split_inclusive('\n') {
+        let without_newline = line.strip_suffix('\n').unwrap_or(line);
+        let without_carriage_return = without_newline
+            .strip_suffix('\r')
+            .unwrap_or(without_newline);
+        if without_carriage_return == marker {
+            positions.push((offset, offset + line.len()));
+        }
+        offset += line.len();
+    }
+    positions
+}
+
+fn deepseek_harness_patch_block(command: &str, data_dir: &str, eol: &str) -> String {
+    let lines = [
+        DEEPSEEK_HARNESS_MCP_MARKER_START.to_string(),
+        "- insert:".to_string(),
+        format!("    - id: {DEEPSEEK_HARNESS_MCP_ID}"),
+        format!("      name: '{DEEPSEEK_HARNESS_MCP_PLUGIN}'"),
+        "      config:".to_string(),
+        format!("        serverName: {DEEPSEEK_HARNESS_MCP_SERVER_NAME}"),
+        "        transport: stdio".to_string(),
+        format!("        command: {}", yaml_single_quoted(command)),
+        "        args:".to_string(),
+        "          - '--data-dir'".to_string(),
+        format!("          - {}", yaml_single_quoted(data_dir)),
+        DEEPSEEK_HARNESS_MCP_MARKER_END.to_string(),
+    ];
+    format!("{}{}", lines.join(eol), eol)
+}
+
+fn yaml_single_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn deepseek_harness_aiproxy_count(root: &serde_yaml_ng::Value) -> usize {
+    let Some(entries) = root.as_sequence() else {
+        return 0;
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            let direct_id = usize::from(
+                entry.get("id").and_then(serde_yaml_ng::Value::as_str)
+                    == Some(DEEPSEEK_HARNESS_MCP_ID),
+            );
+            let inserted = entry
+                .get("insert")
+                .and_then(serde_yaml_ng::Value::as_sequence)
+                .map_or(0, |rows| {
+                    rows.iter()
+                        .filter(|row| is_deepseek_harness_aiproxy_row(row))
+                        .count()
+                });
+            direct_id + inserted
+        })
+        .sum()
+}
+
+fn deepseek_harness_unmanaged_conflict() -> String {
+    app_error(
+        ERR_INVALID_INPUT,
+        "DeepSeek Harness cordis.patch.yml already contains an unmanaged aiproxy MCP server; remove that entry before connecting",
+    )
+}
+
+fn is_deepseek_harness_aiproxy_row(row: &serde_yaml_ng::Value) -> bool {
+    if row.get("id").and_then(serde_yaml_ng::Value::as_str) == Some(DEEPSEEK_HARNESS_MCP_ID) {
+        return true;
+    }
+    row.get("name").and_then(serde_yaml_ng::Value::as_str) == Some(DEEPSEEK_HARNESS_MCP_PLUGIN)
+        && row
+            .get("config")
+            .and_then(|config| config.get("serverName"))
+            .and_then(serde_yaml_ng::Value::as_str)
+            == Some(DEEPSEEK_HARNESS_MCP_SERVER_NAME)
+}
+
 fn next_backup_path(path: &Path) -> PathBuf {
     let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let mut file_name = path
@@ -1744,8 +1965,28 @@ fn skill_path(client: AgentClient) -> Result<PathBuf, String> {
         AgentClient::Codex => codex_home()?,
         AgentClient::Claude => claude_home()?,
         AgentClient::Cursor => home_dir()?.join(".cursor"),
+        AgentClient::Antigravity => home_dir()?.join(".gemini").join("config"),
+        AgentClient::DeepSeekHarness => deepseek_harness_home()?,
     };
     Ok(base.join("skills").join("aiproxy").join("SKILL.md"))
+}
+
+fn antigravity_config_path() -> Result<PathBuf, String> {
+    Ok(home_dir()?
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json"))
+}
+
+fn deepseek_harness_home() -> Result<PathBuf, String> {
+    let configured = std::env::var_os("DSH_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    Ok(deepseek_harness_home_for(configured, &home_dir()?))
+}
+
+fn deepseek_harness_home_for(home_override: Option<PathBuf>, home: &Path) -> PathBuf {
+    home_override.unwrap_or_else(|| home.join(".dsh"))
 }
 
 fn codex_home() -> Result<PathBuf, String> {
@@ -1828,7 +2069,13 @@ enum ManagedSkillSyncOutcome {
 /// Keep installed AIProxy-managed Skills aligned with the bundled version.
 /// Missing files and custom Skills are intentionally left untouched.
 pub fn auto_update_managed_agent_skills() {
-    for client in [AgentClient::Codex, AgentClient::Claude, AgentClient::Cursor] {
+    for client in [
+        AgentClient::Codex,
+        AgentClient::Claude,
+        AgentClient::Cursor,
+        AgentClient::Antigravity,
+        AgentClient::DeepSeekHarness,
+    ] {
         let path = match skill_path(client) {
             Ok(path) => path,
             Err(error) => {
@@ -1975,6 +2222,17 @@ fn toml_string(value: &str) -> String {
 mod tests {
     use super::*;
 
+    fn deepseek_harness_aiproxy_rows(root: &serde_yaml_ng::Value) -> Vec<&serde_yaml_ng::Value> {
+        root.as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry.get("insert"))
+            .filter_map(serde_yaml_ng::Value::as_sequence)
+            .flatten()
+            .filter(|row| is_deepseek_harness_aiproxy_row(row))
+            .collect()
+    }
+
     #[test]
     fn config_snippets_escape_paths_and_use_stdio() {
         let path = Path::new("/tmp/AI Proxy/aiproxy-mcp");
@@ -1990,6 +2248,65 @@ mod tests {
             path.display().to_string()
         );
         assert!(parsed["mcpServers"]["aiproxy"].get("type").is_none());
+    }
+
+    #[test]
+    fn additional_official_client_snippets_use_their_current_formats() {
+        let path = Path::new(r"C:\Program Files\AI Proxy\aiproxy-mcp.exe");
+        let data_dir = Path::new(r"C:\Users\dev\AI Proxy Data");
+
+        let antigravity = client_info(AgentClient::Antigravity, Some(path), data_dir).unwrap();
+        assert_eq!(antigravity.config_format, "json");
+        let parsed: Value = serde_json::from_str(&antigravity.config_snippet).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["aiproxy"]["command"],
+            path.display().to_string()
+        );
+        assert_eq!(
+            parsed["mcpServers"]["aiproxy"]["args"],
+            json!(["--data-dir", data_dir.display().to_string()])
+        );
+        assert!(parsed["mcpServers"]["aiproxy"].get("type").is_none());
+
+        let harness = client_info(AgentClient::DeepSeekHarness, Some(path), data_dir).unwrap();
+        assert_eq!(harness.config_format, "yaml");
+        let root: serde_yaml_ng::Value = serde_yaml_ng::from_str(&harness.config_snippet).unwrap();
+        let row = deepseek_harness_aiproxy_rows(&root)[0];
+        assert_eq!(
+            row.get("id").and_then(serde_yaml_ng::Value::as_str),
+            Some(DEEPSEEK_HARNESS_MCP_ID)
+        );
+        assert_eq!(
+            row.get("name").and_then(serde_yaml_ng::Value::as_str),
+            Some(DEEPSEEK_HARNESS_MCP_PLUGIN)
+        );
+        let config = row.get("config").unwrap();
+        assert_eq!(
+            config
+                .get("serverName")
+                .and_then(serde_yaml_ng::Value::as_str),
+            Some("aiproxy")
+        );
+        assert_eq!(
+            config
+                .get("transport")
+                .and_then(serde_yaml_ng::Value::as_str),
+            Some("stdio")
+        );
+        assert_eq!(
+            config.get("command").and_then(serde_yaml_ng::Value::as_str),
+            Some(path.display().to_string().as_str())
+        );
+        let args = config
+            .get("args")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .unwrap();
+        assert_eq!(
+            args.iter()
+                .map(|value| value.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["--data-dir", data_dir.display().to_string().as_str()]
+        );
     }
 
     #[test]
@@ -2018,6 +2335,19 @@ mod tests {
         assert_eq!(
             claude_config_path_for(Some(PathBuf::from("/tmp/claude-work")), home),
             PathBuf::from("/tmp/claude-work/.claude.json")
+        );
+    }
+
+    #[test]
+    fn deepseek_harness_paths_respect_dsh_home_override() {
+        let home = Path::new("/home/dev");
+        assert_eq!(
+            deepseek_harness_home_for(None, home),
+            PathBuf::from("/home/dev/.dsh")
+        );
+        assert_eq!(
+            deepseek_harness_home_for(Some(PathBuf::from("/tmp/dsh-profile")), home),
+            PathBuf::from("/tmp/dsh-profile")
         );
     }
 
@@ -2176,6 +2506,170 @@ env = { RUST_LOG = "info" }
     }
 
     #[test]
+    fn deepseek_harness_merge_preserves_patches_comments_and_is_idempotent() {
+        let existing = concat!(
+            "# Keep this profile comment.\n",
+            "- id: ui-chat\n",
+            "  name: \"@deepseek-ai/dsh-client-ui-chat\"\n",
+            "  config:\n",
+            "    enabled: true\n",
+            "- insert:\n",
+            "    - id: mcp-other\n",
+            "      name: '@deepseek-ai/dsh-mcp-client'\n",
+            "      config:\n",
+            "        serverName: other\n",
+            "        transport: stdio\n",
+            "        command: 'other-mcp'\n",
+            "        env:\n",
+            "          TOKEN: !!js process.env.TOKEN\n",
+        );
+        let (rendered, changed) = merge_deepseek_harness_config(
+            existing,
+            r"C:\Users\O'Brien\AI Proxy\aiproxy-mcp.exe",
+            r"C:\Users\O'Brien\AI Proxy Data",
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(rendered.starts_with(existing));
+        assert!(rendered.contains("# Keep this profile comment."));
+        assert!(rendered.contains("TOKEN: !!js process.env.TOKEN"));
+
+        let root: serde_yaml_ng::Value = serde_yaml_ng::from_str(&rendered).unwrap();
+        assert_eq!(root.as_sequence().unwrap().len(), 3);
+        let rows = deepseek_harness_aiproxy_rows(&root);
+        assert_eq!(rows.len(), 1);
+        let config = rows[0].get("config").unwrap();
+        assert_eq!(
+            config.get("command").and_then(serde_yaml_ng::Value::as_str),
+            Some(r"C:\Users\O'Brien\AI Proxy\aiproxy-mcp.exe")
+        );
+        let args = config
+            .get("args")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .unwrap();
+        assert_eq!(
+            args.iter()
+                .map(|value| value.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["--data-dir", r"C:\Users\O'Brien\AI Proxy Data"]
+        );
+
+        let (again, changed) = merge_deepseek_harness_config(
+            &rendered,
+            r"C:\Users\O'Brien\AI Proxy\aiproxy-mcp.exe",
+            r"C:\Users\O'Brien\AI Proxy Data",
+        )
+        .unwrap();
+        assert!(!changed);
+        assert_eq!(again, rendered);
+    }
+
+    #[test]
+    fn deepseek_harness_merge_updates_only_the_managed_block() {
+        let existing = "# user patch\n- id: ui-chat\n  config:\n    enabled: true\n";
+        let (first, _) =
+            merge_deepseek_harness_config(existing, "/old/aiproxy-mcp", "/old/data").unwrap();
+        let (updated, changed) =
+            merge_deepseek_harness_config(&first, "/new/aiproxy-mcp", "/new/data").unwrap();
+        assert!(changed);
+        assert!(!updated.contains("/old/aiproxy-mcp"));
+        assert!(!updated.contains("/old/data"));
+        assert!(updated.contains("- id: ui-chat\n  config:\n    enabled: true\n"));
+        assert_eq!(
+            updated.matches(DEEPSEEK_HARNESS_MCP_MARKER_START).count(),
+            1
+        );
+
+        let root: serde_yaml_ng::Value = serde_yaml_ng::from_str(&updated).unwrap();
+        let row = deepseek_harness_aiproxy_rows(&root)[0];
+        let config = row.get("config").unwrap();
+        assert_eq!(
+            config.get("command").and_then(serde_yaml_ng::Value::as_str),
+            Some("/new/aiproxy-mcp")
+        );
+    }
+
+    #[test]
+    fn deepseek_harness_removal_preserves_user_patches_and_is_idempotent() {
+        let existing = "# user patch\n- id: ui-chat\n  config:\n    enabled: true\n";
+        let (merged, _) =
+            merge_deepseek_harness_config(existing, "/opt/aiproxy-mcp", "/tmp/data").unwrap();
+        let (removed, changed) = strip_deepseek_harness_config(&merged).unwrap();
+        assert!(changed);
+        assert_eq!(removed, existing);
+        let (again, changed) = strip_deepseek_harness_config(&removed).unwrap();
+        assert!(!changed);
+        assert_eq!(again, removed);
+    }
+
+    #[test]
+    fn deepseek_harness_merge_rejects_invalid_or_unmanaged_aiproxy_entries() {
+        let unmanaged = concat!(
+            "- insert:\n",
+            "    - id: mcp-aiproxy\n",
+            "      name: '@deepseek-ai/dsh-mcp-client'\n",
+            "      config:\n",
+            "        serverName: aiproxy\n",
+            "        transport: stdio\n",
+            "        command: '/tmp/user-managed'\n",
+        );
+        let error =
+            merge_deepseek_harness_config(unmanaged, "/opt/aiproxy-mcp", "/tmp/data").unwrap_err();
+        assert!(error.contains("unmanaged aiproxy"));
+
+        let (managed, _) =
+            merge_deepseek_harness_config("- id: ui-chat\n", "/opt/aiproxy-mcp", "/tmp/data")
+                .unwrap();
+        let with_manual_duplicate = format!("{managed}{unmanaged}");
+        let error =
+            merge_deepseek_harness_config(&with_manual_duplicate, "/opt/aiproxy-mcp", "/tmp/data")
+                .unwrap_err();
+        assert!(error.contains("unmanaged aiproxy"));
+
+        let error = merge_deepseek_harness_config("not: [valid", "/opt/aiproxy-mcp", "/tmp/data")
+            .unwrap_err();
+        assert!(error.contains("cordis.patch.yml"));
+        let error =
+            merge_deepseek_harness_config("mcpServers: {}\n", "/opt/aiproxy-mcp", "/tmp/data")
+                .unwrap_err();
+        assert!(error.contains("YAML sequence"));
+    }
+
+    #[test]
+    fn deepseek_harness_merge_preserves_crlf_and_handles_comments_only_files() {
+        let existing = "# user patch\r\n- id: ui-chat\r\n  config:\r\n    enabled: true\r\n";
+        let (merged, _) =
+            merge_deepseek_harness_config(existing, "/opt/aiproxy-mcp", "/tmp/data").unwrap();
+        assert!(merged.starts_with(existing));
+        assert!(merged.ends_with("\r\n"));
+        let (again, changed) =
+            merge_deepseek_harness_config(&merged, "/opt/aiproxy-mcp", "/tmp/data").unwrap();
+        assert!(!changed);
+        assert_eq!(again, merged);
+
+        let (comments_only, changed) = merge_deepseek_harness_config(
+            "# no MCP servers yet\n",
+            "/opt/aiproxy-mcp",
+            "/tmp/data",
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(comments_only.starts_with("# no MCP servers yet\n"));
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&comments_only).unwrap();
+
+        let (empty_sequence, changed) = merge_deepseek_harness_config(
+            "# no MCP servers yet\n[]\n",
+            "/opt/aiproxy-mcp",
+            "/tmp/data",
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(empty_sequence.starts_with("# no MCP servers yet\n"));
+        let root: serde_yaml_ng::Value = serde_yaml_ng::from_str(&empty_sequence).unwrap();
+        assert_eq!(deepseek_harness_aiproxy_rows(&root).len(), 1);
+    }
+
+    #[test]
     fn malformed_client_config_is_not_overwritten() {
         assert!(merge_codex_config("not = [valid", "mcp", "data").is_err());
         assert!(merge_json_config("{", "mcp", "data", None).is_err());
@@ -2324,6 +2818,71 @@ env = { RUST_LOG = "info" }
         assert_eq!(second.status, "upToDate");
         assert!(second.backup_path.is_none());
         assert_eq!(backup_files(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn official_google_and_deepseek_client_configs_install_and_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let antigravity_target = dir.path().join("mcp_config.json");
+        std::fs::write(
+            &antigravity_target,
+            r#"{"mcpServers":{"other":{"command":"other"}},"theme":"dark"}"#,
+        )
+        .unwrap();
+        let installed = install_client_config_at(
+            &antigravity_target,
+            AgentClient::Antigravity,
+            "/opt/aiproxy/aiproxy-mcp",
+            "/tmp/aiproxy-data",
+        )
+        .unwrap();
+        assert_eq!(installed.status, "installed");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&antigravity_target).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "other");
+        assert_eq!(parsed["theme"], "dark");
+        assert!(parsed["mcpServers"]["aiproxy"].get("type").is_none());
+        assert_eq!(
+            parsed["mcpServers"]["aiproxy"]["command"],
+            "/opt/aiproxy/aiproxy-mcp"
+        );
+        let up_to_date = install_client_config_at(
+            &antigravity_target,
+            AgentClient::Antigravity,
+            "/opt/aiproxy/aiproxy-mcp",
+            "/tmp/aiproxy-data",
+        )
+        .unwrap();
+        assert_eq!(up_to_date.status, "upToDate");
+
+        let harness_target = dir.path().join("cordis.patch.yml");
+        let original = "# keep\n- id: ui-chat\n  config:\n    enabled: true\n";
+        std::fs::write(&harness_target, original).unwrap();
+        let installed = install_client_config_at(
+            &harness_target,
+            AgentClient::DeepSeekHarness,
+            "/opt/aiproxy/aiproxy-mcp",
+            "/tmp/aiproxy-data",
+        )
+        .unwrap();
+        assert_eq!(installed.status, "installed");
+        assert!(installed.backup_path.is_some());
+        let root: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&std::fs::read_to_string(&harness_target).unwrap()).unwrap();
+        assert_eq!(deepseek_harness_aiproxy_rows(&root).len(), 1);
+        let removed =
+            remove_client_config_at(&harness_target, AgentClient::DeepSeekHarness).unwrap();
+        assert_eq!(removed.status, "removed");
+        assert_eq!(std::fs::read_to_string(&harness_target).unwrap(), original);
+
+        let antigravity_removed =
+            remove_client_config_at(&antigravity_target, AgentClient::Antigravity).unwrap();
+        assert_eq!(antigravity_removed.status, "removed");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&antigravity_target).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "other");
+        assert!(parsed["mcpServers"].get("aiproxy").is_none());
     }
 
     #[test]
