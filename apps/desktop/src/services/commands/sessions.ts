@@ -6,7 +6,9 @@ import {
   parseSessionDetailContentPatch,
   parseSessionDetail,
   mergeSessionDetailContent,
+  parseEncryptedTunnelSummaries,
   parseSessionSummaries,
+  type EncryptedTunnelSummary,
   type InsightsResult,
   type GetInsightsInput,
   type SessionDetail,
@@ -51,6 +53,32 @@ export async function listSessions(): Promise<SessionSummary[]> {
     return sessions;
   } catch (error) {
     reportCommandFailure("list_sessions", error);
+    throw coerceAppError(error);
+  }
+}
+
+/**
+ * Snapshot of blind-relayed CONNECT tunnels kept by the desktop runtime. Only
+ * available inside Tauri: the browser dev shell has no proxy capture at all.
+ */
+export async function listEncryptedTunnels(): Promise<EncryptedTunnelSummary[]> {
+  if (!isTauriRuntime()) {
+    logDevDebug("ui.commands", "list_encrypted_tunnels_bypassed_non_tauri_runtime");
+    return [];
+  }
+
+  try {
+    logDevDebug("ui.commands", "list_encrypted_tunnels_requested");
+    const payload = await invoke<unknown>("list_encrypted_tunnels");
+    const tunnels = parseEncryptedTunnelSummaries(payload);
+
+    logDevDebug("ui.commands", "list_encrypted_tunnels_succeeded", {
+      tunnelCount: tunnels.length,
+    });
+
+    return tunnels;
+  } catch (error) {
+    reportCommandFailure("list_encrypted_tunnels", error);
     throw coerceAppError(error);
   }
 }

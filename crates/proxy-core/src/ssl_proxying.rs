@@ -39,6 +39,19 @@ pub struct SslProxyingConfig {
     pub exclude: Arc<[String]>,
 }
 
+/// Why a host is (or is not) decrypted. Exposed so the CONNECT path can tell
+/// an Include allowlist miss apart from a deliberate exclusion: only the former
+/// belongs in the Sessions "Encrypted" group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SslProxyingDecision {
+    /// The host is decrypted.
+    Intercept,
+    /// An enabled Exclude rule matched; Exclude wins over Include.
+    Excluded,
+    /// The Include master switch is on and no enabled Include rule matched.
+    IncludeMiss,
+}
+
 impl Default for SslProxyingConfig {
     /// Mirrors [`SslProxyingSettings::default`] so "unconfigured" means the
     /// same thing at every layer — most importantly the built-in exclusions
@@ -50,21 +63,27 @@ impl Default for SslProxyingConfig {
 }
 
 impl SslProxyingConfig {
+    /// Classify `host` against the same precedence rules used by
+    /// [`Self::should_intercept`].
+    pub fn decision(&self, host: &str) -> SslProxyingDecision {
+        // Exclude wins: it is the escape hatch users reach for when an app
+        // breaks, and it must not be defeated by a broad include pattern.
+        if self.exclude_enabled && matches_any(&self.exclude, host) {
+            return SslProxyingDecision::Excluded;
+        }
+        // Include only restricts once its master switch is on; otherwise the
+        // default posture (decrypt everything not excluded) applies.
+        if self.include_enabled && !matches_any(&self.include, host) {
+            return SslProxyingDecision::IncludeMiss;
+        }
+        SslProxyingDecision::Intercept
+    }
+
     /// Whether `host` should be MITM'd. A `false` verdict sends the connection
     /// down the blind-relay path, which keeps the app working at the cost of
     /// not seeing its plaintext.
     pub fn should_intercept(&self, host: &str) -> bool {
-        // Exclude wins: it is the escape hatch users reach for when an app
-        // breaks, and it must not be defeated by a broad include pattern.
-        if self.exclude_enabled && matches_any(&self.exclude, host) {
-            return false;
-        }
-        // Include only restricts once its master switch is on; otherwise the
-        // default posture (decrypt everything not excluded) applies.
-        if self.include_enabled {
-            return matches_any(&self.include, host);
-        }
-        true
+        self.decision(host) == SslProxyingDecision::Intercept
     }
 }
 
@@ -296,5 +315,64 @@ mod tests {
         let text = serde_json::to_string(&settings).expect("serialize");
         let parsed: SslProxyingSettings = serde_json::from_str(&text).expect("parse");
         assert_eq!(parsed, settings);
+    }
+
+    #[test]
+    fn decision_distinguishes_include_miss_from_exclusion() {
+        let settings = SslProxyingSettings {
+            include_enabled: true,
+            include: vec![SslProxyEntry {
+                pattern: "*.example.com".to_string(),
+                enabled: true,
+            }],
+            exclude: vec![SslProxyEntry {
+                pattern: "pinned.example.com".to_string(),
+                enabled: true,
+            }],
+            ..SslProxyingSettings::default()
+        };
+        let config = settings.to_runtime_config();
+
+        assert_eq!(
+            config.decision("api.example.com"),
+            SslProxyingDecision::Intercept
+        );
+        assert_eq!(
+            config.decision("pinned.example.com"),
+            SslProxyingDecision::Excluded,
+            "exclude must win over include"
+        );
+        assert_eq!(
+            config.decision("graph.facebook.com"),
+            SslProxyingDecision::IncludeMiss
+        );
+    }
+
+    #[test]
+    fn empty_enabled_include_list_is_a_miss_but_disabled_include_is_not() {
+        let disabled_entry = || SslProxyEntry {
+            pattern: "*.example.com".to_string(),
+            enabled: false,
+        };
+        let active = SslProxyingSettings {
+            include_enabled: true,
+            include: vec![disabled_entry()],
+            ..SslProxyingSettings::default()
+        };
+        assert_eq!(
+            active.to_runtime_config().decision("api.example.com"),
+            SslProxyingDecision::IncludeMiss,
+            "disabled entries must not count as a match"
+        );
+
+        let inactive = SslProxyingSettings {
+            include_enabled: false,
+            include: vec![disabled_entry()],
+            ..SslProxyingSettings::default()
+        };
+        assert_eq!(
+            inactive.to_runtime_config().decision("api.example.com"),
+            SslProxyingDecision::Intercept
+        );
     }
 }

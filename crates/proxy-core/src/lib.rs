@@ -59,6 +59,7 @@ mod breakpoints;
 mod connect;
 mod connection;
 mod context;
+mod encrypted_tunnel;
 mod error;
 mod host_pattern;
 mod http_io;
@@ -93,6 +94,9 @@ pub use breakpoints::{
     BreakpointStage, MockResponse,
 };
 pub use context::{ProxyConfig, ProxyManagers};
+pub use encrypted_tunnel::{
+    format_timestamp, EncryptedTunnelReason, EncryptedTunnelStatus, EncryptedTunnelSummary,
+};
 pub use error::ProxyError;
 pub use rules::{
     evaluate_offline, json_field_paths_overlap, paired_rule_managers, read_json_field,
@@ -104,7 +108,9 @@ pub use rules::{
     ThrottleRuntimeStats, ThrottleTrace, SESSION_REWRITE_MATCH_TYPE,
 };
 pub use server::{send_direct_request, send_direct_request_bytes, start_proxy_server};
-pub use ssl_proxying::{SslProxyEntry, SslProxyingConfig, SslProxyingSettings};
+pub use ssl_proxying::{
+    SslProxyEntry, SslProxyingConfig, SslProxyingDecision, SslProxyingSettings,
+};
 pub use ssl_proxying_defaults::default_ssl_proxying_exclusions;
 pub use timing_connector::{ConnectionTiming, TimingConnector};
 pub use types::{
@@ -152,6 +158,7 @@ pub(crate) use breakpoints::{
     intercept_response_stage,
 };
 pub(crate) use connection::{ConnectionContext, ConnectionMode};
+pub(crate) use encrypted_tunnel::EncryptedTunnelReporter;
 pub(crate) use http_io::{
     build_body_reference, build_cookie_entries, build_header_entries_from_httparse_headers,
     build_header_entries_from_map, build_pending_session_detail, build_query_params,

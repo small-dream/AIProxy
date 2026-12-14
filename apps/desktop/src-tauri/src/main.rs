@@ -222,6 +222,7 @@ pub fn run() {
             agent_grants::revoke_agent_access_grant,
             commands::get_bootstrap_status,
             commands::list_sessions,
+            commands::list_encrypted_tunnels,
             commands::get_session_detail,
             commands::get_session_detail_content,
             commands::clear_sessions,

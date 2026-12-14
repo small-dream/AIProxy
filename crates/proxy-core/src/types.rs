@@ -771,6 +771,7 @@ pub struct StartedProxyServer {
     pub server_handle: ProxyServerHandle,
     pub session_receiver: mpsc::Receiver<ProxySessionDetail>,
     pub ws_message_receiver: mpsc::Receiver<crate::ws::WsMessageData>,
+    pub encrypted_tunnel_receiver: mpsc::Receiver<crate::EncryptedTunnelSummary>,
 }
 
 /// TLS manager for HTTPS MITM interception.

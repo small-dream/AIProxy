@@ -185,6 +185,13 @@ pub fn list_sessions(state: State<'_, Arc<AppState>>) -> Result<Vec<ProxySession
 }
 
 #[tauri::command]
+pub fn list_encrypted_tunnels(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<aiproxy_proxy_core::EncryptedTunnelSummary>, String> {
+    Ok(state.read_encrypted_tunnels())
+}
+
+#[tauri::command]
 pub fn get_session_detail(
     input: GetSessionDetailInput,
     state: State<'_, Arc<AppState>>,

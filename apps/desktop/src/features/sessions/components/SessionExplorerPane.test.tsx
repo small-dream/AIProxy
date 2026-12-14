@@ -3,6 +3,7 @@ import type { SessionSummary } from "@aiproxy/shared-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AppProviders } from "@/app/providers/AppProviders";
+import { buildEncryptedTunnelGroups, ENCRYPTED_GROUP_KEY } from "../encrypted-tunnels.helpers";
 import { buildSessionHostGroups } from "../session-explorer.helpers";
 import { SessionExplorerPane } from "./SessionExplorerPane";
 
@@ -40,6 +41,7 @@ function createSessionSummary(overrides: Partial<SessionSummary>): SessionSummar
 // Base props every render in this file shares.
 function basePaneProps() {
   return {
+    encryptedGroups: [],
     errorMessage: undefined,
     expandedHosts: [] as string[],
     focusedHosts: new Set<string>(),
@@ -52,12 +54,14 @@ function basePaneProps() {
     onExportSelected: () => {},
     onSaveSelectedResponses: () => {},
     onSelectSession: () => {},
+    onSelectEncryptedTunnel: () => {},
     onSearchValueChange: () => {},
     onStopIgnoringHost: () => {},
     onToggleHost: () => {},
     onUnfocusHost: () => {},
     searchValue: "",
     selectedSessionId: undefined,
+    selectedEncryptedTunnelKey: undefined,
     showOnlyThrottled: false,
     visibleSessionOrder: [] as string[],
   };
@@ -209,6 +213,110 @@ describe("SessionExplorerPane", () => {
 
     fireEvent.keyDown(list, { key: "ArrowUp" });
     expect(handleSelectSession).toHaveBeenLastCalledWith("session-1");
+  });
+
+  it("renders the Encrypted group after normal hosts and selects a tunnel", () => {
+    const handleSelectEncryptedTunnel = vi.fn();
+    const encryptedGroups = buildEncryptedTunnelGroups([
+      {
+        id: "tunnel-1",
+        workspaceId: "default",
+        host: "graph.facebook.com",
+        port: 443,
+        reason: "includeMiss",
+        status: "active",
+        startedAt: "2026-12-14T05:59:38.000Z",
+        lastActivityAt: "2026-12-14T05:59:39.000Z",
+        sentBytes: 0,
+        receivedBytes: 0,
+      },
+    ]);
+    const groups = buildSessionHostGroups([createSessionSummary({})], "");
+
+    render(
+      <AppProviders>
+        <SessionExplorerPane
+          {...basePaneProps()}
+          encryptedGroups={encryptedGroups}
+          expandedHosts={[groups[0]!.key, ENCRYPTED_GROUP_KEY]}
+          groups={groups}
+          onSelectEncryptedTunnel={handleSelectEncryptedTunnel}
+        />
+      </AppProviders>,
+    );
+
+    expect(screen.getByText("Encrypted (1)")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /graph\.facebook\.com:443/ })).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+    fireEvent.click(screen.getByText("graph.facebook.com:443"));
+    expect(handleSelectEncryptedTunnel).toHaveBeenCalledWith("graph.facebook.com:443");
+  });
+
+  it("reaches expanded Encrypted entries with keyboard navigation when there are no sessions", () => {
+    const handleSelectEncryptedTunnel = vi.fn();
+    const encryptedGroups = buildEncryptedTunnelGroups([
+      {
+        id: "tunnel-1",
+        workspaceId: "default",
+        host: "graph.facebook.com",
+        port: 443,
+        reason: "includeMiss",
+        status: "active",
+        startedAt: "2026-12-14T05:59:38.000Z",
+        lastActivityAt: "2026-12-14T05:59:39.000Z",
+        sentBytes: 0,
+        receivedBytes: 0,
+      },
+    ]);
+
+    render(
+      <AppProviders>
+        <SessionExplorerPane
+          {...basePaneProps()}
+          encryptedGroups={encryptedGroups}
+          expandedHosts={[ENCRYPTED_GROUP_KEY]}
+          groups={[]}
+          onSelectEncryptedTunnel={handleSelectEncryptedTunnel}
+        />
+      </AppProviders>,
+    );
+
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "ArrowDown" });
+    expect(handleSelectEncryptedTunnel).toHaveBeenLastCalledWith("graph.facebook.com:443");
+  });
+
+  it("keeps Encrypted entries visible when the regular sessions list fails to load", () => {
+    const encryptedGroups = buildEncryptedTunnelGroups([
+      {
+        id: "tunnel-1",
+        workspaceId: "default",
+        host: "graph.facebook.com",
+        port: 443,
+        reason: "includeMiss",
+        status: "active",
+        startedAt: "2026-12-14T05:59:38.000Z",
+        lastActivityAt: "2026-12-14T05:59:39.000Z",
+        sentBytes: 0,
+        receivedBytes: 0,
+      },
+    ]);
+
+    render(
+      <AppProviders>
+        <SessionExplorerPane
+          {...basePaneProps()}
+          encryptedGroups={encryptedGroups}
+          errorMessage="Sessions failed to load"
+          expandedHosts={[ENCRYPTED_GROUP_KEY]}
+          groups={[]}
+        />
+      </AppProviders>,
+    );
+
+    expect(screen.getByText("Sessions failed to load")).toBeInTheDocument();
+    expect(screen.getByText("graph.facebook.com:443")).toBeInTheDocument();
   });
 
   afterEach(() => {

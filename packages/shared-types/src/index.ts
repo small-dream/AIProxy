@@ -4,6 +4,7 @@ export * from "./app";
 export * from "./proxy";
 export * from "./workspaces";
 export * from "./sessions";
+export * from "./encrypted-tunnels";
 export * from "./certificates";
 export * from "./compose";
 export * from "./rules";

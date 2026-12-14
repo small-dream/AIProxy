@@ -289,6 +289,18 @@ describe("buildSessionHostGroups", () => {
     ).toEqual(["api.example.com", "api.example.com::api"]);
   });
 
+  it("keeps the Encrypted group key only when it is currently available", () => {
+    const groups = buildSessionHostGroups(
+      [createSessionSummary({ host: "api.example.com", id: "session-12" })],
+      "",
+    );
+
+    expect(reconcileExpandedKeys(["__encrypted__"], groups, ["__encrypted__"])).toEqual([
+      "__encrypted__",
+    ]);
+    expect(reconcileExpandedKeys(["__encrypted__"], groups)).toEqual([]);
+  });
+
   it("keeps an expanded unfocused host open when focused sessions appear", () => {
     const groups = buildSessionHostGroups(
       [

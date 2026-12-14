@@ -9,6 +9,7 @@
 
 mod cache;
 pub(crate) mod converters;
+mod encrypted_tunnels;
 mod events;
 pub(crate) mod lock_recovery;
 mod repository;
@@ -19,20 +20,23 @@ use converters::{
     rewrite_row_to_rule, script_row_to_rule, summary_row_to_proxy, throttle_row_to_profile,
     throttle_row_to_rule, workspace_row_to_data,
 };
+use encrypted_tunnels::{
+    merge_clear_rollback_snapshot, EncryptedTunnelCache, EncryptedTunnelClearState,
+};
 use events::{
-    emit_session_remove, emit_session_upsert, emit_sessions_cleared, emit_sessions_removed,
-    emit_sessions_restored,
+    emit_encrypted_tunnel_upsert, emit_encrypted_tunnels_removed, emit_session_remove,
+    emit_session_upsert, emit_sessions_cleared, emit_sessions_removed, emit_sessions_restored,
 };
 use repository::Repository;
 
 use aiproxy_proxy_core::{
-    paired_rule_managers, BreakpointManager, DnsManager, MapManager, ProxyServerHandle,
-    ProxySessionDetail, ProxySessionSummary, RewriteManager, ScriptManager, ThrottleManager,
-    TlsManager,
+    format_timestamp, paired_rule_managers, BreakpointManager, DnsManager, EncryptedTunnelSummary,
+    MapManager, ProxyServerHandle, ProxySessionDetail, ProxySessionSummary, RewriteManager,
+    ScriptManager, ThrottleManager, TlsManager,
 };
 use serde::Serialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -156,6 +160,11 @@ pub struct AppState {
     // in-flight upsert cannot emit after clear/delete has completed.
     session_lifecycle_lock: tokio::sync::Mutex<()>,
     session_generation: AtomicU64,
+    encrypted_tunnels: EncryptedTunnelCache,
+    // Cutoff, plus the bounded set of updates received for pre-clear tunnels
+    // while a session clear is waiting on SQLite. Both are guarded together so
+    // the collector and clear/rollback cannot interleave.
+    encrypted_tunnel_clear: Mutex<EncryptedTunnelClearState>,
     repository: Repository,
 }
 
@@ -216,6 +225,8 @@ impl AppState {
             automation_asset_root,
             session_lifecycle_lock: tokio::sync::Mutex::new(()),
             session_generation: AtomicU64::new(0),
+            encrypted_tunnels: EncryptedTunnelCache::new(),
+            encrypted_tunnel_clear: Mutex::new(EncryptedTunnelClearState::default()),
             repository: Repository::new(db, body_store),
         };
 
@@ -310,6 +321,149 @@ impl AppState {
         self.cache.read_summaries()
     }
 
+    // ── encrypted tunnels ──────────────────────────────────────────
+
+    pub fn read_encrypted_tunnels(&self) -> Vec<EncryptedTunnelSummary> {
+        self.encrypted_tunnels.read_all()
+    }
+
+    /// Apply one tunnel snapshot and mirror the result to the frontend: one
+    /// `encrypted-tunnel-upsert` plus, when the retention cap evicted records,
+    /// one `encrypted-tunnels-removed` batch.
+    pub fn apply_encrypted_tunnel_update(&self, update: EncryptedTunnelSummary) {
+        // Hold the clear-state lock across the cache insert and event emit: a
+        // clear updates the cutoff and empties the cache under the same lock,
+        // so the clear event is always ordered before any accepted update.
+        let mut clear = self
+            .encrypted_tunnel_clear
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !clear.cutoff.is_empty() && update.started_at < clear.cutoff {
+            if let Some(pending_updates) = clear.pending_updates.as_mut() {
+                // A clear is in flight. Keep the latest per-tunnel snapshot so
+                // a failed DB clear can restore terminal states and bytes seen
+                // during the delete instead of reverting to the stale snapshot.
+                pending_updates.insert(update.id.clone(), update);
+                return;
+            }
+            tracing::debug!(
+                component = "desktop.sessions",
+                event = "encrypted_tunnel_update_dropped",
+                reason = "started_before_clear_cutoff",
+                "encrypted_tunnel_update_dropped"
+            );
+            return;
+        }
+        let outcome = self.encrypted_tunnels.apply(update, &clear.cutoff);
+        if !outcome.accepted {
+            tracing::debug!(
+                component = "desktop.sessions",
+                event = "encrypted_tunnel_update_dropped",
+                reason = "connection_id_was_evicted",
+                "encrypted_tunnel_update_dropped"
+            );
+            return;
+        }
+
+        // Keep the clear-state guard until the event is emitted: a clear running
+        // concurrently waits for this guard, so it cannot clear the cache and
+        // then let this upsert reach the frontend afterwards.
+        if let Some(handle) = self.read_app_handle() {
+            if let Some(summary) = outcome.upserted {
+                emit_encrypted_tunnel_upsert(&handle, summary);
+            }
+            if !outcome.removed.is_empty() {
+                tracing::warn!(
+                    component = "desktop.sessions",
+                    event = "encrypted_tunnel_evicted",
+                    evicted_count = outcome.removed.len(),
+                    "encrypted tunnel cache cap reached; oldest finished tunnels were recycled"
+                );
+                emit_encrypted_tunnels_removed(&handle, outcome.removed);
+            }
+        }
+    }
+
+    /// Optimistically clear tunnels for a session clear and remember the cutoff
+    /// so already-queued updates cannot resurrect them. The `sessions-cleared`
+    /// event is emitted while holding the guard so every accepted post-cutoff
+    /// upsert is guaranteed to reach the frontend after the clear event.
+    fn clear_encrypted_tunnels_for_clear(&self) -> (Vec<EncryptedTunnelSummary>, String) {
+        let mut clear = self
+            .encrypted_tunnel_clear
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous_cutoff = clear.cutoff.clone();
+        let next_cutoff = format_timestamp(chrono::Utc::now());
+        clear.cutoff = next_cutoff.clone();
+        clear.pending_updates = Some(HashMap::new());
+        let snapshot = self.encrypted_tunnels.clear();
+        if let Some(handle) = self.read_app_handle() {
+            emit_sessions_cleared(&handle, &next_cutoff);
+        }
+        (snapshot, previous_cutoff)
+    }
+
+    fn discard_encrypted_clear_pending(&self) {
+        let mut clear = self
+            .encrypted_tunnel_clear
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        clear.pending_updates = None;
+    }
+
+    fn restore_encrypted_tunnels(
+        &self,
+        snapshot: Vec<EncryptedTunnelSummary>,
+        previous_cutoff: String,
+    ) {
+        let mut clear = self
+            .encrypted_tunnel_clear
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending_updates = clear.pending_updates.take().unwrap_or_default();
+        clear.cutoff = previous_cutoff;
+        let rollback_snapshot = merge_clear_rollback_snapshot(snapshot, pending_updates);
+        let (restored, removed) = self.encrypted_tunnels.restore(rollback_snapshot);
+        drop(clear);
+        if let Some(handle) = self.read_app_handle() {
+            for summary in restored {
+                emit_encrypted_tunnel_upsert(&handle, summary);
+            }
+            if !removed.is_empty() {
+                tracing::warn!(
+                    component = "desktop.sessions",
+                    event = "encrypted_tunnel_evicted",
+                    evicted_count = removed.len(),
+                    "encrypted tunnel cache cap reached while restoring after a failed clear"
+                );
+                emit_encrypted_tunnels_removed(&handle, removed);
+            }
+        }
+    }
+
+    /// Stop the capture statistic when the proxy shuts down: active tunnels can
+    /// never reach a terminal state afterwards, so report them as interrupted
+    /// with their forwarded bytes preserved.
+    pub fn interrupt_active_encrypted_tunnels(&self) {
+        let finished_at = format_timestamp(chrono::Utc::now());
+        let changed = self.encrypted_tunnels.mark_active_interrupted(&finished_at);
+        if changed.is_empty() {
+            return;
+        }
+        tracing::info!(
+            component = "desktop.sessions",
+            event = "encrypted_tunnels_interrupted",
+            count = changed.len(),
+            "encrypted_tunnels_interrupted"
+        );
+        if let Some(handle) = self.read_app_handle() {
+            for summary in changed {
+                emit_encrypted_tunnel_upsert(&handle, summary);
+            }
+        }
+    }
+
     /// Test-only: shrink the summary cache cap so eviction is reachable without
     /// materialising 15 000 sessions.
     #[cfg(test)]
@@ -402,9 +556,12 @@ impl AppState {
         self.cache.remove_details(&ids_set);
         let cache_clear_ms = cache_started.elapsed().as_millis() as u64;
 
-        if let Some(handle) = self.read_app_handle() {
-            emit_sessions_cleared(&handle);
-        }
+        // Clear tunnels and emit `sessions-cleared` under the clear-state guard
+        // only after the session cache is already empty. Updates accepted after
+        // this point necessarily emit after the clear event, and updates for
+        // pre-clear tunnels are retained for rollback if the DB delete fails.
+        let (encrypted_snapshot, previous_encrypted_cutoff) =
+            self.clear_encrypted_tunnels_for_clear();
 
         // The snapshot exists only to undo the optimistic mirror above if the
         // DB clear fails: the rows are still durable then, so the cache and
@@ -417,6 +574,9 @@ impl AppState {
                 if let Some(handle) = self.read_app_handle() {
                     emit_sessions_restored(&handle, cleared_snapshot);
                 }
+                // Restore after `sessions-restored`: the frontend clears its
+                // tunnel tombstones on that event, so these upserts are accepted.
+                self.restore_encrypted_tunnels(encrypted_snapshot, previous_encrypted_cutoff);
                 tracing::error!(
                     component = "desktop.sessions",
                     event = "clear_sessions_failed",
@@ -429,6 +589,9 @@ impl AppState {
                 return Err(error);
             }
         };
+        // The database clear committed (body cleanup may still report a
+        // non-fatal error below), so pre-clear tunnel updates must not return.
+        self.discard_encrypted_clear_pending();
         let body_cleanup_error = storage_result.body_cleanup_error.clone();
 
         if let Some(body_cleanup_error) = body_cleanup_error {
@@ -1013,7 +1176,10 @@ mod tests {
     use super::converters::{proxy_detail_to_row, proxy_summary_to_row};
     use super::AppState;
     use aiproxy_db::body_store::BodyStore;
-    use aiproxy_proxy_core::{ProxyBodyReference, ProxySessionDetail, ProxySessionSummary};
+    use aiproxy_proxy_core::{
+        format_timestamp, EncryptedTunnelSummary, ProxyBodyReference, ProxySessionDetail,
+        ProxySessionSummary,
+    };
     use std::sync::{Arc, Mutex};
     use uuid::Uuid;
 
@@ -1546,6 +1712,55 @@ mod tests {
             "expected a recovery warning, got {:?}",
             status.system_proxy_recovery_warning
         );
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    #[test]
+    fn failed_clear_restores_terminal_tunnel_updates_received_while_deleting() {
+        let (state, body_store_dir) = empty_state();
+        let started_at = format_timestamp(chrono::Utc::now() - chrono::Duration::seconds(1));
+        let finished_at = format_timestamp(chrono::Utc::now());
+        let active = EncryptedTunnelSummary {
+            id: "clear-window-tunnel".to_string(),
+            workspace_id: "default".to_string(),
+            host: "api.example.com".to_string(),
+            port: 443,
+            reason: aiproxy_proxy_core::EncryptedTunnelReason::IncludeMiss,
+            status: aiproxy_proxy_core::EncryptedTunnelStatus::Active,
+            started_at: started_at.clone(),
+            last_activity_at: started_at.clone(),
+            finished_at: None,
+            connect_ms: Some(12),
+            sent_bytes: 10,
+            received_bytes: 20,
+            client_address: None,
+        };
+        state.apply_encrypted_tunnel_update(active);
+
+        let (snapshot, previous_cutoff) = state.clear_encrypted_tunnels_for_clear();
+        assert!(state.read_encrypted_tunnels().is_empty());
+
+        let mut completed = snapshot[0].clone();
+        completed.status = aiproxy_proxy_core::EncryptedTunnelStatus::Completed;
+        completed.last_activity_at = finished_at.clone();
+        completed.finished_at = Some(finished_at);
+        completed.sent_bytes = 4096;
+        completed.received_bytes = 8192;
+        state.apply_encrypted_tunnel_update(completed);
+        assert!(
+            state.read_encrypted_tunnels().is_empty(),
+            "pre-clear updates stay hidden while the SQLite delete is in flight"
+        );
+
+        state.restore_encrypted_tunnels(snapshot, previous_cutoff);
+        let restored = state.read_encrypted_tunnels();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            restored[0].status,
+            aiproxy_proxy_core::EncryptedTunnelStatus::Completed
+        );
+        assert_eq!(restored[0].sent_bytes, 4096);
+        assert_eq!(restored[0].received_bytes, 8192);
         let _ = std::fs::remove_dir_all(body_store_dir);
     }
 }

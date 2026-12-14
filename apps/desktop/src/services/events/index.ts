@@ -3,6 +3,8 @@ import {
   type AgentGrant,
   isWsConnectionStatusEvent,
   isWsMessage,
+  parseEncryptedTunnelRemovedIds,
+  parseEncryptedTunnelSummary,
   parseAgentControlActionEvent,
   parseAutomationChangedEvent,
   parseBreakpointHit,
@@ -12,6 +14,7 @@ import {
   type AutomationChangedEvent,
   type BreakpointHit,
   type BreakpointReleased,
+  type EncryptedTunnelSummary,
   type SessionRemoveEvent,
   type SessionUpsertEvent,
   type WsConnectionStatusEvent,
@@ -132,13 +135,32 @@ export function onSessionRemove(
   });
 }
 
-export function onSessionsCleared(callback: () => void): Promise<Unlisten> {
+/**
+ * The backend sends the cutoff it recorded for the clear operation. Callers
+ * must use that value for ordering, not the time at which this event reaches
+ * the webview.
+ */
+export function onSessionsCleared(
+  callback: (encryptedTunnelCutoff: string) => void,
+): Promise<Unlisten> {
   if (!isTauriRuntime()) {
     return Promise.resolve(() => {});
   }
 
-  return listen<unknown>("sessions-cleared", () => {
-    callback();
+  return listen<unknown>("sessions-cleared", (event) => {
+    const payload = event.payload as { encryptedTunnelCutoff?: unknown } | null;
+    const cutoff =
+      typeof payload === "object" &&
+      payload !== null &&
+      typeof payload.encryptedTunnelCutoff === "string"
+        ? payload.encryptedTunnelCutoff
+        : "";
+    if (!cutoff) {
+      logDevWarn("events", "sessions_cleared_cutoff_missing", {
+        payload: payloadPreview(event.payload),
+      });
+    }
+    callback(cutoff);
   });
 }
 
@@ -193,6 +215,41 @@ export function onSessionsRemoved(callback: (ids: string[]) => void): Promise<Un
       // L6: element-level check — a non-string id would silently miss every
       // cache removal and leave a ghost session behind.
       logDevWarn("events", "sessions_removed_parse_failed", {
+        payload: payloadPreview(event.payload),
+      });
+    }
+  });
+}
+
+/** One blind-relayed CONNECT tunnel snapshot (active or terminal state). */
+export function onEncryptedTunnelUpsert(
+  callback: (tunnel: EncryptedTunnelSummary) => void,
+): Promise<Unlisten> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {});
+  }
+
+  return listen<unknown>("encrypted-tunnel-upsert", (event) => {
+    try {
+      callback(parseEncryptedTunnelSummary(event.payload));
+    } catch (error) {
+      logDevWarn("events", "encrypted_tunnel_upsert_parse_failed", { error: String(error) });
+    }
+  });
+}
+
+/** Tunnel ids dropped by the backend retention cap; the UI mirrors the removal. */
+export function onEncryptedTunnelsRemoved(callback: (ids: string[]) => void): Promise<Unlisten> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {});
+  }
+
+  return listen<unknown>("encrypted-tunnels-removed", (event) => {
+    const ids = parseEncryptedTunnelRemovedIds(event.payload);
+    if (ids) {
+      callback(ids);
+    } else {
+      logDevWarn("events", "encrypted_tunnels_removed_parse_failed", {
         payload: payloadPreview(event.payload),
       });
     }

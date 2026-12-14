@@ -14,6 +14,21 @@ pub(crate) fn is_ssl_blind_tunnel(
     !tls_present || crate::timing_connector::host_in_allowlist(ssl_blind_hosts, host)
 }
 
+/// Decide whether a blind CONNECT belongs in the Sessions "Encrypted" group.
+///
+/// Only an Include allowlist miss qualifies: with interception globally off
+/// there is no "missed decryption", a configured exclusion or blind host is a
+/// deliberate choice, and a MITM host is decrypted (or failed during the client
+/// TLS handshake, which keeps its existing failure session instead).
+pub(crate) fn encrypted_tunnel_reason(
+    tls_present: bool,
+    host_is_ssl_blind: bool,
+    decision: SslProxyingDecision,
+) -> Option<EncryptedTunnelReason> {
+    (tls_present && !host_is_ssl_blind && decision == SslProxyingDecision::IncludeMiss)
+        .then_some(EncryptedTunnelReason::IncludeMiss)
+}
+
 static DIRECT_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 
 fn direct_http_client() -> Result<Client, String> {
@@ -76,6 +91,9 @@ pub async fn start_proxy_server(
     let (shutdown_sender, mut shutdown_receiver) = oneshot::channel::<()>();
     let (session_sender, session_receiver) = mpsc::channel(4096);
     let (ws_message_sender, ws_message_receiver) = mpsc::channel(4096);
+    // Encrypted-tunnel snapshots are tiny and batched by the desktop cache;
+    // 4096 outstanding updates is far more than a UI frame can consume.
+    let (encrypted_tunnel_sender, encrypted_tunnel_receiver) = mpsc::channel(4096);
     let connection_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let upstream_pool = Arc::new(crate::upstream_pool::UpstreamConnectionPool::new());
     // Start background eviction of stale pooled connections every 60s.
@@ -128,6 +146,7 @@ pub async fn start_proxy_server(
 
                             let session_sender = session_sender.clone();
                             let ws_message_sender = ws_message_sender.clone();
+                            let encrypted_tunnel_sender = encrypted_tunnel_sender.clone();
                             let managers = managers.clone();
                             let config = config.clone();
                             let upstream_pool = listener_pool.clone();
@@ -140,6 +159,7 @@ pub async fn start_proxy_server(
                                     client_addr,
                                     session_sender,
                                     ws_message_sender,
+                                    encrypted_tunnel_sender,
                                     managers,
                                     config,
                                     upstream_pool,
@@ -218,6 +238,7 @@ pub async fn start_proxy_server(
         },
         session_receiver,
         ws_message_receiver,
+        encrypted_tunnel_receiver,
     })
 }
 
@@ -243,6 +264,7 @@ async fn handle_connection(
     client_addr: SocketAddr,
     session_sender: mpsc::Sender<ProxySessionDetail>,
     ws_message_sender: mpsc::Sender<crate::ws::WsMessageData>,
+    encrypted_tunnel_sender: mpsc::Sender<EncryptedTunnelSummary>,
     managers: ProxyManagers,
     config: ProxyConfig,
     upstream_pool: Arc<crate::upstream_pool::UpstreamConnectionPool>,
@@ -342,9 +364,12 @@ async fn handle_connection(
         // interception is on: pinning clients reject our certificate and a
         // rejected handshake kills the connection, so intercepting them would
         // break the app rather than merely fail to decrypt it.
-        let policy_allows_mitm = ssl_proxying
+        let ssl_proxying_decision = ssl_proxying
             .as_ref()
-            .is_none_or(|policy| policy.should_intercept(&host));
+            .map_or(SslProxyingDecision::Intercept, |policy| {
+                policy.decision(&host)
+            });
+        let policy_allows_mitm = ssl_proxying_decision == SslProxyingDecision::Intercept;
         let host_is_ssl_blind =
             is_ssl_blind_tunnel(tls_present, &host, &config.runtime.ssl_blind_hosts);
 
@@ -365,6 +390,18 @@ async fn handle_connection(
         let prefixed = OwnedPrefixedStream::new(leftover, stream);
 
         let should_mitm = policy_allows_mitm && !host_is_ssl_blind;
+        // Only an Include allowlist miss belongs in the Sessions "Encrypted"
+        // group. Exclusions, the blind-host list and globally disabled
+        // interception are deliberate configuration choices, not "unknown"
+        // traffic, so they stay out of it.
+        let encrypted_tunnel =
+            encrypted_tunnel_reason(tls_present, host_is_ssl_blind, ssl_proxying_decision).map(
+                |reason| crate::connect::EncryptedTunnelContext {
+                    sender: encrypted_tunnel_sender.clone(),
+                    workspace_id: active_workspace_id.clone(),
+                    reason,
+                },
+            );
 
         match tls_manager.filter(|_| should_mitm) {
             None => {
@@ -412,6 +449,7 @@ async fn handle_connection(
                         session_sender: &session_sender,
                         client_addr,
                     },
+                    encrypted_tunnel,
                 )
                 .await
                 .map_err(ProxyError::from);
@@ -853,8 +891,10 @@ pub async fn send_direct_request_bytes(
 
 #[cfg(test)]
 mod tests {
+    use super::encrypted_tunnel_reason;
     use super::format_listener_bind_error;
     use super::Url;
+    use super::{EncryptedTunnelReason, SslProxyingDecision};
 
     #[test]
     fn serializes_port_in_use_bind_failures_as_app_errors() {
@@ -865,6 +905,33 @@ mod tests {
         assert_eq!(parsed["code"], "PORT_IN_USE");
         assert_eq!(parsed["details"]["port"], 8888);
         assert_eq!(parsed["details"]["host"], "127.0.0.1");
+    }
+
+    #[test]
+    fn only_include_misses_are_reported_as_encrypted_tunnels() {
+        assert_eq!(
+            encrypted_tunnel_reason(true, false, SslProxyingDecision::IncludeMiss),
+            Some(EncryptedTunnelReason::IncludeMiss)
+        );
+        // Global SSL decryption off, a configured exclusion, a per-host blind
+        // entry, and a successfully intercepted host are all deliberate and
+        // must not show up as "missed" decryption.
+        assert_eq!(
+            encrypted_tunnel_reason(false, false, SslProxyingDecision::IncludeMiss),
+            None
+        );
+        assert_eq!(
+            encrypted_tunnel_reason(true, false, SslProxyingDecision::Excluded),
+            None
+        );
+        assert_eq!(
+            encrypted_tunnel_reason(true, true, SslProxyingDecision::IncludeMiss),
+            None
+        );
+        assert_eq!(
+            encrypted_tunnel_reason(true, false, SslProxyingDecision::Intercept),
+            None
+        );
     }
 
     // -----------------------------------------------------------------------

@@ -19,6 +19,7 @@ import { useClearSessions } from "@/features/proxy-status/use-proxy-status";
 import { useUpdateWorkspace, useWorkspaces } from "@/features/workspace-manager/use-workspaces";
 import { useComposeEditorStore } from "@/features/compose/compose-editor.store";
 import { DomainContextMenu } from "@/features/sessions/components/DomainContextMenu";
+import { EncryptedTunnelContextMenu } from "@/features/sessions/components/EncryptedTunnelContextMenu";
 import { SessionContextMenu } from "@/features/sessions/components/SessionContextMenu";
 import { SessionFolderContextMenu } from "@/features/sessions/components/SessionFolderContextMenu";
 import { SaveToCollectionDialog } from "@/features/collections/components/SaveToCollectionDialog";
@@ -30,8 +31,13 @@ import { SessionExportDialog } from "@/features/sessions/components/SessionExpor
 import type { WorkspaceHandle } from "@/features/sessions/components/SessionInspectorWorkspace";
 import { SessionsWorkspacePanel } from "@/features/sessions/components/SessionsWorkspacePanel";
 import { useSessionImportExport } from "@/features/sessions/use-session-import-export";
+import {
+  buildEncryptedTunnelGroups,
+  ENCRYPTED_GROUP_KEY,
+  planAddHostToInclude,
+  type EncryptedTunnelGroup,
+} from "@/features/sessions/encrypted-tunnels.helpers";
 import { useSessionRepeat } from "@/features/sessions/use-session-repeat";
-import { isHostExcludedBySslProxying } from "@/features/sessions/ssl-proxying.helpers";
 import {
   readSessionsHostFilterAction,
   readSessionsMenuAction,
@@ -58,6 +64,7 @@ import {
   FOCUSED_HOSTS_STORAGE_KEY,
 } from "@/features/sessions/use-session-explorer-layout";
 import { useSessions } from "@/features/sessions/use-sessions";
+import { useEncryptedTunnels } from "@/features/sessions/use-encrypted-tunnels";
 import { useI18n } from "@/i18n";
 import {
   deleteSessions,
@@ -112,6 +119,8 @@ export function SessionsPage() {
     isLoading: areSessionsLoading,
     refetch: refetchSessions,
   } = useSessions();
+  const { data: encryptedTunnelSnapshot = [], error: encryptedTunnelsError } =
+    useEncryptedTunnels();
 
   const lastHandledHostFilterActionRef = useRef(0);
   const lastHandledSessionSelectRef = useRef(0);
@@ -133,6 +142,7 @@ export function SessionsPage() {
   // store-side content cache also keeps the reference stable across unrelated
   // writes (selection, search text, expanded hosts…).
   const activeSessions = useSessionContainerStore((s) => s.activeSessionSummaries);
+  const activeEncryptedTunnels = useSessionContainerStore((s) => s.activeEncryptedTunnels);
   const {
     seedSessions,
     addContainer,
@@ -142,6 +152,8 @@ export function SessionsPage() {
     clearOtherSessions,
     removeSummary: removeSummaryFromStore,
     clearSessions: clearStoreSessions,
+    seedEncryptedTunnels,
+    selectEncryptedTunnel,
   } = useSessionContainerStore(
     useShallow((s) => ({
       seedSessions: s.seedSessions,
@@ -152,6 +164,8 @@ export function SessionsPage() {
       clearOtherSessions: s.clearOtherSessions,
       removeSummary: s.removeSummary,
       clearSessions: s.clearSessions,
+      seedEncryptedTunnels: s.seedEncryptedTunnels,
+      selectEncryptedTunnel: s.selectEncryptedTunnel,
     })),
   );
 
@@ -161,14 +175,17 @@ export function SessionsPage() {
   const workspaceRef = useRef<WorkspaceHandle>(null);
 
   const activeContainer = containers.find((c) => c.id === activeContainerId) ?? containers[0];
+  const activeWorkspaceId = proxyStatus?.activeWorkspaceId ?? DEFAULT_WORKSPACE_ID;
+  const hasEncryptedTunnels = useMemo(
+    () => activeEncryptedTunnels.some((tunnel) => tunnel.workspaceId === activeWorkspaceId),
+    [activeEncryptedTunnels, activeWorkspaceId],
+  );
   const currentWorkspace = useMemo(
     () =>
-      workspaces.find(
-        (workspace) => workspace.id === (proxyStatus?.activeWorkspaceId ?? DEFAULT_WORKSPACE_ID),
-      ) ??
+      workspaces.find((workspace) => workspace.id === activeWorkspaceId) ??
       workspaces.find((workspace) => workspace.id === DEFAULT_WORKSPACE_ID) ??
       null,
-    [proxyStatus?.activeWorkspaceId, workspaces],
+    [activeWorkspaceId, workspaces],
   );
 
   // Active sessions come straight from the store's cached derivation (see the
@@ -199,6 +216,71 @@ export function SessionsPage() {
     updateContainer,
     searchValue: activeContainer?.searchValue ?? "",
   });
+
+  const normalizedIgnoredHosts = useMemo(
+    () => new Set(Array.from(ignoredHosts, (host) => host.trim().toLowerCase())),
+    [ignoredHosts],
+  );
+
+  // The Encrypted group is intentionally outside `hostGroups`: it has no
+  // Request/Response detail, its own selection, and its own Overview. Filtering
+  // it here keeps the normal session pipeline untouched.
+  const encryptedGroups = useMemo(() => {
+    if (showOnlyThrottled) {
+      return [];
+    }
+    return buildEncryptedTunnelGroups(activeEncryptedTunnels, {
+      workspaceId: activeWorkspaceId,
+      ignoredHosts: normalizedIgnoredHosts,
+      keyword: activeContainer?.searchValue ?? "",
+    });
+  }, [
+    activeContainer?.searchValue,
+    activeEncryptedTunnels,
+    activeWorkspaceId,
+    normalizedIgnoredHosts,
+    showOnlyThrottled,
+  ]);
+
+  const selectedEncryptedTunnelKey = activeContainer?.selectedEncryptedTunnelKey;
+  const selectedEncryptedTunnelGroup = useMemo(
+    () =>
+      selectedEncryptedTunnelKey
+        ? encryptedGroups.find((group) => group.key === selectedEncryptedTunnelKey)
+        : undefined,
+    [encryptedGroups, selectedEncryptedTunnelKey],
+  );
+
+  useEffect(() => {
+    if (encryptedTunnelSnapshot.length > 0) {
+      seedEncryptedTunnels(encryptedTunnelSnapshot);
+    }
+  }, [encryptedTunnelSnapshot, seedEncryptedTunnels]);
+
+  useEffect(() => {
+    if (!encryptedTunnelsError) {
+      return;
+    }
+    logDevWarn("ui.sessions", "encrypted_tunnels_snapshot_failed", {
+      error: coerceAppError(encryptedTunnelsError).message,
+    });
+  }, [encryptedTunnelsError]);
+
+  // A filtered-out / evicted / cleared group must not keep a stale Overview
+  // selection around.
+  useEffect(() => {
+    if (!selectedEncryptedTunnelKey || selectedEncryptedTunnelGroup) {
+      return;
+    }
+    updateContainer((container) => {
+      if (container.selectedEncryptedTunnelKey !== selectedEncryptedTunnelKey) {
+        return container;
+      }
+      const next = { ...container };
+      delete next.selectedEncryptedTunnelKey;
+      return next;
+    });
+  }, [selectedEncryptedTunnelGroup, selectedEncryptedTunnelKey, updateContainer]);
 
   // Visual tree order of the currently visible leaves — the single source of
   // truth for keyboard navigation and Shift+click range selection.
@@ -436,14 +518,21 @@ export function SessionsPage() {
   useEffect(() => {
     if (!hydrated || !activeContainer) return;
 
-    const nextExpandedHosts = reconcileExpandedKeys(activeContainer.expandedHosts, hostGroups);
+    const nextExpandedHosts = reconcileExpandedKeys(
+      activeContainer.expandedHosts,
+      hostGroups,
+      // Keep the user's expanded state while search/ignore/throttle filters
+      // temporarily hide the group. Only evict it when the active workspace
+      // actually has no encrypted tunnels (e.g. after Clear).
+      hasEncryptedTunnels ? [ENCRYPTED_GROUP_KEY] : [],
+    );
     if (areStringArraysEqual(nextExpandedHosts, activeContainer.expandedHosts)) return;
 
     updateContainer((container) => ({
       ...container,
       expandedHosts: nextExpandedHosts,
     }));
-  }, [activeContainer, hostGroups, hydrated, updateContainer]);
+  }, [activeContainer, hasEncryptedTunnels, hostGroups, hydrated, updateContainer]);
 
   const {
     contextMenuAnchor,
@@ -487,6 +576,58 @@ export function SessionsPage() {
     setFocusedHosts,
     setIgnoredHosts,
   });
+
+  const [encryptedContextMenu, setEncryptedContextMenu] = useState<{
+    anchor: { left: number; top: number };
+    group: EncryptedTunnelGroup;
+  } | null>(null);
+
+  const handleSelectEncryptedTunnel = useCallback(
+    (groupKey: string) => {
+      selectEncryptedTunnel(groupKey);
+      clearMultiSelection();
+    },
+    [clearMultiSelection, selectEncryptedTunnel],
+  );
+
+  const handleEncryptedContextMenu = useCallback(
+    (group: EncryptedTunnelGroup, event: React.MouseEvent) => {
+      event.preventDefault();
+      handleContextMenuClose();
+      handleHostContextMenuClose();
+      handleFolderContextMenuClose();
+      setEncryptedContextMenu({
+        anchor: { left: event.clientX - 2, top: event.clientY - 4 },
+        group,
+      });
+    },
+    [handleContextMenuClose, handleFolderContextMenuClose, handleHostContextMenuClose],
+  );
+
+  const handleEncryptedContextMenuClose = useCallback(() => {
+    setEncryptedContextMenu(null);
+  }, []);
+
+  useEffect(() => {
+    // Keep the tree's context menus mutually exclusive: opening a session or
+    // domain menu closes a still-open Encrypted menu.
+    if (contextMenuAnchor || domainContextMenuAnchor || folderContextMenuAnchor) {
+      setEncryptedContextMenu(null);
+    }
+  }, [contextMenuAnchor, domainContextMenuAnchor, folderContextMenuAnchor]);
+
+  const handleCopyEncryptedHost = useCallback(
+    (host: string) => {
+      void navigator.clipboard
+        ?.writeText(host)
+        .then(() => showSnackbar(t("contextMenu.copiedToClipboard")))
+        .catch((error: unknown) => {
+          logDevWarn("ui.sessions", "context_menu_copy_failed", { error: String(error) });
+          showSnackbar(t("contextMenu.copyFailed"));
+        });
+    },
+    [showSnackbar, t],
+  );
 
   const contextMenuHostUrl = useMemo(
     () => resolveSessionHostUrl(visibleSessions, contextMenuHost),
@@ -850,72 +991,91 @@ export function SessionsPage() {
     async (host: string) => {
       if (!currentWorkspace || !host) return;
 
-      try {
-        // A workspace that never configured SSL proxying falls back to the
-        // recommended exclusions (matching the settings section), so saving a
-        // policy from the context menu must not silently drop those built-in
-        // protections.
-        const current = currentWorkspace.sslProxying ?? {
-          includeEnabled: false,
-          excludeEnabled: true,
-          include: [],
-          exclude: (await loadDefaultSslProxyingExclusions()).map((pattern) => ({
-            pattern,
-            enabled: true,
-          })),
-        };
-
-        if (isHostExcludedBySslProxying(current, host)) {
-          showSnackbar(t("sessionsPage.addToIncludeListExcluded", { host }));
+      // A workspace that never configured SSL proxying falls back to the
+      // recommended exclusions (matching the settings section), so saving a
+      // policy from the context menu must not silently drop those built-in
+      // protections.
+      let current = currentWorkspace.sslProxying;
+      if (!current) {
+        try {
+          current = {
+            includeEnabled: false,
+            excludeEnabled: true,
+            include: [],
+            exclude: (await loadDefaultSslProxyingExclusions()).map((pattern) => ({
+              pattern,
+              enabled: true,
+            })),
+          };
+        } catch (error) {
+          logDevWarn("ui.sessions", "add_to_include_list_defaults_failed", {
+            error: coerceAppError(error).message,
+            host,
+            workspaceId: currentWorkspace.id,
+          });
+          showSnackbar(t("sessionsPage.addToIncludeListSaveFailed", { host }));
           return;
         }
+      }
+      const plan = planAddHostToInclude(current, host);
+      // A host on the blind list is relayed blind regardless of the proxying
+      // policy, so adding it to Include would silently do nothing unless it is
+      // removed here.
+      const sslBlindHosts = (currentWorkspace.sslBlindHosts ?? []).filter(
+        (candidate) => candidate.toLowerCase() !== host.toLowerCase(),
+      );
+      const blindListChanged = (currentWorkspace.sslBlindHosts ?? []).some(
+        (candidate) => candidate.toLowerCase() === host.toLowerCase(),
+      );
 
-        const normalized = host.toLowerCase();
-        const alreadyListed = current.include.some(
-          (entry) => entry.pattern.toLowerCase() === normalized,
-        );
-        const include = alreadyListed
-          ? current.include
-          : [...current.include, { pattern: host, enabled: true }];
-        // A host on the blind list is relayed blind regardless of the
-        // proxying policy, so adding it to Include would silently do nothing
-        // unless it is removed here.
-        const sslBlindHosts = (currentWorkspace.sslBlindHosts ?? []).filter(
-          (candidate) => candidate !== host,
-        );
+      if (plan.status === "excluded") {
+        showSnackbar(t("sessionsPage.addToIncludeListExcluded", { host }));
+        return;
+      }
+      if (plan.status === "included" && !blindListChanged) {
+        showSnackbar(t("sessionsPage.addToIncludeListAlready", { host }));
+        return;
+      }
 
+      try {
         await updateWorkspaceMutation.mutateAsync({
           workspaceId: currentWorkspace.id,
           sslBlindHosts,
-          sslProxying: {
-            ...current,
-            include,
-            includeEnabled: true,
-          },
+          sslProxying: plan.settings,
         });
+      } catch (error) {
+        logDevWarn("ui.sessions", "add_to_include_list_save_failed", {
+          error: coerceAppError(error).message,
+          host,
+          workspaceId: currentWorkspace.id,
+        });
+        showSnackbar(t("sessionsPage.addToIncludeListSaveFailed", { host }));
+        return;
+      }
 
-        // The policy is captured when the proxy starts, so a running proxy
-        // has to be restarted before the allowlist change takes effect.
-        if (proxyStatus?.running) {
+      // The policy is captured when the proxy starts, so a running proxy has to
+      // be restarted before the allowlist change takes effect. The save has
+      // already succeeded, so a restart failure gets its own message.
+      if (proxyStatus?.running) {
+        try {
           await startProxyMutation.mutateAsync({
             enableHttp2: proxyStatus.http2Enabled ?? true,
             enableSsl: proxyStatus.sslEnabled,
             port: proxyStatus.port,
             workspaceId: currentWorkspace.id,
           });
+        } catch (error) {
+          logDevWarn("ui.sessions", "add_to_include_list_restart_failed", {
+            error: coerceAppError(error).message,
+            host,
+            workspaceId: currentWorkspace.id,
+          });
+          showSnackbar(t("sessionsPage.addToIncludeListRestartFailed", { host }));
+          return;
         }
-
-        showSnackbar(t("sessionsPage.addedToIncludeList", { host }));
-      } catch (error) {
-        // M-low: the failure spans two commands (workspace update + proxy
-        // restart); the old catch dropped the reason for both.
-        logDevWarn("ui.sessions", "add_to_include_list_failed", {
-          error: coerceAppError(error).message,
-          host,
-          workspaceId: currentWorkspace.id,
-        });
-        showSnackbar(t("sessionsPage.addedToIncludeListFailed"));
       }
+
+      showSnackbar(t("sessionsPage.addedToIncludeList", { host }));
     },
     [currentWorkspace, proxyStatus, showSnackbar, startProxyMutation, t, updateWorkspaceMutation],
   );
@@ -1047,7 +1207,7 @@ export function SessionsPage() {
         />
         <TopBarActionButton
           onClick={requestClearActiveContainer}
-          disabled={activeSessions.length === 0 || isClearingSessions}
+          disabled={(activeSessions.length === 0 && !hasEncryptedTunnels) || isClearingSessions}
           icon={<DeleteSweepRoundedIcon />}
           label={t("sessionsPage.containers.clearCurrent")}
         />
@@ -1061,6 +1221,7 @@ export function SessionsPage() {
     ),
     [
       activeSessions.length,
+      hasEncryptedTunnels,
       handleOpenExportDialog,
       isClearingSessions,
       requestClearActiveContainer,
@@ -1170,6 +1331,7 @@ export function SessionsPage() {
             ? getOperationErrorMessage(sessionDetailError, t("sessionsPage.detailLoadError"))
             : undefined
         }
+        encryptedGroups={encryptedGroups}
         errorMessage={sessionsError ? sessionsErrorMessage : undefined}
         expandedHosts={activeContainer?.expandedHosts ?? []}
         explorerWidth={explorerWidth}
@@ -1185,6 +1347,7 @@ export function SessionsPage() {
         onClearMultiSelection={clearMultiSelection}
         onContextMenuFolder={handleContextMenuFolder}
         onContextMenuHost={handleHostContextMenu}
+        onContextMenuEncryptedTunnel={handleEncryptedContextMenu}
         onContextMenuSession={handleContextMenu}
         onCopyCurl={
           selectedSession
@@ -1213,6 +1376,7 @@ export function SessionsPage() {
         onSearchValueChange={handleSearchValueChange}
         onSelectContainer={handleSelectContainer}
         onSelectSession={handleSelectedSessionChange}
+        onSelectEncryptedTunnel={handleSelectEncryptedTunnel}
         onStopIgnoringHost={handleStopIgnoringDomain}
         onToggleHost={toggleHost}
         onUnfocusHost={handleUnfocusDomain}
@@ -1223,6 +1387,8 @@ export function SessionsPage() {
         sessionSelectionNonce={sessionSelectionNonce}
         runtimeErrorMessage={error ? t("sessionsPage.runtimeError") : undefined}
         selectedSession={selectedSession}
+        selectedEncryptedTunnelGroup={selectedEncryptedTunnelGroup}
+        selectedEncryptedTunnelKey={selectedEncryptedTunnelKey}
         selectedSessionDetail={selectedSessionDetail}
         selectedSessionId={selectedSessionIdValue}
         showOnlyThrottled={showOnlyThrottled}
@@ -1331,6 +1497,31 @@ export function SessionsPage() {
         onStopIgnoringHost={handleStopIgnoringDomain}
         onToggleSslDecrypt={handleToggleSslDecrypt}
         onUnfocusHost={handleUnfocusDomain}
+      />
+
+      <EncryptedTunnelContextMenu
+        anchorPosition={encryptedContextMenu?.anchor}
+        host={encryptedContextMenu?.group.host ?? null}
+        isHostIgnored={
+          encryptedContextMenu ? normalizedIgnoredHosts.has(encryptedContextMenu.group.host) : false
+        }
+        onAddToIncludeList={(host) => {
+          void handleAddToIncludeList(host);
+        }}
+        onClose={handleEncryptedContextMenuClose}
+        onCopyHost={handleCopyEncryptedHost}
+        onIgnoreHost={handleIgnoreDomain}
+        onStopIgnoringHost={(host) => {
+          const normalized = host.toLowerCase();
+          setIgnoredHosts((currentHosts) => {
+            if (!Array.from(currentHosts).some((value) => value.toLowerCase() === normalized)) {
+              return currentHosts;
+            }
+            return new Set(
+              Array.from(currentHosts).filter((value) => value.toLowerCase() !== normalized),
+            );
+          });
+        }}
       />
 
       <Snackbar

@@ -106,6 +106,7 @@ fn detect_system_proxy() -> Option<String> {
 
 /// Windows stores either a bare endpoint or a per-scheme list, e.g.
 /// `127.0.0.1:7897` or `http=127.0.0.1:7897;https=127.0.0.1:7897`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_windows_proxy_server(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -151,6 +152,7 @@ fn parse_windows_proxy_server(raw: &str) -> Option<String> {
 ///   HTTPSProxy : 127.0.0.1
 /// }
 /// ```
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_macos_scutil_proxy(output: &str) -> Option<String> {
     let mut values = std::collections::HashMap::new();
     for line in output.lines() {

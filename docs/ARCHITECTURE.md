@@ -223,6 +223,7 @@ CSP 策略：
 - `connection.rs`：`ConnectionContext` 结构体 + `ConnectionMode` enum，定义纯 HTTP / MITM 两条路径的连接级共享状态。
 - `upstream_proxy.rs`：上游（链式）代理模块。所有出站连接统一经由 `dial_target()` 拨号，返回一条「能到达目标」的字节流；未配置或命中绕行规则时直连，否则按 HTTP CONNECT / HTTPS（先与代理做 TLS 再 CONNECT）/ SOCKS5（RFC 1928 + 1929 认证）协商隧道。三个出站点（`connect.rs` 盲转发、`timing_connector.rs` HTTP/MITM 转发、`ws_upgrade.rs` WebSocket 上游）共用该抽象，因此 TLS 拦截、h1/h2 选择、timing 采集与连接池均无需感知代理链。
 - `ssl_proxying.rs`：逐域名的 SSL 代理（TLS 解密）策略。`server.rs` 在处理 CONNECT 时调用 `should_intercept()` 决定该连接走 MITM 还是盲转发：`exclude` 优先于 `include`，每条规则带独立开关，`includeEnabled` 关闭表示「解密所有未被排除的域名」，开启则为白名单（仅解密 include 中已启用的条目）。这是为证书绑定（SSL Pinning）客户端准备的——它们会拒绝我们的证书，而握手失败会直接断开连接，因此拦截这类域名不只是抓不到明文，而是会让 App 不可用；排除后走盲转发即可保持其正常工作。推荐排除表来自 `packages/shared-types/src/ssl-proxying-defaults.json`，由 Rust 编译期加载，前端回退共用同一文件；缺字段反序列化必须回退到“排除开启 + 推荐表”，不得 fail-open。
+- `encrypted_tunnel.rs`：Encrypted 隧道采集与上报。`SslProxyingConfig::decision()` 把 CONNECT 分为 `Intercept / Excluded / IncludeMiss`，只有 `IncludeMiss`（Include 总开关开启、未命中启用规则，且不在 `sslBlindHosts`、未关闭全局 SSL）会创建 per-connection 的 `EncryptedTunnelSummary`。拨号前上报 `active`，拨号成功补 `connectMs`，转发期间按 1 秒节流合并双向字节，结束/空闲/错误/停止时上报终态；通道满时 progress 可丢弃，终态使用 awaited send 保证送达。该采集与既有 CONNECT 失败会话诊断并行，不复用会话 ID，也不进入普通请求计数、Insights、HAR 导出或 MCP 会话检索。
 - `host_pattern.rs`：域名模式匹配的共用实现（精确域名 / `*.example.com` 后缀 / CIDR / `*`），由上游代理绕行列表与 SSL 代理 include/exclude 列表共同使用。
 - `http_io.rs`：HTTP I/O 工具模块，含 `OwnedPrefixedStream`（首包回注 + WS relay）、`read_header_only()` 返回的 consumed/leftover 字节通过该工具回注给后续 IO。
 - `upstream_pool.rs`：协议感知的上游连接池，按 `(scheme, host, port)` 键复用连接。HTTP/2 连接通过可克隆 sender 多路复用；HTTP/1.1 在每个 key 下维护有界连接集合，每条连接通过独占 lease 保证请求字节不交错；忙连接会扩容拨号，达到上限后通过 `Notify` 排队并受独立等待超时约束。通过 `watch::Receiver` 通道实现雷鸣群体（thundering herd）防护；扩容拨号使用取消安全的 RAII 配额 guard，避免 future 取消后永久占用容量。池内建空闲连接驱逐定时器、driver 关闭驱逐和失败驱逐；h1 连接在超时/错误/显式关闭时会同步标记关闭并 abort driver。ALPN 协商结果直接决定 h2 或 h1 连接类型，避免 h1 fallback 后重复拨号。
@@ -338,6 +339,7 @@ TLS 证书缓存机制：
 - `crates/db/src/error.rs` 定义 `DbError`，DB 公共 API 返回 `Result<T, DbError>`；Tauri command 边界负责显式转换为 `app_error()` JSON 错误载荷
 - `apps/desktop/src-tauri/src/bootstrap/repository.rs` 负责 Tauri 运行时到 DB/body store 的访问边界
 - `apps/desktop/src-tauri/src/bootstrap/cache.rs` 负责最近会话 summary/detail 的内存缓存，供 `Inspector` 快速读取
+- `apps/desktop/src-tauri/src/bootstrap/encrypted_tunnels.rs` 负责 Encrypted 隧道的运行时快照缓存：按连接 ID 去重、按 `startedAt` 稳定排序、上限 5000 条；到达上限时优先回收最早结束的连接，只有全部仍活跃时才回收最早开始的连接，并通过 `encrypted-tunnels-removed` 通知前端同步移除。清空会话时同时清空隧道并记录 RFC 3339 cutoff，早于 cutoff 的延迟事件被丢弃；清空失败会随 `sessions-restored` 一起恢复。代理停止后仍处于 `active` 的记录标记为 `interrupted`，保留已转发字节
 - 大体积请求/响应内容通过 body store 按策略落盘，Session detail payload 保持轻量，body/raw 内容按需补丁加载
 - `compute_insights()` 基于 SQLite 对会话数据按 host / status code / method 分组统计，支持平均/P95 耗时、错误率、慢请求排名等指标
 - 会话失败原因以 `session_summaries.failure_origin`、`session_summaries.failure_kind` 与 `session_details.failure_message` 三个可空列持久化；迁移采用幂等加列，历史会话保持 `NULL`，由 `aiproxy-db` 读取时降级为不返回 `failure`。`failure.kind` 在 proxy-core 的 `ProxyError` / `UpstreamFailureKind` 中于格式化错误文本前分类，避免只剩不可检索的字符串
@@ -473,6 +475,7 @@ TLS 证书缓存机制：
 - `list_workspaces` — `已实现`，返回所有代理预设列表（接口名保持兼容）
 - `update_workspace` — `已实现`，部分更新代理预设字段
 - `list_sessions`
+- `list_encrypted_tunnels` — `已实现`，返回本次运行期间采集的盲转发 CONNECT 隧道快照（按开始时间排序）
 - `get_session_detail`
 - `repeat_session`（暂未实现，前端 Repeat 按钮替代）
 - `send_composed_request` — `已实现`，Rust 端 `proxy-core::send_direct_request()` 发送请求，返回完整 `ProxySessionDetail`
@@ -512,6 +515,8 @@ TLS 证书缓存机制：
 - `sessions-cleared`
 - `sessions-restored`
 - `sessions-removed`
+- `encrypted-tunnel-upsert` — `已实现`，推送单条盲转发隧道的完整快照（`active` 及终态），前端按连接 ID 合并
+- `encrypted-tunnels-removed` — `已实现`，通知前端同步移除被容量上限回收的隧道 ID
 - `breakpoint-hit` — `已实现`，代理管道在断点命中时向前端推送 `BreakpointHit` 载荷，包含 session ID、阶段、请求/响应详情
 - `ws-message`
 - `ws-connection-status`
@@ -519,6 +524,7 @@ TLS 证书缓存机制：
 ## 7.4 前端事件批处理
 
 - `session-upsert` 与 `session-remove` 事件在前端经过批处理合并：`useSessionEvents`（由 `AppShell` 挂载）使用 100ms 缓冲区（buffer）合并连续事件，在每个批处理周期内统一执行 React Query 缓存更新与容器状态更新，避免高频事件导致的重复渲染
+- `encrypted-tunnel-upsert` 使用同一个 100ms 缓冲周期按连接 ID 合并；快照与事件交错时以 `lastActivityAt`、终态粘滞和字节计数单调性为准，避免迟到的命令快照覆盖较新状态
 - 摘要缓存达到上限后，每条新请求都会触发一次淘汰事件；Tauri 事件没有背压，逐事件做整表拷贝和重渲染会让 WebView 积压事件、内存持续上涨，因此淘汰也必须走批处理
 
 ## 8. 数据流

@@ -191,6 +191,15 @@ pub(crate) struct TunnelConnectContext<'a> {
     pub(crate) client_addr: SocketAddr,
 }
 
+/// Optional telemetry sink for an Include-miss blind tunnel. Present only when
+/// the tunnel qualifies for the Sessions "Encrypted" group.
+#[derive(Clone)]
+pub(crate) struct EncryptedTunnelContext {
+    pub(crate) sender: mpsc::Sender<EncryptedTunnelSummary>,
+    pub(crate) workspace_id: String,
+    pub(crate) reason: EncryptedTunnelReason,
+}
+
 /// Blind TCP relay for CONNECT when SSL interception is disabled.
 pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
     mut client_stream: S,
@@ -198,6 +207,7 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
     workspace_id: &str,
     upstream_proxy: Option<Arc<crate::upstream_proxy::UpstreamProxyConfig>>,
     connect: TunnelConnectContext<'_>,
+    encrypted_tunnel: Option<EncryptedTunnelContext>,
 ) -> Result<(), String> {
     let TunnelConnectContext {
         host,
@@ -205,6 +215,18 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
         session_sender,
         client_addr,
     } = connect;
+    // Created before the dial so the Overview can show the attempt immediately,
+    // including one that fails to connect.
+    let mut encrypted_reporter = encrypted_tunnel.map(|context| {
+        EncryptedTunnelReporter::new(
+            context.sender,
+            &context.workspace_id,
+            host,
+            port,
+            context.reason,
+            Some(client_addr.to_string()),
+        )
+    });
     // Resolve DNS override FIRST (must happen before connecting upstream),
     // then connect the upstream BEFORE telling the client the tunnel is up.
     // If the upstream is unreachable we reply 502 Bad Gateway so the client
@@ -240,6 +262,9 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
                 via_upstream_proxy = matches!(route, crate::upstream_proxy::DialRoute::UpstreamProxy),
                 "connect_tunnel_upstream_connected"
             );
+            if let Some(reporter) = encrypted_reporter.as_mut() {
+                reporter.mark_connected();
+            }
             stream
         }
         Ok(Err(e)) => {
@@ -259,6 +284,9 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
                 crate::SessionFailure::upstream(classify_upstream_failure(&message), &message),
             )
             .await;
+            if let Some(reporter) = encrypted_reporter.take() {
+                reporter.finish(EncryptedTunnelStatus::Failed, 0, 0).await;
+            }
             write_plain_text_response(&mut client_stream, StatusCode::BAD_GATEWAY, &message)
                 .await
                 .ok();
@@ -284,6 +312,9 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
                 crate::SessionFailure::upstream("connect_timeout", &message),
             )
             .await;
+            if let Some(reporter) = encrypted_reporter.take() {
+                reporter.finish(EncryptedTunnelStatus::Failed, 0, 0).await;
+            }
             write_plain_text_response(&mut client_stream, StatusCode::GATEWAY_TIMEOUT, &message)
                 .await
                 .ok();
@@ -292,10 +323,18 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     // Upstream connected — now the tunnel is real. Tell the client.
-    client_stream
+    if let Err(error) = client_stream
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
-        .map_err(map_io_error)?;
+    {
+        // The upstream dial succeeded but the client vanished before the tunnel
+        // was announced; close the tunnel record explicitly so it cannot stay
+        // "active" until the proxy stops.
+        if let Some(reporter) = encrypted_reporter.take() {
+            reporter.finish(EncryptedTunnelStatus::Failed, 0, 0).await;
+        }
+        return Err(map_io_error(error));
+    }
 
     // Bidirectional relay with IDLE-RESET timeout, honoring TCP half-close.
     //
@@ -327,20 +366,47 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
     // silent tunnel ends within that window instead of holding the connection
     // permit forever (max 1024 concurrent) and rejecting all new connections.
     let idle = crate::timeout_for(crate::TimeoutKind::TunnelIdle);
-    let result = idle_reset_relay(client_stream, upstream, idle).await;
+    let result = idle_reset_relay(client_stream, upstream, idle, encrypted_reporter.as_mut()).await;
 
     match result {
-        RelayOutcome::IdleTimeout => {
+        RelayOutcome::IdleTimeout {
+            client_to_upstream_bytes,
+            upstream_to_client_bytes,
+        } => {
             tracing::warn!(
                 event = "tunnel_relay_idle_timeout",
                 host = %host,
                 idle_timeout_secs = idle.as_secs(),
                 "tunnel_relay_idle_timeout"
             );
+            if let Some(reporter) = encrypted_reporter.take() {
+                reporter
+                    .finish(
+                        EncryptedTunnelStatus::Interrupted,
+                        client_to_upstream_bytes,
+                        upstream_to_client_bytes,
+                    )
+                    .await;
+            }
             // Returning drops both streams (closing both sides) and the permit.
             Ok(())
         }
-        RelayOutcome::Error(e) => Err(map_io_error(e)),
+        RelayOutcome::Error {
+            error,
+            client_to_upstream_bytes,
+            upstream_to_client_bytes,
+        } => {
+            if let Some(reporter) = encrypted_reporter.take() {
+                reporter
+                    .finish(
+                        EncryptedTunnelStatus::Failed,
+                        client_to_upstream_bytes,
+                        upstream_to_client_bytes,
+                    )
+                    .await;
+            }
+            Err(map_io_error(error))
+        }
         RelayOutcome::Done {
             client_to_upstream_bytes,
             upstream_to_client_bytes,
@@ -352,6 +418,15 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
                 upstream_to_client_bytes = upstream_to_client_bytes,
                 "tunnel_relay_completed"
             );
+            if let Some(reporter) = encrypted_reporter.take() {
+                reporter
+                    .finish(
+                        EncryptedTunnelStatus::Completed,
+                        client_to_upstream_bytes,
+                        upstream_to_client_bytes,
+                    )
+                    .await;
+            }
             Ok(())
         }
     }
@@ -366,15 +441,27 @@ enum RelayOutcome {
         upstream_to_client_bytes: u64,
     },
     /// No activity in either direction for the full idle window.
-    IdleTimeout,
+    IdleTimeout {
+        client_to_upstream_bytes: u64,
+        upstream_to_client_bytes: u64,
+    },
     /// An I/O error occurred on either side.
-    Error(io::Error),
+    Error {
+        client_to_upstream_bytes: u64,
+        error: io::Error,
+        upstream_to_client_bytes: u64,
+    },
 }
 
 /// Idle-reset bidirectional relay over split halves, preserving TCP half-close.
 ///
 /// See the comment block in `tunnel_blind_relay` for the full design rationale.
-async fn idle_reset_relay<S, U>(client_stream: S, upstream: U, idle: Duration) -> RelayOutcome
+async fn idle_reset_relay<S, U>(
+    client_stream: S,
+    upstream: U,
+    idle: Duration,
+    mut reporter: Option<&mut EncryptedTunnelReporter>,
+) -> RelayOutcome
 where
     S: AsyncRead + AsyncWrite + Unpin,
     // Generic over the upstream too: it is a direct TCP stream when dialing the
@@ -410,14 +497,20 @@ where
 
         let now = Instant::now();
         if now >= idle_deadline {
-            return RelayOutcome::IdleTimeout;
+            return RelayOutcome::IdleTimeout {
+                client_to_upstream_bytes,
+                upstream_to_client_bytes,
+            };
         }
         let remaining = idle_deadline - now;
 
         tokio::select! {
             // Idle deadline elapsed with no activity in either direction.
             _ = tokio::time::sleep(remaining) => {
-                return RelayOutcome::IdleTimeout;
+                return RelayOutcome::IdleTimeout {
+                    client_to_upstream_bytes,
+                    upstream_to_client_bytes,
+                };
             }
 
             // client -> upstream
@@ -445,13 +538,30 @@ where
                         // BEFORE write_all keeps slow-write long-lived tunnels
                         // alive — the core H4 guarantee.
                         let read_completed_at = Instant::now();
-                        if let Err(e) = upstream_write.write_all(&buf_client[..n]).await {
-                            return RelayOutcome::Error(e);
+                        let (write_result, written) =
+                            write_chunk_counted(&mut upstream_write, &buf_client[..n]).await;
+                        client_to_upstream_bytes += written;
+                        if let Some(reporter) = reporter.as_deref_mut() {
+                            reporter.observe(
+                                client_to_upstream_bytes,
+                                upstream_to_client_bytes,
+                                read_completed_at,
+                            );
                         }
-                        client_to_upstream_bytes += n as u64;
+                        if let Err(error) = write_result {
+                            return RelayOutcome::Error {
+                                client_to_upstream_bytes,
+                                error,
+                                upstream_to_client_bytes,
+                            };
+                        }
                         idle_deadline = read_completed_at + idle;
                     }
-                    Err(e) => return RelayOutcome::Error(e),
+                    Err(error) => return RelayOutcome::Error {
+                        client_to_upstream_bytes,
+                        error,
+                        upstream_to_client_bytes,
+                    },
                 }
             }
 
@@ -476,17 +586,63 @@ where
                         // client->upstream direction — anchor the deadline on
                         // the read-completion instant, not post-write.
                         let read_completed_at = Instant::now();
-                        if let Err(e) = client_write.write_all(&buf_upstream[..n]).await {
-                            return RelayOutcome::Error(e);
+                        let (write_result, written) =
+                            write_chunk_counted(&mut client_write, &buf_upstream[..n]).await;
+                        upstream_to_client_bytes += written;
+                        if let Some(reporter) = reporter.as_deref_mut() {
+                            reporter.observe(
+                                client_to_upstream_bytes,
+                                upstream_to_client_bytes,
+                                read_completed_at,
+                            );
                         }
-                        upstream_to_client_bytes += n as u64;
+                        if let Err(error) = write_result {
+                            return RelayOutcome::Error {
+                                client_to_upstream_bytes,
+                                error,
+                                upstream_to_client_bytes,
+                            };
+                        }
                         idle_deadline = read_completed_at + idle;
                     }
-                    Err(e) => return RelayOutcome::Error(e),
+                    Err(error) => return RelayOutcome::Error {
+                        client_to_upstream_bytes,
+                        error,
+                        upstream_to_client_bytes,
+                    },
                 }
             }
         }
     }
+}
+
+/// Write a full chunk while reporting how many bytes the peer accepted even
+/// when a later write fails. `write_all` leaves the partial count unspecified,
+/// which would under-count a failed tunnel's forwarded traffic.
+async fn write_chunk_counted<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut data: &[u8],
+) -> (io::Result<()>, u64) {
+    let mut written = 0_u64;
+    while !data.is_empty() {
+        match writer.write(data).await {
+            Ok(0) => {
+                return (
+                    Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write the whole relayed chunk",
+                    )),
+                    written,
+                );
+            }
+            Ok(count) => {
+                written += count as u64;
+                data = &data[count..];
+            }
+            Err(error) => return (Err(error), written),
+        }
+    }
+    (Ok(()), written)
 }
 
 /// Read a complete HTTP response head (status line + headers) from a stream.
