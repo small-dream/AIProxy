@@ -148,8 +148,11 @@ export function CaptureTargetSelector({ value, onChange, certificate }: Props) {
         aria-label={t("certificatesPage.targetPicker.ariaLabel")}
         sx={{
           minHeight: 0,
-          "& .MuiTabs-flexContainer": {
-            gap: 1,
+          // MUI v9 renamed the flex container class to `MuiTabs-list`; target the
+          // tablist role so the spacing between the two cards does not depend on
+          // an internal class name.
+          "& [role='tablist']": {
+            gap: 1.5,
             alignItems: "stretch",
           },
           "& .MuiTabs-indicator": {

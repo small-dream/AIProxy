@@ -82,6 +82,10 @@ describe("CertificatesPage capture target selector", () => {
 
     expect(desktopTab).toHaveAttribute("aria-selected", "true");
     expect(mobileTab).toHaveAttribute("aria-selected", "false");
+    // The two cards must stay visually separated; MUI v9 renamed the flex
+    // container class, and an outdated selector silently collapsed this gap.
+    expect(desktopTab.parentElement).toHaveAttribute("role", "tablist");
+    expect(getComputedStyle(desktopTab.parentElement as HTMLElement).gap).toBe("12px");
     expect(screen.getByTestId("desktop-panel")).toBeInTheDocument();
     expect(screen.queryByTestId("mobile-panel")).not.toBeInTheDocument();
 
