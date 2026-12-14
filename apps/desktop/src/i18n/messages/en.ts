@@ -1819,9 +1819,30 @@ export const enMessages = {
         ios_simulator: "iOS Simulator tooling (xcrun)",
       },
     },
-    tabs: {
-      desktop: "Desktop Certificate",
-      mobile: "Mobile Setup",
+    targetPicker: {
+      ariaLabel: "Choose a capture target",
+      title: "Where do you want to capture traffic?",
+      description:
+        "Choose a target, then follow its guide. This computer and mobile devices share the same root certificate.",
+      desktop: {
+        title: "Capture on this computer",
+        description: "Browsers and desktop apps",
+      },
+      mobile: {
+        title: "Capture on phone or emulator",
+        description: "Real devices and emulators · QR / USB",
+      },
+      status: {
+        checking: "Checking...",
+        ready: "Ready",
+        pendingTrust: "Not trusted",
+        notGenerated: "Not generated",
+      },
+      mobileCallout: {
+        title: "Also capturing from a phone or emulator?",
+        description: "Mobile devices need their own certificate install and proxy setup.",
+        action: "Set up phone capture",
+      },
     },
     workflow: {
       generate: "Generate",
@@ -2912,7 +2933,7 @@ export const enMessages = {
     title: "Finish these before capturing from a phone or emulator",
     gaps: {
       certGenerated: "Generate the root certificate",
-      certGeneratedHint: "Switch to the Desktop tab and generate it first.",
+      certGeneratedHint: "Switch to Capture on this computer and generate it first.",
       proxyRunning: "Start the proxy",
       proxyRunningHint: "Start the proxy from the status bar so the phone can reach it.",
       localIp: "Use a network with a local IP",

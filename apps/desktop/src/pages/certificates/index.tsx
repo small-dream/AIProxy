@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, AlertTitle, Box, Paper, Stack, Tab, Tabs, Typography } from "@mui/material";
+import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
+import PhoneIphoneRoundedIcon from "@mui/icons-material/PhoneIphoneRounded";
+import { Alert, AlertTitle, Box, Button, Paper, Stack, Typography } from "@mui/material";
 import { alpha } from "@mui/material/styles";
 import { useLocation, useSearchParams } from "react-router-dom";
 import {
@@ -21,11 +23,16 @@ import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { fontFamilies } from "@/themes/fonts";
 
 import { CertificateRiskNotes } from "./CertificateRiskNotes";
+import {
+  CaptureTargetSelector,
+  captureTargetPanelId,
+  captureTargetTabId,
+  type CaptureTarget,
+} from "./CaptureTargetSelector";
 import { DesktopCertificateTab } from "./DesktopCertificateTab";
 import { PlatformTrustGuide } from "./PlatformTrustGuide";
 import { MobileSetupTab } from "./MobileSetupTab";
 
-type CertTab = "desktop" | "mobile";
 type MobileQuickActionsPanel = "ios" | "android" | "harmony";
 
 // Outcome of a completed (or failed) removal, rendered under the status card.
@@ -130,10 +137,55 @@ function RemoveFeedbackAlert({
   );
 }
 
+function MobileCaptureCallout({ onOpen }: { onOpen: () => void }) {
+  const { t } = useI18n();
+
+  return (
+    <Stack
+      direction={{ xs: "column", sm: "row" }}
+      spacing={1.25}
+      sx={{
+        alignItems: { xs: "flex-start", sm: "center" },
+        border: "1px solid",
+        borderColor: "divider",
+        borderRadius: 1.25,
+        px: 1.5,
+        py: 1.25,
+        bgcolor: (theme) =>
+          alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.08 : 0.04),
+      }}
+    >
+      <Stack direction="row" spacing={1} sx={{ flex: 1, minWidth: 0, alignItems: "center" }}>
+        <PhoneIphoneRoundedIcon
+          aria-hidden
+          sx={{ flexShrink: 0, color: "primary.main", fontSize: 20 }}
+        />
+        <Box sx={{ minWidth: 0 }}>
+          <Typography variant="body2" sx={{ fontWeight: 600 }}>
+            {t("certificatesPage.targetPicker.mobileCallout.title")}
+          </Typography>
+          <Typography variant="caption" sx={{ display: "block", color: "text.secondary" }}>
+            {t("certificatesPage.targetPicker.mobileCallout.description")}
+          </Typography>
+        </Box>
+      </Stack>
+      <Button
+        variant="outlined"
+        size="small"
+        onClick={onOpen}
+        endIcon={<ArrowForwardRoundedIcon />}
+        sx={{ flexShrink: 0 }}
+      >
+        {t("certificatesPage.targetPicker.mobileCallout.action")}
+      </Button>
+    </Stack>
+  );
+}
+
 export function CertificatesPage() {
   const { t } = useI18n();
   const location = useLocation();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { data: status, isLoading, refetch } = useCertificateStatus();
   // P1-27: failures push a localized notification here; the meta opt-out
   // keeps the global MutationCache from raising the same failure twice.
@@ -147,24 +199,31 @@ export function CertificatesPage() {
   const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
   const [removeFeedback, setRemoveFeedback] = useState<RemoveFeedback | null>(null);
   const { data: proxyStatus } = useProxyStatus();
-  const [tab, setTab] = useState<CertTab>("desktop");
   const iosQuickActionsRef = useRef<HTMLDivElement | null>(null);
   const androidQuickActionsRef = useRef<HTMLDivElement | null>(null);
   const harmonyQuickActionsRef = useRef<HTMLDivElement | null>(null);
 
   const requestedTab = searchParams.get("tab");
+  const tab: CaptureTarget = requestedTab === "mobile" ? "mobile" : "desktop";
   const requestedPanel = searchParams.get("panel");
-  const initialTab = requestedTab === "desktop" || requestedTab === "mobile" ? requestedTab : null;
   const initialPanel: MobileQuickActionsPanel | null =
     requestedPanel === "ios" || requestedPanel === "android" || requestedPanel === "harmony"
       ? requestedPanel
       : null;
 
-  useEffect(() => {
-    if (initialTab) {
-      setTab(initialTab);
+  // The selected capture target lives in `?tab=` so the mobile flow can be
+  // deep-linked (Tools menu, setup wizard, docs) and survives reloads.
+  const handleTabChange = (next: CaptureTarget) => {
+    if (next === tab) return;
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === "desktop") {
+      nextParams.delete("tab");
+    } else {
+      nextParams.set("tab", next);
     }
-  }, [initialTab, location.key]);
+    nextParams.delete("panel");
+    setSearchParams(nextParams, { replace: true });
+  };
 
   useEffect(() => {
     if (tab !== "mobile" || !initialPanel) {
@@ -296,59 +355,28 @@ export function CertificatesPage() {
             borderBottom: 1,
             borderColor: "divider",
             minWidth: 0,
+            px: 1.5,
+            pt: 1.25,
+            pb: 1.25,
           }}
         >
-          <Tabs
+          <CaptureTargetSelector
             value={tab}
-            onChange={(_, v: CertTab) => setTab(v)}
-            variant="scrollable"
-            scrollButtons="auto"
-            sx={{
-              minHeight: 42,
-              px: 0.75,
-              py: 0.5,
-              "& .MuiTabs-flexContainer": {
-                gap: 0.5,
-              },
-              "& .MuiTabs-indicator": {
-                display: "none",
-              },
-              "& .MuiTab-root": {
-                border: "1px solid transparent",
-                borderRadius: 1.25,
-                color: "text.secondary",
-                fontSize: 13,
-                fontWeight: 500,
-                height: 30,
-                minHeight: 30,
-                minWidth: 0,
-                px: 1.1,
-                py: 0,
-                textTransform: "none",
-                transition:
-                  "background-color 140ms ease, border-color 140ms ease, color 140ms ease",
-                "&:hover": {
-                  bgcolor: (theme) =>
-                    alpha(theme.palette.text.primary, theme.palette.mode === "dark" ? 0.08 : 0.05),
-                  color: "text.primary",
-                },
-              },
-              "& .Mui-selected": {
-                bgcolor: (theme) =>
-                  alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.18 : 0.1),
-                borderColor: (theme) =>
-                  alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.38 : 0.22),
-                color: "text.primary",
-                fontWeight: 600,
-              },
+            onChange={handleTabChange}
+            certificate={{
+              loading: isLoading,
+              hasCert: Boolean(status?.certPath),
+              trusted: Boolean(status?.trusted),
             }}
-          >
-            <Tab label={t("certificatesPage.tabs.desktop")} value="desktop" />
-            <Tab label={t("certificatesPage.tabs.mobile")} value="mobile" />
-          </Tabs>
+          />
         </Box>
 
-        <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
+        <Box
+          id={captureTargetPanelId(tab)}
+          role="tabpanel"
+          aria-labelledby={captureTargetTabId(tab)}
+          sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}
+        >
           {tab === "desktop" && (
             <Stack spacing={1.5}>
               <DesktopCertificateTab
@@ -368,6 +396,7 @@ export function CertificatesPage() {
                   onDismiss={() => setRemoveFeedback(null)}
                 />
               )}
+              {status?.trusted && <MobileCaptureCallout onOpen={() => handleTabChange("mobile")} />}
               <PlatformTrustGuide currentPlatform={status?.platform ?? "windows"} />
               <CertificateRiskNotes />
             </Stack>

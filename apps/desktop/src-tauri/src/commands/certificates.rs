@@ -1643,7 +1643,7 @@ fn resolve_ios_simulator(requested_udid: Option<&str>) -> Result<IosSimulatorDev
         return Err(app_error(
             ERR_INVALID_INPUT,
             format!(
-                "Multiple booted iOS Simulators were found ({}). Choose one in the Mobile Setup page, then try again.",
+                "Multiple booted iOS Simulators were found ({}). Choose one in Certificates → Phone capture, then try again.",
                 simulators
                     .iter()
                     .map(|simulator| simulator.name.as_str())

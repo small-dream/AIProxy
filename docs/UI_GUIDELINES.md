@@ -934,27 +934,43 @@ Certificates Page 是 HTTPS 解密前的准备中心，承担“状态确认 + �
 
 ```text
 Certificates Page
-├─ Page Header
-├─ Certificate Status Card
-│  ├─ Root Certificate Presence
-│  ├─ Trust Status
-│  ├─ Fingerprint
-│  └─ Generate / Install / Refresh Actions
-├─ Installation Guide Section
-│  ├─ Windows Steps
-│  ├─ macOS Steps
-│  └─ Linux Steps
-├─ Mobile Setup Card
-│  ├─ Network Information (Local IP / Proxy Port / Wi-Fi Proxy Address)
-│  ├─ QR Code (编码证书下载 URL)
-│  ├─ Certificate Download URL (可复制)
-│  ├─ iOS Setup Guide
-│  └─ Android Setup Guide
-└─ Risk / FAQ Section
+├─ Capture Target Selector（一级选择区：你要抓哪里的流量？）
+│  ├─ 本机抓包卡片（ComputerRounded 图标 + 一句说明 + 证书状态 Chip + 选中勾）
+│  └─ 手机抓包卡片（PhoneIphoneRounded 图标 + 一句说明 + 选中勾）
+├─ 本机抓包面板（默认）
+│  ├─ Certificate Status Card
+│  │  ├─ Root Certificate Presence
+│  │  ├─ Trust Status
+│  │  ├─ Fingerprint
+│  │  └─ Generate / Install / Refresh Actions
+│  ├─ RemoveFeedbackAlert
+│  ├─ MobileCaptureCallout（证书已信任后出现，点击切到手机抓包）
+│  ├─ Installation Guide Section
+│  │  ├─ Windows Steps
+│  │  ├─ macOS Steps
+│  │  └─ Linux Steps
+│  └─ Risk / FAQ Section
+└─ 手机抓包面板（`?tab=mobile`）
+   ├─ Mobile Setup Card
+   │  ├─ Network Information (Local IP / Proxy Port / Wi-Fi Proxy Address)
+   │  ├─ QR Code (编码证书下载 URL)
+   │  ├─ Certificate Download URL (可复制)
+   │  ├─ iOS / Android / HarmonyOS Quick Actions
+   │  └─ iOS / Android / HarmonyOS Setup Guide
+   └─ Mobile Traffic Check
 ```
+
+### 交互要点
+
+- 手机抓包是一级场景：证书页顶部固定展示两个大号选择卡片，直接选择「本机抓包」或「手机抓包」，不复用低对比度的小号文字标签页。
+- 卡片整卡可点，包含图标、标题与一句说明（本机：浏览器与桌面应用；手机：真机与模拟器 · 扫码 / USB）；选中态同时使用 `primary.main` 描边、浅色底与勾选图标，悬停与键盘焦点可见，不以颜色作为唯一区分。
+- 本机卡片显示证书状态 Chip：检查中 / 已就绪 / 待信任 / 未生成。
+- 选中结果写入 URL：手机抓包为 `?tab=mobile`，本机抓包为默认（省略 `tab`）。刷新、前进后退以及外部深链（设置向导、菜单的 `?tab=mobile&panel=ios|android|harmony`）都能恢复对应面板；用户切换选择时清除 `panel`，并用 `replace` 更新历史记录。
+- 本机证书已信任后，本机面板在状态卡下方显示「还要抓手机或模拟器的流量？」提示与「配置手机抓包」按钮，点击切到手机抓包；未完成本机配置时不显示，避免抢主流程。
 
 ### 内容结构
 
+- 抓包对象选择（本机抓包 / 手机抓包），默认选中本机抓包
 - 当前证书状态
 - 生成 / 安装 / 刷新操作
 - 安装指引

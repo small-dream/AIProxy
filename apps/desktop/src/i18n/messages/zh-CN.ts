@@ -1744,9 +1744,29 @@ export const zhCNMessages: Messages = {
         ios_simulator: "iOS 模拟器工具链(xcrun)",
       },
     },
-    tabs: {
-      desktop: "桌面证书",
-      mobile: "移动端设置",
+    targetPicker: {
+      ariaLabel: "选择抓包对象",
+      title: "你要抓哪里的流量？",
+      description: "选择后按对应引导完成配置；本机与手机共用同一张根证书。",
+      desktop: {
+        title: "本机抓包",
+        description: "浏览器与桌面应用",
+      },
+      mobile: {
+        title: "手机抓包",
+        description: "真机与模拟器 · 扫码 / USB",
+      },
+      status: {
+        checking: "检查中...",
+        ready: "已就绪",
+        pendingTrust: "待信任",
+        notGenerated: "未生成",
+      },
+      mobileCallout: {
+        title: "还要抓手机或模拟器的流量？",
+        description: "手机端需要单独安装证书并设置代理。",
+        action: "配置手机抓包",
+      },
     },
     workflow: {
       generate: "生成证书",
@@ -2788,7 +2808,7 @@ export const zhCNMessages: Messages = {
     title: "手机/模拟器抓包前请先完成",
     gaps: {
       certGenerated: "生成根证书",
-      certGeneratedHint: "先切到「桌面」标签生成证书。",
+      certGeneratedHint: "先切到「本机抓包」生成根证书。",
       proxyRunning: "启动代理",
       proxyRunningHint: "从状态栏启动代理,手机才能连上。",
       localIp: "使用有局域网 IP 的网络",
