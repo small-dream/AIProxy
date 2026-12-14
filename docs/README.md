@@ -28,6 +28,7 @@ This directory contains the design and architecture documentation for AIProxy. T
 |----------|-------------|
 | [UI_GUIDELINES.md](./UI_GUIDELINES.md) | UI specifications and interaction rules |
 | [PAGE_BLUEPRINTS.md](./PAGE_BLUEPRINTS.md) | Page structures, state models, and event flows |
+| [ENCRYPTED_HOST_OVERVIEW_PLAN.md](./ENCRYPTED_HOST_OVERVIEW_PLAN.md) | Encrypted 域名分组与 Overview 实施计划（草案） |
 
 ### Engineering
 
