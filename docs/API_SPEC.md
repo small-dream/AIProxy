@@ -2139,6 +2139,7 @@ type AndroidAdbProxyResult = {
 说明：
 
 - `host` 仅接受主机名 / IPv4 / IPv6 字面量字符（字母数字与 `. - :`，支持 `[...]` 括号写法）；其余输入返回 `INVALID_INPUT` 错误。该校验是纵深防御：`adb shell` 会在设备端拼接参数，元字符可能被当作设备侧 shell 命令执行。
+- 部分厂商 ROM 不向 `adb shell` 授予 `android.permission.WRITE_SECURE_SETTINGS`，`settings put` 会因 `SecurityException` / `Permission denial` 失败。此时返回 `ADB_PROXY_PERMISSION_DENIED`，且未写入代理；需要用户在设备开发者选项中允许 USB 调试修改系统设置，或改用手动 Wi-Fi 代理。AIProxy 不会为此自动 root 设备。
 
 ### `clear_android_proxy_via_adb`
 
@@ -2151,6 +2152,10 @@ type ClearAndroidProxyViaAdbInput = {
 ```
 
 响应：`AndroidAdbProxyResult`
+
+说明：
+
+- 与 `set_android_proxy_via_adb` 相同，设备拒绝修改系统设置时返回 `ADB_PROXY_PERMISSION_DENIED`；此时需开启设备的 USB 调试安全选项，或在手机 WLAN 设置中手动关闭代理。
 
 ### `list_ios_simulators`
 
@@ -2209,6 +2214,7 @@ type ListHarmonyHdcDevicesOutput = Array<{
 
 - 需要本机已安装 HarmonyOS SDK / DevEco Studio，且 `hdc` 在 PATH 中可用，或设置了 `HDC_PATH` 环境变量
 - 设备需在开发者选项中开启 HDC 调试
+- 无设备时 `hdc list targets -v` 输出的 `[Empty]` 占位行（可能带 `hdc` 标记列）会被忽略，不会作为设备返回
 
 ### `install_harmony_certificate_via_hdc`
 

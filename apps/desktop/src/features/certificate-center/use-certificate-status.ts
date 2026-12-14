@@ -41,6 +41,8 @@ import {
   diagnoseCertificateSetup,
 } from "@/services/commands";
 
+import { localizeAndroidAdbProxyError } from "./adb-proxy-error.helpers";
+
 export const CERTIFICATE_STATUS_QUERY_KEY = ["certificate-status"] as const;
 const ANDROID_ADB_DEVICES_QUERY_KEY = ["android-adb-devices"] as const;
 const HARMONY_HDC_DEVICES_QUERY_KEY = ["harmony-hdc-devices"] as const;
@@ -208,15 +210,34 @@ export function useInstallIosCertificateViaSimulator() {
 }
 
 export function useSetAndroidProxyViaAdb() {
+  const { t } = useI18n();
+
   return useMutation<AndroidAdbProxyResult, Error, SetAndroidProxyViaAdbInput>({
-    mutationFn: (input) => setAndroidProxyViaAdb(input),
+    mutationFn: async (input) => {
+      try {
+        return await setAndroidProxyViaAdb(input);
+      } catch (error) {
+        throw localizeAndroidAdbProxyError(error, "set", t, {
+          host: input.host,
+          port: input.port,
+        });
+      }
+    },
     meta: { suppressGlobalErrorNotification: true },
   });
 }
 
 export function useClearAndroidProxyViaAdb() {
+  const { t } = useI18n();
+
   return useMutation<AndroidAdbProxyResult, Error, ClearAndroidProxyViaAdbInput | undefined>({
-    mutationFn: (input) => clearAndroidProxyViaAdb(input),
+    mutationFn: async (input) => {
+      try {
+        return await clearAndroidProxyViaAdb(input);
+      } catch (error) {
+        throw localizeAndroidAdbProxyError(error, "clear", t);
+      }
+    },
     meta: { suppressGlobalErrorNotification: true },
   });
 }

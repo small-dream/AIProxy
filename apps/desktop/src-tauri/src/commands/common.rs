@@ -41,6 +41,9 @@ pub(super) const ERR_INVALID_INPUT: &str = "INVALID_INPUT";
 pub(super) const ERR_CERT_NOT_FOUND: &str = "CERT_NOT_FOUND";
 pub(super) const ERR_INTERNAL: &str = "INTERNAL_ERROR";
 pub(super) const ERR_PROCESS_CHANGED: &str = "PROCESS_CHANGED";
+/// The device denied the ADB shell's `settings put` because the ROM withholds
+/// `android.permission.WRITE_SECURE_SETTINGS`; retrying the same command cannot help.
+pub(super) const ERR_ADB_PROXY_PERMISSION_DENIED: &str = "ADB_PROXY_PERMISSION_DENIED";
 /// The DB connection mutex is poisoned (a prior panic left it locked).
 /// A poisoned `rusqlite::Connection` may have torn statement state and must
 /// not be reused for user-data writes — IPC handlers return this code so the

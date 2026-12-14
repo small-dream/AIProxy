@@ -136,6 +136,9 @@ export function AndroidQuickActionsPanel({ hasCert, localIp, proxyPort, proxyRun
             <AlertTitle>{t("certificatesPage.mobile.quickActionsInfoTitle")}</AlertTitle>
             <Stack spacing={0.5}>
               <Typography variant="body2">{t("certificatesPage.mobile.adbProxyBody")}</Typography>
+              <Typography variant="body2">
+                {t("certificatesPage.mobile.adbProxyPermissionHint")}
+              </Typography>
               {adbProxyAddress ? (
                 <Typography variant="body2">
                   {t("certificatesPage.mobile.adbProxyAddressHint", {

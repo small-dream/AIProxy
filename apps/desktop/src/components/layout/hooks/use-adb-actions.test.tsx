@@ -72,6 +72,25 @@ describe("useAdbActions", () => {
     expect(onSnackbarMessage).toHaveBeenCalled();
   });
 
+  it("shows actionable guidance when the device denies WRITE_SECURE_SETTINGS", async () => {
+    listDevicesMock.mockResolvedValue([{ serial: "R58M2", state: "device", model: "Pixel 8" }]);
+    setProxyMock.mockRejectedValue({
+      code: "ADB_PROXY_PERMISSION_DENIED",
+      message: "Android device denied adb shell: WRITE_SECURE_SETTINGS",
+    });
+    const { result, onSnackbarMessage } = setup();
+
+    await act(async () => {
+      await result.current.handleAdbSetProxy();
+    });
+
+    expect(onSnackbarMessage).toHaveBeenCalledTimes(1);
+    const message = onSnackbarMessage.mock.calls[0]?.[0] as string;
+    expect(message).toContain("certificatesPage.mobile.adbProxyPermissionDeniedSet");
+    expect(message).toContain("192.168.1.10");
+    expect(message).toContain("9090");
+  });
+
   it("opens the device picker with the set action when several devices are present", async () => {
     listDevicesMock.mockResolvedValue([
       { serial: "R58M2", state: "device", model: "Pixel 8" },

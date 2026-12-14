@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { localizeAndroidAdbProxyError } from "@/features/certificate-center/adb-proxy-error.helpers";
 import { useI18n } from "@/i18n";
 import {
   clearAndroidProxyViaAdb,
@@ -52,6 +53,7 @@ export function useAdbActions({
     deviceSerial: string,
   ): Promise<boolean> {
     setAdbMenuActionPending(true);
+    let proxyHost: string | undefined;
 
     try {
       if (action === "set") {
@@ -68,6 +70,7 @@ export function useAdbActions({
           throw new Error(t("certificatesPage.mobile.adbProxyRequiresLocalIp"));
         }
 
+        proxyHost = localIp;
         const result = await setAndroidProxyViaAdb({
           deviceSerial,
           host: localIp,
@@ -93,7 +96,7 @@ export function useAdbActions({
     } catch (error) {
       onSnackbarMessage(
         getErrorMessage(
-          error,
+          localizeAndroidAdbProxyError(error, action, t, { host: proxyHost, port }),
           action === "set"
             ? t("certificatesPage.mobile.adbSetProxyErrorTitle")
             : t("certificatesPage.mobile.adbClearProxyErrorTitle"),

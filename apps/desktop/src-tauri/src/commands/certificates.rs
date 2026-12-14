@@ -1309,9 +1309,11 @@ fn read_adb_devices() -> Result<Vec<AndroidAdbDevice>, String> {
 /// Parse `hdc list targets -v` output into HarmonyOS devices.
 ///
 /// Verbose output includes the transport before the state, e.g.
-/// `127.0.0.1:5555 TCP Connected localhost hdc`. Some hdc builds print only
-/// the serial in non-verbose mode; those rows are treated as connected because
-/// hdc only lists reachable targets there.
+/// `127.0.0.1:5555 TCP Connected localhost hdc`. The trailing `hdc` marker is
+/// appended to every row, including the `[Empty]` sentinel when no target is
+/// connected, so it must be stripped before checking for the sentinel. Some
+/// hdc builds print only the serial in non-verbose mode; those rows are
+/// treated as connected because hdc only lists reachable targets there.
 fn read_hdc_devices() -> Result<Vec<HarmonyHdcDevice>, String> {
     let hdc = resolve_hdc_path()?;
     let output = std::process::Command::new(&hdc)
@@ -1338,21 +1340,76 @@ fn read_hdc_devices() -> Result<Vec<HarmonyHdcDevice>, String> {
 fn parse_hdc_devices_output(stdout: &str) -> Vec<HarmonyHdcDevice> {
     let mut devices = Vec::new();
     for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("[Empty]") {
-            continue;
+        // Tab-separated verbose rows can carry spaces inside the device name;
+        // only treat the row as tab-separated when it has multiple columns.
+        let mut parts = if line.matches('\t').count() >= 2 {
+            line.split('\t')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+        } else {
+            line.split_whitespace().collect::<Vec<_>>()
+        };
+
+        // `hdc list targets -v` appends a trailing `hdc` marker to every row,
+        // including `[Empty]`. Strip the marker first so a serial-only row is
+        // not mistaken for a device whose state is `hdc`, and so the sentinel
+        // is still recognized when it carries the marker.
+        if parts
+            .last()
+            .is_some_and(|part| part.eq_ignore_ascii_case("hdc"))
+        {
+            parts.pop();
         }
 
-        let parts = trimmed.split_whitespace().collect::<Vec<_>>();
         let Some(serial) = parts.first().copied() else {
             continue;
         };
 
-        let state_index = parts
-            .iter()
-            .position(|part| is_hdc_device_state(part))
-            .unwrap_or(1);
-        let state = parts.get(state_index).copied().unwrap_or("Connected");
+        if serial.eq_ignore_ascii_case("[Empty]") {
+            continue;
+        }
+
+        if parts.len() == 1 {
+            devices.push(HarmonyHdcDevice {
+                serial: serial.to_string(),
+                state: "Connected".to_string(),
+                model: None,
+            });
+            continue;
+        }
+
+        // Verbose rows are `serial transport state model` after the marker is
+        // removed. Some builds omit the transport column, and future hdc
+        // versions may add states we do not know yet: keep the state token
+        // rather than falling back to the transport column.
+        let state_index = [1usize, 2]
+            .into_iter()
+            .find(|index| {
+                parts
+                    .get(*index)
+                    .is_some_and(|part| is_hdc_device_state(part))
+            })
+            .or_else(|| {
+                let has_transport = parts.get(1).is_some_and(|part| is_hdc_transport(part));
+                (has_transport && parts.len() > 2).then_some(2)
+            })
+            .or_else(|| {
+                let has_transport = parts.get(1).is_some_and(|part| is_hdc_transport(part));
+                (!has_transport).then_some(1)
+            });
+
+        let Some(state_index) = state_index else {
+            // Malformed verbose row with a transport column but no state.
+            // Keep it visible, but never treat an unrecognized row as ready.
+            devices.push(HarmonyHdcDevice {
+                serial: serial.to_string(),
+                state: "Unknown".to_string(),
+                model: None,
+            });
+            continue;
+        };
+        let state = parts.get(state_index).copied().unwrap_or("Unknown");
 
         let model = parts.iter().skip(state_index + 1).find_map(|segment| {
             segment
@@ -1380,7 +1437,14 @@ fn parse_hdc_devices_output(stdout: &str) -> Vec<HarmonyHdcDevice> {
 fn is_hdc_device_state(value: &str) -> bool {
     matches!(
         value.to_ascii_lowercase().as_str(),
-        "connected" | "offline" | "unauthorized" | "unknown" | "disconnected"
+        "connected" | "offline" | "unauthorized" | "unknown" | "disconnected" | "ready"
+    )
+}
+
+fn is_hdc_transport(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "usb" | "tcp" | "uart" | "bt" | "unknown"
     )
 }
 
@@ -1975,6 +2039,37 @@ fn hdc_spawn_error(error: std::io::Error) -> String {
     app_error(ERR_INTERNAL, format!("failed to run hdc: {error}"))
 }
 
+/// Some vendor ROMs withhold `WRITE_SECURE_SETTINGS` from the adb shell. The
+/// exact wording varies across Android versions/OEMs, but `settings put` then
+/// exits with a Java `SecurityException` that names the missing permission.
+fn is_adb_settings_permission_denied(output_text: &str) -> bool {
+    output_text.contains("WRITE_SECURE_SETTINGS")
+        || (output_text.contains("SecurityException") && output_text.contains("Permission denial"))
+}
+
+fn adb_proxy_permission_denied_error(
+    device_serial: &str,
+    shell_args: &[&str],
+    output_text: &str,
+) -> String {
+    let shell_command = shell_args.join(" ");
+    tracing::warn!(
+        component = "desktop.commands",
+        event = "adb_proxy_permission_denied",
+        device_serial = %device_serial,
+        shell_command = %shell_command,
+        output = %output_text,
+        "adb_proxy_permission_denied"
+    );
+
+    app_error(
+        ERR_ADB_PROXY_PERMISSION_DENIED,
+        format!(
+            "Android device `{device_serial}` denied `adb shell {shell_command}`: the adb shell lacks android.permission.WRITE_SECURE_SETTINGS. Enable the device's USB-debugging security option that allows modifying system settings, or configure the HTTP proxy manually in the phone's Wi-Fi settings."
+        ),
+    )
+}
+
 fn run_adb_shell_command(device_serial: &str, shell_args: &[&str]) -> Result<(), String> {
     let adb = resolve_adb_path()?;
     let output = std::process::Command::new(&adb)
@@ -1984,22 +2079,39 @@ fn run_adb_shell_command(device_serial: &str, shell_args: &[&str]) -> Result<(),
         .output()
         .map_err(adb_spawn_error)?;
 
+    let output_text = format_command_output(&output);
+
     if !output.status.success() {
+        if is_adb_settings_permission_denied(&output_text) {
+            return Err(adb_proxy_permission_denied_error(
+                device_serial,
+                shell_args,
+                &output_text,
+            ));
+        }
+
         return Err(app_error(
             ERR_INTERNAL,
             format!(
                 "Failed to run `adb shell {}` on Android device `{}`: {}",
                 shell_args.join(" "),
                 device_serial,
-                format_command_output(&output)
+                output_text
             ),
         ));
     }
 
-    let output_text = format_command_output(&output);
     if output_text.contains("Exception occurred while executing")
         || output_text.starts_with("Error:")
     {
+        if is_adb_settings_permission_denied(&output_text) {
+            return Err(adb_proxy_permission_denied_error(
+                device_serial,
+                shell_args,
+                &output_text,
+            ));
+        }
+
         return Err(app_error(
             ERR_INTERNAL,
             format!(
@@ -2133,6 +2245,52 @@ mod tests {
         assert!(!is_safe_proxy_host(&"a".repeat(254)));
     }
 
+    #[test]
+    fn adb_settings_permission_denial_is_recognized() {
+        // Modern settings provider wording (the reported failure).
+        assert!(is_adb_settings_permission_denied(
+            "Exception occurred while executing 'put': java.lang.SecurityException: Permission denial, must have one of: [android.permission.WRITE_SECURE_SETTINGS]"
+        ));
+        // Older wording that only carries the permission constant.
+        assert!(is_adb_settings_permission_denied(
+            "Security exception: Permission denial: writing to settings requires:android.permission.WRITE_SECURE_SETTINGS"
+        ));
+        // A generic SecurityException without the settings permission wording.
+        assert!(is_adb_settings_permission_denied(
+            "java.lang.SecurityException: Permission denial"
+        ));
+    }
+
+    #[test]
+    fn adb_settings_permission_denial_ignores_unrelated_failures() {
+        assert!(!is_adb_settings_permission_denied("error: device offline"));
+        assert!(!is_adb_settings_permission_denied(
+            "Exception occurred while executing 'put': java.lang.IllegalArgumentException: bad value"
+        ));
+        assert!(!is_adb_settings_permission_denied("no output"));
+    }
+
+    #[test]
+    fn adb_proxy_permission_denied_error_uses_dedicated_code() {
+        let error = adb_proxy_permission_denied_error(
+            "BASG7HHM5XAY7HXG",
+            &[
+                "settings",
+                "put",
+                "global",
+                "http_proxy",
+                "192.168.0.107:8888",
+            ],
+            "java.lang.SecurityException: Permission denial ... WRITE_SECURE_SETTINGS",
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&error).expect("valid JSON error");
+
+        assert_eq!(parsed["code"], ERR_ADB_PROXY_PERMISSION_DENIED);
+        let message = parsed["message"].as_str().expect("message string");
+        assert!(message.contains("WRITE_SECURE_SETTINGS"));
+        assert!(message.contains("http_proxy 192.168.0.107:8888"));
+    }
+
     fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2178,6 +2336,67 @@ mod tests {
         assert_eq!(devices[0].serial, "127.0.0.1:5555");
         assert_eq!(devices[0].state, "Connected");
         assert_eq!(devices[0].model.as_deref(), Some("localhost"));
+    }
+
+    #[test]
+    fn parse_hdc_devices_output_skips_empty_target_with_verbose_marker() {
+        // `hdc list targets -v` appends "\thdc" to the sentinel when no
+        // device is connected; it must not become a fake device entry.
+        assert!(parse_hdc_devices_output("[Empty]\thdc\n").is_empty());
+        assert!(parse_hdc_devices_output("[Empty]\thdc\r\n").is_empty());
+        assert!(parse_hdc_devices_output("[Empty]\n").is_empty());
+    }
+
+    #[test]
+    fn parse_hdc_devices_output_preserves_spaces_in_device_name() {
+        let devices = parse_hdc_devices_output("127.0.0.1:5555\tUSB\tConnected\tMate 60 Pro\n");
+
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].state, "Connected");
+        assert_eq!(devices[0].model.as_deref(), Some("Mate 60 Pro"));
+    }
+
+    #[test]
+    fn parse_hdc_devices_output_accepts_space_separated_verbose_row() {
+        let devices = parse_hdc_devices_output("127.0.0.1:5555 TCP Connected localhost hdc\n");
+
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].serial, "127.0.0.1:5555");
+        assert_eq!(devices[0].state, "Connected");
+        assert_eq!(devices[0].model.as_deref(), Some("localhost"));
+    }
+
+    #[test]
+    fn parse_hdc_devices_output_accepts_documented_connection_states() {
+        let devices = parse_hdc_devices_output(
+            "serial-ready\tUSB\tReady\tPhone\thdc\n\
+             serial-unauth\tUSB\tUnauthorized\tPhone\thdc\n\
+             serial-offline\tUSB\tOffline\tPhone\thdc\n\
+             serial-unknown\tUSB\tUnknown\tPhone\thdc\n",
+        );
+
+        let states = devices
+            .iter()
+            .map(|device| (device.serial.as_str(), device.state.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states,
+            vec![
+                ("serial-ready", "Ready"),
+                ("serial-unauth", "Unauthorized"),
+                ("serial-offline", "Offline"),
+                ("serial-unknown", "Unknown"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_hdc_devices_output_treats_serial_only_row_with_marker_as_connected() {
+        let devices = parse_hdc_devices_output("127.0.0.1:5555\thdc\n");
+
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].serial, "127.0.0.1:5555");
+        assert_eq!(devices[0].state, "Connected");
     }
 
     #[test]

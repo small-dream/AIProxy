@@ -1498,6 +1498,12 @@ export const zhCNMessages: Messages = {
       adbProxyAddressHint: "当前将写入 Android 代理地址：{{proxyAddress}}",
       adbProxyBody:
         "如果 Android 手机通过 USB 连接到电脑，并且已开启 USB 调试，你可以直接通过 ADB 写入或清除系统 HTTP 代理，不必再手动进入 Wi-Fi 代理设置。",
+      adbProxyPermissionDeniedClear:
+        "Android 设备拒绝了通过 ADB 修改系统设置（缺少 WRITE_SECURE_SETTINGS 权限）。请在开发者选项中开启允许 USB 调试修改系统设置的开关（名称因厂商和系统版本而异，小米/红米通常为「USB 调试（安全设置）」，OPPO/一加/realme 通常为「禁止权限监控」），然后重试；或到手机的 WLAN → 当前网络 → 代理中手动关闭代理。",
+      adbProxyPermissionDeniedSet:
+        "Android 设备拒绝了通过 ADB 修改系统设置（缺少 WRITE_SECURE_SETTINGS 权限）。请在开发者选项中开启允许 USB 调试修改系统设置的开关（名称因厂商和系统版本而异，小米/红米通常为「USB 调试（安全设置）」，OPPO/一加/realme 通常为「禁止权限监控」），然后重试；或让手机与电脑连接同一 Wi-Fi，在手机的 WLAN → 当前网络 → 代理 → 手动中填写主机 {{host}}、端口 {{port}}。",
+      adbProxyPermissionHint:
+        "部分厂商系统需要先在开发者选项中允许 USB 调试修改系统设置，否则 ADB 写入代理会被系统拒绝；此时可在手机 WLAN 设置中手动配置代理。",
       adbProxyRequiresLocalIp: "需要先检测到本机局域网 IP，才能通过 ADB 设置 Android 代理。",
       adbProxyRequiresRunningProxy: "请先启动代理，之后才能通过 ADB 把 Android 代理指向当前电脑。",
       adbProxyTitle: "ADB 代理快捷设置",

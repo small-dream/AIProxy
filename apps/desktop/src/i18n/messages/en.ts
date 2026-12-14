@@ -1561,6 +1561,12 @@ export const enMessages = {
       adbProxyAddressHint: "Android proxy address that will be written: {{proxyAddress}}",
       adbProxyBody:
         "If your Android phone is connected over USB and USB debugging is enabled, you can write or clear the system HTTP proxy directly through ADB instead of opening Wi-Fi proxy settings manually.",
+      adbProxyPermissionDeniedClear:
+        'The Android device refused the ADB system-settings change (missing WRITE_SECURE_SETTINGS permission). In Developer options, enable the switch that lets USB debugging modify system settings (names vary by vendor and OS version: Xiaomi/Redmi usually call it "USB debugging (Security settings)", OPPO/OnePlus/realme call it "Disable permission monitoring"), then retry. Or turn the proxy off manually under WLAN → current network → Proxy on the phone.',
+      adbProxyPermissionDeniedSet:
+        'The Android device refused the ADB system-settings change (missing WRITE_SECURE_SETTINGS permission). In Developer options, enable the switch that lets USB debugging modify system settings (names vary by vendor and OS version: Xiaomi/Redmi usually call it "USB debugging (Security settings)", OPPO/OnePlus/realme call it "Disable permission monitoring"), then retry. Or connect the phone to the same Wi-Fi and set WLAN → current network → Proxy → Manual to host {{host}} and port {{port}}.',
+      adbProxyPermissionHint:
+        "Some vendor ROMs require you to allow USB debugging to modify system settings in Developer options first; otherwise the system rejects the ADB proxy write and you can configure the proxy manually in the phone's WLAN settings.",
       adbProxyRequiresLocalIp:
         "Detect a local network IP first before setting the Android proxy through ADB.",
       adbProxyRequiresRunningProxy:
