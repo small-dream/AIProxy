@@ -5,6 +5,8 @@ import {
   buildPendingComposedSessionDetail,
   markTimedOutPendingSession,
   PENDING_SESSION_TIMEOUT_MS,
+  upsertSessionSummaries,
+  upsertSessionSummary,
 } from "./session-cache.helpers";
 
 describe("markTimedOutPendingSession", () => {
@@ -54,6 +56,33 @@ describe("buildPendingComposedSessionDetail inline body size", () => {
     );
 
     expect(detail?.requestBody?.sizeBytes).toBe(6);
+  });
+});
+
+describe("upsertSessionSummaries", () => {
+  it("matches a run of single upserts, including repeated ids in one batch", () => {
+    const sessions = [
+      createSessionSummary({ id: "s1" }),
+      createSessionSummary({ id: "s2" }),
+      createSessionSummary({ id: "s3" }),
+    ];
+    const batch = [
+      createSessionSummary({ id: "s4", statusCode: 0 }),
+      createSessionSummary({ id: "s2", statusCode: 500 }),
+      createSessionSummary({ id: "s5" }),
+      createSessionSummary({ id: "s4", statusCode: 201 }),
+      createSessionSummary({ id: "s2", statusCode: 404 }),
+    ];
+
+    expect(upsertSessionSummaries(sessions, batch)).toEqual(
+      batch.reduce(upsertSessionSummary, sessions),
+    );
+  });
+
+  it("returns the same array for an empty batch", () => {
+    const sessions = [createSessionSummary({ id: "s1" })];
+
+    expect(upsertSessionSummaries(sessions, [])).toBe(sessions);
   });
 });
 

@@ -3397,9 +3397,10 @@ type SessionsRemovedEvent = string[];
 
 前端批量化行为：
 
-- `SessionsPage` 对 `session-upsert` 事件采用 100ms 缓冲窗口进行批量合并
-- 同一窗口内的多个 upsert 事件会合并为一次状态更新，避免高频事件（如突发流量）触发逐事件的 UI 刷新
-- 批量刷新时同步更新 Zustand 容器状态和 React Query 缓存
+- `useSessionEvents`（由 `AppShell` 挂载）对 `session-upsert` 与 `session-remove` 共用 100ms 缓冲窗口进行批量合并
+- 同一窗口内的多个 upsert / remove 事件会合并为一次状态更新，避免高频事件（如突发流量）触发逐事件的 UI 刷新。摘要缓存达到 15000 条上限后，每条新请求都会伴随一次淘汰（`session-remove`），逐事件处理会让 WebView 跟不上事件流、内存持续上涨
+- 批量刷新时先应用 remove、再应用 upsert，同步更新 Zustand 容器状态和 React Query 缓存；缓冲期间已被 remove 的会话不会被之前缓冲的 upsert 复活
+- `sessions-removed`、`sessions-cleared`、`sessions-restored` 立即生效
 
 触发时机：
 
@@ -3628,8 +3629,7 @@ type AutomationChangedEvent = {
 ## 8.3 缓存与同步策略
 
 - 会话详情按需加载
-- `session-upsert` 事件在 `SessionsPage` 中以 100ms 间隔批量处理，Zustand 容器状态与 React Query 缓存在同一次批量刷新中同步更新
-- `useSessionEvents` hook 已废弃，事件监听与批量合并逻辑已内联至 SessionsPage
+- `session-upsert` 与 `session-remove` 事件由 `useSessionEvents`（`AppShell` 挂载）以 100ms 间隔批量处理，Zustand 容器状态与 React Query 缓存在同一次批量刷新中同步更新
 - 规则、工作区、证书状态可用 Query 缓存
 - 长任务进度以事件流为准，不依赖轮询
 
