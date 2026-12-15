@@ -37,6 +37,18 @@ AIProxy 是面向开发者的跨平台代理调试工具。基于 Tauri 2 + Rust
 | 让 AI 分析请求前要反复导出 HAR、复制 cURL | Agent 通过 MCP 直接检索真实会话、提取字段、对比并引用 `sessionId` |
 | 担心抓包数据和自动化权限失控 | 数据留在本地；读取默认脱敏；写控制默认关闭；审计仅记录元数据 |
 
+## 终端与 CI 抓包
+
+从 Release 下载对应平台的 `aiproxy-headless` 压缩包，或运行 `cargo build --locked --release -p aiproxy-capture -p aiproxy-mcp`。将两个程序放在 PATH 中，用一个新的绝对路径替换 `DIR`：
+
+```text
+aiproxy-capture --data-dir DIR init
+aiproxy-capture --data-dir DIR agent-access enable
+aiproxy-capture --data-dir DIR run --port 0
+```
+
+测试客户端使用 stdout 中的 `proxyUrl`，MCP 客户端配置 `aiproxy-mcp --data-dir DIR`。无需运行桌面应用。HTTPS 默认透传，解密和权限设置见[无界面抓包指南](./apps/desktop/user-guides/zh-CN/agent-access.md)。
+
 ## AI Agent 接入
 
 把 AI 从「猜接口」变成「看证据」。在 **设置 → Agent 接入** 中启用本地 MCP 服务，一键写入 Codex、Claude Code、Cursor、Google Antigravity 或 DeepSeek Harness 的客户端配置，之后就可以围绕真实抓包工作。

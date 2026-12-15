@@ -1,0 +1,241 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aiproxy_capture_store::{
+    proxy_detail_to_row, proxy_summary_to_row, spill_session_bodies_to_disk, ws_message_to_row,
+};
+use aiproxy_db::{
+    body_store::BodyStore, connection::open_database_in, rusqlite::Connection, sessions,
+};
+use aiproxy_mcp::{status::write_headless_status, AppPaths};
+use aiproxy_proxy_core::{
+    start_loopback_proxy_server, ws::WsMessageData, ProxyConfig, ProxyManagers, ProxyRuntimeConfig,
+    ProxySessionDetail, SslProxyingConfig, StartedProxyServer, TlsManager,
+};
+use serde_json::json;
+use tokio::sync::oneshot;
+
+use crate::{cert_storage, load_ca, print_json, Result};
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
+
+pub async fn run(paths: AppPaths, port: u16, intercept_hosts: Vec<String>) -> Result<()> {
+    let db = Arc::new(Mutex::new(open_database_in(&paths.data_dir)?));
+    let bodies = Arc::new(BodyStore::new(paths.body_dir));
+    bodies.ensure_dir()?;
+    let tls = if intercept_hosts.is_empty() {
+        None
+    } else {
+        let storage = cert_storage(&paths.data_dir);
+        let root_ca = load_ca(&storage).map_err(|error| {
+            format!("load capture CA: {error}. Run aiproxy-capture ca init first.")
+        })?;
+        storage.ensure_secure_permissions()?;
+        let server_config = root_ca
+            .create_server_config(&storage, Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()]))?;
+        Some(Arc::new(TlsManager {
+            root_ca,
+            storage: Arc::new(storage),
+            server_config,
+            http2_enabled: true,
+        }))
+    };
+    let ssl_proxying = tls.as_ref().map(|_| {
+        Arc::new(SslProxyingConfig {
+            include_enabled: true,
+            include: intercept_hosts.into(),
+            ..Default::default()
+        })
+    });
+    let config = ProxyConfig {
+        runtime: ProxyRuntimeConfig {
+            port,
+            ssl_enabled: tls.is_some(),
+            http2_enabled: Some(true),
+            verify_upstream_tls: true,
+            tls_verify_hosts: Arc::from([]),
+            ssl_blind_hosts: Arc::from([]),
+            upstream_proxy: None,
+            ssl_proxying,
+        },
+        workspace_id: None,
+        event_emitter: None,
+    };
+    let managers = ProxyManagers {
+        tls,
+        breakpoint: None,
+        rewrite: None,
+        map: None,
+        script: None,
+        throttle: None,
+        dns: None,
+    };
+    let mut shutdown_signal = std::pin::pin!(shutdown_signal());
+    // Poll handlers once so they are installed before a CI client sees readiness.
+    tokio::select! {
+        biased;
+        result = &mut shutdown_signal => return result.map_err(Into::into),
+        _ = std::future::ready(()) => {}
+    }
+    write_headless_status(&paths.data_dir, None)?;
+    let StartedProxyServer {
+        bound_port,
+        server_handle,
+        mut session_receiver,
+        mut ws_message_receiver,
+        mut encrypted_tunnel_receiver,
+    } = start_loopback_proxy_server(config, managers).await?;
+    let proxy_url = format!("http://127.0.0.1:{bound_port}");
+    let (stop_writer, mut stop_requested) = oneshot::channel();
+    let mut writer = tokio::spawn(async move {
+        let mut stopping = false;
+        let mut sessions_open = true;
+        let mut frames_open = true;
+        let mut tunnels_open = true;
+        while sessions_open || frames_open || tunnels_open {
+            // The proxy enqueues the 101 session before producing frames. Drain
+            // session rows first so SQLite's foreign key holds for the frames.
+            let event = tokio::select! {
+                biased;
+                _ = &mut stop_requested, if !stopping => {
+                    stopping = true;
+                    session_receiver.close();
+                    ws_message_receiver.close();
+                    encrypted_tunnel_receiver.close();
+                    continue;
+                }
+                item = session_receiver.recv(), if sessions_open => match item {
+                    Some(session) => Captured::Session(Box::new(session)),
+                    None => { sessions_open = false; continue; }
+                },
+                item = ws_message_receiver.recv(), if frames_open => match item {
+                    Some(frame) => Captured::Frame(frame),
+                    None => { frames_open = false; continue; }
+                },
+                item = encrypted_tunnel_receiver.recv(), if tunnels_open => {
+                    // Blind tunnel telemetry belongs to the desktop's transient cache.
+                    tunnels_open = item.is_some();
+                    continue;
+                },
+            };
+            let mut earlier_sessions = Vec::new();
+            if matches!(event, Captured::Frame(_)) {
+                // A 101 can be queued between select polling the session and frame
+                // receivers. It is visible by the time we dequeue its frame.
+                for _ in 0..session_receiver.len() {
+                    if let Ok(session) = session_receiver.try_recv() {
+                        earlier_sessions.push(session);
+                    }
+                }
+            }
+            let db = Arc::clone(&db);
+            let bodies = Arc::clone(&bodies);
+            tokio::task::spawn_blocking(move || {
+                let db = db.lock().map_err(|_| "capture database lock is poisoned")?;
+                for session in earlier_sessions {
+                    persist_session(&db, &bodies, session)?;
+                }
+                match event {
+                    Captured::Session(session) => persist_session(&db, &bodies, *session),
+                    Captured::Frame(frame) => Ok(sessions::insert_ws_message(
+                        &db,
+                        &ws_message_to_row(&frame),
+                    )?),
+                }
+            })
+            .await??;
+        }
+        Ok::<_, crate::Error>(())
+    });
+
+    let mut writer_finished = false;
+    let ready = write_headless_status(&paths.data_dir, Some(&proxy_url))
+        .map_err(crate::Error::from)
+        .and_then(|()| {
+            print_json(json!({"event": "ready", "proxyUrl": proxy_url, "dataDir": paths.data_dir}))
+        });
+    let outcome = match ready {
+        Err(error) => Err(error),
+        Ok(()) => {
+            let mut heartbeat = tokio::time::interval_at(
+                tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+                HEARTBEAT_INTERVAL,
+            );
+            loop {
+                tokio::select! {
+                    result = &mut shutdown_signal => break result.map_err(Into::into),
+                    result = &mut writer => {
+                        writer_finished = true;
+                        break match result {
+                            Ok(Ok(())) => Err("capture channels closed unexpectedly".into()),
+                            Ok(Err(error)) => Err(format!("capture storage failed: {error}").into()),
+                            Err(error) => Err(format!("capture writer failed: {error}").into()),
+                        };
+                    },
+                    _ = heartbeat.tick() => {
+                        if let Err(error) = write_headless_status(&paths.data_dir, Some(&proxy_url)) {
+                            break Err(format!("publish capture heartbeat: {error}").into());
+                        }
+                    },
+                }
+            }
+        }
+    };
+
+    let drain = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
+        server_handle.shutdown().await;
+        let _ = stop_writer.send(());
+        if !writer_finished {
+            (&mut writer).await??;
+        }
+        Ok::<_, crate::Error>(())
+    })
+    .await;
+    if drain.is_err() {
+        writer.abort();
+    }
+    let stopped = write_headless_status(&paths.data_dir, None);
+    outcome?;
+    drain.map_err(|_| "timed out while draining captured traffic")??;
+    stopped?;
+    Ok(())
+}
+
+enum Captured {
+    Session(Box<ProxySessionDetail>),
+    Frame(WsMessageData),
+}
+
+fn persist_session(
+    db: &Connection,
+    bodies: &BodyStore,
+    mut session: ProxySessionDetail,
+) -> Result<()> {
+    spill_session_bodies_to_disk(&mut session, bodies)
+        .map_err(|error| format!("store captured body: {error}"))?;
+    let summary = proxy_summary_to_row(&session.summary);
+    let detail = proxy_detail_to_row(&session, bodies);
+    sessions::upsert_session(db, &summary, &detail)?;
+    Ok(())
+}
+
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = ctrl_break.recv() => Ok(()),
+        }
+    }
+}

@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -10,22 +11,25 @@ const STALE_AFTER_SECONDS: i64 = 120;
 pub struct CaptureStatus {
     pub status: &'static str,
     pub updated_at: Option<String>,
+    /// Desktop process only, independent of standalone capture.
     pub app_running: bool,
+    pub proxy_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StatusFile {
+    runtime_kind: Option<String>,
     #[serde(default)]
     app_running: bool,
     #[serde(default)]
     capturing: bool,
     updated_at: Option<String>,
+    proxy_url: Option<String>,
 }
 
-/// Read the desktop heartbeat written to the data directory. A missing,
-/// unreadable, or stale file is `unknown`; a fresh file with `app_running` and
-/// `capturing` false is `stopped`. The MCP server never guesses live capture.
+/// Read the capture heartbeat. A missing, unreadable or stale file is `unknown`.
+/// Desktop capture requires a running app; standalone capture has no desktop.
 pub fn read_capture_status(data_dir: &Path) -> CaptureStatus {
     let path = data_dir.join(STATUS_FILE_NAME);
     let Ok(contents) = std::fs::read_to_string(&path) else {
@@ -33,6 +37,7 @@ pub fn read_capture_status(data_dir: &Path) -> CaptureStatus {
             status: "unknown",
             updated_at: None,
             app_running: false,
+            proxy_url: None,
         };
     };
     let Ok(file) = serde_json::from_str::<StatusFile>(&contents) else {
@@ -40,6 +45,7 @@ pub fn read_capture_status(data_dir: &Path) -> CaptureStatus {
             status: "unknown",
             updated_at: None,
             app_running: false,
+            proxy_url: None,
         };
     };
     let updated_at = file.updated_at.clone();
@@ -48,9 +54,13 @@ pub fn read_capture_status(data_dir: &Path) -> CaptureStatus {
             status: "unknown",
             updated_at,
             app_running: false,
+            proxy_url: None,
         };
     }
-    let status = if file.app_running && file.capturing {
+    // Older standalone writers set appRunning=true and omitted runtimeKind.
+    let headless = file.runtime_kind.as_deref() == Some("headless")
+        || aiproxy_db::connection::is_headless_dir(data_dir);
+    let status = if (headless || file.app_running) && file.capturing {
         "running"
     } else {
         "stopped"
@@ -58,8 +68,27 @@ pub fn read_capture_status(data_dir: &Path) -> CaptureStatus {
     CaptureStatus {
         status,
         updated_at,
-        app_running: file.app_running,
+        app_running: !headless && file.app_running,
+        proxy_url: file.proxy_url,
     }
+}
+
+/// Publish an atomic heartbeat for the dedicated capture process.
+pub fn write_headless_status(data_dir: &Path, proxy_url: Option<&str>) -> io::Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(data_dir)?;
+    serde_json::to_writer(
+        &mut temporary,
+        &serde_json::json!({
+            "runtimeKind": "headless",
+            "appRunning": false,
+            "capturing": proxy_url.is_some(),
+            "proxyUrl": proxy_url,
+            "updatedAt": Utc::now().to_rfc3339(),
+        }),
+    )?;
+    temporary.write_all(b"\n")?;
+    temporary.persist(data_dir.join(STATUS_FILE_NAME))?;
+    Ok(())
 }
 
 fn is_fresh(updated_at: Option<&str>) -> bool {
@@ -70,7 +99,7 @@ fn is_fresh(updated_at: Option<&str>) -> bool {
         return false;
     };
     let age = Utc::now().signed_duration_since(timestamp.with_timezone(&Utc));
-    age.num_seconds() <= STALE_AFTER_SECONDS
+    (0..=STALE_AFTER_SECONDS).contains(&age.num_seconds())
 }
 
 #[cfg(test)]
@@ -86,6 +115,38 @@ mod tests {
             "updatedAt": updated_at,
         });
         std::fs::write(dir.join(STATUS_FILE_NAME), payload.to_string()).unwrap();
+    }
+
+    #[test]
+    fn headless_status_round_trips_and_clears_the_proxy_url_on_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = "http://127.0.0.1:32123";
+        write_headless_status(dir.path(), Some(proxy)).unwrap();
+        let live = read_capture_status(dir.path());
+        let heartbeat: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(STATUS_FILE_NAME)).unwrap())
+                .unwrap();
+        assert_eq!(heartbeat["runtimeKind"], "headless");
+        assert_eq!(heartbeat["appRunning"], false);
+        assert!(!live.app_running);
+        assert_eq!(live.status, "running");
+        assert_eq!(live.proxy_url.as_deref(), Some(proxy));
+        write_headless_status(dir.path(), None).unwrap();
+        let stopped = read_capture_status(dir.path());
+        assert_eq!(stopped.status, "stopped");
+        assert_eq!(stopped.proxy_url, None);
+    }
+
+    #[test]
+    fn legacy_headless_heartbeat_does_not_imply_a_desktop_process() {
+        use aiproxy_db::connection::{mark_headless_dir, DataDirOwner};
+        let dir = tempfile::tempdir().unwrap();
+        let owner = DataDirOwner::claim(dir.path()).unwrap().unwrap();
+        mark_headless_dir(dir.path(), &owner).unwrap();
+        write_status(dir.path(), true, true, Utc::now().to_rfc3339());
+        let live = read_capture_status(dir.path());
+        assert_eq!(live.status, "running");
+        assert!(!live.app_running);
     }
 
     #[test]

@@ -1,10 +1,62 @@
 use rusqlite::{Connection, OpenFlags};
 
 use crate::DbError;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 
 const DB_DIR_NAME: &str = "aiproxy";
 const DB_FILE_NAME: &str = "aiproxy.db";
+
+pub const DATA_DIR_LOCK_FILE: &str = "desktop-instance.lock";
+const HEADLESS_MARKER: &str = ".aiproxy-headless";
+
+pub fn is_headless_dir(directory: &Path) -> bool {
+    directory.join(HEADLESS_MARKER).is_file()
+}
+
+/// Mark a new directory while the caller holds its ownership lock.
+pub fn mark_headless_dir(directory: &Path, _owner: &DataDirOwner) -> io::Result<()> {
+    if is_headless_dir(directory) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(directory)? {
+        if entry?.file_name() != DATA_DIR_LOCK_FILE {
+            return Err(io::Error::other(
+                "headless capture needs a new data directory",
+            ));
+        }
+    }
+    File::options()
+        .write(true)
+        .create_new(true)
+        .open(directory.join(HEADLESS_MARKER))?;
+    Ok(())
+}
+
+/// Keep the lock file across exits. Removing its name would allow a second inode to be locked.
+pub struct DataDirOwner {
+    _lock: File,
+}
+
+impl DataDirOwner {
+    pub fn claim(directory: &Path) -> io::Result<Option<Self>> {
+        fs::create_dir_all(directory)?;
+        let mut options = File::options();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(directory.join(DATA_DIR_LOCK_FILE))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _lock: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
 
 /// Resolve the database directory under the platform app data directory.
 pub fn resolve_db_dir() -> Result<PathBuf, DbError> {
@@ -229,9 +281,12 @@ pub(crate) fn table_has_columns(
 /// Open (or create) the SQLite database, enable WAL mode and foreign keys,
 /// and run pending migrations.
 pub fn open_database() -> Result<Connection, DbError> {
-    let db_dir = resolve_db_dir()?;
-    std::fs::create_dir_all(&db_dir).map_err(DbError::Io)?;
+    open_database_in(&resolve_db_dir()?)
+}
 
+/// Open and migrate the writable database in an explicit data directory.
+pub fn open_database_in(db_dir: &Path) -> Result<Connection, DbError> {
+    std::fs::create_dir_all(db_dir).map_err(DbError::Io)?;
     let db_path = db_dir.join(DB_FILE_NAME);
     let conn = Connection::open(&db_path).map_err(|e| {
         DbError::Connection(format!(

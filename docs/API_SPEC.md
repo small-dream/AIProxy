@@ -2964,6 +2964,21 @@ type AgentAuditLog = {
 };
 ```
 
+### 独立抓包 CLI 与 MCP 只读契约
+
+`aiproxy-capture --data-dir <绝对路径> <子命令>` 仅操作独立数据目录。成功返回 0，参数、启动、写入或收尾失败在 stderr 报错并非零退出。stdout 使用单行 JSON。Windows 上 `init`、`run` 的 `dataDir` 与 `ca init` 的 `certPath` 对普通本地盘符路径使用可直接粘贴的形式；必须保留扩展前缀的特殊路径不做强制转换。
+
+| 子命令 | 行为 |
+| --- | --- |
+| `init` | 初始化空目录，创建 `.aiproxy-headless`、数据库和 Body 目录，输出 `dataDir`。重复执行保留历史及权限。 |
+| `agent-access enable` / `agent-access disable` | 开关只读访问并返回 `enabled`，默认关闭，允许在抓包期间执行，下一次调用重新读配置。 |
+| `ca init` | 生成或复用专用根证书，输出 `certPath`，不修改系统信任。 |
+| `run [--port 8888] [--intercept-host HOST]...` | 仅绑定 `127.0.0.1`，端口 0 由 OS 分配。默认 CONNECT 透传；仅解密明确列出的主机，内置排除优先，校验上游证书。就绪输出 `{"event":"ready","proxyUrl":"http://127.0.0.1:8888","dataDir":"/absolute/path"}`。Ctrl+C、Unix SIGTERM 或 Windows Ctrl+Break 停止监听并限时排空写入。 |
+
+`aiproxy-mcp --data-dir <同一目录>` 在独立模式下仅接受该目录内的权限配置。`tools/list` 与 `tools/call` 使用同一清单：`get_app_status`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`compare_sessions`、`get_insights`。未授权返回 `AGENT_ACCESS_DISABLED`，清单外工具返回 `FEATURE_NOT_AVAILABLE`。始终禁止原文权限、临时授权和控制写入，沿用 4.1 的输出预算、脱敏与元数据审计。
+
+独立模式 `get_app_status.data`：`runtimeKind: "headless"`、`appRunning: false`（无桌面）、`controlAvailable: false`，`capture` 含 `status`、`updatedAt` 和 `proxyUrl`（停止或过期时为 null）。每 30 秒更新心跳；正常停止为 `stopped`，缺失、无效或超过 120 秒的心跳为 `unknown`，历史会话仍可查询。下文关于自动拉起、审批和控制的约定只适用于桌面模式。
+
 ### MCP stdio tool contract
 
 `aiproxy-mcp` 当前工具契约版本为 `4.1`，共 41 个工具：

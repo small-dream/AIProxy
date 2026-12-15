@@ -254,6 +254,12 @@ async fn resolve_descriptor(
     paths: &AppPaths,
     allow_launch: bool,
 ) -> Result<ControlDescriptor, ToolError> {
+    if aiproxy_db::connection::is_headless_dir(&paths.data_dir) {
+        return Err(ToolError::new(
+            "FEATURE_NOT_AVAILABLE",
+            "Headless capture is controlled in the terminal.",
+        ));
+    }
     let deadline = tokio::time::Instant::now() + CONTROL_REPAIR_TIMEOUT;
     loop {
         match read_descriptor(&paths.data_dir) {
@@ -716,6 +722,12 @@ pub async fn try_control(
     paths: &AppPaths,
     operation: ControlOperation,
 ) -> Result<Value, ToolError> {
+    if aiproxy_db::connection::is_headless_dir(&paths.data_dir) {
+        return Err(ToolError::new(
+            "FEATURE_NOT_AVAILABLE",
+            "Headless capture is controlled in the terminal.",
+        ));
+    }
     let descriptor = match read_descriptor(&paths.data_dir) {
         Ok(descriptor) => descriptor,
         Err(error) if descriptor_file_exists(paths) => {

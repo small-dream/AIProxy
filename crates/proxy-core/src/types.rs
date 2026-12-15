@@ -43,7 +43,11 @@ pub struct ProxyRuntimeConfig {
 
 impl ProxyRuntimeConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.port == 0 {
+        self.validate_for_listener(false)
+    }
+
+    pub(crate) fn validate_for_listener(&self, allow_ephemeral_port: bool) -> Result<(), String> {
+        if self.port == 0 && !allow_ephemeral_port {
             return Err("proxy port must be greater than zero".to_string());
         }
 

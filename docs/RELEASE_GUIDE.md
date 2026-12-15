@@ -57,6 +57,8 @@ cargo test --workspace
 
 > MCP 集成测试会启动本地 sidecar。先构建 debug sidecar，避免测试误用 `target/debug` 中遗留的旧版本。
 
+独立抓包包：三端原生 CI 使用 `cargo build --locked -p aiproxy-capture -p aiproxy-mcp` 和 `python scripts/test-headless-capture.py target/debug` 验证，需要 Python 3 和 OpenSSL 命令行。Windows 的 CI 和发布任务先用 `scripts/resolve-headless-openssl.ps1` 检查 PATH、常见安装目录和 Git for Windows 中的 OpenSSL，将通过 `version` 检查的路径写入 `AIPROXY_TEST_OPENSSL`；也可在本地用 `--openssl` 显式指定。无控制台的 Windows 环境会记录跳过 Ctrl+Break 优雅退出检查，其余冒烟用例继续运行。发布工作流对 release 二进制重复验证，核对两个程序的 `--version` 与 tag 后生成 `aiproxy-headless-<tag>-<平台>-<架构>.zip`，随 Release 发布，不进入桌面自动更新清单。包内含两个可执行文件、托管 Skill 和双语使用指南。解压时保留 Unix 可执行权限。
+
 如果只想先验证桌面端，也可以执行：
 
 ```bash

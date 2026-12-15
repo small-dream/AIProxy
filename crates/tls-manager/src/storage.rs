@@ -58,15 +58,20 @@ impl CertStorage {
     pub fn resolve() -> Result<Self, TlsManagerError> {
         let data_dir = dirs::data_dir()
             .ok_or_else(|| TlsManagerError::StorageError("cannot resolve app data dir".into()))?;
-        let cert_dir = data_dir.join(CERT_DIR_NAME).join(CERT_SUBDIR);
-        Ok(Self {
+        Ok(Self::in_directory(
+            data_dir.join(CERT_DIR_NAME).join(CERT_SUBDIR),
+        ))
+    }
+
+    pub fn in_directory(cert_dir: PathBuf) -> Self {
+        Self {
             root_cert_install_path: cert_dir.join(ROOT_CERT_INSTALL_FILE),
             root_cert_path: cert_dir.join(ROOT_CERT_FILE),
             root_key_path: cert_dir.join(ROOT_KEY_FILE),
             cert_dir,
             host_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap()))),
             inflight: Arc::new(Mutex::new(HashMap::new())),
-        })
+        }
     }
 
     /// Create a CertStorage backed by a unique temporary directory (for testing).

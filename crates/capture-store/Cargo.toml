@@ -1,0 +1,10 @@
+[package]
+name = "aiproxy-capture-store"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+aiproxy-db = { path = "../db" }
+aiproxy-proxy-core = { path = "../proxy-core" }
+serde_json = "1"

@@ -4,6 +4,25 @@ Agent 接入让 Codex、Claude Code、Cursor、Google Antigravity 和 DeepSeek H
 
 当 AIProxy 自身出现设置、证书、抓包、系统代理或 Agent 接入故障时，也可以让 Agent 调用 `diagnose_ai_proxy_issue`，获取受限的状态与日志摘要、可能原因和解决步骤。该能力用于 AIProxy 故障诊断，不替代应用流量的会话分析。
 
+## 终端与 CI：无界面抓包
+
+解压本机平台的 `aiproxy-headless` 包，把两个程序加入 PATH。以下 `DIR` 均替换为同一个新的、仅本人可访问的绝对路径，例如 `D:\capture\case-1` 或 `/home/me/capture/case-1`，不要使用桌面数据目录。
+
+```text
+aiproxy-capture --data-dir DIR init
+aiproxy-capture --data-dir DIR agent-access enable
+aiproxy-capture --data-dir DIR run --port 0
+```
+
+1. 读取 stdout 的 `ready` JSON，把 `proxyUrl` 设为测试客户端的 HTTP 和 HTTPS 代理。代理仅监听本机，不改系统代理。端口 `0` 自动分配，省略时使用 `8888`。同一目录只能运行一个抓包进程。
+2. 在 MCP 客户端新建本地 stdio 服务，命令为 `aiproxy-mcp` 的绝对路径，参数为 `["--data-dir", "DIR"]`。重载后可以问：“等待下一条失败请求，引用 sessionId 说明原因。”`runtimeKind=headless` 时桌面和控制通道均为关闭状态，这是正常的。
+3. HTTPS 默认透传。只对授权测试主机解密时，先停止抓包，运行 `aiproxy-capture --data-dir DIR ca init`，只让测试客户端信任 `certPath` 指向的公开证书。再用 `run --port 0 --intercept-host api.example.test` 启动，多个主机重复传参。不接受通配符，内置排除优先。上游证书必须有效；不自动安装证书，勿共享 CA 私钥。
+4. Ctrl+C 或 Unix SIGTERM 停止，等待写入结束。历史会话保留，重复 `init` 不清空。心跳超过 120 秒后为 `unknown`，不要将历史数据当作实时抓包。
+
+Agent 接入默认关闭。启用后只读会话元数据、脱敏正文和 WebSocket 消息，不能读取原文、启停代理、重放或改规则。运行 `aiproxy-capture --data-dir DIR agent-access disable` 可在抓包期间撤销，下一次调用生效。**本地文件可能含原始凭据，模型服务商会收到所查询的内容。** 限制目录访问，测试结束后妥善清理，不要上传抓包目录或私钥。以下桌面入口、自动启动与审批说明不适用于此模式。
+
+**Windows 目录权限：** `init` 不会自动将数据目录限制为当前用户。SQLite 数据库、Body 文件和 CA 私钥默认继承目录权限。首次抓包前请在文件夹“属性 → 安全”中确认访问权限，避免使用共享目录。`agent-access disable` 仅关闭 MCP 访问，不会改变文件权限。
+
 ## 功能定位
 
 - MCP 服务以本地标准输入输出后台服务运行，不开放网络端口。

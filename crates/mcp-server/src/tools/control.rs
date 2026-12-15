@@ -102,6 +102,23 @@ pub fn action_summary(operation: &ControlOperation) -> String {
 
 pub async fn get_app_status(state: &AppContext) -> ToolResult {
     state.config()?;
+    if state.is_headless() {
+        let capture = read_capture_status(&state.paths.data_dir);
+        return Ok((
+            json!({
+                "runtimeKind": "headless",
+                "appRunning": capture.app_running,
+                "controlAvailable": false,
+                "capture": {
+                    "status": capture.status,
+                    "updatedAt": capture.updated_at,
+                    "proxyUrl": capture.proxy_url,
+                },
+                "nextSteps": ["Start or stop capture in the terminal with aiproxy-capture."],
+            }),
+            ToolMeta::new(false, false, None),
+        ));
+    }
     match try_control(&state.paths, ControlOperation::GetStatus).await {
         Ok(mut value) => {
             value["controlAvailable"] = json!(true);

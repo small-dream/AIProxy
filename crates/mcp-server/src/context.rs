@@ -134,16 +134,27 @@ impl AppContext {
         probe.clone()
     }
 
+    pub fn is_headless(&self) -> bool {
+        aiproxy_db::connection::is_headless_dir(&self.paths.data_dir)
+    }
+
     pub fn config(&self) -> Result<AgentAccessConfig, ToolError> {
-        let config = read_config(&self.paths.config_path).map_err(|error| match error {
-            ConfigReadError::Missing => ToolError::disabled(),
+        let disabled = || {
+            if self.is_headless() {
+                ToolError::new("AGENT_ACCESS_DISABLED", "Enable read-only access with aiproxy-capture agent-access enable for this data directory.")
+            } else {
+                ToolError::disabled()
+            }
+        };
+        let config = self.config_for_doctor().map_err(|error| match error {
+            ConfigReadError::Missing => disabled(),
             ConfigReadError::Invalid(message) => ToolError::new(
                 "AGENT_ACCESS_DISABLED",
                 format!("Agent Access configuration is invalid: {message}"),
             ),
         })?;
         if !config.enabled {
-            return Err(ToolError::disabled());
+            return Err(disabled());
         }
         Ok(config)
     }
@@ -188,7 +199,19 @@ impl AppContext {
     }
 
     pub fn config_for_doctor(&self) -> Result<AgentAccessConfig, ConfigReadError> {
-        read_config(&self.paths.config_path)
+        if !self.is_headless() {
+            return read_config(&self.paths.config_path);
+        }
+        // A desktop or externally supplied config cannot elevate this mode.
+        let mut config = read_config(&self.paths.data_dir.join("agent-access.json"))?;
+        config.permissions = crate::config::AgentAccessPermissions {
+            read_sessions: config.permissions.read_sessions,
+            read_bodies: config.permissions.read_bodies,
+            read_web_socket: config.permissions.read_web_socket,
+            ..Default::default()
+        };
+        config.grant_request_policy.clear();
+        Ok(config)
     }
 
     pub fn freshness(&self) -> Freshness {
@@ -358,7 +381,11 @@ impl AppContext {
         match &config {
             Ok(value) if !value.enabled => issues.push(json!({
                 "code": "AGENT_ACCESS_DISABLED",
-                "message": "Agent Access is disabled. Enable it in AIProxy Settings > Agent Access.",
+                "message": if self.is_headless() {
+                    "Agent Access is disabled. Use aiproxy-capture --data-dir DIR agent-access enable."
+                } else {
+                    "Agent Access is disabled. Enable it in AIProxy Settings > Agent Access."
+                },
             })),
             Err(error) => issues.push(json!({
                 "code": "AGENT_ACCESS_CONFIG_INVALID",
@@ -380,7 +407,7 @@ impl AppContext {
                 "schemaCompatible": schema_compatible,
                 "capabilities": capabilities.map(capabilities_json),
                 "permissions": permissions,
-                "availableTools": available_tools(),
+                "availableTools": if self.is_headless() { crate::server::HEADLESS_TOOLS.to_vec() } else { available_tools() },
             },
         });
         if let Some(error) = &probe.startup_error {
@@ -475,6 +502,38 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("aiproxy_mcp_ctx_{name}_{unique}"));
         std::fs::create_dir_all(&directory).unwrap();
         AppPaths::resolve(Some(directory), None).unwrap()
+    }
+
+    #[test]
+    fn headless_access_ignores_external_config_and_never_grants_control_or_raw_reads() {
+        use crate::config::write_config;
+        use aiproxy_db::connection::{mark_headless_dir, DataDirOwner};
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let owner = DataDirOwner::claim(&data_dir).unwrap().unwrap();
+        mark_headless_dir(&data_dir, &owner).unwrap();
+        let config_path = root.path().join("custom.json");
+        let paths = AppPaths::resolve(Some(data_dir.clone()), Some(config_path.clone())).unwrap();
+        let mut config = AgentAccessConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.permissions.control_capture = true;
+        config.permissions.read_raw_bodies = true;
+        config.permissions.read_web_socket = true;
+        write_config(&config_path, &config).unwrap();
+        let context = AppContext::new(paths);
+        assert_eq!(context.config().unwrap_err().code, "AGENT_ACCESS_DISABLED");
+        write_config(&data_dir.join("agent-access.json"), &config).unwrap();
+        let effective = context.config().unwrap();
+        assert!(effective.permissions.read_web_socket);
+        assert!(!effective.permissions.control_capture);
+        assert!(!effective.permissions.read_raw_bodies);
+        assert!(effective.grant_request_policy.is_empty());
+        assert_eq!(
+            context.doctor_result()["data"]["availableTools"],
+            json!(crate::server::HEADLESS_TOOLS)
+        );
     }
 
     // P1-8: the sidecar is long-lived and its error message tells the user to

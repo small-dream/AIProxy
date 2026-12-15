@@ -41,6 +41,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "aiproxy-capture"
+version = "0.13.1"
+dependencies = [
+ "aiproxy-capture-store",
+ "aiproxy-db",
+ "aiproxy-mcp",
+ "aiproxy-proxy-core",
+ "aiproxy-tls-manager",
+ "clap",
+ "dunce",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "aiproxy-capture-store"
+version = "0.13.1"
+dependencies = [
+ "aiproxy-db",
+ "aiproxy-proxy-core",
+ "serde_json",
+]
+
+[[package]]
 name = "aiproxy-db"
 version = "0.13.1"
 dependencies = [
@@ -59,6 +85,7 @@ name = "aiproxy-desktop"
 version = "0.13.1"
 dependencies = [
  "aiproxy-agent-control",
+ "aiproxy-capture-store",
  "aiproxy-db",
  "aiproxy-mcp",
  "aiproxy-proxy-core",

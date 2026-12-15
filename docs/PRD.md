@@ -261,6 +261,10 @@ flowchart LR
 - 支持逐域名的 SSL 代理策略（对标 Charles SSL Proxying Settings）：include / exclude 两级列表决定哪些域名解密，未解密的域名仍正常盲转发。每个列表带总开关、每条规则带独立开关，可随时在「只看某个域名」与「解密全部」之间切换而无需删除/重加规则。默认解密全部并预置一份已知使用证书绑定的域名排除表，使 TikTok、iCloud 等 App 在开启抓包时仍可正常使用
 - 支持发现被 Include 白名单挡在解密之外的域名 — `已实现`：开启 Include 总开关后，未命中启用规则的盲转发 CONNECT 会在 Sessions 左侧进入独立的 **Encrypted** 分组（按规范化 `host:port` 聚合），右侧 Overview 展示未解密原因、连接状态与双向流量，并可通过右键菜单将该域名加入 Include。该能力只覆盖 Include 未命中，Exclude、`sslBlindHosts` 与全局关闭 SSL 解密仍刻意排除在外。记录仅保留在本次应用运行期间，随会话清空一起清除
 
+#### 9.1.1 独立抓包与 Agent 只读分析
+
+开发者可在 Windows、macOS、Linux 终端或 CI 前台运行 `aiproxy-capture`，无需桌面环境。测试客户端显式使用本机代理。支持 HTTP、WebSocket 和按主机选择的 HTTPS 解密；不接管系统代理，不自动安装证书。每次测试可使用独立目录，停止和重启均保留会话。用户通过终端授权后，现有 MCP 客户端可以等待新请求、查看脱敏字段并引用会话 ID；不能通过 MCP 启停抓包或写入规则。
+
 ### 9.2 会话列表
 
 - 支持实时流式追加
@@ -466,7 +470,7 @@ flowchart LR
 - Codex / Claude Code / Cursor / Google Antigravity / DeepSeek Harness 五客户端配置指引；均使用用户级全局配置，Claude Code 写入 `.claude.json`（遵循 `CLAUDE_CONFIG_DIR`），Antigravity 写入 `~/.gemini/config/mcp_config.json`，DeepSeek Harness 写入 `$DSH_HOME/cordis.patch.yml` 的受管 insert 段（默认 `~/.dsh/cordis.patch.yml`，遵循 `DSH_HOME`）
 - 连接前选择权限预设（只读分析（默认值）/ 完全控制 / 自定义），新配置默认“只读分析”；首次选择“自定义”复制只读分析，预设只填写权限草稿且必须精确匹配，Body 关闭时提示 Agent 无法分析响应体
 - MCP 结果 `meta` 返回 `latestSessionAt`、`captureStatus` 与 `captureUpdatedAt`，让 Agent 能说明“数据截止 12:03”而不是假装实时
-- Agent Skill 使用英文 canonical 正文 + 中英双语触发词，并在 frontmatter 中版本化；当前 Skill 版本为 `4.3`
+- Agent Skill 使用英文 canonical 正文 + 中英双语触发词，并在 frontmatter 中版本化；当前 Skill 版本为 `4.4`
 - AIProxy 管理的旧 Skill 在应用启动时自动升级；缺失文件不创建、自定义 Skill 不覆盖，旧版应用不会降级更新版 Skill
 - 默认脱敏，支持 JWT/PII/设备 ID 格式识别与稳定哈希关联；`readRawBodies` 为独立高风险开关
 - 明确数据流向：AIProxy 不上传抓包，但 Agent 读取后会把内容发送给对应模型服务商；`始终允许` 的控制操作不弹应用内确认，`请求时询问` 的控制必须先通过全局审批卡；删除类和撤销证书信任仍要求当前对话明确请求
@@ -481,7 +485,6 @@ flowchart LR
 - Agent 读取或修改自己的 Agent Access 权限、MCP 客户端配置或 Skill
 - 未经确认或备份地覆盖用户已有客户端配置
 - 在应用内提供通用聊天框
-
 
 ## 10. 非功能需求
 

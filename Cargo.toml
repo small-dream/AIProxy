@@ -2,6 +2,8 @@
 members = [
   "apps/desktop/src-tauri",
   "crates/agent-control",
+  "crates/capture-cli",
+  "crates/capture-store",
   "crates/db",
   "crates/mcp-server",
   "crates/proxy-core",

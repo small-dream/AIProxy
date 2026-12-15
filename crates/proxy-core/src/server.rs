@@ -77,16 +77,34 @@ pub async fn start_proxy_server(
     config: ProxyConfig,
     managers: ProxyManagers,
 ) -> Result<StartedProxyServer, String> {
-    config.runtime.validate()?;
+    start_proxy_server_at(config, managers, DEFAULT_BIND_ADDRESS).await
+}
 
-    let bind_addr: &str = DEFAULT_BIND_ADDRESS;
-    let listener = TcpListener::bind((bind_addr, config.runtime.port))
+/// Start an explicit loopback proxy, permitting an ephemeral port.
+pub async fn start_loopback_proxy_server(
+    config: ProxyConfig,
+    managers: ProxyManagers,
+) -> Result<StartedProxyServer, String> {
+    start_proxy_server_at(config, managers, "127.0.0.1").await
+}
+
+async fn start_proxy_server_at(
+    mut config: ProxyConfig,
+    managers: ProxyManagers,
+    bind_addr: &str,
+) -> Result<StartedProxyServer, String> {
+    let port = config.runtime.port;
+    config
+        .runtime
+        .validate_for_listener(bind_addr != DEFAULT_BIND_ADDRESS)?;
+    let listener = TcpListener::bind((bind_addr, port))
         .await
-        .map_err(|error| format_listener_bind_error(bind_addr, config.runtime.port, &error))?;
+        .map_err(|error| format_listener_bind_error(bind_addr, port, &error))?;
     let bound_port = listener
         .local_addr()
         .map_err(|error| format!("failed to read proxy listener address: {error}"))?
         .port();
+    config.runtime.port = bound_port;
 
     let (shutdown_sender, mut shutdown_receiver) = oneshot::channel::<()>();
     let (session_sender, session_receiver) = mpsc::channel(4096);

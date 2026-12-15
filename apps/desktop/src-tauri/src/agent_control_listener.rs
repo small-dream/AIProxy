@@ -1,7 +1,7 @@
-use std::fs::{self, File};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+#[cfg(unix)]
+use std::{fs, io};
 
 use aiproxy_agent_control::{
     descriptor_path, read_descriptor, remove_descriptor, write_descriptor, ControlDescriptor,
@@ -13,29 +13,7 @@ use interprocess::local_socket::{
     ListenerOptions,
 };
 
-/// Keep the lock file across exits. Removing its name would allow a second inode to be locked.
-pub(crate) struct DesktopOwner {
-    _lock: File,
-}
-
-impl DesktopOwner {
-    pub(crate) fn claim(directory: &Path) -> io::Result<Option<Self>> {
-        fs::create_dir_all(directory)?;
-        let mut options = File::options();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(directory.join("desktop-instance.lock"))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _lock: file })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(error),
-        }
-    }
-}
+pub(crate) use aiproxy_db::connection::DataDirOwner as DesktopOwner;
 
 pub(crate) struct ControlListener {
     directory: PathBuf,

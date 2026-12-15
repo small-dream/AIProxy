@@ -1020,6 +1020,12 @@ project-root/
 └─ README.md
 ```
 
+### 独立抓包进程
+
+- `aiproxy-capture` 不依赖 Tauri。显式数据目录的 `.aiproxy-headless` 标记隔离桌面启动时的会话清理，两个入口共用 `DataDirOwner` 文件锁。只有抓包进程执行建库和迁移；MCP 仍以只读方式打开 SQLite。
+- `aiproxy-capture-store` 在桌面和 CLI 间共享会话行、Body 外置与 WebSocket 转换。CLI 使用代理核心的回环监听入口，启用上游证书验证，不注册桌面规则、断点、IPC 或系统代理。写入任务依次保存握手与帧；停止时先关闭监听，再限时排空队列。
+- 独立模式由终端管理权限，MCP 仅查询本地历史和 `agent-status.json` 心跳；独立心跳以 `runtimeKind: "headless"` 标识来源，`appRunning: false` 仅表示桌面未运行，`capturing` 表示代理是否抓包。读取旧心跳时通过独立目录标记区分桌面进程。工具清单和时效见 `API_SPEC.md`。不开放 MCP 网络端口。
+
 ## 13. 目录职责说明
 
 ### `docs/`

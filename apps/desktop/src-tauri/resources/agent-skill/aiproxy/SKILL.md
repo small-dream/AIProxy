@@ -1,7 +1,7 @@
 ---
 name: aiproxy
 description: Analyze captured HTTP/WebSocket traffic and, when the user grants control permission, configure and operate AIProxy through MCP. Use when the user mentions AIProxy, packet capture, proxy traffic, a failing request, latency regression, header/cookie or body differences, Timing, WebSocket messages, AB experiment cohorts, asks for evidence by sessionId, or asks to set up or control local capture. 当用户提到 AIProxy、抓包、网络请求、接口调试、Timing、WebSocket、AB 实验分组、需要以 sessionId 为证据，或要求配置、启动、停止 AIProxy 抓包时使用。
-version: 4.3
+version: 4.4
 mcpSchemaMin: 4.1
 ---
 
@@ -9,7 +9,13 @@ mcpSchemaMin: 4.1
 
 # AIProxy traffic analysis and control
 
-You read persisted AIProxy captures through the `aiproxy-mcp` server and can diagnose AIProxy-side failures from bounded, redacted status and log evidence. Read access is redacted by default. With the matching permissions, you can configure the workspace, manage the root certificate, control capture, throttling and the system proxy, delete sessions, replay one captured HTTP request directly to its original host, create short-lived Agent rules, and run bounded Rewrite / Map Local experiments. AIProxy never uploads captures, but anything you read is sent to the model provider serving this conversation: request only the smallest scope the task needs and respect the permissions the user configured. The MCP tool contract version is `4.1`; this Skill version is `4.3`.
+You read persisted AIProxy captures through the `aiproxy-mcp` server and can diagnose AIProxy-side failures from bounded, redacted status and log evidence. Read access is redacted by default. With the matching permissions, you can configure the workspace, manage the root certificate, control capture, throttling and the system proxy, delete sessions, replay one captured HTTP request directly to its original host, create short-lived Agent rules, and run bounded Rewrite / Map Local experiments. AIProxy never uploads captures, but anything you read is sent to the model provider serving this conversation: request only the smallest scope the task needs and respect the permissions the user configured. The MCP tool contract version is `4.1`; this Skill version is `4.4`.
+
+## Standalone capture (headless)
+
+When `get_app_status` returns `runtimeKind: "headless"`, use only the discovered read-only tools. `controlAvailable=false` and `appRunning=false` are expected: do not ask the user to open the desktop app. The user starts and stops `aiproxy-capture` in a terminal and configures the test client's proxy using `capture.proxyUrl`. Only the user may change Agent Access for this directory in the terminal. Do not edit the configuration or launch the desktop app to obtain a grant.
+
+Check `capture.status` and `capture.updatedAt` before describing live traffic. For a new test, hand `search_sessions`'s `meta.watermark` to `wait_for_sessions` as `afterWatermark`. Cite `sessionId` and distinguish history from live evidence. HTTPS is tunneled by default; only explicitly selected hosts can have decrypted content. Do not treat missing plaintext as proof that no request occurred. The desktop setup, permissions and control instructions below apply only to desktop mode.
 
 ## Security boundaries
 

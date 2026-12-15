@@ -471,17 +471,7 @@ pub(crate) async fn start_proxy_impl(
                 ws_msg = ws_message_receiver.recv(), if ws_open => {
                     match ws_msg {
                         Some(msg) => {
-                            let row = aiproxy_db::sessions::WsMessageRow {
-                                id: msg.id.clone(),
-                                session_id: msg.session_id.clone(),
-                                direction: msg.direction.clone(),
-                                timestamp: msg.timestamp.clone(),
-                                opcode: msg.opcode.clone(),
-                                payload_text: msg.payload_text.clone(),
-                                payload_size: msg.payload_size,
-                                fin: msg.fin,
-                                truncated: msg.truncated,
-                            };
+                            let row = aiproxy_capture_store::ws_message_to_row(&msg);
                             // H8: do NOT await — spawn and track the handle so the
                             // receive loop can pull the next message immediately.
                             // The generation check shares the session lifecycle

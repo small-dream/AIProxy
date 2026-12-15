@@ -346,6 +346,12 @@ pub fn run() {
                 tracing::info!(event = "desktop_already_running", "desktop_already_running");
                 std::process::exit(0);
             };
+            if aiproxy_db::connection::is_headless_dir(&directory) {
+                return Err(std::io::Error::other(
+                    "desktop data directory belongs to aiproxy-capture",
+                )
+                .into());
+            }
             app.manage(owner);
             let app_state = initialize_app_state().map_err(std::io::Error::other)?;
             if let Err(error) = aiproxy_db::connection::resolve_db_dir()

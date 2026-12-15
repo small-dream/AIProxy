@@ -10,6 +10,33 @@ on:
       - v0.2.x
 
 jobs:
+  headless:
+    name: Headless capture (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: headless
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Resolve OpenSSL for Windows capture tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/resolve-headless-openssl.ps1
+      - name: Build standalone binaries without desktop dependencies
+        run: cargo build --locked -p aiproxy-capture -p aiproxy-mcp
+      - name: Run capture and MCP tests
+        run: cargo test --locked -p aiproxy-capture -p aiproxy-mcp
+      - name: Exercise local HTTP, TLS, WebSocket and MCP stdio
+        run: python scripts/test-headless-capture.py target/debug
+
   verify:
     name: Verify
     runs-on: ubuntu-latest

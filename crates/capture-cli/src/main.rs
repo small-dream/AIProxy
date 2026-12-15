@@ -1,0 +1,275 @@
+mod capture;
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use aiproxy_db::body_store::BodyStore;
+use aiproxy_db::connection::{self, DataDirOwner};
+use aiproxy_mcp::config::{write_config, AgentAccessConfig, AgentAccessPermissions};
+use aiproxy_mcp::AppPaths;
+use aiproxy_tls_manager::{CertStorage, RootCaPair};
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Capture HTTP, HTTPS and WebSocket traffic without a desktop session"
+)]
+struct Cli {
+    #[arg(long, value_name = "ABSOLUTE_PATH")]
+    data_dir: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Initialize a dedicated data directory.
+    Init,
+    /// Configure read-only Agent Access for this data directory.
+    AgentAccess {
+        #[command(subcommand)]
+        action: AgentAccess,
+    },
+    /// Manage the CA used by opted-in test clients.
+    Ca {
+        #[command(subcommand)]
+        action: Ca,
+    },
+    /// Run a loopback forward proxy until interrupted.
+    Run {
+        #[arg(long, default_value_t = 8888)]
+        port: u16,
+        /// An exact DNS hostname or IP address to decrypt. Repeat for multiple hosts.
+        #[arg(long, value_name = "HOST", value_parser = parse_host)]
+        intercept_host: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentAccess {
+    Enable,
+    Disable,
+}
+
+#[derive(Subcommand)]
+enum Ca {
+    Init,
+}
+
+fn main() -> std::process::ExitCode {
+    match execute(Cli::parse()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("aiproxy-capture: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn execute(cli: Cli) -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(io::stderr)
+        .with_ansi(false)
+        .try_init()?;
+
+    let initialize = matches!(cli.command, Command::Init);
+    let directory = resolve_data_dir(&cli.data_dir, initialize)?;
+    let paths = AppPaths::resolve(Some(directory), None)?;
+    if !initialize && !connection::is_headless_dir(&paths.data_dir) {
+        return Err("initialize this directory with aiproxy-capture init first".into());
+    }
+
+    match cli.command {
+        Command::Init => {
+            let owner = claim(&paths.data_dir)?;
+            connection::mark_headless_dir(&paths.data_dir, &owner)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&paths.data_dir, fs::Permissions::from_mode(0o700))?;
+            }
+            connection::open_database_in(&paths.data_dir)?;
+            BodyStore::new(paths.body_dir).ensure_dir()?;
+            print_json(json!({"dataDir": paths.data_dir}))
+        }
+        Command::AgentAccess { action } => {
+            let enabled = matches!(action, AgentAccess::Enable);
+            write_config(
+                &paths.config_path,
+                &AgentAccessConfig {
+                    enabled,
+                    permissions: AgentAccessPermissions {
+                        read_web_socket: enabled,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )?;
+            print_json(json!({"enabled": enabled}))
+        }
+        Command::Ca { action: Ca::Init } => {
+            let _owner = claim(&paths.data_dir)?;
+            let storage = cert_storage(&paths.data_dir);
+            if !storage.root_cert_exists() {
+                if storage.root_cert_path().exists() || storage.root_key_path().exists() {
+                    return Err("CA files are incomplete or invalid. Restore the existing certificate and key, or initialize a fresh data directory.".into());
+                }
+                let pair = RootCaPair::generate()?;
+                storage.save_root_cert(pair.cert_pem(), pair.key_pem())?;
+            }
+            load_ca(&storage)?;
+            print_json(json!({"certPath": storage.root_cert_path()}))
+        }
+        Command::Run {
+            port,
+            intercept_host,
+        } => {
+            let _owner = claim(&paths.data_dir)?;
+            let runtime = tokio::runtime::Runtime::new()?;
+            let result = runtime.block_on(capture::run(paths, port, intercept_host));
+            runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+            result
+        }
+    }
+}
+
+fn resolve_data_dir(path: &Path, initialize: bool) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err("--data-dir must be an absolute path".into());
+    }
+    let desktop = connection::resolve_db_dir()?;
+    if path == desktop {
+        return Err("choose a dedicated directory outside the desktop data directory".into());
+    }
+    if initialize && !path.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path)?;
+    }
+    let directory = path
+        .canonicalize()
+        .map_err(|error| format!("open data directory {}: {error}", path.display()))?;
+    if desktop
+        .canonicalize()
+        .is_ok_and(|desktop| directory.starts_with(desktop))
+    {
+        return Err("choose a dedicated directory outside the desktop data directory".into());
+    }
+    // Compare canonical paths before simplifying: a long child may require a
+    // verbatim prefix even when its desktop parent does not.
+    Ok(dunce::simplified(&directory).to_path_buf())
+}
+
+fn claim(path: &Path) -> Result<DataDirOwner> {
+    DataDirOwner::claim(path)?
+        .ok_or_else(|| "data directory is already in use by another AIProxy process".into())
+}
+
+fn cert_storage(path: &Path) -> CertStorage {
+    CertStorage::in_directory(path.join("certs"))
+}
+
+fn load_ca(storage: &CertStorage) -> Result<RootCaPair> {
+    Ok(RootCaPair::load_from_pem(
+        &storage.load_root_cert_pem()?,
+        &storage.load_root_key_pem()?,
+    )?)
+}
+
+fn print_json(value: Value) -> Result<()> {
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, &value)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    Ok(())
+}
+
+fn parse_host(value: &str) -> std::result::Result<String, String> {
+    let literal = value
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(value);
+    if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    let host = value.strip_suffix('.').unwrap_or(value);
+    let valid = host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+    valid
+        .then(|| host.to_ascii_lowercase())
+        .ok_or_else(|| "expected an exact hostname or IP address without a port".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_an_ephemeral_port_and_repeated_hosts() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let cli = Cli::try_parse_from([
+            "aiproxy-capture",
+            "--data-dir",
+            "dir",
+            "run",
+            "--port",
+            "0",
+            "--intercept-host",
+            "first.test",
+            "--intercept-host",
+            "second.test",
+        ])
+        .unwrap();
+        let Command::Run {
+            port,
+            intercept_host,
+        } = cli.command
+        else {
+            panic!("expected run")
+        };
+        assert_eq!(port, 0);
+        assert_eq!(intercept_host, ["first.test", "second.test"]);
+    }
+
+    #[test]
+    fn intercept_host_does_not_accept_patterns_or_authorities() {
+        assert_eq!(parse_host("EXAMPLE.test.").unwrap(), "example.test");
+        assert_eq!(parse_host("[::1]").unwrap(), "::1");
+        for input in [
+            "*",
+            "*.example.test",
+            ".example.test",
+            "example.test:443",
+            "https://example.test",
+            "127.0.0.0/8",
+            "",
+            "a..b",
+            "[::1",
+        ] {
+            assert!(parse_host(input).is_err(), "{input}");
+        }
+    }
+}

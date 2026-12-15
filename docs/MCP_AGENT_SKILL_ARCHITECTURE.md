@@ -219,6 +219,8 @@ crates/mcp-server/
 
 ### 6.3 生命周期
 
+独立抓包接入例外：`--data-dir` 指向 `aiproxy-capture init` 创建的专用目录时，`.aiproxy-headless` 标记让 sidecar 仅提供会话分析和心跳状态，不发现或调用桌面控制工具，也不拉起桌面。授权只读取该目录的 `agent-access.json`，不接受外部配置提权。完整工具清单见 `API_SPEC.md` 的独立抓包契约。以下为桌面接入路径。
+
 1. Agent 客户端启动 `aiproxy-mcp`，传入可选 `--data-dir`、`--config`、`--log-level`。
 2. sidecar 解析数据目录，检查数据库、Body Store、权限配置和 schema 兼容性。
 3. sidecar 完成 MCP 初始化，声明 tools 能力。
@@ -944,7 +946,7 @@ Skill 不存放用户数据、API key 或抓包样本；示例只使用合成的
 ---
 name: aiproxy
 description: Analyze captured HTTP/WebSocket traffic and diagnose AIProxy failures through MCP. Use when the user mentions AIProxy, packet capture, proxy traffic, failing requests, latency regressions, header/body differences, Timing, WebSocket, AB experiment cohorts, setup/certificate/control-channel failures, or asks for evidence by sessionId. 当用户提到 AIProxy、抓包、网络请求、接口调试、Timing、WebSocket、AB 实验分组，或需要以 sessionId 为证据分析流量、排查 AIProxy 设置与连接故障时使用。
-version: 4.3
+version: 4.4
 mcpSchemaMin: 4.1
 ---
 

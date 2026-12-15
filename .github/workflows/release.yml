@@ -44,6 +44,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Resolve OpenSSL for Windows capture tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/resolve-headless-openssl.ps1
       - name: Install Linux desktop dependencies
         if: matrix.platform == 'linux'
         run: |
@@ -143,6 +147,20 @@ jobs:
             echo "TAURI_SIGNING_PRIVATE_KEY: NOT configured"
           fi
           eval "$BUNDLE_COMMAND"
+
+      - name: Build and verify standalone capture package
+        shell: bash
+        run: |
+          cargo build --locked --release -p aiproxy-capture -p aiproxy-mcp
+          python scripts/test-headless-capture.py target/release
+          python scripts/package-headless.py target/release "${GITHUB_REF_NAME}" "${{ matrix.platform }}"
+
+      - name: Upload headless package
+        uses: actions/upload-artifact@v4
+        with:
+          name: aiproxy-headless-${{ matrix.platform }}
+          path: aiproxy-headless-*.zip
+          if-no-files-found: error
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -359,6 +377,7 @@ jobs:
         run: |
           # `*.app.tar.gz` is the macOS updater package referenced by latest.json;
           # without it published, macOS auto-update 404s even with a valid signature.
+          cp release-artifacts/aiproxy-headless-*/*.zip .
           find release-artifacts/aiproxy-* -type f \( -name "*.dmg" -o -name "*.app.tar.gz" -o -name "*.msi" -o -name "*.exe" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" -o -name "*.sig" \) -exec cp {} . \;
           ls -lh *.dmg *.app.tar.gz *.msi *.exe *.AppImage *.deb *.rpm *.sig 2>/dev/null || echo "No installers found!"
 
@@ -369,6 +388,7 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-test') || contains(github.ref_name, '-beta') }}
           body_path: release-notes.md
           files: |
+            aiproxy-headless-*.zip
             *.dmg
             *.app.tar.gz
             *.msi

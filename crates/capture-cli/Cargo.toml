@@ -1,0 +1,18 @@
+[package]
+name = "aiproxy-capture"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+aiproxy-capture-store = { path = "../capture-store" }
+aiproxy-db = { path = "../db" }
+aiproxy-mcp = { path = "../mcp-server" }
+aiproxy-proxy-core = { path = "../proxy-core" }
+aiproxy-tls-manager = { path = "../tls-manager" }
+clap = { version = "4", features = ["derive"] }
+dunce = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

@@ -4,6 +4,25 @@ Agent Access lets Codex, Claude Code, Cursor, Google Antigravity, and DeepSeek H
 
 When AIProxy itself has a setup, certificate, capture, system-proxy, or Agent Access failure, the Agent can call `diagnose_ai_proxy_issue` for bounded status and log evidence, likely causes, and concrete fixes. This diagnoses AIProxy, not application traffic; use the session tools for request and response analysis.
 
+## Headless capture in a terminal or CI
+
+Extract the `aiproxy-headless` archive for your platform and add both programs to PATH. Replace `DIR` everywhere with the same new, private absolute directory such as `D:\capture\case-1` or `/home/me/capture/case-1`. Do not use the desktop data directory.
+
+```text
+aiproxy-capture --data-dir DIR init
+aiproxy-capture --data-dir DIR agent-access enable
+aiproxy-capture --data-dir DIR run --port 0
+```
+
+1. Read the `ready` JSON on stdout and use `proxyUrl` as the test client's HTTP and HTTPS proxy. The proxy listens on loopback only and does not change the system proxy. Port `0` selects an available port; omitting it uses `8888`. Only one capture process can own the directory.
+2. Add a local stdio server in your MCP client with the absolute path to `aiproxy-mcp` and arguments `["--data-dir", "DIR"]`. Reload the client and ask: “Wait for the next failed request and explain why it failed, citing its sessionId.” When `runtimeKind=headless`, the desktop and control channel are expected to be off.
+3. HTTPS is tunneled by default. To decrypt authorized test hosts, stop capture, run `aiproxy-capture --data-dir DIR ca init` and trust the public certificate at `certPath` only in the test client. Start with `run --port 0 --intercept-host api.example.test`, repeating the flag for additional hosts. Wildcards are rejected and built-in exclusions win. Upstream certificates must be valid. No certificates are installed automatically. Never share the CA private key.
+4. Stop with Ctrl+C or Unix SIGTERM and wait for queued writes. History survives stops and repeated `init`. A heartbeat older than 120 seconds is `unknown`; don't describe historical results as live traffic.
+
+Agent Access is off by default. Enabling it allows session metadata, redacted bodies and WebSocket messages only. Raw access, proxy controls, replay and rule edits are unavailable. Run `aiproxy-capture --data-dir DIR agent-access disable` even while capturing to revoke access starting with the next call. **Local files can contain raw credentials. Your model provider receives the data you query.** Restrict directory access, clean up after testing and never upload the capture directory or private key. The desktop setup, auto-launch and approval instructions below do not apply to this mode.
+
+**Windows folder permissions:** `init` does not automatically restrict the data directory to the current user. The SQLite database, body files and CA private key inherit folder permissions by default. Check **Properties → Security** before capturing and avoid shared folders. `agent-access disable` revokes MCP access only; it does not change file permissions.
+
 ## What it does
 
 - The MCP service runs as a local stdio sidecar and does not open a network port.

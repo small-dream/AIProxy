@@ -107,7 +107,9 @@ pub use rules::{
     RewriteTrace, RewriteTraceEntry, ThrottleManager, ThrottleProfileData, ThrottleRuleData,
     ThrottleRuntimeStats, ThrottleTrace, SESSION_REWRITE_MATCH_TYPE,
 };
-pub use server::{send_direct_request, send_direct_request_bytes, start_proxy_server};
+pub use server::{
+    send_direct_request, send_direct_request_bytes, start_loopback_proxy_server, start_proxy_server,
+};
 pub use ssl_proxying::{
     SslProxyEntry, SslProxyingConfig, SslProxyingDecision, SslProxyingSettings,
 };
