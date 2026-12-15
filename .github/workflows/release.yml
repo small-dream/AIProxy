@@ -17,7 +17,9 @@ jobs:
       matrix:
         include:
           - platform: macos
-            os: macos-latest
+            # macos-latest (macOS 26 arm64) repeatedly sat in the hosted-runner
+            # queue past the 15 minute limit; bundle on the arm64 macOS 15 image.
+            os: macos-15
             bundle-command: pnpm desktop:bundle:macos
             artifact-glob: |
               target/release/bundle/macos/*.app.tar.gz
