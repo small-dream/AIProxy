@@ -84,7 +84,8 @@ def local_certificate(directory, openssl, name):
     leaf_key = directory / f"{name}-leaf.key"
     csr = directory / f"{name}.csr"
     extensions = directory / "leaf.cnf"
-    extensions.write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nauthorityKeyIdentifier=keyid,issuer\nextendedKeyUsage=serverAuth\n")
+    # OpenSSL 4 stopped adding key identifiers implicitly (the CA and leaf share a subject here).
+    extensions.write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nextendedKeyUsage=serverAuth\n")
     subprocess.run([openssl, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-config", str(config),
                     "-keyout", str(leaf_key), "-out", str(csr)], capture_output=True, check=True, timeout=30)
     subprocess.run([openssl, "x509", "-req", "-in", str(csr), "-CA", str(cert), "-CAkey", str(key),
