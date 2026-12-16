@@ -14,6 +14,8 @@
 
 AIProxy 是一款面向开发者、测试工程师与平台团队的跨平台代理调试工具，核心目标是提供与 Charles 同等级别的 HTTP/HTTPS/WebSocket 抓包、分析、重放、改写与网络模拟能力，并以独立的 Material Design 桌面体验重构交互效率。
 
+下一阶段优先服务移动端开发者与 QA，让开发、QA 和 AI Agent 复用同一次操作的网络证据，完成差异定位、受控验证与跨版本复查。选择依据见[产品分析与发展方向](PRODUCT_STRATEGY.md)，计划能力与当前实现分开记录。
+
 ### 2.2 核心价值
 
 - 一站式完成抓包、分析、改写、重放、Mock 与弱网模拟
@@ -50,7 +52,7 @@ AIProxy 是一款面向开发者、测试工程师与平台团队的跨平台代
 - 全量替代 Postman / API 文档平台
 - 反向代理（入站服务端 / Listen）模式：聚焦正向代理调试闭环，不做反向映射服务器
 - Block / Allow List 域名级黑白名单：暂不纳入，屏蔽类需求由 Focus / Ignore 视图状态与 SSL 逐域名策略部分覆盖
-- Repeat Advanced 高级重放（并发 N 次、编辑后批量重发）：编排类回放由 Scenario Replay 承接（见 `docs/NEXT_6_MONTH_ROADMAP.md` M5），不单独实现
+- Repeat Advanced 高级重放（并发 N 次、编辑后批量重发）不单独实现。顺序回放由[路线图](NEXT_6_MONTH_ROADMAP.md)中的 Scenario Replay 承接
 
 ## 4. 使用场景
 
@@ -71,6 +73,8 @@ AIProxy 是一款面向开发者、测试工程师与平台团队的跨平台代
 用户启用带宽、延迟与丢包配置，模拟不同网络环境验证应用稳定性与加载体验。
 
 ## 5. 用户故事
+
+本节 P0、P1 沿用初始 MVP 的需求分层。本周期优先级与验收以[半年路线图](NEXT_6_MONTH_ROADMAP.md)为准。
 
 ### 5.1 P0（必须有）
 
@@ -131,15 +135,15 @@ AIProxy 是一款面向开发者、测试工程师与平台团队的跨平台代
 - 代理预设模板与项目级配置（当前通过 Settings 中的 Proxy Presets 管理基础配置，模板共享待后续版本）
 - WebSocket 消息查看、过滤与重发（当前已实现消息查看、搜索与活跃连接注入，WebSocket 脚本化仍为后续方向）
 - 导入导出 `HAR`、`cURL`、`Postman`
-- HTTP/2 会话捕获与展示 — `M3 已实现`：TLS ALPN `h2` 协商后将 stream 映射为 Session，展示 pseudo headers 与 trailers，设置页提供开关可回退 HTTP/1.1
-- Protobuf body 解码与 gRPC-Web / Native gRPC 检查 — `M4 规划中`：descriptor set 导入、Raw / Hex / Decoded 视图、grpc-status / trailers 展示
-- Scenario Replay 场景回放 — `M5 规划中`：从选中 sessions 生成回放场景，支持环境变量、顺序执行、断言与失败定位
+- HTTP/2 会话捕获与展示已实现。TLS ALPN 协商 `h2` 后将 stream 映射为 Session，设置页可回退 HTTP/1.1。正文改写和响应尾部字段的转发限制见 §9.1
+- Protobuf 正文解码与 gRPC-Web 检查规划中，覆盖 descriptor set 导入、Raw / Hex / Decoded 视图、grpc-status 与尾部字段展示。Native gRPC 单次请求与响应的检查列为预览候选
+- Scenario Replay 场景回放规划中，从选中会话生成回放场景，支持环境变量、顺序执行、断言与失败定位
 - TypeScript 脚本化规则引擎（HTTP/HTTPS 请求与响应阶段，单文件脚本，严格沙箱，支持日志与数据提取）
 - API Collections 与环境变量（当前已实现集合、请求项、从 Session 保存、变量替换与批量执行）
 - 请求 / 响应 Diff 对比与 AI 总结（当前已实现发布硬化版：Compare 独立页面、Sessions 右键入口、OpenAI-compatible 模型配置、默认脱敏 AI payload、Body lazy diff、截断可见提示、body size guard 与 binary body 明确状态）
 - 规则模板共享
 - 轻量插件系统
-- 流量统计与聚合分析面板 — `M2 已实现首版`：Insights 独立页面，支持概览卡片、Host 维度分析、状态码/方法分布、慢请求排名
+- 流量统计与聚合分析面板已实现首版。Insights 独立页面支持概览卡片、Host 维度分析、状态码和方法分布、慢请求排名
 
 ## 6. MVP 范围
 
@@ -167,7 +171,7 @@ AIProxy 是一款面向开发者、测试工程师与平台团队的跨平台代
 - 云同步
 - 高级脚本运行时（多文件工程、依赖管理、WebSocket 脚本化、外部能力扩展）
 
-> 注：统计分析已在 M2 中以 Insights 页面形式实现首版，从可延后模块升级为已实现。
+> 统计分析已在 Insights 页面提供，当前范围见 §5.2。
 
 ## 7. 业务流程
 
@@ -256,7 +260,8 @@ flowchart LR
 - 支持启动、停止、重启
 - 支持显示代理状态、证书状态、系统代理状态
 - 支持 HTTP / HTTPS / WebSocket 捕获
-- 支持 HTTP/2 捕获 — `已实现`：TLS ALPN 协商 `h2` 后将 HTTP/2 stream 映射为 Session，Inspector 展示 pseudo headers（斜体 + 标签）与 trailers；HAR 导出记录真实 HTTP version；设置页可关闭 HTTP/2 回退 HTTP/1.1 排障
+- 已支持 HTTP/2 捕获。TLS ALPN 协商 `h2` 后将 HTTP/2 stream 映射为 Session，Inspector 可展示伪头及已记录的尾部字段，HAR 导出记录实际 HTTP 版本。设置页可关闭 HTTP/2 回退 HTTP/1.1 排障
+- v0.14.0 的 [Rewrite](../crates/proxy-core/src/rules/rewrite.rs) 跳过 HTTP/2 响应体改写，[上游响应读取路径](../crates/proxy-core/src/upstream.rs)未将响应 trailers 转发给客户端。转发保真和有限范围的正文改写已列入[半年路线图](NEXT_6_MONTH_ROADMAP.md)
 - 支持上游（链式）代理：将抓包流量经由 HTTP CONNECT / HTTPS / SOCKS5 上游代理出网，适配「手机连 AIProxy 抓包、由本机规则代理负责实际出网」的场景；提供绕行列表与连通性测试，会话详情标注每条请求是直连还是经由上游代理
 - 支持逐域名的 SSL 代理策略（对标 Charles SSL Proxying Settings）：include / exclude 两级列表决定哪些域名解密，未解密的域名仍正常盲转发。每个列表带总开关、每条规则带独立开关，可随时在「只看某个域名」与「解密全部」之间切换而无需删除/重加规则。默认解密全部并预置一份已知使用证书绑定的域名排除表，使 TikTok、iCloud 等 App 在开启抓包时仍可正常使用
 - 支持发现被 Include 白名单挡在解密之外的域名 — `已实现`：开启 Include 总开关后，未命中启用规则的盲转发 CONNECT 会在 Sessions 左侧进入独立的 **Encrypted** 分组（按规范化 `host:port` 聚合），右侧 Overview 展示未解密原因、连接状态与双向流量，并可通过右键菜单将该域名加入 Include。该能力只覆盖 Include 未命中，Exclude、`sslBlindHosts` 与全局关闭 SSL 解密仍刻意排除在外。记录仅保留在本次应用运行期间，随会话清空一起清除
@@ -391,17 +396,9 @@ flowchart LR
 
 ### 9.9 会话导出
 
-- 导出会话快照
-- 导出 `HAR`
-- 导出请求为 `cURL`
-
-当前交互落地：
-
-- 入口位于 `Sessions` 页面页头
-- 通过对话框先选择范围：`当前选中 / 当前筛选 / 全部会话`
-- 再选择格式：`会话快照 JSON / HAR / cURL`
-- `JSON / HAR` 下载文件，`cURL` 复制到剪贴板
-- 导出范围依赖当前 Sessions 视图上下文，不强制用户跳转页面
+- 当前会话页的[导出对话框](../apps/desktop/src/features/sessions/components/SessionExportDialog.tsx)按选中会话、筛选结果、主机或全部会话导出 HAR。单条请求可通过[会话菜单](../apps/desktop/src/features/sessions/use-session-context-actions.ts)复制为 cURL
+- [HAR 导出](../apps/desktop/src/features/sessions/session-export.helpers.ts)会包含 URL、消息头、参数和正文。Agent 的读取脱敏不能保证导出文件已脱敏
+- 分享前脱敏预览和调试案例中的选定会话快照属于[计划范围](NEXT_6_MONTH_ROADMAP.md)
 
 ### 9.10 Collections — `已实现`
 
@@ -531,27 +528,9 @@ flowchart LR
 
 ## 13. 版本规划建议
 
-里程碑排期、验收口径与优先级以 `docs/NEXT_6_MONTH_ROADMAP.md`（M1–M6）为唯一执行事实源；本节只保留粗粒度阶段映射，不另立版本规划。
+[半年路线图](NEXT_6_MONTH_ROADMAP.md)统一维护月度里程碑、优先级与验收口径。下节 Phase 1 指最初的本地代理 MVP。既有能力包括基础规则、证书管理、弱网、会话分析、Insights、Timing、Waterfall 和 HTTP/2 捕获。
 
-### Phase 1（对应 M1，已完成）
-
-- 完成本地代理核心闭环
-- 支持基础规则、会话分析、证书管理、弱网模拟
-- 可靠性与性能产品化：高流量渲染、大 body、导出稳定性
-
-### Phase 2（对应 M2–M5，M2 / M3 已完成）
-
-- 完成 WebSocket 深度支持
-- 完成代理预设持久化与导入导出增强（当前通过 Settings 中的 Proxy Presets 管理基础配置）
-- 增加轻量统计分析 — `已实现`：Insights 页面提供概览卡片、Host 分析、分布图和慢请求排名
-- 完整 Timing 采集与 WaterfallChart — `已实现`：通过 hyper TimingConnector 采集全部 7 个 timing 阶段，WaterfallChart 水平堆叠条形图可视化
-- HTTP/2 可用级捕获 — `已实现`（M3）
-- Protobuf / gRPC-Web 检查、Collection 增强与 Scenario Replay（M4–M5，规划中）
-
-### Phase 3（对应 M6 及之后）
-
-- 文件级协作闭环（规则包 / 快照脱敏导入导出）与三端 Beta 发布（M6）
-- 插件体系与团队协作规则共享（半年后再评估，明确延后项见 Roadmap P2）
+本周期计划先提高设备识别、协议转发和脱敏分享的可靠性，再串联操作级对比、实验验证、调试案例及 CLI 回归。AI 应用流量检查先做小范围试点。各项实现后再更新对应功能规范。
 
 ## 14. 验收标准（Phase 1）
 
