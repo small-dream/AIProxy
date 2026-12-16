@@ -6,7 +6,7 @@ When AIProxy itself has a setup, certificate, capture, system-proxy, or Agent Ac
 
 ## Headless capture in a terminal or CI
 
-Extract the `aiproxy-headless` archive for your platform and add both programs to PATH. Replace `DIR` everywhere with the same new, private absolute directory such as `D:\capture\case-1` or `/home/me/capture/case-1`. Do not use the desktop data directory.
+Extract the `aiproxy-headless` archive for your platform and add both programs to PATH. You can also use the `aiproxy-capture` bundled next to the desktop app executable; find and copy its path under **Settings → Agent Access → Diagnostics → Headless CLI**. `AIPROXY_MCP_PATH` overrides only `aiproxy-mcp` and does not change that path. Replace `DIR` everywhere with the same new, private absolute directory such as `D:\capture\case-1` or `/home/me/capture/case-1`. Do not use the desktop data directory.
 
 ```text
 aiproxy-capture --data-dir DIR init
@@ -346,7 +346,7 @@ The client **More actions** menu offers:
 
 ## Verify the connection
 
-Expand **Diagnostics** and click **Verify connection**. The checks cover:
+Expand **Diagnostics** to review the MCP sidecar, headless CLI, and data directory paths, then click **Verify connection**. The headless CLI path includes a reminder to run it with `--help` in a terminal and to use a dedicated absolute `--data-dir` outside the desktop data directory; if `aiproxy-capture` is missing next to the app, it shows as unavailable with no copy action. The checks cover:
 
 - Whether the MCP sidecar exists and its executable version matches.
 - MCP doctor, the data directory, database, and schema readability.

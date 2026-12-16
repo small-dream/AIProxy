@@ -347,6 +347,11 @@ export const zhCNMessages: Messages = {
       capabilitySummaryRequestLabel: "可请求临时授权",
       capabilitySummarySavedOnly: "摘要仅反映已保存设置；未保存的更改尚未生效。",
       capabilitySummaryTitle: "Agent 当前能力",
+      captureCliHint:
+        "在终端用复制的路径加 --help 查看用法。请为 --data-dir 指定独立的绝对路径，放在桌面数据目录之外。",
+      captureCliPathLabel: "无界面抓包 CLI",
+      captureCliUnavailable:
+        "无界面抓包 CLI 不可用。请检查 AIProxy 同目录下是否有 aiproxy-capture。",
       changeAdded: "已添加",
       changeOff: "关闭",
       changeOn: "开启",

@@ -1032,7 +1032,7 @@ Settings Page
 当前实现说明：
 
 - 当前桌面端已落地 `Proxy Presets`、`Upstream Proxy`、`SSL Proxying`、`Agent Access`、`AI Model`、`Software Updates`、`About`、`Language & Region` 与 `Appearance` 等设置区块（单一滚动页面，已启用左侧二级目录与设置搜索；字体等外观偏好并入 `Appearance` 区块）
-- Agent Access 顶部使用紧凑状态头：只展示启用开关、单行服务状态与版本；sidecar / 数据目录 / 配置 / 审计路径全部收进默认折叠的“诊断信息”。关闭状态只保留一条短 warning，不再用大块 info Alert 解释正常状态。
+- Agent Access 顶部使用紧凑状态头：只展示启用开关、单行服务状态与版本；sidecar / 无界面抓包 CLI / 数据目录 / 配置 / 审计路径全部收进默认折叠的“诊断信息”。无界面抓包 CLI 路径附带终端 `--help` 与独立 `--data-dir` 提示；同目录缺失时显示不可用且不提供复制。关闭状态只保留一条短 warning，不再用大块 info Alert 解释正常状态。
 - 客户端连接排在权限之前，并使用纵向紧凑列表而非三列大卡片。每行只保留一个主操作（连接 / 更新连接 / 重新连接），次级操作收进更多菜单：仅写配置、仅安装 Skill、手动配置、断开连接。配置片段、Skill 路径与版本仅在手动配置展开后出现。Cursor 目标固定展示为 `~/.cursor/mcp.json`；Google Antigravity 展示 `~/.gemini/config/mcp_config.json`；DeepSeek Harness 展示 `$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh/cordis.patch.yml`）并标明追加 AIProxy 管理的 insert 段。
 - 连接主操作始终先打开权限预设对话框，始终提供三项：只读分析（默认值）、完全控制、自定义；新配置默认选中“只读分析”。首次选择“自定义”复制只读分析；重新连接选择“自定义”保留当前保存的权限与请求授权策略。对话框展示目标路径、备份说明、将授予的权限摘要与数据流向提示。预设只填写完整权限草稿，保存后才生效；只有与预设精确匹配时才显示预设名，否则显示“自定义”。确认后先保存权限，再写配置与 Skill。连接后若 Body 仍关闭，客户端列表顶部常驻 warning，明确“Agent 无法分析响应体”。
 - 连接主流程同时完成写 MCP 配置与安装 Skill，并明确处理部分成功：配置已写入但 Skill 失败 / 被跳过时必须提示“配置已生效、Skill 未完成”，不能吞掉结果。覆盖已有配置仍必须显示目标路径、二次确认并先备份。连接成功文案只声明“配置已写入，重启或重新加载客户端后生效”，不得声称已连接。

@@ -59,6 +59,8 @@ cargo test --workspace
 
 独立抓包包：三端原生 CI 使用 `cargo build --locked -p aiproxy-capture -p aiproxy-mcp` 和 `python scripts/test-headless-capture.py target/debug` 验证，需要 Python 3 和 OpenSSL 命令行。Windows 的 CI 和发布任务先用 `scripts/resolve-headless-openssl.ps1` 检查 PATH、常见安装目录和 Git for Windows 中的 OpenSSL，将通过 `version` 检查的路径写入 `AIPROXY_TEST_OPENSSL`；也可在本地用 `--openssl` 显式指定。无控制台的 Windows 环境会记录跳过 Ctrl+Break 优雅退出检查，其余冒烟用例继续运行。发布工作流对 release 二进制重复验证，核对两个程序的 `--version` 与 tag 后生成 `aiproxy-headless-<tag>-<平台>-<架构>.zip`，随 Release 发布，不进入桌面自动更新清单。包内含两个可执行文件、托管 Skill 和双语使用指南。解压时保留 Unix 可执行权限。
 
+桌面安装包同样通过 `bundle.externalBin` 附带同版本的 `aiproxy-mcp` 与 `aiproxy-capture`，部署在桌面可执行文件同目录。三端安装包冒烟时确认两个文件都在安装目录中，且 **设置 → Agent 接入 → 诊断信息** 能显示无界面抓包 CLI 路径并提供复制。
+
 如果只想先验证桌面端，也可以执行：
 
 ```bash

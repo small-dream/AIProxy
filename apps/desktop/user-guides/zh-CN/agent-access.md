@@ -6,7 +6,7 @@ Agent 接入让 Codex、Claude Code、Cursor、Google Antigravity 和 DeepSeek H
 
 ## 终端与 CI：无界面抓包
 
-解压本机平台的 `aiproxy-headless` 包，把两个程序加入 PATH。以下 `DIR` 均替换为同一个新的、仅本人可访问的绝对路径，例如 `D:\capture\case-1` 或 `/home/me/capture/case-1`，不要使用桌面数据目录。
+解压本机平台的 `aiproxy-headless` 包，把两个程序加入 PATH；也可以直接使用桌面安装包附带、与 AIProxy 可执行文件同目录的 `aiproxy-capture`，其路径可在 **设置 → Agent 接入 → 诊断信息 → 无界面抓包 CLI** 查看并复制，`AIPROXY_MCP_PATH` 只覆盖 `aiproxy-mcp`，不会改变该路径。以下 `DIR` 均替换为同一个新的、仅本人可访问的绝对路径，例如 `D:\capture\case-1` 或 `/home/me/capture/case-1`，不要使用桌面数据目录。
 
 ```text
 aiproxy-capture --data-dir DIR init
@@ -345,7 +345,7 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 
 ## 验证连接
 
-展开 **诊断信息** 后点击 **验证连接**。检查项包括：
+展开 **诊断信息** 可查看 MCP 后台服务、无界面抓包 CLI 与数据目录等路径，并点击 **验证连接**。无界面抓包 CLI 路径旁会提示在终端用 `--help` 查看用法，并提醒 `--data-dir` 使用桌面数据目录之外的独立绝对路径；若同目录缺少 `aiproxy-capture`，会显示不可用且不提供复制。检查项包括：
 
 - MCP 后台服务是否存在、可执行版本是否匹配。
 - MCP doctor、数据目录、数据库与结构是否可读。

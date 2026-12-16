@@ -189,6 +189,7 @@ export type AgentAccessSettings = {
   sidecarPath?: string | null;
   sidecarAvailable: boolean;
   sidecarVersion?: string | null;
+  captureCliPath?: string | null;
   clients: AgentClientInfo[];
 };
 

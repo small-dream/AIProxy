@@ -321,6 +321,40 @@ describe("SettingsPage navigation", () => {
     expect(screen.queryByText(/Body reading is off/)).not.toBeInTheDocument();
   });
 
+  it("finds the bundled CLI from search with Agent Access disabled", async () => {
+    const saved = await commands.getAgentAccessSettings();
+    const captureCliPath = "/opt/AI Proxy/aiproxy-capture";
+    vi.spyOn(commands, "getAgentAccessSettings").mockResolvedValue({
+      ...saved,
+      enabled: false,
+      sidecarPath: "/custom/aiproxy-mcp",
+      captureCliPath,
+    });
+    renderSettings();
+
+    fireEvent.change(screen.getByLabelText("Search settings"), {
+      target: { value: "aiproxy-capture" },
+    });
+    fireEvent.click(screen.getByText("Headless CLI"));
+
+    expect(await screen.findByText(captureCliPath)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy path: Headless CLI" })).toBeEnabled();
+  });
+
+  it("offers no copy action for a missing headless CLI", async () => {
+    const saved = await commands.getAgentAccessSettings();
+    vi.spyOn(commands, "getAgentAccessSettings").mockResolvedValue({
+      ...saved,
+      captureCliPath: null,
+    });
+    renderSettings("/settings?section=agent");
+
+    fireEvent.click(await screen.findByText("Diagnostics"));
+
+    expect(await screen.findByText(/Headless CLI unavailable/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Copy path: Headless CLI" })).toBeNull();
+  });
+
   it("verifies the connection and lists per-check results", async () => {
     renderSettings("/settings?section=agent");
 

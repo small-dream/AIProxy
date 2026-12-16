@@ -215,6 +215,7 @@ let fallbackSettings: AgentAccessSettings = {
   sidecarPath: null,
   sidecarAvailable: false,
   sidecarVersion: null,
+  captureCliPath: null,
   automationApprovedRoots: [],
   proxiedVerificationOrigins: [],
   automationCrossHostOrigins: [],

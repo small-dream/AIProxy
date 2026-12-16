@@ -11,6 +11,7 @@ const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, "..");
 const tauriDir = path.join(repoRoot, "apps", "desktop", "src-tauri");
 const binariesDir = path.join(tauriDir, "binaries");
+const sidecars = ["aiproxy-mcp", "aiproxy-capture"];
 
 const cli = parseCommandLine(process.argv.slice(2));
 if (cli.help) {
@@ -20,60 +21,60 @@ if (cli.help) {
 
 const profile = cli.profile ?? "debug";
 if (!["debug", "release"].includes(profile)) {
-  console.error(`[aiproxy-mcp] Unsupported profile "${profile}". Use debug or release.`);
+  console.error(`[aiproxy-sidecars] Unsupported profile "${profile}". Use debug or release.`);
   process.exit(1);
 }
 
-const triple = resolveTargetTriple();
-const targetDirectory = resolveTargetDirectory();
-const executableName = process.platform === "win32" ? "aiproxy-mcp.exe" : "aiproxy-mcp";
-const profileDirectory = profile === "release" ? "release" : "debug";
-const source = path.join(targetDirectory, profileDirectory, executableName);
-const bundledName = `aiproxy-mcp-${triple}${process.platform === "win32" ? ".exe" : ""}`;
-const bundledPath = path.join(binariesDir, bundledName);
+const tauriTarget = process.env.TAURI_ENV_TARGET_TRIPLE;
+const cargoTarget = process.env.CARGO_BUILD_TARGET;
+if (tauriTarget && cargoTarget && tauriTarget !== cargoTarget) {
+  console.error(
+    `[aiproxy-sidecars] Tauri target ${tauriTarget} differs from Cargo target ${cargoTarget}.`,
+  );
+  process.exit(1);
+}
+const target = tauriTarget || cargoTarget;
+const triple = target || resolveHostTriple();
+const outputDir = path.join(resolveTargetDirectory(), target || "", profile);
+const suffix = triple.includes("-windows-") ? ".exe" : "";
 
-console.log(`[aiproxy-mcp] Building sidecar (${profile}, ${triple})`);
-const buildArgs = ["build", "-p", "aiproxy-mcp", "--bin", "aiproxy-mcp"];
+console.log(`[aiproxy-sidecars] Building ${sidecars.join(", ")} (${profile}, ${triple})`);
+const buildArgs = ["build", "--bins", ...sidecars.flatMap((name) => ["-p", name])];
+if (target) {
+  buildArgs.push("--target", target);
+}
 if (profile === "release") {
   buildArgs.push("--release");
 }
 run("cargo", buildArgs, repoRoot);
 
-if (!fs.existsSync(source)) {
-  console.error(`[aiproxy-mcp] Cargo completed but the sidecar was not found at ${source}`);
-  process.exit(1);
-}
+const artifacts = sidecars.map((name) => {
+  const source = path.join(outputDir, `${name}${suffix}`);
+  if (!fs.statSync(source, { throwIfNoEntry: false })?.isFile()) {
+    console.error(`[aiproxy-sidecars] Cargo completed but the binary was not found at ${source}`);
+    process.exit(1);
+  }
+  return { source, bundledPath: path.join(binariesDir, `${name}-${triple}${suffix}`) };
+});
 
 fs.mkdirSync(binariesDir, { recursive: true });
-fs.copyFileSync(source, bundledPath);
-if (process.platform !== "win32") {
-  fs.chmodSync(bundledPath, 0o755);
-}
-
-// Keep the runtime resolver working in dev even when Tauri did not copy the
-// external binary next to the desktop executable yet.
-const adjacent = path.join(targetDirectory, profileDirectory, executableName);
-if (path.resolve(adjacent) !== path.resolve(source)) {
-  fs.copyFileSync(source, adjacent);
+for (const { source, bundledPath } of artifacts) {
+  fs.copyFileSync(source, bundledPath);
   if (process.platform !== "win32") {
-    fs.chmodSync(adjacent, 0o755);
+    fs.chmodSync(bundledPath, 0o755);
   }
+  console.log(`[aiproxy-sidecars] Binary ready: ${bundledPath}`);
 }
 
-console.log(`[aiproxy-mcp] Sidecar ready: ${bundledPath}`);
-
-function resolveTargetTriple() {
-  if (process.env.TAURI_ENV_TARGET_TRIPLE) {
-    return process.env.TAURI_ENV_TARGET_TRIPLE;
-  }
+function resolveHostTriple() {
   const result = spawnSync("rustc", ["-vV"], { cwd: repoRoot, encoding: "utf8" });
   if (result.status !== 0) {
-    console.error("[aiproxy-mcp] Could not resolve the host target triple with `rustc -vV`.");
+    console.error("[aiproxy-sidecars] Could not resolve the host target triple with `rustc -vV`.");
     process.exit(1);
   }
   const match = result.stdout.match(/^host:\s*(\S+)$/m);
   if (!match) {
-    console.error("[aiproxy-mcp] `rustc -vV` did not report a host triple.");
+    console.error("[aiproxy-sidecars] `rustc -vV` did not report a host triple.");
     process.exit(1);
   }
   return match[1];
@@ -88,13 +89,13 @@ function resolveTargetDirectory() {
     encoding: "utf8",
   });
   if (result.status !== 0) {
-    console.error("[aiproxy-mcp] Could not resolve Cargo's target directory.");
+    console.error("[aiproxy-sidecars] Could not resolve Cargo's target directory.");
     process.exit(1);
   }
   try {
     return JSON.parse(result.stdout).target_directory;
   } catch (error) {
-    console.error(`[aiproxy-mcp] Invalid cargo metadata: ${error.message}`);
+    console.error(`[aiproxy-sidecars] Invalid cargo metadata: ${error.message}`);
     process.exit(1);
   }
 }
@@ -106,7 +107,7 @@ function run(command, args, cwd) {
     stdio: "inherit",
   });
   if (result.error) {
-    console.error(`[aiproxy-mcp] Failed to start ${command}: ${result.error.message}`);
+    console.error(`[aiproxy-sidecars] Failed to start ${command}: ${result.error.message}`);
     process.exit(1);
   }
   if (result.status !== 0) {

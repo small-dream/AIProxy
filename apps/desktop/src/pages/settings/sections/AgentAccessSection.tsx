@@ -273,9 +273,15 @@ export function AgentAccessSection({
   }, [draft, presetSelection]);
 
   useEffect(() => {
-    if (!highlightedItemId || !isAgentPermissionMatrixTarget(highlightedItemId)) return;
-    setPermissionsOpen(true);
-    if (isAgentAdvancedPermissionTarget(highlightedItemId)) setAdvancedOpen(true);
+    if (!highlightedItemId) return;
+    if (highlightedItemId === "agent-capture-cli") {
+      setDiagnosticsOpen(true);
+    } else if (isAgentPermissionMatrixTarget(highlightedItemId)) {
+      setPermissionsOpen(true);
+      if (isAgentAdvancedPermissionTarget(highlightedItemId)) setAdvancedOpen(true);
+    } else {
+      return;
+    }
     if (!agentSettingsReady) return;
 
     const timer = window.setTimeout(() => {
@@ -1172,6 +1178,25 @@ export function AgentAccessSection({
                     onCopy={(value) => void copyText(value, "diagnostics")}
                     value={settings.sidecarPath ?? "-"}
                   />
+                  <Stack
+                    id="settings-item-agent-capture-cli"
+                    data-settings-item="agent-capture-cli"
+                    spacing={0.25}
+                  >
+                    {settings.captureCliPath ? (
+                      <AgentPathValue
+                        copyLabel={t("settingsPage.agentAccess.copyPath")}
+                        label={t("settingsPage.agentAccess.captureCliPathLabel")}
+                        onCopy={(value) => void copyText(value, "diagnostics")}
+                        value={settings.captureCliPath}
+                      />
+                    ) : null}
+                    <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                      {settings.captureCliPath
+                        ? t("settingsPage.agentAccess.captureCliHint")
+                        : t("settingsPage.agentAccess.captureCliUnavailable")}
+                    </Typography>
+                  </Stack>
                   <AgentPathValue
                     copyLabel={t("settingsPage.agentAccess.copyPath")}
                     label={t("settingsPage.agentAccess.dataDirLabel")}

@@ -454,7 +454,7 @@ TLS 证书缓存机制：
 - Google Antigravity：`~/.gemini/config/mcp_config.json` 用户级共享配置（不写 `type`；App、CLI、IDE 共用），Skill 位于 `~/.gemini/config/skills/aiproxy/SKILL.md`
 - DeepSeek Harness：`$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh/cordis.patch.yml`）用户 patch 层，Skill 位于 `$DSH_HOME/skills/aiproxy/SKILL.md`。桌面端先校验根为 YAML 序列，然后只在 AIProxy 标记之间追加或更新 `- insert:` 段（id `mcp-aiproxy`，插件 `@deepseek-ai/dsh-mcp-client`，`serverName: aiproxy`），保留其他 patch、注释与自定义 tag；未带标记的同名 aiproxy 条目视为冲突并拒绝覆盖，断开时只移除受管段
 
-应用在用户确认后合并写入客户端配置、先备份原文件，并在启动时自动升级带管理标记的 Skill；缺失文件不创建、自定义 Skill 不覆盖，安装版本高于内置版本时也不会降级。应用支持从客户端移除 `aiproxy` 条目与受管 Skill，复制片段保留为兜底。Google 已将 Gemini CLI 迁移为 Antigravity；本版接入的是 Antigravity 的当前用户级配置。Sidecar 通过 Tauri `externalBin` 与桌面安装包一起分发。
+应用在用户确认后合并写入客户端配置、先备份原文件，并在启动时自动升级带管理标记的 Skill；缺失文件不创建、自定义 Skill 不覆盖，安装版本高于内置版本时也不会降级。应用支持从客户端移除 `aiproxy` 条目与受管 Skill，复制片段保留为兜底。Google 已将 Gemini CLI 迁移为 Antigravity；本版接入的是 Antigravity 的当前用户级配置。Sidecar 与 `aiproxy-capture` 均通过 Tauri `externalBin` 与桌面安装包一起分发，部署在桌面可执行文件同目录；桌面端仅在设置诊断中解析 CLI 路径并展示，不启动或检查其版本。
 
 详细契约见 `docs/MCP_AGENT_SKILL_ARCHITECTURE.md`、`docs/DECISIONS/ADR-006-local-mcp-agent-access.md`、`docs/DECISIONS/ADR-007-agent-control-ipc.md`、`docs/DECISIONS/ADR-008-bounded-diagnostic-log-access.md`、`docs/DECISIONS/ADR-009-agent-replay-and-temporary-rules.md`、`docs/DECISIONS/ADR-010-automation-runtime-and-evidence.md`、`docs/DECISIONS/ADR-011-agent-access-limited-grants.md` 与 `docs/API_SPEC.md` 6.14。
 
@@ -931,7 +931,7 @@ erDiagram
 
 ### 独立抓包进程
 
-- `aiproxy-capture` 不依赖 Tauri。显式数据目录的 `.aiproxy-headless` 标记隔离桌面启动时的会话清理，两个入口共用 `DataDirOwner` 文件锁。只有抓包进程执行建库和迁移；MCP 仍以只读方式打开 SQLite。
+- `aiproxy-capture` 不依赖 Tauri。显式数据目录的 `.aiproxy-headless` 标记隔离桌面启动时的会话清理，两个入口共用 `DataDirOwner` 文件锁。只有抓包进程执行建库和迁移；MCP 仍以只读方式打开 SQLite。桌面安装包通过 Tauri `externalBin` 附带同版本 CLI 并在设置诊断中显示其路径；`AIPROXY_MCP_PATH` 只覆盖 MCP sidecar，不改变 CLI 路径。CLI 仍只由用户在终端运行，桌面进程不启动它。
 - `aiproxy-capture-store` 在桌面和 CLI 间共享会话行、Body 外置与 WebSocket 转换。CLI 使用代理核心的回环监听入口，启用上游证书验证，不注册桌面规则、断点、IPC 或系统代理。写入任务依次保存握手与帧；停止时先关闭监听，再限时排空队列。
 - 独立模式由终端管理权限，MCP 仅查询本地历史和 `agent-status.json` 心跳；独立心跳以 `runtimeKind: "headless"` 标识来源，`appRunning: false` 仅表示桌面未运行，`capturing` 表示代理是否抓包。读取旧心跳时通过独立目录标记区分桌面进程。工具清单和时效见 `API_SPEC.md`。不开放 MCP 网络端口。
 

@@ -150,6 +150,13 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ],
   },
   {
+    id: "agent-capture-cli",
+    sectionId: "agent",
+    labelKey: "settingsPage.agentAccess.captureCliPathLabel",
+    descriptionKeys: ["settingsPage.agentAccess.captureCliHint"],
+    keywords: ["aiproxy-capture", "headless", "terminal", "命令行", "无头抓包"],
+  },
+  {
     id: "agent-permission-overview",
     targetId: "agent-permissions",
     sectionId: "agent",

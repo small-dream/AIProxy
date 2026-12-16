@@ -32,7 +32,8 @@
     "createUpdaterArtifacts": false,
     "targets": "all",
     "externalBin": [
-      "binaries/aiproxy-mcp"
+      "binaries/aiproxy-mcp",
+      "binaries/aiproxy-capture"
     ],
     "resources": [
       "resources/agent-skill/**/*"

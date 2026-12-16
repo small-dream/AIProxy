@@ -182,7 +182,7 @@ pnpm install
 
 ## 6. 编译、运行、打包命令
 
-> MCP sidecar：`run` / `build` 会先构建 debug 版 `aiproxy-mcp`，`bundle` 会先构建 release 版，并复制为 `apps/desktop/src-tauri/binaries/aiproxy-mcp-<target-triple>`。也可单独运行 `node scripts/build-mcp-sidecar.mjs --profile debug|release`。Tauri 通过 `bundle.externalBin` 把它放进安装包，Settings > Agent Access 通过 `AIPROXY_MCP_PATH` 或桌面可执行文件同目录定位它。
+> Sidecar 与无界面抓包 CLI：`run` / `build` 会先构建 debug 版，`bundle` 会先构建 release 版，统一产出 `aiproxy-mcp` 与 `aiproxy-capture`，并复制为 `apps/desktop/src-tauri/binaries/<name>-<target-triple>[.exe]`。也可单独运行 `node scripts/build-mcp-sidecar.mjs --profile debug|release`；脚本遵循 `TAURI_ENV_TARGET_TRIPLE` / `CARGO_BUILD_TARGET`（两者不一致时报错退出）。Tauri 通过 `bundle.externalBin` 把两个程序放进安装包，部署在桌面可执行文件同目录。Settings > Agent Access 通过 `AIPROXY_MCP_PATH` 或桌面可执行文件同目录定位 `aiproxy-mcp`，并在诊断信息中解析同目录的 `aiproxy-capture` 路径；`AIPROXY_MCP_PATH` 只覆盖 MCP sidecar，不影响 CLI 路径。
 
 ### 运行桌面应用
 

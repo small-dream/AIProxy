@@ -351,6 +351,11 @@ export const enMessages = {
       capabilitySummarySavedOnly:
         "This summary reflects saved settings. Unsaved changes are not active.",
       capabilitySummaryTitle: "Current Agent capabilities",
+      captureCliHint:
+        "Run the copied path with --help in a terminal. For --data-dir, use a dedicated absolute path outside the desktop data directory.",
+      captureCliPathLabel: "Headless CLI",
+      captureCliUnavailable:
+        "Headless CLI unavailable. Check for aiproxy-capture alongside AIProxy.",
       changeAdded: "Added",
       changeOff: "Off",
       changeOn: "On",

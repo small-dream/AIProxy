@@ -129,7 +129,7 @@ function sidecarStep(profile) {
     args: [path.join(repoRoot, "scripts", "build-mcp-sidecar.mjs"), "--profile", profile],
     command: process.execPath,
     cwd: repoRoot,
-    label: `Building aiproxy-mcp sidecar (${profile})`,
+    label: `Building the MCP sidecar and headless capture CLI (${profile})`,
   };
 }
 

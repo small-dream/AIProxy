@@ -1176,10 +1176,10 @@ type AgentAccessStatus = {
 
 ### 12.1 sidecar 构建
 
-- 在 `crates/mcp-server` 中定义 `aiproxy-mcp` bin。
-- 在构建脚本中按目标平台生成 sidecar，并放到 Tauri `externalBin` 约定目录。
+- 在 `crates/mcp-server` 中定义 `aiproxy-mcp` bin，在 `crates/capture-cli` 中定义 `aiproxy-capture` bin。
+- 在构建脚本中按目标平台生成两个可执行文件，并放到 Tauri `externalBin` 约定目录，部署在桌面可执行文件同目录。
 - 不要使用普通 `resources` 代替可执行 sidecar。
-- 构建产物命名遵循 target triple，例如 `aiproxy-mcp-aarch64-apple-darwin`、`aiproxy-mcp-x86_64-pc-windows-msvc.exe`。
+- 构建产物命名遵循 target triple，例如 `aiproxy-mcp-aarch64-apple-darwin`、`aiproxy-mcp-x86_64-pc-windows-msvc.exe`，`aiproxy-capture` 使用相同规则。
 - 三个平台至少验证 x64；Apple Silicon / Windows ARM 是否纳入由发布矩阵决定，不能默认复用不存在的二进制。
 
 ### 12.2 Tauri 配置
@@ -1189,7 +1189,7 @@ type AgentAccessStatus = {
 ```json
 {
   "bundle": {
-    "externalBin": ["binaries/aiproxy-mcp"]
+    "externalBin": ["binaries/aiproxy-mcp", "binaries/aiproxy-capture"]
   }
 }
 ```

@@ -1242,7 +1242,8 @@ AgentAccessSection
 │  ├─ CapabilitySummary (current saved read / control capabilities)
 │  ├─ UnsavedChangesAlert (change count + high-risk count / Review / Discard / Save)
 │  └─ Diagnostics (collapsed)
-│     ├─ PathValue x4 (single-line + tooltip + copy)
+│     ├─ PathValue x5 (sidecar / headless CLI / data directory / config / audit; single-line + tooltip + copy, headless CLI hidden when unavailable)
+│     ├─ Headless CLI hint (usage or unavailable message)
 │     ├─ Diagnostic hint (diagnose_ai_proxy_issue)
 │     ├─ Verify connection
 │     └─ CheckList (sidecar / doctor / database / schema / enabled / body / handshake / tools / sessions / clients / controlChannel / controlPermissions)
@@ -1304,7 +1305,7 @@ AppShell
 1.1 可请求临时授权的能力使用同一个 `禁止 / 请求时询问 / 始终允许` 选择器；`readSessions` 没有独立 grant 消费链路，只提供 `禁止 / 始终允许`。`请求时询问` 表示静态权限关闭时可为具体动作弹出限时授权；高风险能力默认禁止，从禁止切到询问或始终允许都必须进入高风险确认。UI 不展示两套独立矩阵，也不提供“完整控制”快捷项。
 1.2 设置页的权限预设使用下拉框，始终提供只读分析（默认值）、完全控制、自定义三项；新配置默认“只读分析”。预设行复用标准双栏设置布局，说明在左、下拉框在右，窄屏纵向堆叠，不允许控件嵌入说明文字。首次选择“自定义”复制只读分析；手动修改任一权限后自动切到“自定义”；三项始终可选，不渲染不可选的灰色项；选择其他预设后仍可返回“自定义”，恢复本次编辑中最近一次自定义的权限开关与请求授权策略。预设只填写草稿，不得自动保存。“完全控制”与“批量授权…”都只选择本版可用能力并写入草稿，保存阶段仍执行高风险确认。
 2. 「验证连接」位于默认折叠的诊断区。它先运行 `aiproxy-mcp --doctor`，再执行真实 MCP 会话（initialize → tools/list → search_sessions），按 sidecar、诊断、数据库、schema、启用状态、Body 权限、握手、工具数、会话数、客户端连接、控制通道与控制权限逐项展示 ok / warning / error；失败项内联展示 detail，并提供「复制诊断」导出完整 JSON，不使用全局 toast。`sessions` 项同时展示最新会话时间；控制权限全关时只为 warning。
-3. 诊断区在路径与验证操作之间展示低噪音说明：可让 Agent 调用 `diagnose_ai_proxy_issue`，获得 AIProxy 自身的状态、白名单脱敏日志摘要、元数据审计错误、可能原因和解决步骤。文案必须说明桌面端需运行，日志受限且不是完整日志导出；不得提供“打开日志目录”“任意文件读取”作为该工具的入口。
+3. 诊断区在路径与验证操作之间展示低噪音说明：可让 Agent 调用 `diagnose_ai_proxy_issue`，获得 AIProxy 自身的状态、白名单脱敏日志摘要、元数据审计错误、可能原因和解决步骤。文案必须说明桌面端需运行，日志受限且不是完整日志导出；不得提供“打开日志目录”“任意文件读取”作为该工具的入口。诊断区同时展示与 AIProxy 可执行文件同目录的 `aiproxy-capture` 路径与复制操作，提示在终端加 `--help` 查看用法、`--data-dir` 使用桌面数据目录之外的独立绝对路径；同目录缺少该文件时隐藏路径与复制操作并显示不可用说明。`AIPROXY_MCP_PATH` 只覆盖 MCP sidecar，不影响该路径。设置搜索关键字 `aiproxy-capture` 命中此项时自动展开诊断区并滚动到该项。
 4. 客户端主操作是“连接”，始终先打开 `AgentConnectDialog`：始终提供只读分析（默认值）、完全控制、自定义三项，新配置默认选中只读分析；确认后先保存对应权限，再写 MCP 配置并安装 Skill。模板会给出将授予的权限摘要；连接后仍可在权限分组中调整。首次选择“自定义”复制只读分析；若当前保存的是自定义组合，对话框默认选中「自定义」并保留当前权限与请求授权策略，确保重新连接不会重置部分控制权限。三个选项都精确显示为完整权限组合，匹配不到时显示“自定义”。
 5. 目标文件不存在时直接创建；覆盖已有文件前在连接对话框中展示目标路径与备份说明。Skill 命中非 AIProxy 管理的同名文件时再次确认覆盖。
 6. 连接流程必须处理部分成功：配置已写入但 Skill 安装失败或用户取消覆盖时，界面明确提示配置已生效、Skill 未完成，并保持该客户端为 `需更新`。
