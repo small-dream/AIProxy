@@ -34,6 +34,9 @@ pub enum AgentClient {
     Claude,
     Cursor,
     Antigravity,
+    // The shared contract uses the all-lowercase "deepseek"; generic camelCase
+    // conversion would otherwise produce "deepSeekHarness".
+    #[serde(rename = "deepseekHarness")]
     DeepSeekHarness,
 }
 
@@ -2238,6 +2241,28 @@ mod tests {
             .flatten()
             .filter(|row| is_deepseek_harness_aiproxy_row(row))
             .collect()
+    }
+
+    #[test]
+    fn client_identifiers_match_the_shared_contract() {
+        let cases = [
+            (AgentClient::Codex, "codex"),
+            (AgentClient::Claude, "claude"),
+            (AgentClient::Cursor, "cursor"),
+            (AgentClient::Antigravity, "antigravity"),
+            (AgentClient::DeepSeekHarness, "deepseekHarness"),
+        ];
+
+        for (client, expected) in cases {
+            let serialized = serde_json::to_string(&client).unwrap();
+            assert_eq!(serialized, format!("\"{expected}\""));
+            let round_trip: AgentClient = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(round_trip, client);
+
+            let input: InstallAgentClientConfigInput =
+                serde_json::from_value(json!({ "client": expected })).unwrap();
+            assert_eq!(input.client, client);
+        }
     }
 
     #[test]
