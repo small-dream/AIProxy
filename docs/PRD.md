@@ -425,7 +425,8 @@ flowchart LR
 
 范围：
 
-- 工具契约 `4.1`，共 41 个工具，其中 3 个弱网工具使用独立的 `manageThrottling` 权限，该权限默认禁止
+- 桌面模式的完整分组见 [MCP 工具契约](API_SPEC.md#mcp-stdio-tool-contract)，其中 3 个弱网工具使用独立的 `manageThrottling` 权限，该权限默认禁止。独立抓包只开放[只读子集](API_SPEC.md#独立抓包-cli-与-mcp-只读契约)。
+- [测试时间线](API_SPEC.md#测试时间线mcp)支持标记用例开始时间、结束时间线和查询用例区间内的请求。写入使用 `controlCapture`，查询使用 `readSessions`。
 - 11 个读取工具：`list_workspaces`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`get_insights`、`compare_sessions`、`export_session_as_curl`
 - 2 个只读诊断工具：`get_app_status` 返回应用/控制通道、抓包、证书、工作区与系统代理状态；`diagnose_ai_proxy_issue` 返回状态、受限应用日志摘要、元数据审计错误、`findings[]` 与 `nextActions[]`
 - 1 个 legacy 只读工具：`list_agent_rules` 只列内存临时 Agent 规则，不返回用户规则；与 `create_agent_rule`、`remove_agent_rules` 继续只使用旧 `manageRules` 权限

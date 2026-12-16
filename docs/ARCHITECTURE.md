@@ -23,7 +23,7 @@
 
 ### 2.2 架构原则
 
-- **双文档驱动**：任何需求或实现变更先更新 `docs/PRD.md` 与 `docs/ARCHITECTURE.md`
+- **双文档驱动**：结构性改动先核对 `docs/PRD.md` 与 `docs/ARCHITECTURE.md`。需求或架构变化时先更新对应章节，其他改动按[文档同步规则](ENGINEERING_GUIDELINES.md#10-文档要求)处理。
 - **强类型优先**：前端与桌面命令层使用 TypeScript，核心代理层使用 Rust
 - **单一职责**：每个模块只解决单一问题，控制文件复杂度
 - **可替换性**：规则引擎、导出器、存储层均可独立演进
@@ -44,7 +44,7 @@
 - 路由：`React Router`
 - 代理核心：`Rust`
 - 本地数据库：`SQLite`
-- E2E 测试：`Playwright`
+- E2E 测试目标为 `Playwright`，当前仓库未配置对应测试入口
 - 前端单测：`Vitest + Testing Library`
 - Rust 测试：`cargo test` + `proptest`（属性测试）
 
@@ -391,7 +391,7 @@ TLS 证书缓存机制：
 
 职责：
 
-- 通过 `aiproxy-mcp` stdio sidecar 向 Codex、Claude Code、Cursor、Google Antigravity 与 DeepSeek Harness 暴露 41 个工具（schema `4.1`），包括 3 个需要独立授权的弱网工具
+- 通过 `aiproxy-mcp` stdio sidecar 向 Codex、Claude Code、Cursor、Google Antigravity 与 DeepSeek Harness 提供 [MCP 工具](API_SPEC.md#mcp-stdio-tool-contract)。桌面工具注册与独立模式的 `HEADLESS_TOOLS` 白名单见 [server.rs](../crates/mcp-server/src/server.rs)。
 - 复用 `aiproxy-db` 的会话检索、详情、Body、WebSocket、Insights 与规则 trace 查询
 - 在 sidecar 内强制执行 Agent Access 权限、统一脱敏、字段提取、返回上限、cursor 分页与审计
 - 新增共享 crate `aiproxy-agent-control`，定义本地控制协议 v4、请求/响应信封、操作 DTO、临时授权模型、权限、错误码和描述文件格式
@@ -872,6 +872,8 @@ erDiagram
 
 ## 11.2 功能模块拆分
 
+以下名称表示功能职责。查找实际目录、路由和命令入口时使用[页面与模块映射](PAGE_BLUEPRINTS.md#12-页面与模块映射)。
+
 - `session-list`
 - `session-explorer`
 - `session-detail`
@@ -908,117 +910,24 @@ erDiagram
 
 ## 12. AI 友好型目录结构
 
-```text
-project-root/
-├─ docs/
-│  ├─ PRD.md
-│  ├─ ARCHITECTURE.md
-│  ├─ API_SPEC.md
-│  ├─ UI_GUIDELINES.md
-│  ├─ ENGINEERING_GUIDELINES.md
-│  └─ DECISIONS/
-├─ apps/
-│  └─ desktop/
-│     ├─ src/
-│     │  ├─ app/
-│     │  │  ├─ router/
-│     │  │  ├─ providers/
-│     │  │  └─ store/
-│     │  ├─ pages/
-│     │  ├─ features/
-│     │  ├─ components/
-│     │  ├─ hooks/
-│     │  ├─ services/
-│     │  │  ├─ commands/
-│     │  │  │  ├─ index.ts
-│     │  │  │  ├─ runtime.ts
-│     │  │  │  ├─ proxy.ts
-│     │  │  │  ├─ workspaces.ts
-│     │  │  │  ├─ sessions.ts
-│     │  │  │  ├─ compose.ts
-│     │  │  │  ├─ rules.ts
-│     │  │  │  ├─ throttling.ts
-│     │  │  │  ├─ certificates.ts
-│     │  │  │  ├─ collections.ts
-│     │  │  │  ├─ environments.ts
-│     │  │  │  ├─ files.ts
-│     │  │  │  ├─ ws.ts
-│     │  │  │  ├─ ai.ts
-│     │  │  │  ├─ app.ts
-│     │  │  │  ├─ menu.ts
-│     │  │  │  └─ port-manager.ts
-│     │  │  └─ events/
-│     │  ├─ lib/
-│     │  ├─ types/
-│     │  ├─ themes/
-│     │  └─ test/
-│     └─ src-tauri/
-│        ├─ src/
-│        │  ├─ commands/
-│        │  │  ├─ mod.rs
-│        │  │  ├─ common.rs
-│        │  │  ├─ proxy.rs
-│        │  │  ├─ workspaces.rs
-│        │  │  ├─ sessions.rs
-│        │  │  ├─ compose.rs
-│        │  │  ├─ rules.rs
-│        │  │  ├─ throttling.rs
-│        │  │  ├─ certificates.rs
-│        │  │  ├─ collections.rs
-│        │  │  ├─ environments.rs
-│        │  │  ├─ files.rs
-│        │  │  ├─ ws.rs
-│        │  │  ├─ ai.rs
-│        │  │  ├─ app.rs
-│        │  │  ├─ menu.rs
-│        │  │  └─ port_manager.rs
-│        │  ├─ system_proxy/
-│        │  │  ├─ mod.rs
-│        │  │  ├─ windows.rs
-│        │  │  ├─ macos.rs
-│        │  │  ├─ linux.rs
-│        │  │  └─ unsupported.rs (非三大平台时的条件编译回退实现)
-│        │  ├─ bootstrap/
-│        │  │  ├─ mod.rs
-│        │  │  ├─ repository.rs
-│        │  │  ├─ cache.rs
-│        │  │  ├─ converters.rs
-│        │  │  └─ events.rs
-│        │  └─ main.rs
-│        └─ tauri.conf.json
-├─ crates/
-│  ├─ db/
-│  ├─ proxy-core/
-│  ├─ tls-manager/
-│  └─ rule-engine/
-├─ packages/
-│  ├─ shared-types/
-│  │  └─ src/
-│  │     ├─ index.ts
-│  │     ├─ common.ts
-│  │     ├─ proxy.ts
-│  │     ├─ workspaces.ts
-│  │     ├─ sessions.ts
-│  │     ├─ compose.ts
-│  │     ├─ rules.ts
-│  │     ├─ throttling.ts
-│  │     ├─ certificates.ts
-│  │     ├─ collections.ts
-│  │     ├─ environments.ts
-│  │     ├─ ws.ts
-│  │     ├─ ai.ts
-│  │     └─ app.ts
-│  ├─ ui-tokens/
-│  ├─ eslint-config/
-│  └─ tsconfig/
-├─ scripts/
-├─ fixtures/
-├─ .github/
-├─ Cargo.toml
-├─ pnpm-workspace.yaml
-├─ package.json
-└─ README.md
-```
+工作区成员以 [Cargo.toml](../Cargo.toml) 和 [pnpm-workspace.yaml](../pnpm-workspace.yaml) 为准。表中列出查找入口，目录内分工见[根规则](../AGENTS.md)链接的各层说明。需要确认当前行为时，沿实际导入、注册与调用关系查找。
+
+| 任务 | 从哪里开始 | 继续追踪 |
+| --- | --- | --- |
+| 页面布局、主题或文案 | [路由](../apps/desktop/src/app/router/index.tsx) → [页面](../apps/desktop/src/pages/) → [功能](../apps/desktop/src/features/) | [共享组件](../apps/desktop/src/components/) · [主题](../apps/desktop/src/themes/) · [设计令牌](../packages/ui-tokens/src/) · [国际化](../apps/desktop/src/i18n/) |
+| 桌面命令或事件 | [客户端](../apps/desktop/src/services/commands/) · [订阅](../apps/desktop/src/services/events/) | [共享类型](../packages/shared-types/src/index.ts) · [注册](../apps/desktop/src-tauri/src/main.rs) · [桌面状态](../apps/desktop/src-tauri/src/bootstrap/) |
+| 代理设置或退出恢复 | [代理命令](../apps/desktop/src-tauri/src/commands/proxy.rs) → [平台实现](../apps/desktop/src-tauri/src/system_proxy/) | [恢复逻辑](../apps/desktop/src-tauri/src/system_proxy_recovery.rs) · [系统代理说明](SYSTEM_PROXY.md) |
+| 抓包写入或查询 | [桌面持久化](../apps/desktop/src-tauri/src/bootstrap/repository.rs) 或 [独立抓包](../crates/capture-cli/src/capture.rs) | [共用转换](../crates/capture-store/src/lib.rs) · [数据库](../crates/db/src/) · [MCP 读取](../crates/mcp-server/src/tools/) |
+| Agent 权限或自动化 | [设置](../apps/desktop/src/pages/settings/sections/AgentAccessSection.tsx) · [MCP 注册](../crates/mcp-server/src/server.rs) | [控制协议](../crates/agent-control/src/) → [桌面执行](../apps/desktop/src-tauri/src/agent_control.rs) · [授权](../apps/desktop/src-tauri/src/agent_grants.rs) · [自动化](../apps/desktop/src-tauri/src/automation.rs) |
+| 内置帮助 | [双语内容](../apps/desktop/user-guides/) → [清单与加载](../apps/desktop/src/features/docs/) | [文档页面](../apps/desktop/src/pages/docs/) · [双语消息](../apps/desktop/src/i18n/messages/) |
+
+### Encrypted 分组数据的两条路径
+
+以 `EncryptedTunnelSummary` 为搜索词。首次打开和实时更新共享同一结构，但读取路径不同。
+
+- **初始快照**从 [useEncryptedTunnels](../apps/desktop/src/features/sessions/use-encrypted-tunnels.ts) 进入 [listEncryptedTunnels](../apps/desktop/src/services/commands/sessions.ts)。查 `list_encrypted_tunnels` 的[桌面命令](../apps/desktop/src-tauri/src/commands/sessions.rs)，经 `AppState::read_encrypted_tunnels` 读取[内存缓存](../apps/desktop/src-tauri/src/bootstrap/encrypted_tunnels.rs)。浏览器开发模式返回空列表。
+- **实时更新**从 [proxy-core 采集](../crates/proxy-core/src/encrypted_tunnel.rs) 追到[桌面事件](../apps/desktop/src-tauri/src/bootstrap/events.rs)，再按 `encrypted-tunnel-upsert`、`encrypted-tunnels-removed` 找到前端订阅和 [useSessionEvents](../apps/desktop/src/features/sessions/use-session-events.ts)。
+- **定位差异**时，若仅分组显示错误，先看[聚合逻辑及其输入](../apps/desktop/src/features/sessions/encrypted-tunnels.helpers.ts)。若两条路径字段都异常，再核对 Rust 序列化与[共享解析](../packages/shared-types/src/encrypted-tunnels.ts)。隧道快照保存在内存，不进入普通会话表。
 
 ### 独立抓包进程
 
@@ -1030,22 +939,27 @@ project-root/
 
 ### `docs/`
 
-记录需求、架构、API 规范、设计规范与架构决策，作为唯一事实源。
+[文档索引](README.md) 区分现行规范、架构决策、计划与历史记录。当前行为按对应实现和测试核实。
 
 ### `apps/desktop/`
 
-承载桌面端 UI 与 Tauri 接入层。
+前端在 `src/`，Tauri 桌面接入层在 `src-tauri/`，应用内双语帮助在 `user-guides/`。桌面包名为 `aiproxy-desktop`，二进制目标为 `AIProxy`。
 
 ### `crates/`
 
 承载 Rust 领域模块，保证核心能力按单一职责拆分。
 
-当前 crate 边界：
-
-- `aiproxy-proxy-core`：代理监听、HTTP/HTTPS/WebSocket 管线、规则运行时、断点、上游连接池与 timing
-- `aiproxy-db`：SQLite schema、session/rule/workspace/collection/environment/trace 查询与写入
-- `aiproxy-tls-manager`：根证书、host 证书签发、证书存储与平台信任检测、客户端 TLS 配置（no-op 验证器、dangerous connector）
-- `aiproxy-rule-engine`：脚本规则编译、校验、QuickJS 沙箱执行
+| 目录 | Cargo 包名 | 职责 |
+| --- | --- | --- |
+| [proxy-core](../crates/proxy-core/) | `aiproxy-proxy-core` | 代理监听、HTTP/HTTPS/WebSocket 管线、规则运行时、断点、上游连接池与 timing |
+| [rule-engine](../crates/rule-engine/) | `aiproxy-rule-engine` | 脚本编译、校验和 QuickJS 沙箱执行 |
+| [tls-manager](../crates/tls-manager/) | `aiproxy-tls-manager` | 根证书、主机证书签发、证书存储、平台信任检测与客户端 TLS 配置 |
+| [sys-util](../crates/sys-util/) | `aiproxy-sys-util` | 跨平台子进程辅助，包括隐藏 Windows 控制台窗口 |
+| [db](../crates/db/) | `aiproxy-db` | SQLite schema、迁移、查询、写入与 Body 存储 |
+| [capture-store](../crates/capture-store/) | `aiproxy-capture-store` | 桌面与独立抓包共用的会话行转换、Body 外置和 WebSocket 消息转换 |
+| [capture-cli](../crates/capture-cli/) | `aiproxy-capture` | 独立抓包入口、数据目录管理与抓包生命周期 |
+| [mcp-server](../crates/mcp-server/) | `aiproxy-mcp` | stdio 工具、查询、脱敏、审计与桌面控制客户端 |
+| [agent-control](../crates/agent-control/) | `aiproxy-agent-control` | 本地 IPC 协议、授权与控制操作的数据结构 |
 
 已删除的 `session-store`、`throttle-engine`、`exporter` 不再属于当前架构。后续不得仅为“预留”重新加入空壳 crate。
 
@@ -1055,13 +969,11 @@ project-root/
 
 ### 命令处理三层同构原则
 
-为约束单文件复杂度并方便 AI 在三端定位同一业务域，命令处理统一按业务域（`ai / app / certificates / collections / compose / environments / files / menu / port_manager / proxy / rules / sessions / throttling / workspaces / ws`）在以下三层做一一对应的水平拆分：
+按业务域组织命令，用命令名串联三层。新增命令归入对应领域，保持模块入口仅做声明与导出。新增独立业务域时三层按同一领域命名，沿用各语言的文件名约定。
 
-- Rust 命令层：`apps/desktop/src-tauri/src/commands/<domain>.rs`，`mod.rs` 仅做 `mod` 声明与 `pub use` 汇聚，不写业务实现
-- 前端命令客户端：`apps/desktop/src/services/commands/<domain>.ts`，`index.ts` 仅做 barrel re-export，`runtime.ts` 承载 `invokeCommand` 等基础设施
-- 共享类型：`packages/shared-types/src/<domain>.ts`，`index.ts` 仅做 barrel re-export，`common.ts` 承载跨域复用的基础类型
-
-新增命令时必须按业务域归位到对应模块，不允许在 `mod.rs` / `index.ts` 内直接添加实现；若新增独立业务域，三层必须同步建立同名模块。
+- Rust 先查 `main.rs` 中的 `generate_handler!`，再从 [commands/mod.rs](../apps/desktop/src-tauri/src/commands/mod.rs) 追到实现。直接注册的 `agent_control::`、`agent_grants::` 处理器按其真实模块定位。
+- 前端从 [commands/index.ts](../apps/desktop/src/services/commands/index.ts) 找到领域客户端和 `invoke` 调用。[runtime.ts](../apps/desktop/src/services/commands/runtime.ts) 提供运行环境判断、超时和失败报告等基础能力。
+- 共享类型从 `packages/shared-types/src/index.ts` 查导出和解析器，跨域基础类型在 `common.ts`。已有领域可共用契约，例如 `port_manager.rs` 对应 `port-manager.ts` 和 `proxy.ts`，`agent-access.ts` 与 `agent-control.ts` 共用 `agent.ts`。
 
 ### Bootstrap 边界原则
 
@@ -1070,6 +982,8 @@ project-root/
 - `mod.rs`：只保留 `AppState` 字段、初始化、状态读取/更新和公共 API 委托
 - `repository.rs`：所有 DB/body store 读写、`spawn_blocking` 持久化和 row 查询 fallback
 - `cache.rs`：session summary/detail 内存缓存、增删查改、容量与失效策略
+- `encrypted_tunnels.rs`：加密隧道的内存快照、容量管理与清空回滚
+- `lock_recovery.rs` 按 [ADR-005](DECISIONS/ADR-005-mutex-poison-policy.md) 处理互斥锁中毒，区分内存状态恢复、IPC 数据库报错和后台写入跳过
 - `converters.rs`：DB row、proxy-core domain 类型和 shared-types payload 的转换
 - `events.rs`：Tauri event 名称和 emit 载荷封装
 
@@ -1079,8 +993,11 @@ project-root/
 
 `proxy-core` 的拆分边界如下：
 
-- `server.rs`：监听、CONNECT 分流、blind tunnel、内建 CA 下载端点和 proxy server 生命周期
-- `http_proxy.rs`：hyper Service、纯 HTTP 与 MITM HTTPS 共享请求管线、HTTP/WS upgrade 主流程
+- `server.rs` 负责监听、CONNECT 分流、内建 CA 下载端点和代理生命周期
+- `connect.rs` 处理 CONNECT 盲转发与 MITM TLS 握手，`encrypted_tunnel.rs` 处理隧道采集
+- `http_proxy.rs` 承载纯 HTTP 与 MITM HTTPS 共享的 hyper Service 请求管线
+- `ws_upgrade.rs` 处理 WebSocket 升级响应与 relay 建立，`upstream.rs` 处理上游 HTTP 转发与响应读取
+- `timeouts.rs` 集中定义代理生命周期超时和测试专用的超时设置
 - `connection.rs`：连接级上下文与 `ConnectionMode`
 - `context.rs`：跨请求共享的 proxy runtime context
 - `http_io.rs`：HTTP header/body I/O、prefixed stream、body limit 工具
@@ -1097,6 +1014,10 @@ project-root/
 ### `packages/ui-tokens/`
 
 承载颜色、字号、间距与主题令牌。
+
+### 工程配置与脚本
+
+`packages/tsconfig`、`packages/eslint-config` 存放共享配置，具体启用项查目标包配置。[根脚本](../package.json) 提供 pnpm 入口，[scripts](../scripts/) 存放开发、检查和打包实现。发布约束见[发布指南](RELEASE_GUIDE.md)。
 
 ### `fixtures/`
 
@@ -1117,7 +1038,7 @@ project-root/
 
 ### 14.3 E2E 测试
 
-- 用 Playwright 验证核心交互路径
+- Playwright 为规划中的验证方式。当前 `pnpm test` 运行 Vitest，交付时单独说明实际执行过的桌面交互验证。
 - 重点覆盖启动代理、查看会话、Compose、规则中心、导出
 
 ## 15. 可观测性与日志

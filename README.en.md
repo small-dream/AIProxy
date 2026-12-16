@@ -170,21 +170,29 @@ The previous log is cleared on every launch. When the certificate is trusted, th
 
 ## Project Structure
 
+Start with the [collaboration guide](./AGENTS.md) and follow the [task map](./docs/ARCHITECTURE.md#12-ai-友好型目录结构) to the relevant code. Both are in Simplified Chinese. If your tool needs explicit instructions, use the [English starter prompt](./CONTRIBUTING.md#working-with-ai-tools).
+
 ```text
 apps/desktop/      Tauri 2 + React 19 desktop application
   src/             Frontend source (pages, features, components, i18n)
   src-tauri/       Rust Tauri shell + proxy integration
+  user-guides/     Bilingual in-app guides
 crates/            Rust core modules
-  proxy-core/      Proxy engine (HTTP / HTTPS / WS capture, MITM)
-  rule-engine/     Rewrite / Map / Script rule execution
+  proxy-core/      Traffic capture, request forwarding, rule matching and execution
+  rule-engine/     Script compilation and sandboxed execution
   tls-manager/     Certificate authority & TLS management
   db/              SQLite persistence layer
+  capture-store/   Shared storage conversions for desktop and headless capture
+  capture-cli/     Headless capture process
   mcp-server/      Local MCP server for AI agents
   agent-control/   Shared local IPC protocol for Agent control
+  sys-util/        Cross-platform child process helpers
 packages/          Shared TypeScript packages
   shared-types/    Frontend ↔ backend contracts
   ui-tokens/       Design tokens
-docs/              Architecture, design, release, and user documentation
+  eslint-config/   Shared ESLint configuration
+  tsconfig/        Shared TypeScript configuration
+docs/              Specifications, architecture decisions, project and release records
 scripts/           Setup, build, and release scripts
 ```
 
@@ -210,6 +218,7 @@ The in-app Docs page (**Help → AIProxy Documentation**) provides bilingual gui
 Contributions are welcome! 🎉
 
 - Read the [Contributing Guide](./CONTRIBUTING.md) for the development workflow and commit conventions.
+- Use the [task card](./docs/AI_TASK_CARD.md) for handoffs between developers or models and the [independent review guide](./docs/AI_REVIEW.md) to check changes against evidence. Share only the relevant, redacted parts of logs and screenshots.
 - By participating, you agree to uphold the [Code of Conduct](./CODE_OF_CONDUCT.md).
 - New contributors can start with [`good first issue`](https://github.com/small-dream/AIProxy/labels/good%20first%20issue).
 - Report security vulnerabilities privately through the [Security Policy](./SECURITY.md). **Do not open a public issue.**
@@ -218,14 +227,9 @@ Contributions are welcome! 🎉
 <details>
 <summary><strong>Quality checks for contributors</strong></summary>
 
-```bash
-pnpm lint         # ESLint across the workspace
-pnpm typecheck    # TypeScript type checking
-pnpm test         # Frontend tests (Vitest)
-cargo fmt --all   # Format Rust code
-cargo clippy --workspace -- -D warnings   # Lint Rust code
-cargo test --workspace                     # Rust tests
-```
+- During development, choose [focused checks](./docs/ENGINEERING_GUIDELINES.md#112-选择验证范围). Use `cargo fmt --check --all` to check Rust formatting without rewriting files.
+- Before a PR, follow the [commands and build prerequisites](./CONTRIBUTING.md#pull-request-checks). Coordinate sidecar builds and packaging with anyone sharing the checkout.
+- For releases, follow the [release guide](./docs/RELEASE_GUIDE.md#1-发布前统一检查) for version checks, artifacts and recovery.
 
 </details>
 

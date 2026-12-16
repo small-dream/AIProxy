@@ -1,67 +1,38 @@
-# Documentation
+# AIProxy 文档索引
 
-This directory contains the design and architecture documentation for AIProxy. These documents serve as the source of truth for the project's structure and decisions.
+开发 AIProxy 时先读[协作规则](../AGENTS.md)。想用 AIProxy 接入 Agent，从应用内的 [Agent 接入指南](../apps/desktop/user-guides/zh-CN/agent-access.md) 开始。
 
-> **Note:** These documents are primarily written in Chinese (简体中文) as they are internal design references. The [Chinese README](../README.md) is the default project entry point, the [English README](../README.en.md) mirrors it, and the [user guides](../apps/desktop/user-guides/) provide bilingual end-user documentation.
+| 我要做什么 | 先看这里 |
+| --- | --- |
+| 开工、分工或交接 | [协作任务卡](AI_TASK_CARD.md) · [按任务定位代码](ARCHITECTURE.md#12-ai-友好型目录结构) · [并行开发](ENGINEERING_GUIDELINES.md#111-接手与分工) |
+| 验证或审查改动 | [任务级验证](ENGINEERING_GUIDELINES.md#112-选择验证范围) · [独立审查](AI_REVIEW.md) · [PR 检查](../CONTRIBUTING.md#pull-request-checks) |
+| 了解产品或使用帮助 | [中文介绍](../README.md) · [English](../README.en.md) · [中文指南](../apps/desktop/user-guides/zh-CN/) · [English guides](../apps/desktop/user-guides/en/) |
+| 构建、运行、打包或发布 | [构建指南](BUILD_RUN_PACKAGE_GUIDE.md) · [发布指南](RELEASE_GUIDE.md) · [双语发布摘要](releases/README.md) |
 
-## Table of Contents
+## 现行规范
 
-### Product & Architecture
+| 关注点 | 维护位置 |
+| --- | --- |
+| 产品目标与能力边界 | [产品需求](PRD.md) |
+| 模块职责、依赖、状态与数据流 | [系统架构](ARCHITECTURE.md) · [架构决策索引](DECISIONS/README.md) |
+| Tauri 命令、事件、共享数据与独立抓包 | [API 规范](API_SPEC.md) |
+| MCP 与 Agent Access | [工具契约](API_SPEC.md#mcp-stdio-tool-contract) · [接入架构](MCP_AGENT_SKILL_ARCHITECTURE.md) |
+| 界面、交互与页面状态 | [UI 规范](UI_GUIDELINES.md) · [页面蓝图](PAGE_BLUEPRINTS.md) · [界面截图](screenshots/) |
+| 系统代理与平台差异 | [系统代理](SYSTEM_PROXY.md) |
+| 代码质量、测试与文档维护 | [工程规范](ENGINEERING_GUIDELINES.md) |
 
-| Document | Description |
-|----------|-------------|
-| [PRD.md](./PRD.md) | Product requirements — goals, scope, and feature definitions |
-| [ARCHITECTURE.md](./ARCHITECTURE.md) | System architecture — layers, module boundaries, responsibilities |
-| [API_SPEC.md](./API_SPEC.md) | Tauri commands, events, and data model contracts |
-| [NEXT_6_MONTH_ROADMAP.md](./NEXT_6_MONTH_ROADMAP.md) | Planned features and project direction |
-| [MCP_AGENT_LOOP_PLAN.md](./MCP_AGENT_LOOP_PLAN.md) | MCP v3.2 Agent loop implementation plan and acceptance criteria |
-| [MCP_AGENT_SKILL_PLAN.md](./MCP_AGENT_SKILL_PLAN.md) | MCP + Agent Skill product plan and implementation status |
-| [MCP_AGENT_SKILL_ARCHITECTURE.md](./MCP_AGENT_SKILL_ARCHITECTURE.md) | MCP transport, tools, permissions, and client integration architecture |
-| [MCP_AGENT_AUTOMATION_CONTROL_PLAN.md](./MCP_AGENT_AUTOMATION_CONTROL_PLAN.md) | Implemented first-release Agent automation record (Rewrite + Map Local) with experiment evidence, runtime snapshots, and resource-level rollback |
-| [MCP_LARGE_JSON_FIELD_EXTRACTION_PLAN.md](./MCP_LARGE_JSON_FIELD_EXTRACTION_PLAN.md) | Streaming JSON field extraction plan for large MCP responses and token-efficient Agent access |
-| [AGENT_ACCESS_PERMISSION_UX_PLAN.md](./AGENT_ACCESS_PERMISSION_UX_PLAN.md) | Agent Access permission information architecture, limited grants, and phased UX rollout plan |
-| [CODE_REVIEW_v0.4.5.md](./CODE_REVIEW_v0.4.5.md) | Latest full-repository code review — verification and fix status for the v0.4.6 release |
+## 规划与提案
 
-### UI & Design
+[六个月路线图](NEXT_6_MONTH_ROADMAP.md)记录产品方向，[MCP v4.0 提案](aiproxy-mcp-proposal.md)记录当时的设计与候选项。确认已交付范围时，查对应规范、实现和测试。
 
-| Document | Description |
-|----------|-------------|
-| [UI_GUIDELINES.md](./UI_GUIDELINES.md) | UI specifications and interaction rules |
-| [PAGE_BLUEPRINTS.md](./PAGE_BLUEPRINTS.md) | Page structures, state models, and event flows |
-| [ENCRYPTED_HOST_OVERVIEW_PLAN.md](./ENCRYPTED_HOST_OVERVIEW_PLAN.md) | Encrypted 域名分组与 Overview 实施计划（已实施） |
+## 专题实施与历史记录
 
-### Engineering
+以下材料用于回溯当时的决定和验收范围。引用时核对文内版本、状态和后续 ADR。
 
-| Document | Description |
-|----------|-------------|
-| [ENGINEERING_GUIDELINES.md](./ENGINEERING_GUIDELINES.md) | Engineering quality baselines and conventions |
-| [SYSTEM_PROXY.md](./SYSTEM_PROXY.md) | System proxy behavior and platform differences |
-| [BUILD_RUN_PACKAGE_GUIDE.md](./BUILD_RUN_PACKAGE_GUIDE.md) | How to build, run, and package the app |
-| [RELEASE_GUIDE.md](./RELEASE_GUIDE.md) | Release process and publishing guide |
-| [DECISIONS/ADR-006-local-mcp-agent-access.md](./DECISIONS/ADR-006-local-mcp-agent-access.md) | Local MCP sidecar and read-only Agent Access decision |
-| [DECISIONS/ADR-007-agent-control-ipc.md](./DECISIONS/ADR-007-agent-control-ipc.md) | Permission-gated Agent control over owner-only local IPC |
-| [DECISIONS/ADR-008-bounded-diagnostic-log-access.md](./DECISIONS/ADR-008-bounded-diagnostic-log-access.md) | Bounded, redacted diagnostic log access |
-| [DECISIONS/ADR-009-agent-replay-and-temporary-rules.md](./DECISIONS/ADR-009-agent-replay-and-temporary-rules.md) | Direct request replay and in-memory temporary Agent rules |
-| [DECISIONS/ADR-010-automation-runtime-and-evidence.md](./DECISIONS/ADR-010-automation-runtime-and-evidence.md) | Database-authoritative automation, shared runtime snapshots, and tiered evidence |
-| [releases/](./releases/) | Versioned bilingual release summaries used by GitHub Releases and in-app updates |
-
-### Architecture Decision Records (ADRs)
-
-ADRs capture important architectural decisions and their rationale.
-
-| ADR | Title |
-|-----|-------|
-| [ADR-001](./DECISIONS/ADR-001-frontend-i18n.md) | Frontend Internationalization Strategy |
-| [ADR-002](./DECISIONS/ADR-002-platform-titlebar-and-menu.md) | Platform-specific Titlebar and Menu |
-| [ADR-003](./DECISIONS/ADR-003-proxy-http-client-strategy.md) | Proxy HTTP Client Strategy |
-| [ADR-004](./DECISIONS/ADR-004-panic-strategy.md) | Panic Strategy (unwinding vs abort) |
-| [ADR-005](./DECISIONS/ADR-005-mutex-poison-policy.md) | Mutex Poison Recovery Policy |
-| [ADR-006](./DECISIONS/ADR-006-local-mcp-agent-access.md) | Local MCP sidecar and read-only Agent Access decision |
-| [ADR-007](./DECISIONS/ADR-007-agent-control-ipc.md) | Permission-gated Agent control over owner-only local IPC |
-| [ADR-008](./DECISIONS/ADR-008-bounded-diagnostic-log-access.md) | Bounded, redacted diagnostic log access |
-| [ADR-009](./DECISIONS/ADR-009-agent-replay-and-temporary-rules.md) | Direct request replay and in-memory temporary Agent rules |
-| [ADR-010](./DECISIONS/ADR-010-automation-runtime-and-evidence.md) | Agent automation runtime, permission migration, rollback, and tiered evidence |
-
-### Screenshots
-
-Real UI screenshots are in [screenshots/](./screenshots/).
+- [Encrypted 域名分组与 Overview](ENCRYPTED_HOST_OVERVIEW_PLAN.md)
+- [Agent Access 权限体验](AGENT_ACCESS_PERMISSION_UX_PLAN.md)
+- [自动化资源、实验与回滚](MCP_AGENT_AUTOMATION_CONTROL_PLAN.md)
+- [大 JSON 字段按需提取](MCP_LARGE_JSON_FIELD_EXTRACTION_PLAN.md)
+- [MCP v3.2 Agent 闭环](MCP_AGENT_LOOP_PLAN.md)
+- [早期只读 MCP 与 Agent Skill 规划](MCP_AGENT_SKILL_PLAN.md)
+- [v0.4.5 代码审查与后续修复记录](CODE_REVIEW_v0.4.5.md)

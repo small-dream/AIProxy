@@ -1403,7 +1403,7 @@ sequenceDiagram
 
 - [ ] `aiproxy-mcp` 在三端可启动并完成 MCP 握手。
 - [ ] 只读连接不会创建数据库、写表或执行迁移。
-- [ ] 41 个工具（11 个读取、2 个只读诊断、1 个 legacy 临时规则只读工具、13 个控制、11 个自动化、3 个弱网）契约稳定，schemaVersion 可验证。
+- [ ] 桌面模式与独立模式的 `tools/list` 分别符合 [MCP 工具契约](API_SPEC.md#mcp-stdio-tool-contract) 和[独立模式只读范围](API_SPEC.md#独立抓包-cli-与-mcp-只读契约)，`schemaVersion` 可验证。
 - [ ] `automation-changed`、三级验证、运行时 generation、资源级回滚和权限迁移有集成与 UI 回归。
 - [ ] `wait_for_sessions` watermark、失败筛选、cURL 导出、直连重放与临时 Agent 规则的权限、预算和清理语义有回归测试。
 - [ ] 诊断日志只来自白名单、受预算约束并二次脱敏；日志不可信，工具不导出完整日志包。
@@ -1534,7 +1534,7 @@ MVP 预计修改：
 
 已落地模块：
 
-- `crates/mcp-server`：41 个工具（11 个读取、2 个只读诊断、1 个 legacy 临时规则只读工具、13 个控制、11 个自动化、3 个弱网）、schema 4.1、`config`、`context`、`protocol`、`redaction`、`audit`、`server`、`tools/*`。
+- [crates/mcp-server](../crates/mcp-server/src/) 负责配置、上下文、协议、脱敏与审计。工具注册与独立模式白名单在 [server.rs](../crates/mcp-server/src/server.rs)，各领域实现见 [tools/](../crates/mcp-server/src/tools/)，包括测试时间线和弱网工具。
 - `crates/db`：`connection::open_read_only_database`、`inspect_schema`（含 session detail / WebSocket / workspace 列级检查）、`body_store::read_body_range`、session v2 cursor 搜索、Insights path/query 分组、`sessions::search_ws_messages_page`。
 - `apps/desktop/src-tauri/src/commands/agent_access.rs`：设置读取/保存（含脱敏策略）、doctor 诊断、真实 MCP 握手验证、Skill 安装、断开连接（配置备份 + 受管 Skill 清理）、审计读取。
 - `apps/desktop/src/pages/settings/sections/AgentAccessSection.tsx` 与 `apps/desktop/src/features/agent-access/*`。

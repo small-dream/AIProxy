@@ -5,7 +5,7 @@
 - 产品代号：`AIProxy`
 - 文档类型：工程开发规范
 - 当前阶段：`P3 / 持续改进完成后的治理基线`
-- 文档状态：`Living Spec v1.5`（新增内置帮助文档及时同步约束）
+- 文档状态：`Living Spec v1.5`（含内置帮助同步与 AI 协作约束）
 - 关联文档：
   - `docs/PRD.md`
   - `docs/ARCHITECTURE.md`
@@ -131,9 +131,9 @@ AIProxy 是跨平台桌面工具（Windows / macOS / Linux），所有代码必�
   - JS host bridge 与 runtime module 构造归入 `js_bridge.rs`
   - `lib.rs` 只保留模块声明、public re-export 和测试
 - 前端大型页面必须按“页面负责布局、hook 负责状态流程、helper 负责纯计算、service 负责命令调用”的方式拆分。新增复杂交互时优先扩展 `features/<domain>/` 下的 hook/helper/component，不把业务流程堆回 `pages/<domain>/index.tsx`。
-- 前端 feature 边界由 desktop 的 dependency-cruiser 规则守护；新增跨 feature import 前必须先下沉共享原语或更新显式豁免清单，禁止继续扩散。
+- 前端 feature 边界由 desktop 的 [dependency-cruiser 规则](../apps/desktop/.dependency-cruiser.cjs) 检查。`no-feature-to-feature` 当前只告警，既有跨域引用不能作为新增依赖的依据。需要复用时优先使用共享原语或 service，禁止继续扩散。
 - 新增或调整任何超时语义时，必须在 `crates/proxy-core/src/timeouts.rs` 的 `TimeoutKind` 矩阵中声明；禁止在其他模块新增生产超时常量或独立 test-only override。
-- 三层同构命令架构必须保持一致：Rust `commands/<domain>.rs`、前端 `services/commands/<domain>.ts`、共享类型 `packages/shared-types/src/<domain>.ts` 同步演进。
+- 命令按业务域组织，Rust 实现、前端命令客户端、共享类型同步演进。先查注册和实际引用，已有的文件名差异与直接注册入口见[架构 §13](ARCHITECTURE.md#13-目录职责说明)。
 - 已删除的空壳 crate（`session-store`、`throttle-engine`、`exporter`）不得仅为占位重新加入；只有当存在可独立测试、可复用的真实领域逻辑时，才允许新增 crate，并需同步架构文档或 ADR。
 
 ## 6. 可读性与可维护性要求
@@ -172,7 +172,7 @@ AIProxy 是跨平台桌面工具（Windows / macOS / Linux），所有代码必�
 - 禁止直接吞掉异常
 - 需要降级时，应明确降级策略与用户可感知反馈
 - 错误信息必须包含足够上下文，便于定位
-- Tauri command 边界保持 `Result<T, String>`，但错误字符串必须使用 `commands/common.rs` 的 `app_error()` / `app_error_with_details()` 生成 JSON 错误载荷；禁止新增裸字符串错误作为用户可见 command 失败。
+- Tauri command 边界保持 `Result<T, String>`。`commands/` 内使用 `commands/common.rs` 的 `app_error()` 或 `app_error_with_details()` 生成 JSON 错误载荷。直接注册的处理器核对既有契约，新增失败路径使用可访问的 `app_error()`，禁止新增裸字符串作为用户可见错误。
 - `proxy-core` 核心代理路径优先使用 `ProxyError` 表达错误语义。仅限解析/转换/纯 helper 等局部边界可返回 `String`，向代理主流程或 Tauri 边界传播前必须补足上下文并映射为结构化错误。
 - `crates/db` 公共 API 必须返回 `Result<T, DbError>`，禁止新增公共 `Result<T, String>`。新增 `DbError` variant 前需确认现有 `Connection` / `QueryFailed` / `NotFound` / `ConstraintViolation` / `MigrationFailed` / `Validation` / `Io` 是否足够表达语义。
 - DB 列表查询失败不得静默返回空数组。真实空状态返回 `Ok(vec![])`，prepare/query/row decode/IO 失败返回 `DbError`，并由 Tauri command 边界转换为结构化 `app_error()`。
@@ -232,7 +232,7 @@ AIProxy 是跨平台桌面工具（Windows / macOS / Linux），所有代码必�
 
 ### 8.3 前端静态质量基线
 
-- 桌面端前端静态校验默认执行：
+- 桌面前端的检查基线如下。按 [§11.2](#112-选择验证范围) 选择本次范围，执行前核对授权。
   - `pnpm --filter @aiproxy/desktop lint`
   - `pnpm --filter @aiproxy/desktop typecheck`
   - `pnpm --filter @aiproxy/desktop test`
@@ -348,15 +348,17 @@ AIProxy 是跨平台桌面工具（Windows / macOS / Linux），所有代码必�
 - 仅更新代码、PRD、UI 规范、页面蓝图或 README 不算完成；内置帮助文档是用户可见功能的一部分
 - `apps/desktop/user-guides/zh-CN` 与 `apps/desktop/user-guides/en` 必须保持同名 slug 的 1:1 覆盖；两种语言的入口路径、能力边界、权限要求、风险说明和操作结果必须一致
 
-### 10.2 必须同步的文档
+### 10.2 按变更内容同步
 
-- `README.md`
-- `docs/PRD.md`
-- `docs/ARCHITECTURE.md`
-- `docs/API_SPEC.md`
-- `docs/UI_GUIDELINES.md`
-- `apps/desktop/user-guides/{zh-CN,en}/*.md`（受影响的全部指南；新增指南需同步 `features/docs/docs-manifest.ts` 与 `docsPage.entries.*` 中英文文案）
-- `docs/releases/v<版本号>.md`（每次发布必需；文件名与 Git tag 一致，包含中文和英文的用户可见更新摘要）
+| 发生变化的内容 | 同一任务内更新的文档 |
+| --- | --- |
+| 产品范围与需求 | [PRD](PRD.md)，公开介绍或上手步骤变化时同步[中文 README](../README.md) 与 [英文 README](../README.en.md) |
+| 目录职责、依赖或数据流 | [架构](ARCHITECTURE.md)及受影响的目录规则，重要决策记录到 [ADR](DECISIONS/README.md) |
+| 命令、事件、共享载荷、MCP 或 CLI 契约 | [API 规范](API_SPEC.md)，涉及 Agent 权限边界时同步 [MCP 架构](MCP_AGENT_SKILL_ARCHITECTURE.md) |
+| 布局、交互、状态或事件流 | [UI 规范](UI_GUIDELINES.md)与[页面蓝图](PAGE_BLUEPRINTS.md)中相关章节 |
+| §10.1 所列用户可见变化 | `apps/desktop/user-guides/{zh-CN,en}/*.md` 受影响的全部指南，新增指南同步 `features/docs/docs-manifest.ts` 与 `docsPage.entries.*` 双语文案 |
+| 工程约束、开发或构建流程 | 本规范、[协作入口](../AGENTS.md)或[构建指南](BUILD_RUN_PACKAGE_GUIDE.md)中对应的说明 |
+| 发布 | 每次发布提供与 tag 同名的 `docs/releases/v<版本号>.md`，按[摘要格式](releases/README.md)写明中英文用户可见变化 |
 
 ### 10.3 接口变更要求
 
@@ -365,15 +367,46 @@ AIProxy 是跨平台桌面工具（Windows / macOS / Linux），所有代码必�
 
 ## 11. AI 协作要求
 
-- AI 生成代码必须遵循本规范和双文档驱动原则
-- 任何结构性改动都应先检查 `docs/PRD.md` 与 `docs/ARCHITECTURE.md`
-- AI 修改代码时优先在既有模块内收敛处理，避免平铺式新增重复实现
-- AI 必须在同一次任务内同步受影响的 `apps/desktop/user-guides/{zh-CN,en}` 双语帮助文档，不得以“后续补充”为由跳过
-- AI 提交实现时应说明：
-  - 改动原因
-  - 影响范围
-  - 测试覆盖
-  - 是否同步更新文档
+### 11.1 接手与分工
+
+1. 从[根规则](../AGENTS.md)定位受影响的目录。确认当前版本、已有改动、期望行为、需保留的行为和验收条件。缺少关键决定时先确认，继续不依赖该决定的工作。
+2. 按[架构 §12](ARCHITECTURE.md#12-ai-友好型目录结构)找实现和相邻测试。上下文有限时，按命令名、事件名或类型查对应规范段落，保留路径、关键符号与验收条件。规范与实现有差异时写明依据和影响。
+3. 跨层任务先约定输入输出、单位、缺省和失败语义，附一组[正反例](AI_TASK_CARD.md#契约示例)。约定变化时在原任务更新，列出受影响的消费者和需要重验的结论。
+4. 并行写入优先使用各自已有或获准建立的独立工作区。明确每人可写的文件，指定共享类型、注册表、消息表等重叠文件的整合人。发现同处新改动时先协调，保留他人工作。只读审查可并行。
+
+同一工作区还要协调两类共享资源。由整合人安排有冲突的操作依次进行，分工本身不授予操作权限。
+
+| 共享资源 | 冲突与处理 |
+| --- | --- |
+| Git 暂存区与格式化 | [提交钩子](../.husky/pre-commit)会触发 §8.3 的自动修复。暂存、批量格式化或提交前先核对文件归属，操作后复查实际差异。只检查 Rust 格式用 `cargo fmt --check --all` |
+| 桌面 MCP sidecar | [构建脚本](../scripts/build-mcp-sidecar.mjs)将同一目标平台的 debug 和 release 产物复制到同一个 `binaries/` 路径。构建与使用该产物的验证或打包应一起协调，记录实际版本、平台与构建模式 |
+
+### 11.2 选择验证范围
+
+下表用于任务级验证，命令从仓库根目录执行。跨层变更组合对应检查。PR 对照[贡献指南](../CONTRIBUTING.md#pull-request-checks)，发布另按[发布检查清单](#发布检查清单)和[发布指南](RELEASE_GUIDE.md)执行。所有阶段均按用户授权操作，未执行的检查说明原因和剩余风险。
+
+| 影响范围 | 建议检查 | 如何判断覆盖范围 |
+| --- | --- | --- |
+| 纯协作规则、内部文档 | `git diff --check`、`git diff --cached --check`，逐项核对链接、导入、目标路径和示例命令 | 对照 `git status --short -uall` 单独检查未跟踪文件，两条 diff 都不包含它们 |
+| React 页面、状态或组件 | `pnpm --filter @aiproxy/desktop lint`、`pnpm --filter @aiproxy/desktop typecheck`、`pnpm --filter @aiproxy/desktop test src/features/sessions/encrypted-tunnels.helpers.test.ts` | 示例只测分组 helper，换成实际受影响的包内测试路径。只查依赖边界可用 `pnpm --filter @aiproxy/desktop lint:architecture` |
+| 界面文案或内置帮助 | 文案用 `pnpm --filter @aiproxy/desktop test src/i18n/index.test.ts`。帮助至少用 `pnpm --filter @aiproxy/desktop test src/features/docs/docs-navigation.test.ts` | 文档页行为或新指南渲染另查 `pnpm --filter @aiproxy/desktop test src/pages/docs/index.test.tsx`。双语内容含义仍需对读 |
+| Tauri 命令、事件与共享类型 | `pnpm check:api-contract`、`pnpm --filter @aiproxy/shared-types test`、`pnpm typecheck`，再选对应的消费者与 Rust 测试 | [契约脚本](../scripts/check-api-contract.mjs) 用文本匹配核对已注册命令是否记录、前端监听的事件是否有后端发送。它不校验字段、运行时解析或 MCP 协议 |
+| 桌面 Rust 或核心库 | 例 `cargo test -p aiproxy-desktop --bin AIProxy encrypted_tunnels`、`cargo test -p aiproxy-proxy-core encrypted_tunnel` | 按 [Cargo 包名](ARCHITECTURE.md#13-目录职责说明)与测试名筛选，确认实际命中用例。桌面构建需准备对应平台的 sidecar |
+| MCP 工具或独立模式 | `cargo test -p aiproxy-mcp --test tools sidecar_handles_mcp_initialize_and_tools_list` | 该用例启动本地 sidecar，检查初始化和工具声明。权限、工具行为和[独立抓包冒烟](RELEASE_GUIDE.md#1-发布前统一检查)需另选对应验证 |
+
+`pnpm test` 运行工作区 JS/TS 测试。Rust 全仓测试为 `cargo test --workspace`，涉及桌面或整套集成验证时按[构建指南](BUILD_RUN_PACKAGE_GUIDE.md)先用 `node scripts/build-mcp-sidecar.mjs --profile debug` 准备 sidecar。浏览器开发模式的 fallback 结果不能证明桌面 IPC、系统代理或证书操作成功。
+
+### 11.3 交接
+
+跨会话、换人或换模型时，在双方可见的现有任务或对话内使用[任务卡](AI_TASK_CARD.md)。小改动用一句话即可。交接前移除凭证、个人信息、私有地址及无关请求内容，截图同样处理。
+
+接手方先核对当前差异和授权范围。整合后按最终版本复核受影响的契约和用户路径，分开记录已验证与待验证项。交由其他开发者或模型复核时按[独立审查指南](AI_REVIEW.md)报告证据与限制。
+
+### 11.4 维护协作入口
+
+- 全仓共用的约束放在根 `AGENTS.md`，只影响某一层的做法放在对应目录。工具专用入口链接到共用规则，避免按模型维护多份副本。
+- 新增或调整页面、crate、命令时，分别核对[页面映射](PAGE_BLUEPRINTS.md#12-页面与模块映射)、[目录职责](ARCHITECTURE.md#13-目录职责说明)和 [API 规范](API_SPEC.md)。检查示例里的路径及脚本仍然可用。
+- 计划与阶段性记录放在[文档索引](README.md)对应分组，标明适用范围与状态。已采纳的约束同步到现行规范，临时进度留在任务交接中。
 
 ## 12. 落地执行清单
 

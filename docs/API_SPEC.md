@@ -2981,7 +2981,7 @@ type AgentAuditLog = {
 
 ### MCP stdio tool contract
 
-`aiproxy-mcp` 当前工具契约版本为 `4.1`，共 41 个工具：
+`aiproxy-mcp` 当前工具契约版本为 `4.1`。下列分组对应[桌面模式工具注册](../crates/mcp-server/src/server.rs)，独立模式仅开放[只读子集](#独立抓包-cli-与-mcp-只读契约)。
 
 - 11 个读取工具：`list_workspaces`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`get_insights`、`compare_sessions`、`export_session_as_curl`。
 - 2 个只读诊断工具：`get_app_status`、`diagnose_ai_proxy_issue`。
@@ -2989,6 +2989,7 @@ type AgentAuditLog = {
 - 13 个受权限保护的控制工具：`configure_workspace`、`start_capture`、`stop_capture`、`set_system_proxy`、`generate_certificate`、`open_certificate_installer`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`replay_session`、`send_request`、`create_agent_rule`、`remove_agent_rules`。
 - 11 个自动化工具（4 个只读、6 个写工具及 1 个支持预览与写入的工具）：`list_automation_resources`、`get_automation_resource`、`validate_automation_plan`、`apply_automation_plan`、`verify_automation_change`、`get_automation_change`、`rollback_automation_change`、`clear_agent_automation`、`create_session_patch`、`extend_session_patch`、`wait_for_session_patch`。
 - 3 个弱网工具：`get_throttle_status`、`set_throttle_profile`、`set_throttle_endpoint`。
+- [测试时间线](#测试时间线mcp)的读取工具为 `list_test_timelines`、`list_test_case_markers`、`list_test_case_requests`，写入工具为 `create_test_timeline`、`mark_test_case`、`finish_test_timeline`。
 
 `v4.0` 是同步升级的破坏性工具合约：`apply_automation_plan` 只接受 `{planId}`，`create_session_patch` 同时承担单字段与多字段改写，`extend_session_patch` 与 `wait_for_session_patch` 取代旧续期 / 等待工具，退役的三个旧工具名不再注册。`get_session_body` 的 `findKeys` / `part="both"` 与 `compare_sessions.ignoreHeaders` 保持 v3.4 形态。`v4.1` 是 additive 升级，只新增 `send_request`，不改变既有工具参数与结果。
 

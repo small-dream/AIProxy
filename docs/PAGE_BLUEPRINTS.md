@@ -1748,16 +1748,20 @@ User clicks Export dropdown
 
 ## 12. 页面与模块映射
 
-| 页面 | 主 Feature 模块 | 主要命令/接口 |
+按[路由注册](../apps/desktop/src/app/router/index.tsx)查页面。第二列链接实际功能目录，第三列列举可搜索的命令和资源。完整定义见 [API 规范](API_SPEC.md)。
+
+| 页面与路由 | 主要功能目录 | 定位线索 |
 | --- | --- | --- |
-| Sessions | `session-list`, `session-detail`, `proxy-status` | `start_proxy`, `stop_proxy`, `list_sessions`, `enable_system_proxy`, `disable_system_proxy` |
-| Compose | `compose-request` | `send_composed_request` (已实现)，`repeat_session` (前端 Repeat 按钮替代) |
-| Collections | `collections`, `environments` | `list_api_collections`, `upsert_api_collection`, `delete_api_collection`, `list_api_collection_items`, `upsert_api_collection_item`, `delete_api_collection_item`, `save_session_to_collection`, `list_api_environments`, `upsert_api_environment`, `delete_api_environment`, `list_api_environment_variables`, `set_api_environment_variables`, `list_api_global_variables`, `set_api_global_variables`, `batch_execute_collection_items` |
-| Compare | `session-compare`, `ai` | `get_ai_settings`, `save_ai_settings`, `test_ai_connection`, `summarize_session_diff` |
-| Rules | `breakpoints` (已实现), `rewrite-rules`, `map-rules`, `dns-mappings` (已实现), `script-rules` (已实现) | `list_breakpoint_rules` (已实现), `set_breakpoint_rules` (已实现), `resolve_breakpoint` (已实现), `list_dns_mappings` (已实现), `save_dns_mapping` (已实现), script 规则经 `use-rule-center` 读写 |
-| Certificates | `certificate-center` | `get_certificate_status`, `generate_root_certificate`, `get_local_ip` |
-| Settings | `settings`, `workspace-manager` | settings service / local config + Proxy Presets section；`list_workspaces` (已实现), `create_workspace` (已实现), `load_workspace` (已实现), `update_workspace` (已实现), `test_upstream_proxy` (已实现) |
-| Insights | `insights` | `get_insights` (已实现) |
+| [Sessions](../apps/desktop/src/pages/sessions/) `/` | [sessions](../apps/desktop/src/features/sessions/) · [proxy-status](../apps/desktop/src/features/proxy-status/) | `list_sessions`、`list_encrypted_tunnels`、`start_proxy`、`stop_proxy`、`enable_system_proxy`、`disable_system_proxy` |
+| [Compose](../apps/desktop/src/pages/compose/) `/compose` | [compose](../apps/desktop/src/features/compose/) | `send_composed_request`，Repeat 由前端编排 |
+| [Collections](../apps/desktop/src/pages/collections/) `/collections` | [collections](../apps/desktop/src/features/collections/) · [environments](../apps/desktop/src/features/environments/) | `list_api_collections`、`save_session_to_collection`、`batch_execute_collection_items`。集合与变量的读写分别查 [collections.ts](../apps/desktop/src/services/commands/collections.ts) 和 [environments.ts](../apps/desktop/src/services/commands/environments.ts) |
+| [Compare](../apps/desktop/src/pages/compare/) `/compare` | [session-compare](../apps/desktop/src/features/session-compare/) | `get_ai_settings`、`summarize_session_diff`。模型配置查 [AiModelSettingsSection](../apps/desktop/src/pages/settings/sections/AiModelSettingsSection.tsx) |
+| [Rules](../apps/desktop/src/pages/rules/) `/rules` | [rules](../apps/desktop/src/features/rules/) · [automation](../apps/desktop/src/features/automation/) | [use-rule-center](../apps/desktop/src/features/rules/use-rule-center.ts) 和各规则面板，运行时拦截另查 [breakpoints](../apps/desktop/src/features/breakpoints/) |
+| [Throttling](../apps/desktop/src/pages/throttling/) `/throttling` | [throttling](../apps/desktop/src/features/throttling/) | `list_throttle_profiles`、`set_active_throttle_profile`、`save_throttle_rule` |
+| [Certificates](../apps/desktop/src/pages/certificates/) `/certificates` | [certificate-center](../apps/desktop/src/features/certificate-center/) | `get_certificate_status`、`generate_root_certificate`、`get_local_ip` |
+| [Settings](../apps/desktop/src/pages/settings/SettingsPage.tsx) `/settings` | [设置分区](../apps/desktop/src/pages/settings/sections/) · [workspace-manager](../apps/desktop/src/features/workspace-manager/) · [agent-access](../apps/desktop/src/features/agent-access/) · [updater](../apps/desktop/src/features/updater/) | `list_workspaces`、`load_workspace`、`test_upstream_proxy`、`get_agent_access_settings`、`save_ai_settings`、`test_ai_connection` |
+| [Insights](../apps/desktop/src/pages/insights/) `/insights` | [insights](../apps/desktop/src/features/insights/) | `get_insights` 的前端客户端在 [sessions.ts](../apps/desktop/src/services/commands/sessions.ts) |
+| [Docs](../apps/desktop/src/pages/docs/) `/docs` | [docs](../apps/desktop/src/features/docs/) | `docs-manifest.ts` 定义清单，`docs-content.ts` 加载[双语 Markdown](../apps/desktop/user-guides/) |
 
 ## 13. 实现建议
 

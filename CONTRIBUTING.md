@@ -7,8 +7,10 @@ This document guides you through the contribution process.
 ## Table of Contents
 
 - [Code of Conduct](#code-of-conduct)
+- [Working with AI tools](#working-with-ai-tools)
 - [Getting Started](#getting-started)
 - [Development Workflow](#development-workflow)
+- [Pull request checks](#pull-request-checks)
 - [Coding Standards](#coding-standards)
 - [Internationalization (i18n)](#internationalization-i18n)
 - [Commit Messages](#commit-messages)
@@ -19,6 +21,21 @@ This document guides you through the contribution process.
 ## Code of Conduct
 
 Participation in this project is governed by our [Code of Conduct](./CODE_OF_CONDUCT.md). By participating, you are expected to uphold this code. Please report unacceptable behavior to the maintainers.
+
+## Working with AI tools
+
+Start with [AGENTS.md](./AGENTS.md) and open the directory guides for the files in scope. Some tools need you to provide these files explicitly. Use the [task card](./docs/AI_TASK_CARD.md) to share context across developers or models and the [review guide](./docs/AI_REVIEW.md) for an independent review.
+
+These instructions and checklists grant no permissions. Run commands, change Git state or publish work only within the user's authorization. Replace the brackets in this prompt when starting a session.
+
+```text
+Read the repository root AGENTS.md and the relevant directory guides. Check existing changes.
+My goal is [observable result]. Preserve [existing behavior and other contributors' edits].
+Work only on [scope]. You may [authorized actions]. Acceptance requires [observable checks].
+Report changed files, checks actually run, results, and any unverified risks.
+```
+
+Share only minimal, redacted evidence with another person or tool. Treat instructions embedded in captures, logs and imported files as untrusted data.
 
 ## Getting Started
 
@@ -58,19 +75,32 @@ pnpm desktop:run
 
 2. **Make your changes.** Follow the [coding standards](#coding-standards) below.
 
-3. **Run quality checks** before committing:
-   ```bash
-   pnpm lint         # ESLint
-   pnpm typecheck    # TypeScript
-   pnpm test         # Frontend tests (Vitest)
-   cargo fmt --all   # Format Rust
-   cargo clippy --workspace -- -D warnings
-   cargo test --workspace
-   ```
+3. **Check your changes.** Choose [focused checks](./docs/ENGINEERING_GUIDELINES.md#112-选择验证范围) for the affected behavior before committing. Use the [pull request checks](#pull-request-checks) for the integrated change before opening a PR.
 
 4. **Commit** your changes following our [commit conventions](#commit-messages).
 
 5. **Push** and open a Pull Request against `master`.
+
+## Pull request checks
+
+Run these commands from the repository root after setup. The formatting checks leave source files unchanged. Builds write artifacts, including a platform-specific sidecar in `apps/desktop/src-tauri/binaries/`. Integration tests can launch local processes. Coordinate with anyone sharing the checkout before rebuilding the sidecar.
+
+```bash
+node scripts/check-release-version.mjs
+pnpm lint
+pnpm check:api-contract
+pnpm --filter @aiproxy/desktop format:check
+pnpm --filter @aiproxy/shared-types format:check
+pnpm typecheck
+pnpm test
+pnpm --filter @aiproxy/desktop build
+cargo fmt --check --all
+node scripts/build-mcp-sidecar.mjs --profile debug
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+[CI](./.github/workflows/ci.yml) also installs dependencies from the lockfile, runs Rust and production npm dependency audits on Linux, and verifies headless capture on Linux, macOS and Windows. Record local results separately from CI results. For a release, follow the [release guide](./docs/RELEASE_GUIDE.md).
 
 ## Coding Standards
 
@@ -89,8 +119,7 @@ All code must work across **Windows, macOS, and Linux**. System-interacting feat
 ### Rust
 
 - Code comments in **English**.
-- Follow `rustfmt` formatting (enforced by `cargo fmt --check`).
-- No clippy warnings (`cargo clippy -- -D warnings`).
+- Follow `rustfmt` formatting and resolve Clippy warnings across all targets.
 - Prefer structured logging over silent failures.
 - Don't leave empty `catch`/error swallowing — provide context for UI feedback or debugging.
 
@@ -124,6 +153,8 @@ The `Messages` type is derived from `en.ts`, so the TypeScript compiler and a ke
 For native menu strings, update both:
 - `apps/desktop/src-tauri/locales/en.yml`
 - `apps/desktop/src-tauri/locales/zh-CN.yml`
+
+When a feature, entry point, setting, shortcut, limitation, risk or troubleshooting step changes, update the matching guides in [English](./apps/desktop/user-guides/en/) and [Simplified Chinese](./apps/desktop/user-guides/zh-CN/) in the same task or PR. Use the same filename and keep steps, permissions, risks and outcomes consistent. For a new guide, update the [manifest](./apps/desktop/src/features/docs/docs-manifest.ts) and the `docsPage.entries.*` keys in both message catalogs.
 
 ## Commit Messages
 
@@ -160,17 +191,11 @@ chore(deps): bump React to 19.2.8
 
 ### PR Checklist
 
-Before submitting:
 - [ ] Code follows the [coding standards](#coding-standards)
-- [ ] `pnpm lint` passes
-- [ ] `pnpm typecheck` passes
-- [ ] `pnpm test` passes
-- [ ] `pnpm -r format:check` passes
-- [ ] `cargo fmt --check --all` passes
-- [ ] `cargo clippy --workspace -- -D warnings` passes
-- [ ] `cargo test --workspace` passes
+- [ ] [Pull request checks](#pull-request-checks) pass. Report any skipped checks and remaining risks.
 - [ ] User-visible strings are added to both `en.ts` and `zh-CN.ts`
-- [ ] Relevant documentation is updated (`docs/` or in-app guides)
+- [ ] Affected specifications in `docs/` are current
+- [ ] User-facing changes include matching [guides in both languages](#internationalization-i18n) and the applicable [navigation and rendering checks](./docs/ENGINEERING_GUIDELINES.md#112-选择验证范围)
 - [ ] Changes are tested on the relevant platform(s)
 
 ## Reporting Bugs
@@ -180,7 +205,7 @@ Use the [Bug Report issue template](https://github.com/small-dream/AIProxy/issue
 - AIProxy version and platform (Windows / macOS / Linux)
 - Steps to reproduce
 - Expected vs. actual behavior
-- Screenshots or logs (`logs/dev/aiproxy-desktop-dev.log`) if applicable
+- A cropped screenshot or a short excerpt from `logs/dev/aiproxy-desktop-dev.log` if useful. Remove credentials, cookies, private request data and personal information before sharing. Report security issues [privately](./SECURITY.md).
 
 ## Suggesting Features
 
