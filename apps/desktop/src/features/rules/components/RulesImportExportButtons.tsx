@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import FileDownloadRoundedIcon from "@mui/icons-material/FileDownloadRounded";
 import FileUploadRoundedIcon from "@mui/icons-material/FileUploadRounded";
 import { Button, Stack, Tooltip } from "@mui/material";
@@ -8,7 +8,6 @@ import {
   UNSUPPORTED_RULES_VERSION_CODE,
   type RulesExportFile,
 } from "@aiproxy/shared-types";
-import { DEFAULT_WORKSPACE_ID } from "@aiproxy/shared-types";
 
 import { useBreakpointRules } from "@/features/breakpoints/use-breakpoint-rules";
 import { collectRulesForExport } from "@/features/rules/rules-import-export.helpers";
@@ -24,19 +23,32 @@ import { useNotificationStore } from "@/services/notification.store";
 import { downloadTextFile } from "@/lib/download";
 import { isTauriRuntime } from "@/services/commands/runtime";
 import { useI18n } from "@/i18n";
+import { useActiveWorkspaceId } from "@/hooks/use-active-workspace";
 
 import { RulesImportPreviewDialog } from "./RulesImportPreviewDialog";
 
 export function RulesImportExportButtons() {
   const { t } = useI18n();
-  const { data: rewrite = [] } = useRewriteRules();
-  const { data: map = [] } = useMapRules(undefined);
-  const { data: dns = [] } = useDnsMappings(DEFAULT_WORKSPACE_ID);
-  const { data: script = [] } = useScriptRules();
+  const activeWorkspaceId = useActiveWorkspaceId();
+  const { data: rewrite = [] } = useRewriteRules(activeWorkspaceId);
+  const { data: map = [] } = useMapRules(undefined, activeWorkspaceId);
+  const { data: dns = [] } = useDnsMappings(activeWorkspaceId);
+  const { data: script = [] } = useScriptRules(activeWorkspaceId);
   const { data: breakpoint = [] } = useBreakpointRules();
-  const { data: throttle = [] } = useThrottleRules();
-  const { data: throttleProfiles = [] } = useThrottleProfiles();
-  const [previewFile, setPreviewFile] = useState<RulesExportFile | null>(null);
+  const { data: throttle = [] } = useThrottleRules(activeWorkspaceId);
+  const { data: throttleProfiles = [] } = useThrottleProfiles(activeWorkspaceId);
+  // Keep the latest active workspace available to the async picker callback
+  // without closing over a render-time value. The target is captured when the
+  // preview opens and passed to the dialog so it cannot drift with later Agent
+  // switches while the preview is mounted.
+  const activeWorkspaceIdRef = useRef(activeWorkspaceId);
+  useEffect(() => {
+    activeWorkspaceIdRef.current = activeWorkspaceId;
+  }, [activeWorkspaceId]);
+  const [previewRequest, setPreviewRequest] = useState<{
+    file: RulesExportFile;
+    workspaceId: string;
+  } | null>(null);
 
   async function handleExport() {
     const file = collectRulesForExport({
@@ -70,7 +82,7 @@ export function RulesImportExportButtons() {
       const picked = await pickAndReadRulesFile(t("rulesPage.importExport.previewTitle"));
       if (!picked) return;
       const file = parseRulesExportFile(JSON.parse(picked.contents));
-      setPreviewFile(file);
+      setPreviewRequest({ file, workspaceId: activeWorkspaceIdRef.current });
     } catch (error) {
       // N-3: branch on the structured error code — the old check matched the
       // English substring "unsupported", which the parser's generic
@@ -112,7 +124,13 @@ export function RulesImportExportButtons() {
           </Button>
         </span>
       </Tooltip>
-      <RulesImportPreviewDialog file={previewFile} onClose={() => setPreviewFile(null)} />
+      {previewRequest ? (
+        <RulesImportPreviewDialog
+          file={previewRequest.file}
+          workspaceId={previewRequest.workspaceId}
+          onClose={() => setPreviewRequest(null)}
+        />
+      ) : null}
     </Stack>
   );
 }

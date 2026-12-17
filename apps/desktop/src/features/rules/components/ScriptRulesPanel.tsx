@@ -71,6 +71,7 @@ import {
 import { useI18n } from "@/i18n";
 import { deleteRule, pickAndReadScriptFile } from "@/services/commands";
 import { useNotificationStore } from "@/services/notification.store";
+import { useActiveWorkspaceId } from "@/hooks/use-active-workspace";
 import { fontFamilies } from "@/themes/fonts";
 
 const HEADER_TEMPLATE = `export function onRequest(ctx) {
@@ -110,10 +111,11 @@ export const ScriptRulesPanel = forwardRef<RulesPanelHandle>(
     // Platform-aware glyph for the Save tooltip (⌘S on macOS, Ctrl+S elsewhere).
     const saveShortcutLabel = isMacPlatform() ? "⌘S" : "Ctrl+S";
     const queryClient = useQueryClient();
-    const { data: rules = [], isError: isRulesError } = useScriptRules();
-    const saveMutation = useSaveScriptRule();
-    const deleteMutation = useDeleteManagedRule();
-    const bulkMutation = useBulkUpdateRules();
+    const workspaceId = useActiveWorkspaceId();
+    const { data: rules = [], isError: isRulesError } = useScriptRules(workspaceId);
+    const saveMutation = useSaveScriptRule(workspaceId);
+    const deleteMutation = useDeleteManagedRule(workspaceId);
+    const bulkMutation = useBulkUpdateRules(workspaceId);
     const [searchValue, setSearchValue] = useState("");
     const [selectedRuleId, setSelectedRuleId] = useState<string>();
     const [selectedRuleIds, setSelectedRuleIds] = useState<Set<string>>(new Set());
@@ -122,7 +124,9 @@ export const ScriptRulesPanel = forwardRef<RulesPanelHandle>(
     const [actionsMenuAnchor, setActionsMenuAnchor] = useState<HTMLElement | null>(null);
     const [advancedOpen, setAdvancedOpen] = useState(false);
     const [templateDialogOpen, setTemplateDialogOpen] = useState(false);
-    const [draft, setDraft] = useState<ScriptRule>(createEmptyScriptRule());
+    const [draft, setDraft] = useState<ScriptRule>(() =>
+      createEmptyScriptRule("typescript", workspaceId),
+    );
     const [validationAttempted, setValidationAttempted] = useState(false);
     // Priority handed to the current draft while it is still unsaved, so the
     // save path can re-derive "append at the end" against the list as it looks
@@ -134,6 +138,20 @@ export const ScriptRulesPanel = forwardRef<RulesPanelHandle>(
     // sync effect now fires only when the selected id actually changes. Mirrors
     // the `lastSyncedRuleIdRef` guard in `use-throttle-editor.ts`.
     const lastSyncedRuleIdRef = useRef<string | undefined>(undefined);
+    const previousWorkspaceIdRef = useRef(workspaceId);
+
+    // P0-6: reset selection/draft on workspace switches so a stale draft is
+    // never saved into the newly active workspace.
+    useEffect(() => {
+      if (previousWorkspaceIdRef.current === workspaceId) return;
+      previousWorkspaceIdRef.current = workspaceId;
+      autoPriorityRef.current = null;
+      lastSyncedRuleIdRef.current = undefined;
+      setSelectedRuleId(undefined);
+      setSelectedRuleIds(new Set());
+      setDraft(createEmptyScriptRule("typescript", workspaceId));
+      setValidationAttempted(false);
+    }, [workspaceId]);
 
     const filteredRules = useMemo(() => {
       const q = searchValue.trim().toLowerCase();
@@ -180,9 +198,9 @@ export const ScriptRulesPanel = forwardRef<RulesPanelHandle>(
       [rules, selectedRuleId],
     );
     const isDirty = useMemo(() => {
-      const baseline = selectedSavedRule ?? createEmptyScriptRule(draft.language);
+      const baseline = selectedSavedRule ?? createEmptyScriptRule(draft.language, workspaceId);
       return !isScriptRuleEqual(draft, baseline);
-    }, [draft, selectedSavedRule]);
+    }, [draft, selectedSavedRule, workspaceId]);
 
     // Guards route navigation away AND in-component transitions that would
     // replace the in-flight draft; both share one confirmation dialog.
@@ -205,7 +223,7 @@ export const ScriptRulesPanel = forwardRef<RulesPanelHandle>(
 
     async function handleCreate(template?: "header" | "mock" | "extract") {
       if (!(await guard.confirmLeave())) return;
-      const next = createEmptyScriptRule();
+      const next = createEmptyScriptRule("typescript", workspaceId);
       if (template === "header") {
         next.sourceCode = HEADER_TEMPLATE;
         next.entrypoints = { onRequest: true, onResponse: false };
@@ -234,6 +252,7 @@ export const ScriptRulesPanel = forwardRef<RulesPanelHandle>(
       const priority = nextAppendedPriority(rules.map((rule) => rule.priority));
       const copy: ScriptRule = {
         ...draft,
+        workspaceId,
         id: crypto.randomUUID(),
         name: `${draft.name.trim() || t("rulesPage.untitledRule")}${t("rulesPage.copySuffix")}`,
         priority,
@@ -301,7 +320,7 @@ export const ScriptRulesPanel = forwardRef<RulesPanelHandle>(
       if (!selectedRuleId || !rules.some((rule) => rule.id === selectedRuleId)) {
         lastSyncedRuleIdRef.current = undefined;
         setSelectedRuleId(undefined);
-        setDraft(createEmptyScriptRule());
+        setDraft(createEmptyScriptRule("typescript", workspaceId));
         setValidationAttempted(false);
         return;
       }
@@ -317,7 +336,7 @@ export const ScriptRulesPanel = forwardRef<RulesPanelHandle>(
           onSuccess: () => {
             lastSyncedRuleIdRef.current = undefined;
             setSelectedRuleId(undefined);
-            setDraft(createEmptyScriptRule());
+            setDraft(createEmptyScriptRule("typescript", workspaceId));
             setValidationAttempted(false);
             setDeleteConfirmOpen(false);
           },
@@ -368,21 +387,26 @@ export const ScriptRulesPanel = forwardRef<RulesPanelHandle>(
         setBatchDeleteConfirmOpen(false);
         return;
       }
-      void Promise.allSettled(ids.map((ruleId) => deleteRule({ ruleId, ruleType: "script" }))).then(
-        (results) => {
-          const failed = results.filter((result) => result.status === "rejected").length;
-          useNotificationStore.getState().push(
-            failed > 0
-              ? t("rulesPage.batch.resultPartial", {
-                  applied: ids.length - failed,
-                  total: ids.length,
-                })
-              : t("rulesPage.batch.resultSuccess", { count: ids.length }),
-          );
-          clearSelection();
-          setBatchDeleteConfirmOpen(false);
-        },
-      );
+      void Promise.allSettled(
+        ids.map((ruleId) => deleteRule({ ruleId, ruleType: "script", workspaceId })),
+      ).then((results) => {
+        const failed = results.filter((result) => result.status === "rejected").length;
+        useNotificationStore.getState().push(
+          failed > 0
+            ? t("rulesPage.batch.resultPartial", {
+                applied: ids.length - failed,
+                total: ids.length,
+              })
+            : t("rulesPage.batch.resultSuccess", { count: ids.length }),
+        );
+        clearSelection();
+        setBatchDeleteConfirmOpen(false);
+        // Raw batch deletes bypass the delete mutation hook; refresh the
+        // workspace-scoped list even when some deletes were rejected.
+        void queryClient.invalidateQueries({
+          queryKey: [...SCRIPT_RULES_QUERY_KEY, workspaceId],
+        });
+      });
     }
 
     function handleReorder(orderedIds: string[]) {
@@ -398,13 +422,16 @@ export const ScriptRulesPanel = forwardRef<RulesPanelHandle>(
       const reordered = fullOrder
         .map((id) => rules.find((rule) => rule.id === id))
         .filter((rule): rule is ScriptRule => rule !== undefined);
-      queryClient.setQueryData(SCRIPT_RULES_QUERY_KEY, reordered);
+      const queryKey = [...SCRIPT_RULES_QUERY_KEY, workspaceId];
+      queryClient.setQueryData(queryKey, reordered);
       bulkMutation.mutate(
         { ruleType: "script", updates },
         {
           onError: () => {
-            queryClient.setQueryData(SCRIPT_RULES_QUERY_KEY, previous);
-            queryClient.invalidateQueries({ queryKey: SCRIPT_RULES_QUERY_KEY });
+            queryClient.setQueryData(queryKey, previous);
+            queryClient.invalidateQueries({
+              queryKey: [...SCRIPT_RULES_QUERY_KEY, workspaceId],
+            });
           },
         },
       );

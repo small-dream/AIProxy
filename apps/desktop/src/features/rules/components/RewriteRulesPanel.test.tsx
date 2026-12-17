@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+﻿import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { RewriteRule, SessionSummary } from "@aiproxy/shared-types";
 import { createRef } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +13,7 @@ import { useI18n } from "@/i18n";
 
 const rulesState: { current: RewriteRule[] } = { current: [] };
 const sessionsState: { current: SessionSummary[] } = { current: [] };
+const activeWorkspaceState = vi.hoisted(() => ({ current: "default" }));
 const saveMutateMock = vi.fn();
 const deleteMutateMock = vi.fn();
 const clearAgentMutateMock = vi.fn();
@@ -27,6 +28,10 @@ vi.mock("@/features/rules/use-rule-center", () => ({
   useDeleteManagedRule: () => ({ mutate: deleteMutateMock, isPending: false }),
   useBulkUpdateRules: () => ({ mutate: vi.fn(), isPending: false }),
   useClearAgentRules: () => ({ mutate: clearAgentMutateMock, isPending: false }),
+}));
+
+vi.mock("@/hooks/use-active-workspace", () => ({
+  useActiveWorkspaceId: () => activeWorkspaceState.current,
 }));
 
 vi.mock("@/features/sessions/use-sessions", () => ({
@@ -110,6 +115,7 @@ beforeEach(() => {
   deleteRuleMock.mockClear();
   navigateMock.mockClear();
   routerState.current = null;
+  activeWorkspaceState.current = "default";
 });
 
 // ── P0: tester verdict must fold in the invalid-combination check ────────
@@ -392,6 +398,28 @@ describe("RewriteRulesPanel — restructure behaviors", () => {
     expect(saved.priority).toBe(20);
   });
 
+  it("creates a new rule draft in the active (non-default) workspace (P0-6)", async () => {
+    activeWorkspaceState.current = "ws-2";
+    rulesState.current = [];
+    render(<RewriteRulesPanel />);
+
+    fireEvent.click(
+      screen
+        .getAllByRole("button", { name: "rulesPage.rewrite.newRule" })
+        .find((button) => button.className.includes("contained"))!,
+    );
+    await waitFor(() =>
+      expect((screen.getByLabelText(/rulesPage\.editor\.ruleName/) as HTMLInputElement).value).toBe(
+        "rulesPage.rewrite.newRuleDefaultName",
+      ),
+    );
+    fillRequiredDraftFields();
+    fireEvent.click(screen.getByRole("button", { name: "rulesPage.editor.saveRule" }));
+
+    await waitFor(() => expect(saveMutateMock).toHaveBeenCalledTimes(1));
+    expect((saveMutateMock.mock.calls[0]?.[0] as RewriteRule).workspaceId).toBe("ws-2");
+  });
+
   it("asks for confirmation before batch-deleting selected rules", async () => {
     rulesState.current = [
       makeRule({ id: "rule-a", name: "Alpha", priority: 200 }),
@@ -408,7 +436,31 @@ describe("RewriteRulesPanel — restructure behaviors", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "common.actions.delete" }));
     await waitFor(() => expect(deleteRuleMock).toHaveBeenCalledTimes(1));
-    expect(deleteRuleMock).toHaveBeenCalledWith({ ruleId: "rule-a", ruleType: "rewrite" });
+    expect(deleteRuleMock).toHaveBeenCalledWith({
+      ruleId: "rule-a",
+      ruleType: "rewrite",
+      workspaceId: "default",
+    });
+  });
+
+  it("batch-deletes with the active workspace id (P0-6)", async () => {
+    activeWorkspaceState.current = "ws-2";
+    rulesState.current = [
+      makeRule({ id: "ws2-rule", workspaceId: "ws-2", name: "WS2", priority: 200 }),
+    ];
+    render(<RewriteRulesPanel />);
+
+    fireEvent.click(screen.getByLabelText("rulesPage.batch.selectRule"));
+    fireEvent.click(screen.getByRole("button", { name: "rulesPage.batch.delete" }));
+    fireEvent.click(screen.getByRole("button", { name: "common.actions.delete" }));
+
+    await waitFor(() =>
+      expect(deleteRuleMock).toHaveBeenCalledWith({
+        ruleId: "ws2-rule",
+        ruleType: "rewrite",
+        workspaceId: "ws-2",
+      }),
+    );
   });
 
   it("duplicates the current rule through the overflow menu", async () => {

@@ -8,6 +8,8 @@ import {
   updateWorkspace,
 } from "@/services/commands";
 
+import { WORKSPACE_SCOPED_QUERY_KEYS } from "@/lib/workspace-query-keys";
+
 // Exported for cross-feature cache invalidation: enable/disable system proxy
 // rewrites the persisted `system_proxy_enabled` workspace field.
 export const WORKSPACES_KEY = ["workspaces"] as const;
@@ -39,7 +41,19 @@ export function useLoadWorkspace() {
   return useMutation({
     mutationFn: (workspaceId: string) => loadWorkspace(workspaceId),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: PROXY_STATUS_KEY });
+      // Switching the active workspace changes the workspace context for proxy
+      // status, rules and throttling. Workspace-scoped query keys isolate the
+      // cached data, and invalidating every workspace-scoped family marks
+      // staleTime: Infinity rule/throttle lists stale so a previously visited
+      // workspace is refetched when it becomes active again. Runtime stats are
+      // process-wide (global key) and deliberately excluded.
+      return Promise.all([
+        queryClient.invalidateQueries({ queryKey: PROXY_STATUS_KEY }),
+        ...WORKSPACE_SCOPED_QUERY_KEYS.map((queryKey) =>
+          queryClient.invalidateQueries({ queryKey }),
+        ),
+        queryClient.invalidateQueries({ queryKey: ["throttled-session-ids"] }),
+      ]);
     },
   });
 }

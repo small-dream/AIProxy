@@ -89,6 +89,12 @@ export const docsEntries: DocsEntry[] = [
     order: 5,
   },
   {
+    slug: "streaming-and-workspace-scope",
+    titleKey: "docsPage.entries.streamingAndWorkspaceScope",
+    group: "rules",
+    order: 6,
+  },
+  {
     slug: "collections-and-environments",
     titleKey: "docsPage.entries.collectionsAndEnvironments",
     group: "advanced",

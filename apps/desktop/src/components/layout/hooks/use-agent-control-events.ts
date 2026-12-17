@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+﻿import { useQueryClient } from "@tanstack/react-query";
 import type { AgentControlActionEvent } from "@aiproxy/shared-types";
 import { useEffect } from "react";
 
@@ -13,6 +13,7 @@ import {
   THROTTLE_STATS_QUERY_KEY,
 } from "@/features/throttling/use-throttle-profiles";
 import { WORKSPACES_KEY } from "@/features/workspace-manager/use-workspaces";
+import { WORKSPACE_SCOPED_QUERY_KEYS } from "@/lib/workspace-query-keys";
 import { useI18n, type TranslationKey } from "@/i18n";
 import { getRecentAgentControlActions } from "@/services/commands";
 import { onAgentControlAction } from "@/services/events";
@@ -21,6 +22,11 @@ import { useNotificationStore } from "@/services/notification.store";
 
 const SEEN_EVENTS_KEY = "aiproxy.agent-control.seen-events.v1";
 const MAX_SEEN_EVENTS = 200;
+// Agent actions that can move `proxyStatus.activeWorkspaceId` to another
+// workspace. Workspace-scoped rule/throttle queries need an explicit
+// invalidation because a previously visited workspace may still hold a
+// `staleTime: Infinity` snapshot under its cache key.
+const WORKSPACE_SWITCH_METHODS = new Set(["configureWorkspace", "startCapture"]);
 const ACTION_LABEL_KEYS: Record<string, TranslationKey> = {
   clearSessions: "appShell.agentControlClearSessions",
   configureWorkspace: "appShell.agentControlConfigureWorkspace",
@@ -104,6 +110,15 @@ export function useAgentControlEvents() {
           queryClient.invalidateQueries({ queryKey: MAP_RULES_QUERY_KEY }),
         ]).catch((error) => {
           logDevWarn("events", "agent_control_rule_refresh_failed", { error });
+        });
+      }
+      if (WORKSPACE_SWITCH_METHODS.has(event.method)) {
+        void Promise.all(
+          WORKSPACE_SCOPED_QUERY_KEYS.map((queryKey) =>
+            queryClient.invalidateQueries({ queryKey }),
+          ),
+        ).catch((error) => {
+          logDevWarn("events", "agent_control_workspace_refresh_failed", { error });
         });
       }
       if (event.method === "setThrottleProfile" || event.method === "setThrottleEndpoint") {

@@ -77,7 +77,13 @@ pub async fn start_proxy_server(
     config: ProxyConfig,
     managers: ProxyManagers,
 ) -> Result<StartedProxyServer, String> {
-    start_proxy_server_at(config, managers, DEFAULT_BIND_ADDRESS).await
+    start_proxy_server_at(
+        config,
+        managers,
+        DEFAULT_BIND_ADDRESS,
+        crate::capture_budget::DEFAULT_CAPTURE_BYTE_BUDGET,
+    )
+    .await
 }
 
 /// Start an explicit loopback proxy, permitting an ephemeral port.
@@ -85,13 +91,20 @@ pub async fn start_loopback_proxy_server(
     config: ProxyConfig,
     managers: ProxyManagers,
 ) -> Result<StartedProxyServer, String> {
-    start_proxy_server_at(config, managers, "127.0.0.1").await
+    start_proxy_server_at(
+        config,
+        managers,
+        "127.0.0.1",
+        crate::capture_budget::DEFAULT_CAPTURE_BYTE_BUDGET,
+    )
+    .await
 }
 
 async fn start_proxy_server_at(
     mut config: ProxyConfig,
     managers: ProxyManagers,
     bind_addr: &str,
+    capture_budget_bytes: usize,
 ) -> Result<StartedProxyServer, String> {
     let port = config.runtime.port;
     config
@@ -105,9 +118,18 @@ async fn start_proxy_server_at(
         .map_err(|error| format!("failed to read proxy listener address: {error}"))?
         .port();
     config.runtime.port = bound_port;
+    // Reclaim response spool files left by a previously crashed process before
+    // accepting any new response that might need the spool directory.
+    crate::upstream::cleanup_response_spool_on_startup().await?;
 
     let (shutdown_sender, mut shutdown_receiver) = oneshot::channel::<()>();
     let (session_sender, session_receiver) = mpsc::channel(4096);
+    // Capture is a side channel. Item-count bounds alone let the queue mirror
+    // 4096 large (decoded) bodies into multi-GB memory; pair it with a shared
+    // byte budget that admissions reserve and the receiver releases.
+    let capture_budget = Arc::new(crate::capture_budget::CaptureBudget::new(
+        capture_budget_bytes,
+    ));
     let (ws_message_sender, ws_message_receiver) = mpsc::channel(4096);
     // Encrypted-tunnel snapshots are tiny and batched by the desktop cache;
     // 4096 outstanding updates is far more than a UI frame can consume.
@@ -133,6 +155,7 @@ async fn start_proxy_server_at(
     );
 
     let listener_pool = Arc::clone(&upstream_pool);
+    let listener_capture_budget = Arc::clone(&capture_budget);
     let join_handle = tokio::spawn(async move {
         let mut consecutive_accept_errors: u32 = 0;
         loop {
@@ -165,6 +188,7 @@ async fn start_proxy_server_at(
                             let session_sender = session_sender.clone();
                             let ws_message_sender = ws_message_sender.clone();
                             let encrypted_tunnel_sender = encrypted_tunnel_sender.clone();
+                            let capture_budget = Some(Arc::clone(&listener_capture_budget));
                             let managers = managers.clone();
                             let config = config.clone();
                             let upstream_pool = listener_pool.clone();
@@ -178,6 +202,7 @@ async fn start_proxy_server_at(
                                     session_sender,
                                     ws_message_sender,
                                     encrypted_tunnel_sender,
+                                    capture_budget,
                                     managers,
                                     config,
                                     upstream_pool,
@@ -254,8 +279,16 @@ async fn start_proxy_server_at(
             join_handle,
             upstream_pool: Some(upstream_pool),
         },
-        session_receiver,
-        ws_message_receiver,
+        session_receiver: crate::capture_budget::CaptureReceiver::new(
+            session_receiver,
+            Some(Arc::clone(&capture_budget)),
+            crate::capture_budget::capture_cost_session,
+        ),
+        ws_message_receiver: crate::capture_budget::CaptureReceiver::new(
+            ws_message_receiver,
+            Some(capture_budget),
+            crate::capture_budget::capture_cost_ws_message,
+        ),
         encrypted_tunnel_receiver,
     })
 }
@@ -283,6 +316,7 @@ async fn handle_connection(
     session_sender: mpsc::Sender<ProxySessionDetail>,
     ws_message_sender: mpsc::Sender<crate::ws::WsMessageData>,
     encrypted_tunnel_sender: mpsc::Sender<EncryptedTunnelSummary>,
+    capture_budget: Option<Arc<crate::capture_budget::CaptureBudget>>,
     managers: ProxyManagers,
     config: ProxyConfig,
     upstream_pool: Arc<crate::upstream_pool::UpstreamConnectionPool>,
@@ -465,6 +499,7 @@ async fn handle_connection(
                         host: &host,
                         port,
                         session_sender: &session_sender,
+                        capture_budget: capture_budget.as_deref(),
                         client_addr,
                     },
                     encrypted_tunnel,
@@ -504,6 +539,7 @@ async fn handle_connection(
                     Arc::clone(&tls_verify_hosts),
                     upstream_proxy,
                     connection_semaphore,
+                    capture_budget,
                 )
                 .await;
             }
@@ -516,6 +552,7 @@ async fn handle_connection(
         mode: ConnectionMode::PlainHttp,
         client_addr,
         session_sender,
+        capture_budget,
         ws_message_sender,
         rewrite_manager,
         map_manager,
@@ -999,5 +1036,202 @@ mod tests {
         assert_eq!(accept_error_backoff(8), ACCEPT_ERROR_BACKOFF_MAX);
         // Saturating: absurdly large counters still report the cap, no overflow.
         assert_eq!(accept_error_backoff(u32::MAX), ACCEPT_ERROR_BACKOFF_MAX);
+    }
+
+    /// P0-3 regression: a full capture byte budget must never stall the data
+    /// path or let item count alone mirror large bodies into memory. The
+    /// collector is intentionally not polled while eight 48 KiB POSTs run
+    /// against a 64 KiB budget: every client must still receive its 200 reply
+    /// promptly, only one pending capture may be admitted, and final captures
+    /// are dropped after the bounded wait. Draining the receiver returns the
+    /// budget so the next session captures normally.
+    #[tokio::test]
+    async fn capture_budget_drops_overflow_without_stalling_forwarding() {
+        use crate::{ProxyConfig, ProxyManagers, ProxyRuntimeConfig};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = upstream_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut content_length = 0usize;
+                    let mut header_end = None;
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(read) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&chunk[..read]);
+                        if header_end.is_none() {
+                            if let Some(position) =
+                                request.windows(4).position(|window| window == b"\r\n\r\n")
+                            {
+                                header_end = Some(position + 4);
+                                let head = String::from_utf8_lossy(&request[..position]);
+                                content_length = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        name.eq_ignore_ascii_case("content-length")
+                                            .then(|| value.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if request.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let config = ProxyConfig {
+            runtime: ProxyRuntimeConfig {
+                port: 0,
+                ssl_enabled: false,
+                http2_enabled: None,
+                verify_upstream_tls: false,
+                tls_verify_hosts: std::sync::Arc::from(Vec::<String>::new()),
+                ssl_blind_hosts: std::sync::Arc::from(Vec::<String>::new()),
+                upstream_proxy: None,
+                ssl_proxying: None,
+            },
+            workspace_id: None,
+            event_emitter: None,
+        };
+        let managers = ProxyManagers {
+            tls: None,
+            breakpoint: None,
+            rewrite: None,
+            map: None,
+            script: None,
+            throttle: None,
+            dns: None,
+        };
+        const BUDGET_BYTES: usize = 64 * 1024;
+        let mut proxy = super::start_proxy_server_at(config, managers, "127.0.0.1", BUDGET_BYTES)
+            .await
+            .expect("loopback proxy starts");
+        let proxy_port = proxy.bound_port;
+
+        let body = "x".repeat(48 * 1024);
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            let body = body.clone();
+            clients.push(tokio::spawn(async move {
+                let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+                    .await
+                    .unwrap();
+                let request = format!(
+                    "POST http://127.0.0.1:{upstream_port}/budget HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                client.write_all(request.as_bytes()).await.unwrap();
+                client.write_all(body.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                let read = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.read_to_string(&mut response),
+                )
+                .await
+                .expect("client must not wait for capture budget");
+                read.unwrap();
+                assert!(
+                    response.contains("HTTP/1.1 200 OK"),
+                    "unexpected response: {response}"
+                );
+            }));
+        }
+        for client in clients {
+            tokio::time::timeout(Duration::from_secs(4), client)
+                .await
+                .expect("all clients finish within the bound")
+                .unwrap();
+        }
+
+        // The collector has not polled the receiver yet: the single admitted
+        // pending capture holds most of the byte budget.
+        assert!(
+            proxy
+                .session_receiver
+                .available_budget_bytes()
+                .expect("server receiver is budgeted")
+                < BUDGET_BYTES
+        );
+
+        let mut admitted = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(80), proxy.session_receiver.recv())
+                .await
+            {
+                Ok(Some(detail)) => admitted.push(detail),
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            admitted.len(),
+            1,
+            "only one 48 KiB pending capture fits a 64 KiB budget"
+        );
+        assert_eq!(admitted[0].summary.status_code, 0);
+        assert_eq!(
+            proxy.session_receiver.available_budget_bytes(),
+            Some(BUDGET_BYTES),
+            "receiving a capture returns its reserved bytes"
+        );
+
+        // Budget restored: a small follow-up request captures both its pending
+        // and final records and returns a normal 200.
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "GET http://127.0.0.1:{upstream_port}/after-budget HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.contains("HTTP/1.1 200 OK"));
+
+        let final_detail = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let detail = proxy.session_receiver.recv().await.unwrap();
+                if detail.summary.status_code > 0 {
+                    break detail;
+                }
+            }
+        })
+        .await
+        .expect("completed session is captured after budget drain");
+        assert_eq!(final_detail.summary.status_code, 200);
+        assert_eq!(
+            proxy.session_receiver.available_budget_bytes(),
+            Some(BUDGET_BYTES)
+        );
+
+        proxy.server_handle.shutdown().await;
+        upstream_task.abort();
     }
 }

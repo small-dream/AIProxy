@@ -9,8 +9,10 @@ import { ScriptRulesPanel } from "./ScriptRulesPanel";
 // holders drive hook return values so each test can seed its own state.
 const pickAndReadScriptFileMock = vi.fn();
 const rulesState: { current: ScriptRule[] } = { current: [] };
+const activeWorkspaceState = vi.hoisted(() => ({ current: "default" }));
 // Module-level so the delete-confirmation tests can assert on it.
 const deleteMutateMock = vi.fn();
+const saveMutateMock = vi.fn();
 const deleteRuleMock = vi.hoisted(() => vi.fn(() => Promise.resolve()));
 
 vi.mock("@/services/commands", () => ({
@@ -19,10 +21,15 @@ vi.mock("@/services/commands", () => ({
 }));
 
 vi.mock("@/features/rules/use-rule-center", () => ({
+  SCRIPT_RULES_QUERY_KEY: ["script-rules"],
   useScriptRules: () => ({ data: rulesState.current, isError: false }),
-  useSaveScriptRule: () => ({ mutate: vi.fn(), isPending: false }),
+  useSaveScriptRule: () => ({ mutate: saveMutateMock, isPending: false }),
   useDeleteManagedRule: () => ({ mutate: deleteMutateMock, isPending: false }),
   useBulkUpdateRules: () => ({ mutate: vi.fn(), isPending: false }),
+}));
+
+vi.mock("@/hooks/use-active-workspace", () => ({
+  useActiveWorkspaceId: () => activeWorkspaceState.current,
 }));
 
 vi.mock("@tanstack/react-query", async (importOriginal) => {
@@ -59,8 +66,10 @@ vi.mock("@/i18n", () => ({
 beforeEach(() => {
   pickAndReadScriptFileMock.mockReset();
   deleteMutateMock.mockClear();
+  saveMutateMock.mockClear();
   deleteRuleMock.mockClear();
   rulesState.current = [];
+  activeWorkspaceState.current = "default";
 });
 
 function makeRule(overrides: Partial<ScriptRule> = {}): ScriptRule {
@@ -206,6 +215,36 @@ describe("ScriptRulesPanel — consolidated create entry", () => {
     });
   });
 
+  it("creates a script rule draft in the active (non-default) workspace (P0-6)", async () => {
+    activeWorkspaceState.current = "ws-2";
+    rulesState.current = [
+      makeRule({ id: "script-ws2", workspaceId: "ws-2", name: "WS2", priority: 100 }),
+    ];
+    render(<ScriptRulesPanel />);
+
+    await waitFor(() =>
+      expect(
+        (screen.getByLabelText(/rulesPage\.editor\.ruleName/i) as HTMLInputElement).value,
+      ).toBe("WS2"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "rulesPage.script.createRule" }));
+    await waitFor(() =>
+      expect(
+        (screen.getByLabelText(/rulesPage\.editor\.ruleName/i) as HTMLInputElement).value,
+      ).toBe(""),
+    );
+    fireEvent.change(screen.getByLabelText(/rulesPage\.editor\.ruleName/i), {
+      target: { value: "New WS2 Script" },
+    });
+    fireEvent.change(screen.getByLabelText(/rulesPage\.editor\.urlPattern/i), {
+      target: { value: "example.com" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "rulesPage.editor.saveRule" }));
+
+    await waitFor(() => expect(saveMutateMock).toHaveBeenCalledTimes(1));
+    expect((saveMutateMock.mock.calls[0]?.[0] as ScriptRule).workspaceId).toBe("ws-2");
+  });
+
   // Batch delete is as destructive as single delete, so it goes through the
   // same confirmation step (previously it deleted immediately).
   it("asks for confirmation before batch-deleting selected rules", async () => {
@@ -222,6 +261,10 @@ describe("ScriptRulesPanel — consolidated create entry", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "common.actions.delete" }));
     await waitFor(() => expect(deleteRuleMock).toHaveBeenCalledTimes(1));
-    expect(deleteRuleMock).toHaveBeenCalledWith({ ruleId: "rule-a", ruleType: "script" });
+    expect(deleteRuleMock).toHaveBeenCalledWith({
+      ruleId: "rule-a",
+      ruleType: "script",
+      workspaceId: "default",
+    });
   });
 });

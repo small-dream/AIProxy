@@ -26,6 +26,7 @@ describe("groupDocsEntries", () => {
       "throttling",
       "breakpoints",
       "map-rules",
+      "streaming-and-workspace-scope",
     ]);
   });
 

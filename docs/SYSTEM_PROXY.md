@@ -80,6 +80,8 @@ type EnableSystemProxyOutput = ProxyStatus;
 - 必须在本地代理已经启动时调用
 - 若首次接管系统代理，需先保存原始系统代理快照
 - 启用时将 workspace 的 `system_proxy_enabled` 持久化为 `true`（`disable_system_proxy` 对应写 `false`）
+- 生命周期串行化：`start_proxy`、`stop_proxy`、`enable_system_proxy` 统一按 `proxy_op_lock → system_proxy_op_lock` 的顺序取锁，并覆盖整个快照/系统写入/持久化/置位过程；`stop_proxy` 在等待启用完成后重新读取标志，因此不会在启用过程中读到旧 `false` 并关闭监听器。独立 `disable_system_proxy` 只取 `system_proxy_op_lock`（`stop_proxy` 已持 `proxy_op_lock`，不能反向取锁）。
+- 失败路径：apply 失败时不把未保存成功的标志置真；退出清理仍直接恢复 pending snapshot，尚未接入上述生命周期锁（后续治理项）。KDE 读取失败与 apply 失败遗留 pending 文件仍属于未解决风险（见 `CODE_REVIEW_v0.15.0.md` P1-1）。
 
 ### 前端启动恢复语义
 

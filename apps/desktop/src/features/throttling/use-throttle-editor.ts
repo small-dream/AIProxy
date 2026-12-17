@@ -1,7 +1,13 @@
-import { coerceAppError, type ThrottleProfile, type ThrottleRule } from "@aiproxy/shared-types";
+import {
+  coerceAppError,
+  DEFAULT_WORKSPACE_ID,
+  type ThrottleProfile,
+  type ThrottleRule,
+} from "@aiproxy/shared-types";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 
+import { useActiveWorkspaceId } from "@/hooks/use-active-workspace";
 import {
   useDeleteThrottleRule,
   useSaveThrottleProfile,
@@ -16,7 +22,7 @@ import { hasRuleFieldErrors, type RuleFieldErrors } from "@/features/rules/rules
 
 // --- Constants ---
 
-export const DEFAULT_WORKSPACE_ID = "default";
+export { DEFAULT_WORKSPACE_ID };
 export const TEMP_ENABLE_MS = 15 * 60 * 1000;
 
 export type ThrottleSeed = {
@@ -28,10 +34,12 @@ export type ThrottleSeed = {
 
 // --- Factory helpers ---
 
-export function createEmptyThrottleProfile(): ThrottleProfile {
+export function createEmptyThrottleProfile(
+  workspaceId: string = DEFAULT_WORKSPACE_ID,
+): ThrottleProfile {
   return {
     id: crypto.randomUUID(),
-    workspaceId: DEFAULT_WORKSPACE_ID,
+    workspaceId,
     name: "",
     latencyMs: 120,
     uploadKbps: 1000,
@@ -47,6 +55,7 @@ export function createRuleDraft(
   profileId: string,
   seed: ThrottleSeed | undefined,
   t: (key: TranslationKey, params?: TranslationParams) => string,
+  workspaceId: string = DEFAULT_WORKSPACE_ID,
 ): ThrottleRule {
   const urlPattern = seed?.url
     ? seed.url
@@ -62,7 +71,7 @@ export function createRuleDraft(
 
   return {
     id: crypto.randomUUID(),
-    workspaceId: DEFAULT_WORKSPACE_ID,
+    workspaceId,
     name,
     enabled: true,
     priority: 100,
@@ -111,23 +120,27 @@ export function formatDelay(delayMs: number): string {
 
 // --- Hook ---
 
-export function useThrottleEditor() {
+export function useThrottleEditor(workspaceIdOverride?: string) {
   const { t } = useI18n();
   const location = useLocation();
   const seed = (location.state as { throttleSeed?: ThrottleSeed } | null)?.throttleSeed;
+  const activeWorkspaceId = useActiveWorkspaceId();
+  const workspaceId = workspaceIdOverride ?? activeWorkspaceId;
 
-  const { data: profiles = [], isError: isProfilesError } = useThrottleProfiles();
-  const { data: rules = [], isError: isRulesError } = useThrottleRules();
+  const { data: profiles = [], isError: isProfilesError } = useThrottleProfiles(workspaceId);
+  const { data: rules = [], isError: isRulesError } = useThrottleRules(workspaceId);
   const { data: stats } = useThrottleRuntimeStats();
-  const saveProfileMutation = useSaveThrottleProfile();
-  const saveRuleMutation = useSaveThrottleRule();
-  const deleteRuleMutation = useDeleteThrottleRule();
-  const setActiveMutation = useSetActiveThrottleProfile();
+  const saveProfileMutation = useSaveThrottleProfile(workspaceId);
+  const saveRuleMutation = useSaveThrottleRule(workspaceId);
+  const deleteRuleMutation = useDeleteThrottleRule(workspaceId);
+  const setActiveMutation = useSetActiveThrottleProfile(workspaceId);
 
   const [mode, setMode] = useState<"profiles" | "rules">("profiles");
   const [selectedProfileId, setSelectedProfileId] = useState<string>();
   const [selectedRuleId, setSelectedRuleId] = useState<string>();
-  const [profileDraft, setProfileDraft] = useState<ThrottleProfile>(createEmptyThrottleProfile());
+  const [profileDraft, setProfileDraft] = useState<ThrottleProfile>(() =>
+    createEmptyThrottleProfile(workspaceId),
+  );
   const [ruleDraft, setRuleDraft] = useState<ThrottleRule | null>(null);
   const [validationAttempted, setValidationAttempted] = useState(false);
   const [temporaryUntil, setTemporaryUntil] = useState<number | null>(null);
@@ -160,6 +173,29 @@ export function useThrottleEditor() {
   // activeProfile change, or it would reset its own deadline) can read the
   // latest active profile id at fire time without a stale closure.
   const activeProfileIdRef = useRef<string | undefined>(undefined);
+
+  // P0-6: switching the active workspace swaps every list underneath the
+  // editor. Reset selection/drafts (and temporary-enable timers) so an
+  // in-flight draft from the previous workspace can never be saved into the
+  // newly active one. The page also remounts this editor on workspace change;
+  // this guard keeps direct hook consumers in sync too.
+  const previousWorkspaceIdRef = useRef(workspaceId);
+  useEffect(() => {
+    if (previousWorkspaceIdRef.current === workspaceId) return;
+    previousWorkspaceIdRef.current = workspaceId;
+    draftIsNewProfileRef.current = false;
+    lastSyncedProfileIdRef.current = undefined;
+    lastSyncedRuleIdRef.current = undefined;
+    seedAppliedRef.current = false;
+    temporaryProfileIdRef.current = undefined;
+    setMode("profiles");
+    setSelectedProfileId(undefined);
+    setSelectedRuleId(undefined);
+    setProfileDraft(createEmptyThrottleProfile(workspaceId));
+    setRuleDraft(null);
+    setValidationAttempted(false);
+    setTemporaryUntil(null);
+  }, [workspaceId]);
 
   // Computed
   const activeProfile = useMemo(() => profiles.find((profile) => profile.enabled), [profiles]);
@@ -273,13 +309,13 @@ export function useThrottleEditor() {
       seedAppliedRef.current = true;
       const baseProfile = activeProfile ?? profiles[0];
       if (!baseProfile) return;
-      const draft = createRuleDraft(baseProfile.id, seed, t);
+      const draft = createRuleDraft(baseProfile.id, seed, t, workspaceId);
       setMode("rules");
       setSelectedRuleId(draft.id);
       lastSyncedRuleIdRef.current = draft.id;
       setRuleDraft(draft);
     }
-  }, [activeProfile, profiles, seed, t]);
+  }, [activeProfile, profiles, seed, t, workspaceId]);
 
   useEffect(() => {
     if (!temporaryUntil) return undefined;
@@ -333,6 +369,7 @@ export function useThrottleEditor() {
   function duplicateRule(rule: ThrottleRule) {
     const copy: ThrottleRule = {
       ...rule,
+      workspaceId,
       id: crypto.randomUUID(),
       name: t("throttlingPage.copySuffix", { name: rule.name }),
     };
@@ -347,7 +384,7 @@ export function useThrottleEditor() {
   }
 
   function handleNewProfile() {
-    const draft = createEmptyThrottleProfile();
+    const draft = createEmptyThrottleProfile(workspaceId);
     setMode("profiles");
     // Mark the fresh draft as "new" so the auto-select effect's existing-
     // profile fallback (H-1) cannot overwrite it until it is saved or
@@ -397,7 +434,7 @@ export function useThrottleEditor() {
     if (isRulesError) return;
     const profileId = activeProfile?.id ?? selectedProfileId ?? profiles[0]?.id;
     if (!profileId) return;
-    const draft = createRuleDraft(profileId, undefined, t);
+    const draft = createRuleDraft(profileId, undefined, t, workspaceId);
     setMode("rules");
     setSelectedRuleId(draft.id);
     lastSyncedRuleIdRef.current = draft.id;

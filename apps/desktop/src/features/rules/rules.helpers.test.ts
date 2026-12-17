@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { MapRule, RewriteRule } from "@aiproxy/shared-types";
 
 import {
+  createEmptyDnsMappingRule,
+  createEmptyMapRule,
+  createEmptyRewriteRule,
+  createEmptyScriptRule,
   getBreakpointValidationErrors,
   getDnsMappingValidationErrors,
   getMapValidationErrors,
@@ -493,5 +497,21 @@ describe("getBreakpointValidationErrors — breakpoint editor (R3)", () => {
       t,
     );
     expect(hasRuleFieldErrors(errors)).toBe(false);
+  });
+});
+
+describe("rule draft factories follow the active workspace (P0-6)", () => {
+  it("defaults every factory to the default workspace", () => {
+    expect(createEmptyRewriteRule().workspaceId).toBe("default");
+    expect(createEmptyMapRule("local").workspaceId).toBe("default");
+    expect(createEmptyDnsMappingRule().workspaceId).toBe("default");
+    expect(createEmptyScriptRule().workspaceId).toBe("default");
+  });
+
+  it("uses the supplied active workspace for rewrite/map/dns/script drafts", () => {
+    expect(createEmptyRewriteRule("header", "ws-2").workspaceId).toBe("ws-2");
+    expect(createEmptyMapRule("remote", "ws-2").workspaceId).toBe("ws-2");
+    expect(createEmptyDnsMappingRule("ws-2").workspaceId).toBe("ws-2");
+    expect(createEmptyScriptRule("javascript", "ws-2").workspaceId).toBe("ws-2");
   });
 });

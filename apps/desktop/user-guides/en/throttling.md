@@ -37,7 +37,7 @@ This version supports:
 - A Session Automation tab showing the Throttling Trace
 - A Sessions-list toggle to show only throttled requests
 - Right-click a session to create a targeted weak-network rule
-- Backup via the Rules-page single-file export/import ([details](./rewrite-rules.md#import--export-rules))
+- Backup via the Rules-page single-file export/import ([details](./rewrite-rules.md#import--export-rules)); cross-workspace import remaps profile ids and skips rules whose profile is neither imported nor present in the target workspace ([scope details](./streaming-and-workspace-scope.md#workspace-scope-for-rules-and-throttling))
 
 Not yet supported:
 
@@ -76,6 +76,8 @@ It shows:
 | Delay | Cumulative added request / response latency |
 | 15 min | Temporarily enable the selected profile |
 | Disable Workspace-wide Throttling | Immediately disable the workspace-wide profile |
+
+Hits, Drops, and Delay are **process-wide totals across all workspaces** since the proxy started, not per-workspace counters; switching workspaces does not change them. See [Streaming Responses & Workspace Scope](./streaming-and-workspace-scope.md#runtime-counters-are-process-wide).
 
 After testing, you can turn off the workspace-wide profile and stop any active Agent endpoint rules separately.
 

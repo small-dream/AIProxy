@@ -331,8 +331,16 @@ export async function deleteSessionsExcept(keepSessionId: string): Promise<void>
     keepOnlyImportedSession(keepSessionId);
     logDevInfo("ui.commands", "delete_sessions_except_succeeded", { keepSessionId });
   } catch (error) {
+    const appError = coerceAppError(error);
+    // The backend can commit the database delete and still fail while removing
+    // body files. That is a partial success (`sessionsDeleted: true`): the
+    // rows are gone, so renderer-only imports must be pruned too. Only a
+    // failure before the commit keeps imported sessions intact.
+    if (appError.details?.sessionsDeleted === true) {
+      keepOnlyImportedSession(keepSessionId);
+    }
     reportCommandFailure("delete_sessions_except", error);
-    throw coerceAppError(error);
+    throw appError;
   }
 }
 

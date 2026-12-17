@@ -403,23 +403,31 @@ impl Repository {
         });
     }
 
-    /// Delete sessions by ID (DB + body files).  Synchronous — prefer the
-    /// async variant inside Tauri commands unless you are already on a
-    /// blocking thread.
-    #[allow(dead_code)] // synchronous API; the hot path uses delete_sessions_and_bodies_async
+    /// Delete sessions by ID (DB + body files). Synchronous, best-effort variant
+    /// kept for callers already on a blocking thread. The DB delete must succeed
+    /// before any body file is touched: when SQLite fails (poison, lock, I/O) the
+    /// surviving rows keep their bodies, so the failure stays recoverable instead
+    /// of turning into dangling body references. Prefer the strict async
+    /// [`Self::delete_sessions_and_bodies_result`] whenever the caller can
+    /// observe a `Result`.
+    #[allow(dead_code)] // synchronous API; the hot path uses delete_sessions_and_bodies_result
     pub fn delete_sessions_by_ids(&self, ids: &[String]) {
-        // Fail-closed on poison: skip the DB delete; the body-file cleanup
-        // below still runs (independent of the DB Connection).
-        if let Ok(conn) = self.lock_best_effort("session_delete") {
-            if let Err(error) = aiproxy_db::sessions::delete_sessions_by_ids(&conn, ids) {
-                tracing::error!(
-                    component = "desktop.persistence",
-                    event = "clear_sessions_db_failed",
-                    error = %error,
-                    "clear_sessions_db_failed"
-                );
-            }
+        // Fail-closed on poison: skip the DB delete and the body cleanup with it.
+        let conn = match self.lock_best_effort("session_delete") {
+            Ok(conn) => conn,
+            Err(()) => return,
+        };
+        if let Err(error) = aiproxy_db::sessions::delete_sessions_by_ids(&conn, ids) {
+            tracing::error!(
+                component = "desktop.persistence",
+                event = "clear_sessions_db_failed",
+                error = %error,
+                "clear_sessions_db_failed"
+            );
+            return;
         }
+        // Release the global DB lock before touching the file system.
+        drop(conn);
 
         for id in ids {
             if let Err(error) = self.body_store.remove_bodies(id) {
@@ -434,104 +442,27 @@ impl Repository {
         }
     }
 
-    /// Async variant of `delete_sessions_by_ids` that offloads the DB and
-    /// file-system work to `spawn_blocking`. Used by `delete_sessions_except`
-    /// (M14) to keep DB + file I/O off the IPC thread.
-    pub async fn delete_sessions_and_bodies_async(&self, ids: Vec<String>) {
-        let db = Arc::clone(&self.db);
-        let body_store = Arc::clone(&self.body_store);
-        match tauri::async_runtime::spawn_blocking(move || {
-            delete_sessions_impl(&db, &body_store, &ids);
-        })
-        .await
-        {
-            Ok(()) => {}
-            Err(error) => {
-                tracing::error!(
-                    component = "desktop.persistence",
-                    event = "delete_sessions_spawn_failed",
-                    error = %error,
-                    "delete_sessions spawn_blocking failed"
-                );
-            }
-        }
-    }
-
-    /// Delete explicit session ids and return the ids that did not exist.
-    /// The UI batch-delete command and Agent control both use this strict
-    /// variant so counts, missing ids, and storage failures are observable.
-    /// The best-effort variant above remains for `delete_sessions_except`.
+    /// Delete explicit session ids strictly and return the ids that did not
+    /// exist. This is the single delete path for the UI batch-delete command,
+    /// "clear other sessions", Agent control and cache-cap eviction, so counts,
+    /// missing ids, and storage failures are observable everywhere.
+    ///
+    /// Ordering is fail-safe: the DB rows are deleted and committed first; only
+    /// then are body files removed (outside the DB lock). A DB failure returns
+    /// `Err` before any body is touched, so the surviving rows keep their bodies.
+    /// Body cleanup failures happen after the commit and are reported separately
+    /// via [`DeleteSessionsStorageResult::body_delete_failures`].
     pub async fn delete_sessions_and_bodies_result(
         &self,
         ids: Vec<String>,
     ) -> Result<DeleteSessionsStorageResult, String> {
         let db = Arc::clone(&self.db);
         let body_store = Arc::clone(&self.body_store);
-        tauri::async_runtime::spawn_blocking(move || {
-            let conn = lock_for_ipc_helper(&db)?;
-            let mut existing = Vec::new();
-            for chunk in ids.chunks(200) {
-                let placeholders = (0..chunk.len())
-                    .map(|index| format!("?{}", index + 1))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let sql = format!("SELECT id FROM session_summaries WHERE id IN ({placeholders})");
-                let params = chunk
-                    .iter()
-                    .map(|id| id as &dyn aiproxy_db::rusqlite::types::ToSql)
-                    .collect::<Vec<_>>();
-                let mut statement = conn.prepare(&sql).map_err(|error| {
-                    persistence_error("DB_ERROR", format!("prepare session lookup: {error}"))
-                })?;
-                let rows = statement
-                    .query_map(params.as_slice(), |row| row.get::<_, String>(0))
-                    .map_err(|error| {
-                        persistence_error("DB_ERROR", format!("query session ids: {error}"))
-                    })?;
-                for row in rows {
-                    existing.push(row.map_err(|error| {
-                        persistence_error("DB_ERROR", format!("read session id: {error}"))
-                    })?);
-                }
-            }
-            let deleted_count =
-                aiproxy_db::sessions::delete_sessions_by_ids(&conn, &ids).map_err(|error| {
-                    persistence_error("DB_ERROR", format!("delete sessions: {error}"))
-                })?;
-            drop(conn);
-            let mut body_delete_failures = Vec::new();
-            for id in &existing {
-                if let Err(error) = body_store.remove_bodies(id) {
-                    tracing::error!(
-                        component = "desktop.persistence",
-                        event = "delete_session_bodies_failed",
-                        session_id = %id,
-                        error = %error,
-                        "delete_session_bodies_failed"
-                    );
-                    body_delete_failures.push(BodyDeleteFailure {
-                        session_id: id.clone(),
-                        message: error.to_string(),
-                    });
-                }
-            }
-            let existing = existing
-                .into_iter()
-                .collect::<std::collections::HashSet<_>>();
-            let missing = ids
-                .into_iter()
-                .filter(|id| !existing.contains(id))
-                .collect::<Vec<_>>();
-            Ok(DeleteSessionsStorageResult {
-                deleted_count,
-                missing_session_ids: missing,
-                body_delete_failures,
-            })
-        })
-        .await
-        .map_err(|error| {
-            persistence_error("INTERNAL_ERROR", format!("delete sessions task: {error}"))
-        })?
+        tauri::async_runtime::spawn_blocking(move || delete_sessions_impl(&db, &body_store, &ids))
+            .await
+            .map_err(|error| {
+                persistence_error("INTERNAL_ERROR", format!("delete sessions task: {error}"))
+            })?
     }
 
     /// Load a session detail row from the database for an IPC-reachable path,
@@ -1176,36 +1107,79 @@ fn spawn_gc_purge(body_store: Arc<BodyStore>, tombstone: PathBuf) {
     });
 }
 
+/// Strict delete implementation shared by every explicit/eviction delete path.
+///
+/// The DB transaction is committed before any body directory is removed. If the
+/// lock is poisoned or the SQLite work fails (busy/locked, I/O, trigger abort),
+/// the `?` returns before the body cleanup loop, leaving every body file in
+/// place for the still-durable row. Body cleanup only ever targets ids that were
+/// present in `session_summaries` at delete time, so missing/invalid ids never
+/// reach `BodyStore::remove_bodies`.
 fn delete_sessions_impl(
     db: &Arc<Mutex<aiproxy_db::rusqlite::Connection>>,
     body_store: &Arc<BodyStore>,
     ids: &[String],
-) {
-    // Fail-closed on poison: skip the DB delete; the body-file cleanup below
-    // still runs (independent of the DB Connection).
-    if let Ok(conn) =
-        crate::bootstrap::lock_recovery::lock_db_best_effort(db, "session_delete_impl")
-    {
-        if let Err(error) = aiproxy_db::sessions::delete_sessions_by_ids(&conn, ids) {
-            tracing::error!(
-                component = "desktop.persistence",
-                event = "clear_sessions_db_failed",
-                error = %error,
-                "clear_sessions_db_failed"
-            );
+) -> Result<DeleteSessionsStorageResult, String> {
+    let conn = lock_for_ipc_helper(db)?;
+    let mut existing = Vec::new();
+    for chunk in ids.chunks(200) {
+        let placeholders = (0..chunk.len())
+            .map(|index| format!("?{}", index + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT id FROM session_summaries WHERE id IN ({placeholders})");
+        let params = chunk
+            .iter()
+            .map(|id| id as &dyn aiproxy_db::rusqlite::types::ToSql)
+            .collect::<Vec<_>>();
+        let mut statement = conn.prepare(&sql).map_err(|error| {
+            persistence_error("DB_ERROR", format!("prepare session lookup: {error}"))
+        })?;
+        let rows = statement
+            .query_map(params.as_slice(), |row| row.get::<_, String>(0))
+            .map_err(|error| {
+                persistence_error("DB_ERROR", format!("query session ids: {error}"))
+            })?;
+        for row in rows {
+            existing.push(row.map_err(|error| {
+                persistence_error("DB_ERROR", format!("read session id: {error}"))
+            })?);
         }
     }
-    for id in ids {
+    let deleted_count = aiproxy_db::sessions::delete_sessions_by_ids(&conn, ids)
+        .map_err(|error| persistence_error("DB_ERROR", format!("delete sessions: {error}")))?;
+    // DB rows are committed; release the global lock before removing bodies.
+    drop(conn);
+
+    let mut body_delete_failures = Vec::new();
+    for id in &existing {
         if let Err(error) = body_store.remove_bodies(id) {
             tracing::error!(
                 component = "desktop.persistence",
-                event = "clear_sessions_body_remove_failed",
+                event = "delete_session_bodies_failed",
                 session_id = %id,
                 error = %error,
-                "clear_sessions_body_remove_failed"
+                "delete_session_bodies_failed"
             );
+            body_delete_failures.push(BodyDeleteFailure {
+                session_id: id.clone(),
+                message: error.to_string(),
+            });
         }
     }
+    let existing = existing
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    let missing = ids
+        .iter()
+        .filter(|id| !existing.contains(*id))
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(DeleteSessionsStorageResult {
+        deleted_count,
+        missing_session_ids: missing,
+        body_delete_failures,
+    })
 }
 
 fn persistence_error(code: &str, message: impl AsRef<str>) -> String {
@@ -1292,6 +1266,28 @@ mod tests {
         handle.join().ok();
     }
 
+    fn insert_summary_row(conn: &aiproxy_db::rusqlite::Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO session_summaries
+                (id, method, host, path, protocol, started_at, finished_at, url)
+             VALUES (?1, 'GET', 'api.example.com', '/', 'HTTP/1.1',
+                     '2026-04-15T00:00:00Z', '2026-04-15T00:00:01Z',
+                     'https://api.example.com/')",
+            aiproxy_db::rusqlite::params![id],
+        )
+        .unwrap();
+    }
+
+    fn summary_row_count(repository: &Repository, id: &str) -> i64 {
+        let conn = repository.lock_or_recover("test_verify");
+        conn.query_row(
+            "SELECT COUNT(*) FROM session_summaries WHERE id = ?1",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    }
+
     // P2 4.2-7: when the DB clear cannot run (poisoned connection), the body
     // clear must be skipped as well — deleting blob files whose rows survive
     // would strand every remaining session behind dangling body refs.
@@ -1366,6 +1362,130 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    // P0-5: the strict delete must not touch body files when the DB delete can
+    // fail (poisoned connection). The surviving row keeps its body so the
+    // session remains readable; the error is returned to the caller.
+    #[test]
+    fn delete_sessions_result_skips_body_removal_when_db_is_poisoned() {
+        let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+        aiproxy_db::schema::run_migrations(&conn).unwrap();
+        insert_summary_row(&conn, "session-1");
+        let (repository, body_store_dir) = make_repository(conn);
+        let relative_path = repository
+            .body_store()
+            .write_body("session-1", "request", b"payload")
+            .unwrap();
+
+        let db = Arc::clone(repository.db());
+        poison_db(&db);
+
+        let error = tauri::async_runtime::block_on(
+            repository.delete_sessions_and_bodies_result(vec!["session-1".to_string()]),
+        )
+        .expect_err("poisoned DB delete must fail instead of reporting success");
+        let payload: serde_json::Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(payload["code"], "DB_POISONED");
+
+        assert!(
+            body_store_dir.join("session-1").exists(),
+            "body files must survive a poisoned DB delete"
+        );
+        assert!(repository.body_store().read_body(&relative_path).is_ok());
+        assert_eq!(summary_row_count(&repository, "session-1"), 1);
+
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    // P0-5: a real SQLite DELETE error (trigger abort, same error channel as
+    // SQLITE_BUSY/IO) must keep both rows' bodies. After the error clears, the
+    // same strict call deletes DB rows first and then removes the bodies.
+    #[test]
+    fn delete_sessions_result_keeps_bodies_when_db_delete_fails_and_cleans_up_on_retry() {
+        let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+        aiproxy_db::schema::run_migrations(&conn).unwrap();
+        insert_summary_row(&conn, "session-1");
+        insert_summary_row(&conn, "session-2");
+        conn.execute_batch(
+            "CREATE TRIGGER reject_session_delete BEFORE DELETE ON session_summaries \
+             WHEN OLD.id = 'session-1' BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;",
+        )
+        .unwrap();
+        let (repository, body_store_dir) = make_repository(conn);
+        let first_path = repository
+            .body_store()
+            .write_body("session-1", "request", b"payload-1")
+            .unwrap();
+        let second_path = repository
+            .body_store()
+            .write_body("session-2", "request", b"payload-2")
+            .unwrap();
+
+        let error =
+            tauri::async_runtime::block_on(repository.delete_sessions_and_bodies_result(vec![
+                "session-1".to_string(),
+                "session-2".to_string(),
+            ]))
+            .expect_err("a failed SQLite delete must surface an error");
+        let payload: serde_json::Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(payload["code"], "DB_ERROR");
+
+        assert!(body_store_dir.join("session-1").exists());
+        assert!(body_store_dir.join("session-2").exists());
+        assert!(repository.body_store().read_body(&first_path).is_ok());
+        assert!(repository.body_store().read_body(&second_path).is_ok());
+        assert_eq!(summary_row_count(&repository, "session-1"), 1);
+        assert_eq!(summary_row_count(&repository, "session-2"), 1);
+
+        repository
+            .lock_or_recover("test_retry_setup")
+            .execute_batch("DROP TRIGGER reject_session_delete;")
+            .unwrap();
+
+        let result =
+            tauri::async_runtime::block_on(repository.delete_sessions_and_bodies_result(vec![
+                "session-1".to_string(),
+                "session-2".to_string(),
+            ]))
+            .expect("retry after the DB error clears succeeds");
+        assert_eq!(result.deleted_count, 2);
+        assert!(result.missing_session_ids.is_empty());
+        assert!(result.body_delete_failures.is_empty());
+        assert!(!body_store_dir.join("session-1").exists());
+        assert!(!body_store_dir.join("session-2").exists());
+        assert_eq!(summary_row_count(&repository, "session-1"), 0);
+        assert_eq!(summary_row_count(&repository, "session-2"), 0);
+
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    // P0-5: the synchronous best-effort helper has the same ordering guarantee:
+    // on a poisoned DB lock it skips both the row delete and the body cleanup.
+    #[test]
+    fn sync_delete_sessions_by_ids_skips_body_removal_when_db_is_poisoned() {
+        let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+        aiproxy_db::schema::run_migrations(&conn).unwrap();
+        insert_summary_row(&conn, "session-1");
+        let (repository, body_store_dir) = make_repository(conn);
+        let relative_path = repository
+            .body_store()
+            .write_body("session-1", "request", b"payload")
+            .unwrap();
+
+        let db = Arc::clone(repository.db());
+        poison_db(&db);
+
+        repository.delete_sessions_by_ids(&["session-1".to_string()]);
+
+        assert!(
+            body_store_dir.join("session-1").exists(),
+            "body files must survive when the best-effort DB delete is skipped"
+        );
+        assert!(repository.body_store().read_body(&relative_path).is_ok());
+        assert_eq!(summary_row_count(&repository, "session-1"), 1);
 
         let _ = std::fs::remove_dir_all(body_store_dir);
     }

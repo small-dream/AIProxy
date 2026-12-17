@@ -43,3 +43,4 @@
 - [MCP v3.2 Agent 闭环](MCP_AGENT_LOOP_PLAN.md)
 - [早期只读 MCP 与 Agent Skill 规划](MCP_AGENT_SKILL_PLAN.md)
 - [v0.4.5 代码审查与后续修复记录](CODE_REVIEW_v0.4.5.md)
+- [v0.15.0 架构与代码质量审查](CODE_REVIEW_v0.15.0.md)

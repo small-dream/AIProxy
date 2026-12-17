@@ -1,5 +1,9 @@
 use super::*;
+use crate::capture_budget::{log_capture_send_result, CaptureSendMode};
 use crate::connection::{ConnectionContext, ConnectionMode};
+use crate::streaming::{
+    ForwardedResponse, ResponseMode, StreamOutcome, StreamingBody, StreamingUpstreamResponse,
+};
 use crate::MAX_CAPTURED_BODY_BYTES;
 use crate::{
     apply_request_script_rules, apply_request_throttle, apply_response_script_rules,
@@ -131,7 +135,14 @@ async fn build_upstream_error_response_and_session(
     hyper::Response<http_body_util::combinators::BoxBody<bytes::Bytes, String>>,
     crate::ProxyError,
 > {
-    let response_message = "The proxy could not reach the upstream server.";
+    // P0-4: a response-spool quota rejection is a proxy resource limit, not an
+    // unreachable upstream. Keep the client-visible text explicit so a user
+    // seeing this 502 can tell why a >20 MiB response was not delivered.
+    let response_message = if crate::upstream::is_response_spool_quota_error(error) {
+        "The proxy could not spool the upstream response because the temporary response quota was exceeded."
+    } else {
+        "The proxy could not reach the upstream server."
+    };
 
     let mut detail = build_session_detail(
         request,
@@ -156,13 +167,10 @@ async fn build_upstream_error_response_and_session(
         false, // M2 skip_bodies
     );
     detail.set_failure(Some(crate::SessionFailure::from_proxy_error(error)));
-    if ctx.session_sender.send(detail).await.is_err() {
-        tracing::debug!(
-            event = "session_send_dropped",
-            reason = "receiver_disconnected",
-            "session_send_dropped"
-        );
-    }
+    log_capture_send_result(
+        "session_send_dropped",
+        ctx.send_session(detail, CaptureSendMode::Terminal).await,
+    );
 
     tracing::error!(
         event = "upstream_request_failed",
@@ -288,13 +296,10 @@ async fn reject_stage1_request(
         false,
         false, // M2 skip_bodies
     );
-    if ctx.session_sender.send(detail).await.is_err() {
-        tracing::debug!(
-            event = "session_send_dropped",
-            reason = "receiver_disconnected",
-            "session_send_dropped"
-        );
-    }
+    log_capture_send_result(
+        "session_send_dropped",
+        ctx.send_session(detail, CaptureSendMode::Terminal).await,
+    );
     build_plain_text_response(status, &message).map_err(|error| error.to_string())
 }
 
@@ -518,13 +523,11 @@ async fn stage_intercept_request_breakpoint(
                 script_traces,
                 throttle_traces,
             );
-            if ctx.session_sender.send(drop_detail).await.is_err() {
-                tracing::debug!(
-                    event = "session_send_dropped",
-                    reason = "receiver_disconnected",
-                    "session_send_dropped"
-                );
-            }
+            log_capture_send_result(
+                "session_send_dropped",
+                ctx.send_session(drop_detail, CaptureSendMode::Terminal)
+                    .await,
+            );
             let response = handle_drop_action(ctx)?;
             Ok(BreakpointRequestOutcome::Drop(response))
         }
@@ -660,13 +663,11 @@ async fn stage_intercept_request_breakpoint(
                             "throttled",
                             failure.error.clone(),
                         )));
-                        if ctx.session_sender.send(drop_detail).await.is_err() {
-                            tracing::debug!(
-                                event = "session_send_dropped",
-                                reason = "receiver_disconnected",
-                                "session_send_dropped"
-                            );
-                        }
+                        log_capture_send_result(
+                            "session_send_dropped",
+                            ctx.send_session(drop_detail, CaptureSendMode::Terminal)
+                                .await,
+                        );
                         tracing::warn!(
                             event = "response_throttled",
                             request_id = %request.request_id,
@@ -707,6 +708,7 @@ async fn stage_intercept_request_breakpoint(
             );
             send_session(
                 &ctx.session_sender,
+                ctx.capture_budget.as_deref(),
                 detail,
                 map_traces,
                 rewrite_traces,
@@ -784,16 +786,15 @@ async fn stage_send_pending_and_throttle(
     // Send pending session.
     let mut pending_detail = build_pending_session_detail(request, started_at);
     pending_detail.map_traces = map_traces.to_vec();
-    if ctx.session_sender.send(pending_detail).await.is_err() {
-        tracing::debug!(
-            event = "session_send_dropped",
-            reason = "receiver_disconnected",
-            "session_send_dropped"
-        );
-    }
+    log_capture_send_result(
+        "session_send_dropped",
+        ctx.send_session(pending_detail, CaptureSendMode::Pending)
+            .await,
+    );
     let guard = PendingRequestCancellationGuard::new(
         request.clone(),
         ctx.session_sender.clone(),
+        ctx.capture_budget.clone(),
         started_at,
         started_at_instant,
         map_traces.to_vec(),
@@ -847,7 +848,7 @@ enum ForwardOutcome {
     /// Upstream request completed — caller should process the response via
     /// Stage 6.
     Completed {
-        upstream_response: UpstreamResponse,
+        upstream_response: ForwardedResponse,
         cancellation_guard: Box<PendingRequestCancellationGuard>,
     },
     /// A terminal response has been built (e.g. 504 Gateway Timeout).
@@ -868,6 +869,7 @@ enum ForwardOutcome {
 async fn stage_forward_upstream(
     request: &ParsedProxyRequest,
     local_response: Option<UpstreamResponse>,
+    response_mode: ResponseMode,
     ctx: &ConnectionContext,
     mut cancellation_guard: PendingRequestCancellationGuard,
     started_at: DateTime<Utc>,
@@ -879,8 +881,8 @@ async fn stage_forward_upstream(
     // and reports elapse as ProxyError::UpstreamTimeout, while the body is
     // bounded per-chunk by the response-body idle ceiling — so a large or
     // slow-but-alive download is never cut off at an arbitrary deadline.
-    let upstream_result: Result<UpstreamResponse, crate::ProxyError> = match local_response {
-        Some(local_response) => Ok(local_response),
+    let upstream_result: Result<ForwardedResponse, crate::ProxyError> = match local_response {
+        Some(local_response) => Ok(ForwardedResponse::Buffered(local_response)),
         None => {
             let host = request.host.clone();
             match crate::upstream::forward_request(
@@ -891,6 +893,7 @@ async fn stage_forward_upstream(
                 ctx.verify_upstream_tls,
                 Arc::clone(&ctx.tls_verify_hosts),
                 ctx.upstream_proxy.clone(),
+                response_mode,
             )
             .await
             {
@@ -934,7 +937,9 @@ async fn stage_forward_upstream(
                         "upstream_timeout",
                         format!("The upstream did not respond within {timeout_secs}s."),
                     )));
-                    log_session_send_dropped(ctx.session_sender.send(detail).await);
+                    log_session_send_dropped(
+                        ctx.send_session(detail, CaptureSendMode::Terminal).await,
+                    );
                     cancellation_guard.disarm();
                     let response =
                         build_plain_text_response(StatusCode::GATEWAY_TIMEOUT, &response_message)?;
@@ -1026,7 +1031,7 @@ async fn stage_process_upstream_response(
                     "rewrite_failed",
                     error.to_string(),
                 )));
-                log_session_send_dropped(ctx.session_sender.send(detail).await);
+                log_session_send_dropped(ctx.send_session(detail, CaptureSendMode::Terminal).await);
                 tracing::error!(
                     event = "response_processing_failed",
                     request_id = %request.request_id,
@@ -1091,7 +1096,10 @@ async fn stage_process_upstream_response(
         {
             Ok(resolution) => resolution,
             Err(error) => {
-                log_session_send_dropped(ctx.session_sender.send(session_detail).await);
+                log_session_send_dropped(
+                    ctx.send_session(session_detail, CaptureSendMode::Terminal)
+                        .await,
+                );
                 cancellation_guard.disarm();
                 return Err(crate::ProxyError::Other(error));
             }
@@ -1114,13 +1122,11 @@ async fn stage_process_upstream_response(
                     script_traces,
                     throttle_traces,
                 );
-                if ctx.session_sender.send(drop_detail).await.is_err() {
-                    tracing::debug!(
-                        event = "session_send_dropped",
-                        reason = "receiver_disconnected",
-                        "session_send_dropped"
-                    );
-                }
+                log_capture_send_result(
+                    "session_send_dropped",
+                    ctx.send_session(drop_detail, CaptureSendMode::Terminal)
+                        .await,
+                );
                 cancellation_guard.disarm();
                 return handle_drop_action(ctx);
             }
@@ -1224,13 +1230,11 @@ async fn stage_process_upstream_response(
                     "throttled",
                     failure.error.clone(),
                 )));
-                if ctx.session_sender.send(session_detail).await.is_err() {
-                    tracing::debug!(
-                        event = "session_send_dropped",
-                        reason = "receiver_disconnected",
-                        "session_send_dropped"
-                    );
-                }
+                log_capture_send_result(
+                    "session_send_dropped",
+                    ctx.send_session(session_detail, CaptureSendMode::Terminal)
+                        .await,
+                );
                 tracing::warn!(
                     event = "response_throttled",
                     request_id = %request.request_id,
@@ -1256,6 +1260,7 @@ async fn stage_process_upstream_response(
 
     send_session(
         &ctx.session_sender,
+        ctx.capture_budget.as_deref(),
         session_detail,
         Vec::new(), // already set above
         Vec::new(),
@@ -1352,6 +1357,186 @@ async fn stage_process_upstream_response(
         streamed_content_length,
         is_bodyless_metadata_response,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Stage 6 (streaming): SSE passthrough response
+// ---------------------------------------------------------------------------
+
+/// Finish a response that the gate selected for SSE passthrough (P0-4).
+///
+/// No response-stage rewrite, script, breakpoint or throttle runs on this
+/// path: the pre-forward gate only returns `Passthrough` when none of them
+/// matches the request. The handler returns the response head immediately and
+/// hands the live body to hyper; a spawned task waits for the stream wrapper's
+/// completion signal and then emits the terminal session record with the
+/// captured prefix (up to `MAX_CAPTURED_BODY_BYTES`), total size, timing and
+/// trailers.
+///
+/// Failure semantics differ from the buffered path on purpose: headers are
+/// already on the wire, so a mid-body upstream reset/idle timeout can only
+/// abort the downstream body (and is recorded as the session failure); it can
+/// no longer be turned into a 502 before the first byte.
+#[allow(clippy::too_many_arguments)]
+async fn stage_process_streaming_response(
+    request: ParsedProxyRequest,
+    stream: StreamingUpstreamResponse,
+    ctx: &ConnectionContext,
+    is_h2: bool,
+    map_traces: Vec<crate::MapTrace>,
+    rewrite_traces: Vec<crate::RewriteTrace>,
+    script_traces: Vec<crate::ScriptTrace>,
+    throttle_traces: Vec<crate::ThrottleTrace>,
+    started_at: DateTime<Utc>,
+    started_at_instant: Instant,
+    mut cancellation_guard: PendingRequestCancellationGuard,
+    host: &str,
+) -> Result<ProxyResponse, crate::ProxyError> {
+    let StreamingUpstreamResponse {
+        status_code,
+        response_headers,
+        connect_ms,
+        connection_reused,
+        connection_wait_ms,
+        dns_ms,
+        request_send_ms,
+        tls_ms,
+        waiting_ms,
+        via_upstream_proxy,
+        response_read_started_at,
+        body,
+        h1_lifetime,
+    } = stream;
+
+    tracing::debug!(
+        event = "request_forwarded",
+        request_id = %request.request_id,
+        host = %host,
+        method = %request.method,
+        status_code = status_code.as_u16(),
+        url = %request.url,
+        streaming = true,
+        "request_forwarded"
+    );
+
+    let (completion_tx, completion_rx) = tokio::sync::oneshot::channel::<StreamOutcome>();
+    let body = StreamingBody::new(body, h1_lifetime, completion_tx);
+    // The body is a live frame pump: hyper frames it as chunked for HTTP/1.1
+    // (no Content-Length hint is passed) and as DATA frames + END_STREAM for
+    // HTTP/2. `StreamingBody` forwards trailers as well.
+    let response = build_hyper_response_from_upstream(
+        status_code,
+        &response_headers,
+        body.boxed(),
+        None,
+        false,
+    )?;
+
+    // Returning the response head completes this handler future before the
+    // body has been sent. Disarm the pending-request guard so it does not
+    // treat that as a client cancellation; ownership of the terminal session
+    // record moves to the task below, driven by the body's completion signal.
+    cancellation_guard.disarm();
+
+    let session_sender = ctx.session_sender.clone();
+    let capture_budget = ctx.capture_budget.clone();
+    let response_headers_for_session = response_headers;
+    tokio::spawn(async move {
+        let Ok(outcome) = completion_rx.await else {
+            return;
+        };
+        let response_read_ms = response_read_started_at.elapsed().as_millis();
+        if outcome.body_truncated {
+            tracing::warn!(
+                event = "response_body_truncated",
+                request_id = %request.request_id,
+                original_size = outcome.body_size_bytes,
+                captured_size = MAX_CAPTURED_BODY_BYTES,
+                spooled = false,
+                streamed = true,
+                "response_body_truncated"
+            );
+        }
+        tracing::debug!(
+            event = "response_streaming_finished",
+            request_id = %request.request_id,
+            status_code = status_code.as_u16(),
+            completed = outcome.completed,
+            body_size_bytes = outcome.body_size_bytes,
+            body_truncated = outcome.body_truncated,
+            error = outcome.error.as_deref().unwrap_or(""),
+            "response_streaming_finished"
+        );
+
+        // Build the terminal detail from the captured prefix / total size.
+        // `response_read_ms` covers the whole stream duration (head arrival to
+        // EOF/abort), matching the buffered path's body-read timing window.
+        let upstream_response = UpstreamResponse {
+            body_truncated: outcome.body_truncated,
+            connect_ms,
+            connection_reused,
+            connection_wait_ms,
+            dns_ms,
+            request_send_ms,
+            response_body: outcome.body,
+            response_body_size_bytes: outcome.body_size_bytes,
+            response_headers: response_headers_for_session,
+            response_read_ms,
+            spooled_response_path: None,
+            status_code,
+            tls_ms,
+            waiting_ms,
+            via_upstream_proxy,
+        };
+        let mut detail = build_upstream_session_detail(
+            &request,
+            &upstream_response,
+            started_at,
+            started_at_instant,
+            map_traces,
+            rewrite_traces,
+            script_traces,
+            throttle_traces,
+            true,
+        );
+        if is_h2 {
+            detail.response_headers.insert(
+                0,
+                ProxyHeaderEntry {
+                    name: ":status".to_string(),
+                    value: status_code.as_u16().to_string(),
+                    is_pseudo: Some(true),
+                },
+            );
+        }
+        detail.trailers = outcome.trailers;
+        if let Some(error) = outcome.error.as_deref() {
+            let failure = if error.starts_with("response stream consumer stalled") {
+                crate::SessionFailure::client("client_write_stalled", error)
+            } else if error.starts_with("response body idle timed out") {
+                crate::SessionFailure::upstream("upstream_timeout", error)
+            } else {
+                crate::SessionFailure::upstream("upstream_reset", error)
+            };
+            detail.set_failure(Some(failure));
+        } else if !outcome.completed {
+            detail.set_failure(Some(crate::SessionFailure::client(
+                "client_closed",
+                "The client disconnected before the streamed response completed.",
+            )));
+        }
+
+        let result = crate::capture_budget::send_session_capture(
+            &session_sender,
+            capture_budget.as_deref(),
+            detail,
+            CaptureSendMode::Terminal,
+        )
+        .await;
+        log_capture_send_result("session_send_dropped", result);
+    });
+
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1533,9 +1718,25 @@ pub(crate) async fn handle_http_request(
     }
 
     // --- Stage 5b: Forward upstream ---
-    let (upstream_response, cancellation_guard) = match stage_forward_upstream(
+    // P0-4: decide before forwarding whether the response stage may stream.
+    // Only when no response rewrite/script/breakpoint/throttle can apply does
+    // the upstream layer hand back a live SSE body instead of buffering it.
+    let response_mode = if local_response.is_some() {
+        ResponseMode::BufferForMutation("local_response")
+    } else {
+        crate::streaming::response_mode_for_request(
+            &request,
+            &ctx.workspace_id,
+            &rule_snapshot,
+            &ctx.script_manager,
+            &ctx.breakpoint_manager,
+            &throttle_selection,
+        )
+    };
+    let (forwarded_response, cancellation_guard) = match stage_forward_upstream(
         &request,
         local_response,
+        response_mode,
         ctx,
         cancellation_guard,
         started_at,
@@ -1567,24 +1768,42 @@ pub(crate) async fn handle_http_request(
     };
 
     // --- Stage 6: Process upstream response ---
-    stage_process_upstream_response(
-        &request,
-        upstream_response,
-        ctx,
-        &rule_snapshot,
-        is_h2,
-        map_traces,
-        rewrite_traces,
-        script_traces,
-        throttle_traces,
-        &throttle_selection,
-        started_at,
-        started_at_instant,
-        cancellation_guard,
-        &host,
-    )
-    .await
-    .map_err(String::from)
+    match forwarded_response {
+        ForwardedResponse::Buffered(upstream_response) => stage_process_upstream_response(
+            &request,
+            upstream_response,
+            ctx,
+            &rule_snapshot,
+            is_h2,
+            map_traces,
+            rewrite_traces,
+            script_traces,
+            throttle_traces,
+            &throttle_selection,
+            started_at,
+            started_at_instant,
+            cancellation_guard,
+            &host,
+        )
+        .await
+        .map_err(String::from),
+        ForwardedResponse::Streaming(streaming_response) => stage_process_streaming_response(
+            request,
+            streaming_response,
+            ctx,
+            is_h2,
+            map_traces,
+            rewrite_traces,
+            script_traces,
+            throttle_traces,
+            started_at,
+            started_at_instant,
+            cancellation_guard,
+            &host,
+        )
+        .await
+        .map_err(String::from),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1838,6 +2057,12 @@ where
 impl<S> Drop for CleanupStream<S> {
     fn drop(&mut self) {
         if let Some(path) = self.spool_path.take() {
+            // Release the global spool byte reservation as soon as this
+            // response stream stops owning the file (P0-4). Must happen here,
+            // not only when a later reservation prunes missing files, so a
+            // slow client holding a large spool does not keep the quota
+            // charged after it disconnects.
+            crate::upstream::release_response_spool_bytes(&path);
             // Offload the remove_file so the dropping thread (a Tokio worker
             // finishing the body pump) is not blocked. Fall back to an inline
             // remove if there is no runtime (e.g. process teardown), matching
@@ -1939,14 +2164,8 @@ pub(crate) fn build_hyper_response_from_upstream(
 /// collector has disconnected; these three failure-path sends silently
 /// dropped the same condition (review low batch). Kept tiny so each call
 /// site stays readable.
-fn log_session_send_dropped(send_result: Result<(), mpsc::error::SendError<ProxySessionDetail>>) {
-    if send_result.is_err() {
-        tracing::debug!(
-            event = "session_send_dropped",
-            reason = "receiver_disconnected",
-            "session_send_dropped"
-        );
-    }
+fn log_session_send_dropped(send_result: Result<(), crate::capture_budget::CaptureSendFailure>) {
+    crate::capture_budget::log_capture_send_result("session_send_dropped", send_result);
 }
 
 /// Build the session detail for a breakpoint Drop. The client receives no
@@ -2104,13 +2323,10 @@ async fn build_throttle_failure_response(
     detail.map_traces = map_traces;
     detail.throttle_traces = throttle_traces;
     detail.set_failure(Some(crate::SessionFailure::proxy("throttled", error)));
-    if ctx.session_sender.send(detail).await.is_err() {
-        tracing::debug!(
-            event = "session_send_dropped",
-            reason = "receiver_disconnected",
-            "session_send_dropped"
-        );
-    }
+    log_capture_send_result(
+        "session_send_dropped",
+        ctx.send_session(detail, CaptureSendMode::Terminal).await,
+    );
 
     tracing::warn!(
         event = "request_throttled",
@@ -2130,6 +2346,7 @@ async fn build_throttle_failure_response(
 /// Send a session detail, attaching the provided traces.
 async fn send_session(
     sender: &mpsc::Sender<ProxySessionDetail>,
+    budget: Option<&crate::capture_budget::CaptureBudget>,
     mut detail: ProxySessionDetail,
     map_traces: Vec<crate::MapTrace>,
     rewrite_traces: Vec<crate::RewriteTrace>,
@@ -2149,13 +2366,15 @@ async fn send_session(
         detail.throttle_traces = throttle_traces;
     }
 
-    if sender.send(detail).await.is_err() {
-        tracing::debug!(
-            event = "session_send_dropped",
-            reason = "receiver_disconnected",
-            "session_send_dropped"
-        );
-    }
+    log_session_send_dropped(
+        crate::capture_budget::send_session_capture(
+            sender,
+            budget,
+            detail,
+            CaptureSendMode::Terminal,
+        )
+        .await,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2168,6 +2387,7 @@ struct PendingRequestCancellationGuard {
     map_traces: Vec<crate::MapTrace>,
     request: ParsedProxyRequest,
     sender: mpsc::Sender<ProxySessionDetail>,
+    capture_budget: Option<Arc<crate::capture_budget::CaptureBudget>>,
     started_at: DateTime<Utc>,
     started_at_instant: Instant,
 }
@@ -2176,6 +2396,7 @@ impl PendingRequestCancellationGuard {
     fn new(
         request: ParsedProxyRequest,
         sender: mpsc::Sender<ProxySessionDetail>,
+        capture_budget: Option<Arc<crate::capture_budget::CaptureBudget>>,
         started_at: DateTime<Utc>,
         started_at_instant: Instant,
         map_traces: Vec<crate::MapTrace>,
@@ -2189,6 +2410,7 @@ impl PendingRequestCancellationGuard {
             map_traces,
             request,
             sender,
+            capture_budget,
             started_at,
             started_at_instant,
         }
@@ -2241,15 +2463,17 @@ impl Drop for PendingRequestCancellationGuard {
         let method = self.request.method.to_string();
         let url = self.request.url.to_string();
         let sender = self.sender.clone();
+        let capture_budget = self.capture_budget.clone();
 
         tokio::spawn(async move {
-            if sender.send(detail).await.is_err() {
-                tracing::debug!(
-                    event = "session_send_dropped",
-                    reason = "receiver_disconnected",
-                    "session_send_dropped"
-                );
-            }
+            let result = crate::capture_budget::send_session_capture(
+                &sender,
+                capture_budget.as_deref(),
+                detail,
+                CaptureSendMode::Terminal,
+            )
+            .await;
+            log_capture_send_result("session_send_dropped", result);
 
             tracing::warn!(
                 event = "upstream_request_cancelled",
@@ -2279,6 +2503,7 @@ mod tests {
             mode,
             client_addr: "127.0.0.1:0".parse().unwrap(),
             session_sender,
+            capture_budget: None,
             ws_message_sender: ws_sender,
             rewrite_manager: None,
             map_manager: None,
@@ -2440,6 +2665,7 @@ mod tests {
             mode: ConnectionMode::PlainHttp,
             client_addr: "127.0.0.1:0".parse().unwrap(),
             session_sender,
+            capture_budget: None,
             ws_message_sender: ws_sender,
             rewrite_manager: None,
             map_manager: None,

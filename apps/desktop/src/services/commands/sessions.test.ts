@@ -240,4 +240,21 @@ describe("deleteSessionsExcept", () => {
         .sort(),
     ).toEqual(["imported-2", "keep-1"]);
   });
+
+  it("keeps only the kept import after a committed delete reports body cleanup errors", async () => {
+    upsertImportedSessions([
+      detail({ id: "keep-1", summary: summary({ id: "keep-1" }) }),
+      detail({ id: "imported-2", summary: summary({ id: "imported-2" }) }),
+    ]);
+    vi.mocked(invoke).mockRejectedValueOnce({
+      code: "BODY_DELETE_FAILED",
+      message: "body cleanup failed",
+      details: { sessionsDeleted: true, deletedCount: 1 },
+    });
+
+    await expect(deleteSessionsExcept("keep-1")).rejects.toMatchObject({
+      code: "BODY_DELETE_FAILED",
+    });
+    expect(listImportedSessionSummaries().map((s) => s.id)).toEqual(["keep-1"]);
+  });
 });

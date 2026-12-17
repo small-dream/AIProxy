@@ -193,15 +193,20 @@ export async function saveThrottleRule(
   return nextRules.find((rule) => rule.id === nextRule.id) ?? nextRule;
 }
 
-export async function deleteThrottleRule(ruleId: string): Promise<void> {
+export async function deleteThrottleRule(
+  ruleId: string,
+  workspaceId = DEFAULT_WORKSPACE_ID,
+): Promise<void> {
   if (isTauriRuntime()) {
     try {
       await invoke("delete_throttle_rule", {
+        // The Tauri command deletes by id; workspaceId only scopes the local
+        // fallback below.
         input: { ruleId },
       });
       return;
     } catch (error) {
-      reportCommandFailure("delete_throttle_rule", error);
+      reportCommandFailure("delete_throttle_rule", error, { workspaceId });
 
       if (!shouldFallbackToLocalStore(error)) {
         throw coerceAppError(error);
@@ -212,7 +217,7 @@ export async function deleteThrottleRule(ruleId: string): Promise<void> {
   writeStoredRules(
     THROTTLE_RULES_STORAGE_KEY,
     readStoredRules(THROTTLE_RULES_STORAGE_KEY, parseThrottleRules).filter(
-      (rule) => rule.id !== ruleId,
+      (rule) => rule.id !== ruleId || rule.workspaceId !== workspaceId,
     ),
   );
 }

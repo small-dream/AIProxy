@@ -15,13 +15,14 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
-import { coerceAppError, type DnsMappingRule, DEFAULT_WORKSPACE_ID } from "@aiproxy/shared-types";
+import { coerceAppError, type DnsMappingRule } from "@aiproxy/shared-types";
 import { useQueryClient } from "@tanstack/react-query";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { isMacPlatform } from "@/components/layout/hooks/helpers";
 import { useUnsavedChangesGuard } from "@/hooks/use-unsaved-changes-guard";
+import { useActiveWorkspaceId } from "@/hooks/use-active-workspace";
 import { deleteRule } from "@/services/commands";
 import { useNotificationStore } from "@/services/notification.store";
 import { MatchTypeSelect } from "@/features/rules/components/MatchTypeSelect";
@@ -70,10 +71,11 @@ export const DnsMappingsPanel = forwardRef<RulesPanelHandle>(
     // Platform-aware glyph for the Save tooltip (⌘S on macOS, Ctrl+S elsewhere).
     const saveShortcutLabel = isMacPlatform() ? "⌘S" : "Ctrl+S";
     const queryClient = useQueryClient();
-    const { data: rules = [], isError: isRulesError } = useDnsMappings(DEFAULT_WORKSPACE_ID);
-    const saveMutation = useSaveDnsMapping();
-    const deleteMutation = useDeleteManagedRule();
-    const bulkMutation = useBulkUpdateRules();
+    const workspaceId = useActiveWorkspaceId();
+    const { data: rules = [], isError: isRulesError } = useDnsMappings(workspaceId);
+    const saveMutation = useSaveDnsMapping(workspaceId);
+    const deleteMutation = useDeleteManagedRule(workspaceId);
+    const bulkMutation = useBulkUpdateRules(workspaceId);
     const [searchValue, setSearchValue] = useState("");
     const [selectedRuleId, setSelectedRuleId] = useState<string>();
     const [selectedRuleIds, setSelectedRuleIds] = useState<Set<string>>(new Set());
@@ -81,12 +83,27 @@ export const DnsMappingsPanel = forwardRef<RulesPanelHandle>(
     const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
     const [actionsMenuAnchor, setActionsMenuAnchor] = useState<HTMLElement | null>(null);
     const [advancedOpen, setAdvancedOpen] = useState(false);
-    const [draft, setDraft] = useState<DnsMappingRule>(createEmptyDnsMappingRule());
+    const [draft, setDraft] = useState<DnsMappingRule>(() =>
+      createEmptyDnsMappingRule(workspaceId),
+    );
     const [validationAttempted, setValidationAttempted] = useState(false);
     // Priority handed to the current draft while it is still unsaved, so the
     // save path can re-derive "append at the end" against the list as it looks
     // THEN (see resolveNewRulePriority).
     const autoPriorityRef = useRef<number | null>(null);
+    const previousWorkspaceIdRef = useRef(workspaceId);
+
+    // P0-6: drop the previous workspace's draft/selection when the active
+    // workspace changes so a stale draft is never saved into the new one.
+    useEffect(() => {
+      if (previousWorkspaceIdRef.current === workspaceId) return;
+      previousWorkspaceIdRef.current = workspaceId;
+      autoPriorityRef.current = null;
+      setSelectedRuleId(undefined);
+      setSelectedRuleIds(new Set());
+      setDraft(createEmptyDnsMappingRule(workspaceId));
+      setValidationAttempted(false);
+    }, [workspaceId]);
 
     const filteredRules = useMemo(() => {
       const q = searchValue.trim().toLowerCase();
@@ -106,9 +123,9 @@ export const DnsMappingsPanel = forwardRef<RulesPanelHandle>(
       [rules, selectedRuleId],
     );
     const isDirty = useMemo(() => {
-      const baseline = selectedSavedRule ?? createEmptyDnsMappingRule();
+      const baseline = selectedSavedRule ?? createEmptyDnsMappingRule(workspaceId);
       return !isDnsMappingRuleEqual(draft, baseline);
-    }, [draft, selectedSavedRule]);
+    }, [draft, selectedSavedRule, workspaceId]);
 
     // Guards route navigation away AND in-component transitions that would
     // replace the in-flight draft; both share one confirmation dialog.
@@ -130,7 +147,7 @@ export const DnsMappingsPanel = forwardRef<RulesPanelHandle>(
 
     async function handleCreateRule() {
       if (!(await guard.confirmLeave())) return;
-      const d = createEmptyDnsMappingRule();
+      const d = createEmptyDnsMappingRule(workspaceId);
       // New rules append at the END of the list; that priority is resolved at
       // save time so the untouched draft still matches its empty-rule baseline.
       autoPriorityRef.current = d.priority;
@@ -176,7 +193,7 @@ export const DnsMappingsPanel = forwardRef<RulesPanelHandle>(
     function handleDelete() {
       if (isRulesError) return;
       if (!selectedRuleId || !rules.some((r) => r.id === selectedRuleId)) {
-        setDraft(createEmptyDnsMappingRule());
+        setDraft(createEmptyDnsMappingRule(workspaceId));
         setSelectedRuleId(undefined);
         setValidationAttempted(false);
         return;
@@ -192,7 +209,7 @@ export const DnsMappingsPanel = forwardRef<RulesPanelHandle>(
         {
           onSuccess: () => {
             setSelectedRuleId(undefined);
-            setDraft(createEmptyDnsMappingRule());
+            setDraft(createEmptyDnsMappingRule(workspaceId));
             setValidationAttempted(false);
             setDeleteConfirmOpen(false);
           },
@@ -243,21 +260,26 @@ export const DnsMappingsPanel = forwardRef<RulesPanelHandle>(
         setBatchDeleteConfirmOpen(false);
         return;
       }
-      void Promise.allSettled(ids.map((ruleId) => deleteRule({ ruleId, ruleType: "dns" }))).then(
-        (results) => {
-          const failed = results.filter((result) => result.status === "rejected").length;
-          useNotificationStore.getState().push(
-            failed > 0
-              ? t("rulesPage.batch.resultPartial", {
-                  applied: ids.length - failed,
-                  total: ids.length,
-                })
-              : t("rulesPage.batch.resultSuccess", { count: ids.length }),
-          );
-          clearSelection();
-          setBatchDeleteConfirmOpen(false);
-        },
-      );
+      void Promise.allSettled(
+        ids.map((ruleId) => deleteRule({ ruleId, ruleType: "dns", workspaceId })),
+      ).then((results) => {
+        const failed = results.filter((result) => result.status === "rejected").length;
+        useNotificationStore.getState().push(
+          failed > 0
+            ? t("rulesPage.batch.resultPartial", {
+                applied: ids.length - failed,
+                total: ids.length,
+              })
+            : t("rulesPage.batch.resultSuccess", { count: ids.length }),
+        );
+        clearSelection();
+        setBatchDeleteConfirmOpen(false);
+        // Raw batch deletes bypass the delete mutation hook; refresh the
+        // workspace-scoped list even when some deletes were rejected.
+        void queryClient.invalidateQueries({
+          queryKey: [...DNS_MAPPINGS_QUERY_KEY, workspaceId],
+        });
+      });
     }
 
     function handleReorder(orderedIds: string[]) {
@@ -273,13 +295,16 @@ export const DnsMappingsPanel = forwardRef<RulesPanelHandle>(
       const reordered = fullOrder
         .map((id) => rules.find((rule) => rule.id === id))
         .filter((rule): rule is DnsMappingRule => rule !== undefined);
-      queryClient.setQueryData([...DNS_MAPPINGS_QUERY_KEY, DEFAULT_WORKSPACE_ID], reordered);
+      const queryKey = [...DNS_MAPPINGS_QUERY_KEY, workspaceId];
+      queryClient.setQueryData(queryKey, reordered);
       bulkMutation.mutate(
         { ruleType: "dns", updates },
         {
           onError: () => {
-            queryClient.setQueryData([...DNS_MAPPINGS_QUERY_KEY, DEFAULT_WORKSPACE_ID], previous);
-            queryClient.invalidateQueries({ queryKey: DNS_MAPPINGS_QUERY_KEY });
+            queryClient.setQueryData(queryKey, previous);
+            queryClient.invalidateQueries({
+              queryKey: [...DNS_MAPPINGS_QUERY_KEY, workspaceId],
+            });
           },
         },
       );

@@ -1,13 +1,14 @@
-import type {
-  BreakpointRule,
-  BreakpointStage,
-  DnsMappingRule,
-  MapRule,
-  RewriteAction,
-  RewriteRule,
-  RewriteRuleType,
-  RuleMatch,
-  ScriptRule,
+import {
+  DEFAULT_WORKSPACE_ID,
+  type BreakpointRule,
+  type BreakpointStage,
+  type DnsMappingRule,
+  type MapRule,
+  type RewriteAction,
+  type RewriteRule,
+  type RewriteRuleType,
+  type RuleMatch,
+  type ScriptRule,
 } from "@aiproxy/shared-types";
 
 import { useI18n } from "@/i18n";
@@ -15,7 +16,6 @@ import { useI18n } from "@/i18n";
 import { DEFAULT_RULE_PRIORITY } from "@/features/rules/rules-priority.helpers";
 
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] as const;
-const DEFAULT_WORKSPACE_ID = "default";
 
 export type RulesTabValue = "automation" | "breakpoint" | "rewrite" | "mapping" | "script";
 export type TranslationFn = ReturnType<typeof useI18n>["t"];
@@ -72,10 +72,13 @@ export function createEmptyRewriteAction(rewriteType: RewriteRuleType): RewriteA
   }
 }
 
-export function createEmptyRewriteRule(rewriteType: RewriteRuleType = "header"): RewriteRule {
+export function createEmptyRewriteRule(
+  rewriteType: RewriteRuleType = "header",
+  workspaceId: string = DEFAULT_WORKSPACE_ID,
+): RewriteRule {
   return {
     id: crypto.randomUUID(),
-    workspaceId: DEFAULT_WORKSPACE_ID,
+    workspaceId,
     name: "",
     enabled: true,
     priority: DEFAULT_RULE_PRIORITY,
@@ -210,10 +213,13 @@ export function isScriptRuleEqual(a: ScriptRule, b: ScriptRule): boolean {
   );
 }
 
-export function createEmptyMapRule(mode: MapRule["mode"]): MapRule {
+export function createEmptyMapRule(
+  mode: MapRule["mode"],
+  workspaceId: string = DEFAULT_WORKSPACE_ID,
+): MapRule {
   return {
     id: crypto.randomUUID(),
-    workspaceId: DEFAULT_WORKSPACE_ID,
+    workspaceId,
     mode,
     name: "",
     enabled: true,
@@ -230,10 +236,12 @@ export function createCatchAllRule(stage: BreakpointStage): BreakpointRule {
   return { id: crypto.randomUUID(), enabled: true, urlPattern: "*", methods: [], stage };
 }
 
-export function createEmptyDnsMappingRule(): DnsMappingRule {
+export function createEmptyDnsMappingRule(
+  workspaceId: string = DEFAULT_WORKSPACE_ID,
+): DnsMappingRule {
   return {
     id: crypto.randomUUID(),
-    workspaceId: DEFAULT_WORKSPACE_ID,
+    workspaceId,
     name: "",
     enabled: true,
     priority: DEFAULT_RULE_PRIORITY,
@@ -243,10 +251,13 @@ export function createEmptyDnsMappingRule(): DnsMappingRule {
   };
 }
 
-export function createEmptyScriptRule(language: ScriptRule["language"] = "typescript"): ScriptRule {
+export function createEmptyScriptRule(
+  language: ScriptRule["language"] = "typescript",
+  workspaceId: string = DEFAULT_WORKSPACE_ID,
+): ScriptRule {
   return {
     id: crypto.randomUUID(),
-    workspaceId: DEFAULT_WORKSPACE_ID,
+    workspaceId,
     name: "",
     enabled: true,
     priority: DEFAULT_RULE_PRIORITY,

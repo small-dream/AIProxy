@@ -36,6 +36,7 @@ import { isMacPlatform } from "@/components/layout/hooks/helpers";
 import { deleteRule } from "@/services/commands";
 import { useUnsavedChangesGuard } from "@/hooks/use-unsaved-changes-guard";
 import { useNotificationStore } from "@/services/notification.store";
+import { useActiveWorkspaceId } from "@/hooks/use-active-workspace";
 import { MatchTypeSelect } from "@/features/rules/components/MatchTypeSelect";
 import {
   createEmptyMapRule,
@@ -81,8 +82,12 @@ import { useI18n } from "@/i18n";
 type MapLocalSeed = Pick<SessionSummary, "host" | "method" | "path" | "url">;
 type RulesLocationState = { mapLocalSeed?: MapLocalSeed } | null;
 
-function createSeededMapRule(seed: MapLocalSeed, mode: MapRule["mode"]): MapRule {
-  const rule = createEmptyMapRule(mode);
+function createSeededMapRule(
+  seed: MapLocalSeed,
+  mode: MapRule["mode"],
+  workspaceId: string,
+): MapRule {
+  const rule = createEmptyMapRule(mode, workspaceId);
   const pattern =
     seed.host && seed.path ? `${seed.host}${seed.path === "/" ? "" : seed.path}` : seed.url;
 
@@ -101,10 +106,11 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
     const queryClient = useQueryClient();
     const location = useLocation();
     const navigate = useNavigate();
-    const { data: rules = [], isError: isRulesError } = useMapRules(mode);
-    const saveMutation = useSaveMapRule();
-    const deleteMutation = useDeleteManagedRule();
-    const bulkMutation = useBulkUpdateRules();
+    const workspaceId = useActiveWorkspaceId();
+    const { data: rules = [], isError: isRulesError } = useMapRules(mode, workspaceId);
+    const saveMutation = useSaveMapRule(workspaceId);
+    const deleteMutation = useDeleteManagedRule(workspaceId);
+    const bulkMutation = useBulkUpdateRules(workspaceId);
     const [searchValue, setSearchValue] = useState("");
     const [selectedRuleId, setSelectedRuleId] = useState<string>();
     const [selectedRuleIds, setSelectedRuleIds] = useState<Set<string>>(new Set());
@@ -112,7 +118,7 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
     const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
     const [actionsMenuAnchor, setActionsMenuAnchor] = useState<HTMLElement | null>(null);
     const [advancedOpen, setAdvancedOpen] = useState(false);
-    const [draft, setDraft] = useState<MapRule>(createEmptyMapRule(mode));
+    const [draft, setDraft] = useState<MapRule>(() => createEmptyMapRule(mode, workspaceId));
     const [validationAttempted, setValidationAttempted] = useState(false);
     // Priority handed to the current draft while it is still unsaved, so the
     // save path can re-derive "append at the end" against the list as it looks
@@ -122,6 +128,20 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
     // (new rules[]/filteredRules[] array identity) does NOT re-run the draft-
     // sync and clobber an in-flight edit. Mirrors `use-throttle-editor.ts`.
     const lastSyncedRuleIdRef = useRef<string | undefined>(undefined);
+    const previousWorkspaceIdRef = useRef(workspaceId);
+
+    // P0-6: reset selection/draft when the active workspace changes so a rule
+    // draft from the previous workspace cannot be saved into the new one.
+    useEffect(() => {
+      if (previousWorkspaceIdRef.current === workspaceId) return;
+      previousWorkspaceIdRef.current = workspaceId;
+      autoPriorityRef.current = null;
+      lastSyncedRuleIdRef.current = undefined;
+      setSelectedRuleId(undefined);
+      setSelectedRuleIds(new Set());
+      setDraft(createEmptyMapRule(mode, workspaceId));
+      setValidationAttempted(false);
+    }, [mode, workspaceId]);
 
     const filteredRules = useMemo(() => {
       const q = searchValue.trim().toLowerCase();
@@ -143,11 +163,11 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
     useEffect(() => {
       if (draft.mode !== mode) {
         lastSyncedRuleIdRef.current = undefined;
-        setDraft(createEmptyMapRule(mode));
+        setDraft(createEmptyMapRule(mode, workspaceId));
         setSelectedRuleId(undefined);
         setValidationAttempted(false);
       }
-    }, [draft.mode, mode]);
+    }, [draft.mode, mode, workspaceId]);
 
     useEffect(() => {
       // M22: only sync the draft when the selection actually changes — NOT on
@@ -183,9 +203,9 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
     );
     const isDirty = useMemo(() => {
       if (isAgentRule) return false;
-      const baseline = selectedSavedRule ?? createEmptyMapRule(mode);
+      const baseline = selectedSavedRule ?? createEmptyMapRule(mode, workspaceId);
       return !isMapRuleEqual(draft, baseline);
-    }, [draft, isAgentRule, mode, selectedSavedRule]);
+    }, [draft, isAgentRule, mode, selectedSavedRule, workspaceId]);
 
     // Guards route navigation away AND in-component transitions that would
     // replace the in-flight draft; both share one confirmation dialog.
@@ -226,7 +246,7 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
           seedHandlingRef.current = false;
           return;
         }
-        const seededRule = createSeededMapRule(seed, mode);
+        const seededRule = createSeededMapRule(seed, mode, workspaceId);
         // Seeded drafts keep their own priority: only create / duplicate /
         // template drafts are auto-appended by the save path.
         autoPriorityRef.current = null;
@@ -238,7 +258,15 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
         seedHandlingRef.current = false;
         navigate(location.pathname, { replace: true, state: null });
       })();
-    }, [location.pathname, location.state, location.key, mode, navigate, confirmLeave]);
+    }, [
+      location.pathname,
+      location.state,
+      location.key,
+      mode,
+      navigate,
+      confirmLeave,
+      workspaceId,
+    ]);
 
     async function selectRule(rule: MapRule) {
       if (!(await guard.confirmLeave())) return;
@@ -250,7 +278,7 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
 
     async function handleCreateRule() {
       if (!(await guard.confirmLeave())) return;
-      const d = createEmptyMapRule(mode);
+      const d = createEmptyMapRule(mode, workspaceId);
       // New rules append at the END of the list; that priority is resolved at
       // save time so the untouched draft still matches its empty-rule baseline.
       autoPriorityRef.current = d.priority;
@@ -265,6 +293,7 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
       const priority = nextAppendedPriority(rules.map((rule) => rule.priority));
       const copy: MapRule = {
         ...draft,
+        workspaceId,
         id: crypto.randomUUID(),
         name: `${draft.name.trim() || t("rulesPage.untitledRule")}${t("rulesPage.copySuffix")}`,
         priority,
@@ -304,7 +333,7 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
       if (selectedRule?.changeId) return;
       if (!selectedRuleId || !rules.some((r) => r.id === selectedRuleId)) {
         lastSyncedRuleIdRef.current = undefined;
-        setDraft(createEmptyMapRule(mode));
+        setDraft(createEmptyMapRule(mode, workspaceId));
         setSelectedRuleId(undefined);
         setValidationAttempted(false);
         return;
@@ -321,7 +350,7 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
           onSuccess: () => {
             lastSyncedRuleIdRef.current = undefined;
             setSelectedRuleId(undefined);
-            setDraft(createEmptyMapRule(mode));
+            setDraft(createEmptyMapRule(mode, workspaceId));
             setValidationAttempted(false);
             setDeleteConfirmOpen(false);
           },
@@ -395,21 +424,27 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
         setBatchDeleteConfirmOpen(false);
         return;
       }
-      void Promise.allSettled(ids.map((ruleId) => deleteRule({ ruleId, ruleType: "map" }))).then(
-        (results) => {
-          const failed = results.filter((result) => result.status === "rejected").length;
-          useNotificationStore.getState().push(
-            failed > 0
-              ? t("rulesPage.batch.resultPartial", {
-                  applied: ids.length - failed,
-                  total: ids.length,
-                })
-              : t("rulesPage.batch.resultSuccess", { count: ids.length }),
-          );
-          clearSelection();
-          setBatchDeleteConfirmOpen(false);
-        },
-      );
+      void Promise.allSettled(
+        ids.map((ruleId) => deleteRule({ ruleId, ruleType: "map", workspaceId })),
+      ).then((results) => {
+        const failed = results.filter((result) => result.status === "rejected").length;
+        useNotificationStore.getState().push(
+          failed > 0
+            ? t("rulesPage.batch.resultPartial", {
+                applied: ids.length - failed,
+                total: ids.length,
+              })
+            : t("rulesPage.batch.resultSuccess", { count: ids.length }),
+        );
+        clearSelection();
+        setBatchDeleteConfirmOpen(false);
+        // `deleteRule` is a raw command (no mutation hook invalidation), and
+        // list queries use staleTime: Infinity. Refresh this workspace's cache
+        // so deleted rules cannot linger and be re-saved with the same id.
+        void queryClient.invalidateQueries({
+          queryKey: [...MAP_RULES_QUERY_KEY, workspaceId],
+        });
+      });
     }
 
     function handleReorder(orderedIds: string[]) {
@@ -427,13 +462,14 @@ export const MapRulesPanel = forwardRef<RulesPanelHandle, { mode: MapRule["mode"
       const reordered = fullOrder
         .map((id) => rules.find((rule) => rule.id === id))
         .filter((rule): rule is MapRule => rule !== undefined);
-      queryClient.setQueryData([...MAP_RULES_QUERY_KEY, mode ?? "all"], reordered);
+      const queryKey = [...MAP_RULES_QUERY_KEY, workspaceId, mode ?? "all"];
+      queryClient.setQueryData(queryKey, reordered);
       bulkMutation.mutate(
         { ruleType: "map", updates },
         {
           onError: () => {
-            queryClient.setQueryData([...MAP_RULES_QUERY_KEY, mode ?? "all"], previous);
-            queryClient.invalidateQueries({ queryKey: MAP_RULES_QUERY_KEY });
+            queryClient.setQueryData(queryKey, previous);
+            queryClient.invalidateQueries({ queryKey: [...MAP_RULES_QUERY_KEY, workspaceId] });
           },
         },
       );

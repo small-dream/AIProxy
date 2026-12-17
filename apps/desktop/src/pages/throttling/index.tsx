@@ -49,12 +49,35 @@ function stageLabelKey(stage: string): TranslationKey {
 }
 
 export function ThrottlingPage() {
-  const { t } = useI18n();
-  const ed = useThrottleEditor();
   const { data: proxyStatus, isError: proxyStatusError } = useProxyStatus();
-  const activeWorkspaceId = proxyStatus
-    ? (proxyStatus.activeWorkspaceId ?? DEFAULT_WORKSPACE_ID)
-    : undefined;
+  // P0-6: the editor and its data hooks are scoped to the active workspace.
+  // Remount on every workspace switch (via `key`) so drafts, selections,
+  // temporary-enable timers and open delete confirmations never leak across
+  // workspaces. While status is still loading the default workspace keeps the
+  // editor usable; once the real active workspace arrives it remounts.
+  const activeWorkspaceId = proxyStatus?.activeWorkspaceId ?? DEFAULT_WORKSPACE_ID;
+
+  return (
+    <ThrottlingPageContent
+      key={activeWorkspaceId}
+      activeWorkspaceId={activeWorkspaceId}
+      hasProxyStatus={proxyStatus !== undefined}
+      proxyStatusError={proxyStatusError}
+    />
+  );
+}
+
+function ThrottlingPageContent({
+  activeWorkspaceId,
+  hasProxyStatus,
+  proxyStatusError,
+}: {
+  activeWorkspaceId: string;
+  hasProxyStatus: boolean;
+  proxyStatusError: boolean;
+}) {
+  const { t } = useI18n();
+  const ed = useThrottleEditor(activeWorkspaceId);
   // Destructive delete is confirmed first; the target drives the dialog copy.
   const [deleteRuleConfirm, setDeleteRuleConfirm] = useState<{
     id: string;
@@ -194,8 +217,14 @@ export function ThrottlingPage() {
               </Button>
             </Stack>
           </Stack>
+          <Typography
+            variant="caption"
+            sx={{ display: "block", mt: 0.75, color: "text.secondary" }}
+          >
+            {t("throttlingPage.statsScopeNote")}
+          </Typography>
         </Box>
-        {activeWorkspaceId ? (
+        {hasProxyStatus ? (
           <>
             <Divider />
             <AgentThrottleEndpointsPanel key={activeWorkspaceId} workspaceId={activeWorkspaceId} />

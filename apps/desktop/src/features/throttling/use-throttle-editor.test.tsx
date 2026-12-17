@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+﻿import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ThrottleProfile, ThrottleRule } from "@aiproxy/shared-types";
 import { act, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -47,6 +47,10 @@ const profilesState: { current: ThrottleProfile[] } = {
 // with a controlled onSuccess.
 const setActiveMutateMock = vi.fn();
 const saveProfileMutateMock = vi.fn();
+const activeWorkspaceState = vi.hoisted(() => ({ current: "default" }));
+vi.mock("@/hooks/use-active-workspace", () => ({
+  useActiveWorkspaceId: () => activeWorkspaceState.current,
+}));
 vi.mock("./use-throttle-profiles", () => ({
   useThrottleProfiles: () => ({ data: profilesState.current, isError: false }),
   useThrottleRules: () => ({ data: rulesState.current, isError: false }),
@@ -128,6 +132,7 @@ beforeEach(() => {
   saveProfileMutateMock.mockReset();
   tMock.mockClear();
   mockLocation.state = null;
+  activeWorkspaceState.current = "default";
 });
 
 describe("useThrottleEditor draft sync (H1/H2)", () => {
@@ -506,5 +511,144 @@ describe("useThrottleEditor apply preset target (P0-1)", () => {
     act(() => result.current.selectProfile(profilesState.current[0]!));
     act(() => result.current.handleTemporaryEnable());
     expect(setActiveMutateMock).toHaveBeenCalledWith("p1");
+  });
+});
+
+describe("useThrottleEditor workspace scoping (P0-6)", () => {
+  it("creates new profile and rule drafts in the active (non-default) workspace", () => {
+    activeWorkspaceState.current = "ws-2";
+    profilesState.current = [
+      {
+        id: "p-ws2",
+        name: "WS-2 Profile",
+        workspaceId: "ws-2",
+        latencyMs: 10,
+        uploadKbps: 1,
+        downloadKbps: 1,
+        packetLossRatio: 0,
+        enabled: false,
+        preset: false,
+        note: "",
+      },
+    ];
+    rulesState.current = [];
+
+    const { result } = renderHook(() => useThrottleEditor(), { wrapper: createWrapper() });
+
+    act(() => result.current.handleNewProfile());
+    expect(result.current.profileDraft.workspaceId).toBe("ws-2");
+
+    act(() => result.current.handleNewRule());
+    expect(result.current.ruleDraft?.workspaceId).toBe("ws-2");
+  });
+
+  it("seeds a rule draft with the active workspace id", () => {
+    activeWorkspaceState.current = "ws-2";
+    profilesState.current = [
+      {
+        id: "p-ws2",
+        name: "WS-2 Profile",
+        workspaceId: "ws-2",
+        latencyMs: 10,
+        uploadKbps: 1,
+        downloadKbps: 1,
+        packetLossRatio: 0,
+        enabled: false,
+        preset: false,
+        note: "",
+      },
+    ];
+    rulesState.current = [];
+    mockLocation.state = { throttleSeed: { host: "api.example.com" } };
+
+    const { result } = renderHook(() => useThrottleEditor(), { wrapper: createWrapper() });
+
+    expect(result.current.ruleDraft?.workspaceId).toBe("ws-2");
+    expect(result.current.ruleDraft?.profileId).toBe("p-ws2");
+  });
+
+  it("resets selection and drafts to the new workspace when the active workspace switches", async () => {
+    profilesState.current = [
+      {
+        id: "p-default",
+        name: "Default Profile",
+        workspaceId: "default",
+        latencyMs: 0,
+        uploadKbps: 1,
+        downloadKbps: 1,
+        packetLossRatio: 0,
+        enabled: false,
+        preset: false,
+        note: "",
+      },
+    ];
+    rulesState.current = [
+      {
+        id: "r-default",
+        name: "Default Rule",
+        profileId: "p-default",
+        workspaceId: "default",
+        urlPattern: "*",
+        enabled: true,
+        priority: 100,
+        methods: [],
+        stage: "both",
+        note: "",
+      },
+    ];
+
+    const { result, rerender } = renderHook(() => useThrottleEditor(), {
+      wrapper: createWrapper(),
+    });
+
+    act(() => result.current.selectRule(rulesState.current[0]!));
+    act(() => result.current.updateRuleDraft({ name: "Dirty Default Draft" }));
+    expect(result.current.ruleDraft?.workspaceId).toBe("default");
+
+    // The backend switches active workspace; the lists now belong to ws-2.
+    activeWorkspaceState.current = "ws-2";
+    profilesState.current = [
+      {
+        id: "p-ws2",
+        name: "WS-2 Profile",
+        workspaceId: "ws-2",
+        latencyMs: 10,
+        uploadKbps: 1,
+        downloadKbps: 1,
+        packetLossRatio: 0,
+        enabled: false,
+        preset: false,
+        note: "",
+      },
+    ];
+    rulesState.current = [
+      {
+        id: "r-ws2",
+        name: "WS-2 Rule",
+        profileId: "p-ws2",
+        workspaceId: "ws-2",
+        urlPattern: "*",
+        enabled: true,
+        priority: 100,
+        methods: [],
+        stage: "both",
+        note: "",
+      },
+    ];
+
+    await act(async () => {
+      rerender();
+    });
+
+    // The dirty default-workspace draft is gone; the editor now targets ws-2
+    // and auto-selected the new workspace's first rule.
+    expect(result.current.profileDraft.workspaceId).toBe("ws-2");
+    expect(result.current.ruleDraft?.workspaceId).toBe("ws-2");
+    expect(result.current.ruleDraft?.name).toBe("WS-2 Rule");
+    expect(result.current.selectedRuleId).toBe("r-ws2");
+
+    act(() => result.current.handleNewRule());
+    expect(result.current.ruleDraft?.workspaceId).toBe("ws-2");
+    expect(result.current.ruleDraft?.profileId).toBe("p-ws2");
   });
 });

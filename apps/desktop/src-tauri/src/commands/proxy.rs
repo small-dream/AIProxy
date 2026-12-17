@@ -663,6 +663,11 @@ pub(crate) async fn stop_proxy_impl(
     // P2-17: serialize with start_proxy_impl. A stop that observed the proxy
     // mid-start used to take no runtime, report success, and then be overwritten
     // by the start's `running = true`, leaving the UI and the listener disagreeing.
+    // P0-1: enable_system_proxy_impl now takes this lock too, so the
+    // `system_proxy_enabled` read and the restore below cannot run while an
+    // enable is still applying the OS proxy. Without that serialization stop
+    // could see `false`, shut the listener down, and the enable would then
+    // point the OS at a dead port.
     let _proxy_op_guard = state.proxy_op_lock().lock().await;
 
     tracing::info!(
@@ -782,6 +787,16 @@ pub(crate) async fn shutdown_proxy_runtime_with_grace(
 pub(crate) async fn enable_system_proxy_impl(
     state: Arc<AppState>,
 ) -> Result<BootstrapStatus, String> {
+    // P0-1: take the lifecycle lock BEFORE the system-proxy lock, the same
+    // order used by start_proxy_impl (proxy_op_lock, then the reapply epilogue's
+    // system_proxy_op_lock) and stop_proxy_impl (proxy_op_lock, then
+    // disable_system_proxy_impl's system_proxy_op_lock). Both guards stay held
+    // until the OS proxy has been applied, the snapshot stored and the
+    // `system_proxy_enabled` flag set, so a concurrent stop waits for the whole
+    // enable instead of reading a stale `false` and killing the listener under
+    // the newly-installed OS proxy. `disable_system_proxy_impl` intentionally
+    // never takes `proxy_op_lock`, so this order cannot deadlock.
+    let _proxy_op_guard = state.proxy_op_lock().lock().await;
     // M17: serialize against concurrent disable/restart so overlapping IPC
     // calls cannot interleave snapshot capture/restore and desynchronize the
     // snapshot from the actually-applied state.
@@ -898,6 +913,11 @@ pub(crate) async fn disable_system_proxy_impl(
     state: Arc<AppState>,
 ) -> Result<BootstrapStatus, String> {
     // M17: serialize against concurrent enable/restart (see enable_system_proxy_impl).
+    // P0-1: keep this lock (only) as-is. stop_proxy_impl calls this while already
+    // holding `proxy_op_lock`; taking the lifecycle lock here would invert the
+    // documented order (`proxy_op_lock` -> `system_proxy_op_lock`) and deadlock.
+    // A standalone disable does not need the lifecycle lock: start re-reads
+    // `system_proxy_enabled` under this lock before reapplying the OS proxy.
     let _op_guard = state.system_proxy_op_lock().lock().await;
 
     // M9: capture the workspace id before the restore so we can persist the
@@ -992,7 +1012,10 @@ pub(crate) async fn disable_system_proxy_impl(
 
 #[cfg(test)]
 mod tests {
-    use super::shutdown_proxy_runtime;
+    use super::{
+        enable_system_proxy_impl, shutdown_proxy_runtime, stop_proxy_impl, StopProxyInput,
+        ERR_PROXY_NOT_RUNNING,
+    };
     use crate::bootstrap::{AppState, RuntimeHandles};
     use aiproxy_db::body_store::BodyStore;
     use std::sync::{Arc, Mutex};
@@ -1050,6 +1073,147 @@ mod tests {
         }
 
         panic!("could not start a test proxy server: {last_error}");
+    }
+
+    /// Bounded wait for another task to acquire `proxy_op_lock`. Used only to
+    /// observe a lock hand-off; returns false on timeout.
+    async fn wait_until_proxy_op_lock_is_held(state: &AppState) -> bool {
+        for _ in 0..300 {
+            if state.proxy_op_lock().try_lock().is_err() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    // P0-1: enable must participate in the proxy-lifecycle lock, not just the
+    // system-proxy lock. While a start/stop/enable holds `proxy_op_lock`,
+    // enable must not enter its system-proxy critical section or return. A
+    // non-running state keeps the test free of real OS proxy side effects: once
+    // the lock is released enable fails fast with PROXY_NOT_RUNNING.
+    #[test]
+    fn enable_system_proxy_waits_for_proxy_op_lock() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            let proxy_guard = state.proxy_op_lock().lock().await;
+
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+            let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+            let enable_state = Arc::clone(&state);
+            let enable_task = tauri::async_runtime::spawn(async move {
+                let _ = started_tx.send(());
+                let result = enable_system_proxy_impl(enable_state).await;
+                let _ = done_tx.send(());
+                result
+            });
+            started_rx.await.expect("enable task should start");
+
+            // Give the task a fair chance to run while the lifecycle lock is
+            // held. The old (buggy) implementation only took
+            // `system_proxy_op_lock` and would finish here and return
+            // PROXY_NOT_RUNNING.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(
+                done_rx.try_recv().is_err(),
+                "enable_system_proxy must wait for proxy_op_lock"
+            );
+            assert!(
+                state.system_proxy_op_lock().try_lock().is_ok(),
+                "enable_system_proxy must not take system_proxy_op_lock before proxy_op_lock"
+            );
+
+            drop(proxy_guard);
+            let result = enable_task.await.expect("enable task should not panic");
+            let error = result.expect_err("the proxy is not running, so enable must fail");
+            assert!(
+                error.contains(ERR_PROXY_NOT_RUNNING),
+                "unexpected error after releasing the lock: {error}"
+            );
+
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    // P0-1 regression: while enable is between its two locks (it holds
+    // `proxy_op_lock`, waiting on `system_proxy_op_lock`), a concurrent stop
+    // must block instead of reading `system_proxy_enabled == false`, shutting
+    // the runtime down and returning before enable finishes. This reproduces
+    // the P0-1 interleaving without touching the real OS proxy: the test holds
+    // `system_proxy_op_lock` briefly and the state is not running, so enable
+    // returns PROXY_NOT_RUNNING once it can proceed.
+    #[test]
+    fn stop_proxy_waits_for_inflight_enable() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            // Park enable after it acquired proxy_op_lock.
+            let system_guard = state.system_proxy_op_lock().lock().await;
+
+            let enable_state = Arc::clone(&state);
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+            let enable_task = tauri::async_runtime::spawn(async move {
+                let _ = started_tx.send(());
+                enable_system_proxy_impl(enable_state).await
+            });
+            started_rx.await.expect("enable task should start");
+            assert!(
+                wait_until_proxy_op_lock_is_held(&state).await,
+                "enable_system_proxy must hold proxy_op_lock while waiting for system_proxy_op_lock"
+            );
+
+            // Launch stop at the vulnerable point: enable owns the lifecycle
+            // lock but has not applied anything or set the flag yet.
+            let (stop_started_tx, stop_started_rx) = tokio::sync::oneshot::channel::<()>();
+            let (stop_done_tx, mut stop_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let stop_state = Arc::clone(&state);
+            let stop_task = tauri::async_runtime::spawn(async move {
+                let _ = stop_started_tx.send(());
+                let result = stop_proxy_impl(
+                    StopProxyInput {
+                        workspace_id: "default".to_string(),
+                    },
+                    stop_state,
+                )
+                .await;
+                let _ = stop_done_tx.send(());
+                result
+            });
+            stop_started_rx.await.expect("stop task should start");
+
+            // Without the P0-1 fix enable would not hold proxy_op_lock, so stop
+            // would finish here and enable would afterwards point the OS proxy
+            // at the already-stopped listener.
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            assert!(
+                stop_done_rx.try_recv().is_err(),
+                "stop_proxy must not run while enable_system_proxy holds proxy_op_lock"
+            );
+
+            // Simulate the flag an enable publishes after applying the OS proxy:
+            // the stop unblocks only after enable releases the lifecycle lock,
+            // and it must observe the flag and restore/clear it.
+            state.set_system_proxy_enabled(true);
+            drop(system_guard);
+
+            let enable_result = enable_task.await.expect("enable task should not panic");
+            assert!(enable_result
+                .expect_err("enable must fail while the proxy is not running")
+                .contains(ERR_PROXY_NOT_RUNNING));
+
+            let status = stop_task
+                .await
+                .expect("stop task should not panic")
+                .expect("stop must succeed once enable released the lifecycle lock");
+            assert!(!status.running);
+            assert!(
+                !status.system_proxy_enabled,
+                "stop must clear the system-proxy flag after waiting for enable"
+            );
+
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
     }
 
     // P2-1: stopping the proxy must let the collector exit through its

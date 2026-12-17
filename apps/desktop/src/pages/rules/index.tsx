@@ -1,4 +1,4 @@
-import { Box, Paper, Stack, Tab, Tabs } from "@mui/material";
+﻿import { Box, Paper, Stack, Tab, Tabs } from "@mui/material";
 import { alpha } from "@mui/material/styles";
 import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
@@ -16,11 +16,13 @@ import {
 import { ScriptRulesPanel } from "@/features/rules/components/ScriptRulesPanel";
 import { RulesImportExportButtons } from "@/features/rules/components/RulesImportExportButtons";
 import type { RulesPanelHandle, RulesTabValue } from "@/features/rules/rules.helpers";
+import { useActiveWorkspaceId } from "@/hooks/use-active-workspace";
 import { useI18n } from "@/i18n";
 
 export function RulesPage() {
   const { t } = useI18n();
   const location = useLocation();
+  const activeWorkspaceId = useActiveWorkspaceId();
   const [tab, setTab] = useState<RulesTabValue>("rewrite");
   const breakpointPanelRef = useRef<RulesPanelHandle>(null);
   const rewritePanelRef = useRef<RewriteRulesPanelHandle>(null);
@@ -175,7 +177,7 @@ export function RulesPage() {
           <RulesImportExportButtons />
         </Stack>
 
-        <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
+        <Box key={activeWorkspaceId} sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
           {tab === "breakpoint" && <BreakpointRulesPanel ref={breakpointPanelRef} />}
           {tab === "rewrite" && <RewriteRulesPanel ref={rewritePanelRef} />}
           {tab === "mapping" && <MappingRulesPanel ref={mappingPanelRef} />}

@@ -56,6 +56,7 @@ pub const AUTOMATION_VERIFICATION_HEADER: &str = "x-aiproxy-automation-verificat
 pub const AGENT_REQUEST_MARKER_HEADER: &str = "x-aiproxy-agent-request";
 
 mod breakpoints;
+mod capture_budget;
 mod connect;
 mod connection;
 mod context;
@@ -69,6 +70,7 @@ mod server;
 mod ssl_proxying;
 mod ssl_proxying_defaults;
 mod stream;
+mod streaming;
 mod timeouts;
 mod timing_connector;
 mod types;
@@ -78,6 +80,8 @@ mod upstream_proxy;
 pub mod ws;
 mod ws_upgrade;
 
+#[cfg(test)]
+mod streaming_tests;
 #[cfg(test)]
 mod tests;
 
@@ -93,6 +97,7 @@ pub use breakpoints::{
     BreakpointReleaseReason, BreakpointReleased, BreakpointResolution, BreakpointRule,
     BreakpointStage, MockResponse,
 };
+pub use capture_budget::CaptureReceiver;
 pub use context::{ProxyConfig, ProxyManagers};
 pub use encrypted_tunnel::{
     format_timestamp, EncryptedTunnelReason, EncryptedTunnelStatus, EncryptedTunnelSummary,
@@ -174,8 +179,8 @@ pub(crate) use http_proxy::HttpProxyService;
 pub(crate) use rules::{
     apply_request_runtime_rules_with_snapshot, apply_request_script_rules, apply_request_throttle,
     apply_response_rewrite_rules_with_snapshot, apply_response_script_rules, capture_rule_snapshot,
-    evaluate_response_throttle, resolve_dns_override, throttle_response_body,
-    throttle_selection_matches_stage, RequestRuntimeOutcome, RuntimeRuleSnapshot,
-    ThrottleRuntimeSelection,
+    evaluate_response_throttle, method_matches, pattern_matches, resolve_dns_override,
+    rule_stage_matches, throttle_response_body, throttle_selection_matches_stage,
+    RequestRuntimeOutcome, RuntimeRuleSnapshot, ThrottleRuntimeSelection,
 };
 pub(crate) use types::{ParsedProxyRequest, UpstreamResponse};

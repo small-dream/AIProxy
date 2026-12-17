@@ -2119,6 +2119,7 @@ export const zhCNMessages: Messages = {
       drops: "丢包",
       delay: "延迟",
     },
+    statsScopeNote: "命中、丢包与延迟为本轮代理启动以来所有工作区的进程级累计值。",
     tabs: {
       profiles: "配置",
       rules: "规则",
@@ -2842,6 +2843,7 @@ export const zhCNMessages: Messages = {
       throttling: "限速模拟",
       breakpoints: "断点",
       mapRules: "映射规则（本地 / 远程）",
+      streamingAndWorkspaceScope: "流式响应与工作区作用域",
       collectionsAndEnvironments: "API 集合与环境变量",
       compose: "请求构造",
       insights: "洞察",

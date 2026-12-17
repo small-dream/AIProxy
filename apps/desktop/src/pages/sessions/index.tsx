@@ -63,7 +63,8 @@ import {
   SELECTED_SESSION_ID_STORAGE_KEY,
   FOCUSED_HOSTS_STORAGE_KEY,
 } from "@/features/sessions/use-session-explorer-layout";
-import { useSessions } from "@/features/sessions/use-sessions";
+import { SESSIONS_QUERY_KEY, useSessions } from "@/features/sessions/use-sessions";
+import { removeSessionSummaries } from "@/features/sessions/session-cache.helpers";
 import { useEncryptedTunnels } from "@/features/sessions/use-encrypted-tunnels";
 import { useI18n } from "@/i18n";
 import {
@@ -680,6 +681,15 @@ export function SessionsPage() {
       const importedIdsToRemove = useSessionContainerStore
         .getState()
         .activeSessionIds.filter((id) => id !== session.id && hasImportedSession(id));
+      const pruneImportedFromUi = () => {
+        const store = useSessionContainerStore.getState();
+        for (const id of importedIdsToRemove) {
+          store.removeSummary(id);
+        }
+        queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (current = []) =>
+          removeSessionSummaries(current, importedIdsToRemove),
+        );
+      };
       try {
         await deleteSessionsExcept(session.id);
       } catch (error) {
@@ -687,6 +697,13 @@ export function SessionsPage() {
           error,
           keepSessionId: session.id,
         });
+        // The backend can commit the DB delete and still report body-file
+        // cleanup failures. That partial success (sessionsDeleted=true) must
+        // still prune renderer-only imports from the container store and the
+        // sessions query cache; the service already removed their detail map.
+        if (coerceAppError(error).details?.sessionsDeleted === true) {
+          pruneImportedFromUi();
+        }
         showSnackbar(t("sessionsPage.clearOthersFailed"));
         return;
       }
@@ -695,12 +712,9 @@ export function SessionsPage() {
         clearOtherSessions(session.id);
         return;
       }
-      const store = useSessionContainerStore.getState();
-      for (const id of importedIdsToRemove) {
-        store.removeSummary(id);
-      }
+      pruneImportedFromUi();
     },
-    [clearOtherSessions, showSnackbar, t],
+    [clearOtherSessions, queryClient, showSnackbar, t],
   );
 
   // Sessions visible in the current filtered tree that are part of the

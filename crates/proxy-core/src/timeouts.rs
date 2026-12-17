@@ -14,6 +14,7 @@ pub(crate) enum TimeoutKind {
     WsFrameIdle,
     WsFrameRead,
     WsCaptureSend,
+    CaptureSend,
     ResponseBodyReadIdle,
     WsUpstreamBodyReadIdle,
     UpstreamProxyDial,
@@ -49,6 +50,11 @@ impl TimeoutKind {
             // connection permit (review M-12). Short — the frame is simply
             // dropped on timeout.
             Self::WsCaptureSend => Duration::from_secs(2),
+            // Bounds how long a terminal capture (the final session detail)
+            // may wait for queue/byte budget before being dropped. Capture is
+            // a side channel: a slow collector must not stall the response or
+            // pin the connection path. Pending captures never wait at all.
+            Self::CaptureSend => Duration::from_millis(100),
             Self::ResponseBodyReadIdle => Duration::from_secs(30),
             Self::WsUpstreamBodyReadIdle => Duration::from_secs(10),
             Self::UpstreamProxyDial => Duration::from_secs(20),
@@ -73,6 +79,7 @@ impl TimeoutKind {
         static WS_FRAME_IDLE_MS: AtomicU64 = AtomicU64::new(0);
         static WS_FRAME_READ_MS: AtomicU64 = AtomicU64::new(0);
         static WS_CAPTURE_SEND_MS: AtomicU64 = AtomicU64::new(0);
+        static CAPTURE_SEND_MS: AtomicU64 = AtomicU64::new(0);
         static RESPONSE_BODY_READ_IDLE_MS: AtomicU64 = AtomicU64::new(0);
         static WS_UPSTREAM_BODY_READ_IDLE_MS: AtomicU64 = AtomicU64::new(0);
         static UPSTREAM_PROXY_DIAL_MS: AtomicU64 = AtomicU64::new(0);
@@ -93,6 +100,7 @@ impl TimeoutKind {
             Self::WsFrameIdle => &WS_FRAME_IDLE_MS,
             Self::WsFrameRead => &WS_FRAME_READ_MS,
             Self::WsCaptureSend => &WS_CAPTURE_SEND_MS,
+            Self::CaptureSend => &CAPTURE_SEND_MS,
             Self::ResponseBodyReadIdle => &RESPONSE_BODY_READ_IDLE_MS,
             Self::WsUpstreamBodyReadIdle => &WS_UPSTREAM_BODY_READ_IDLE_MS,
             Self::UpstreamProxyDial => &UPSTREAM_PROXY_DIAL_MS,
@@ -157,6 +165,7 @@ mod tests {
             TimeoutKind::WsFrameIdle,
             TimeoutKind::WsFrameRead,
             TimeoutKind::WsCaptureSend,
+            TimeoutKind::CaptureSend,
             TimeoutKind::ResponseBodyReadIdle,
             TimeoutKind::WsUpstreamBodyReadIdle,
             TimeoutKind::UpstreamProxyDial,

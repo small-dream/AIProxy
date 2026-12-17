@@ -27,7 +27,7 @@ use events::{
     emit_encrypted_tunnel_upsert, emit_encrypted_tunnels_removed, emit_session_remove,
     emit_session_upsert, emit_sessions_cleared, emit_sessions_removed, emit_sessions_restored,
 };
-use repository::Repository;
+use repository::{DeleteSessionsStorageResult, Repository};
 
 use aiproxy_proxy_core::{
     format_timestamp, paired_rule_managers, BreakpointManager, DnsManager, EncryptedTunnelSummary,
@@ -109,6 +109,20 @@ pub struct DeleteSessionsResult {
     pub missing_session_ids: Vec<String>,
 }
 
+/// Test-only record of session lifecycle event emissions. The production path
+/// only emits through a real `tauri::AppHandle`; bootstrap tests run without the
+/// Tauri runtime, so AppState's event wrappers append here (under `cfg(test)`)
+/// before handing off to the handle when one exists. This lets tests assert the
+/// ordering between a storage commit and a UI removal without constructing a
+/// real app.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionEventRecord {
+    SessionUpsert(String),
+    SessionRemove(String),
+    SessionsRemoved(Vec<String>),
+}
+
 #[derive(Debug)]
 pub struct RuntimeHandles {
     pub collector_handle: JoinHandle<()>,
@@ -166,6 +180,8 @@ pub struct AppState {
     // the collector and clear/rollback cannot interleave.
     encrypted_tunnel_clear: Mutex<EncryptedTunnelClearState>,
     repository: Repository,
+    #[cfg(test)]
+    session_events: Mutex<Vec<SessionEventRecord>>,
 }
 
 /// Startup rule loading used to be `if let Ok(rows)`, so one unreadable row
@@ -228,6 +244,8 @@ impl AppState {
             encrypted_tunnels: EncryptedTunnelCache::new(),
             encrypted_tunnel_clear: Mutex::new(EncryptedTunnelClearState::default()),
             repository: Repository::new(db, body_store),
+            #[cfg(test)]
+            session_events: Mutex::new(Vec::new()),
         };
 
         state.init_from_db();
@@ -641,27 +659,48 @@ impl AppState {
         })
     }
 
-    // M14: async variant. Cache update + event emission stay inline (fast,
-    // lock-only); the heavy DB delete + body-file removal is offloaded to
-    // `spawn_blocking` via `delete_sessions_and_bodies_async` so the IPC thread
-    // is not blocked on SQLite + file I/O.
+    // M14: async variant of "clear other sessions". The heavy DB delete +
+    // body-file removal is offloaded to `spawn_blocking` through the strict
+    // `delete_sessions_and_bodies_result`; the cache update and the
+    // `sessions-removed` event happen only after the SQLite delete committed.
+    // A DB failure therefore leaves cache, UI, rows and bodies untouched and
+    // returns Err so the renderer surfaces `clearOthersFailed`. A body cleanup
+    // failure after the commit is reported as the structured
+    // `BODY_DELETE_FAILED` (+ `sessionsDeleted: true`) payload while the cache,
+    // event and durable rows still agree that the rows are gone.
     pub async fn delete_sessions_except(&self, keep_session_id: &str) -> Result<(), String> {
         self.session_generation.fetch_add(1, Ordering::AcqRel);
         let _lifecycle_guard = self.session_lifecycle_lock.lock().await;
-        let ids_to_remove = self.cache.retain_summaries(keep_session_id);
-        let ids_set: HashSet<String> = ids_to_remove.iter().cloned().collect();
-        self.cache.remove_details(&ids_set);
 
-        if let Some(handle) = self.read_app_handle() {
-            emit_sessions_removed(&handle, ids_to_remove.clone());
+        // Snapshot the ids without mutating the cache: the cache/UI mirror is
+        // only updated after the strict storage delete returns.
+        let ids_to_remove: Vec<String> = self
+            .cache
+            .read_summaries()
+            .into_iter()
+            .filter(|summary| summary.id != keep_session_id)
+            .map(|summary| summary.id)
+            .collect();
+        if ids_to_remove.is_empty() {
+            return Ok(());
         }
 
-        // Offload DB + body-file deletion to the blocking pool; the cache is
-        // already consistent and the event already emitted, so this can run
-        // concurrently without affecting the caller.
-        self.repository
-            .delete_sessions_and_bodies_async(ids_to_remove)
-            .await;
+        let storage_result = self
+            .repository
+            .delete_sessions_and_bodies_result(ids_to_remove.clone())
+            .await?;
+
+        // The DB rows are committed: mirror that removal in the cache and UI.
+        // The lifecycle lock keeps the cache unchanged while the delete was in
+        // flight, so `retain_summaries` drops exactly the snapshotted ids above.
+        let removed_ids = self.cache.retain_summaries(keep_session_id);
+        let ids_set: HashSet<String> = removed_ids.iter().cloned().collect();
+        self.cache.remove_details(&ids_set);
+        self.emit_sessions_removed_event(removed_ids);
+
+        if let Some(error) = body_delete_failed_error(&storage_result) {
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -699,35 +738,9 @@ impl AppState {
         self.cache.remove_summaries(&ids_set);
         self.cache.remove_details(&ids_set);
 
-        if let Some(handle) = self.read_app_handle() {
-            emit_sessions_removed(&handle, unique_ids.clone());
-        }
-        if !storage_result.body_delete_failures.is_empty() {
-            let body_delete_failures = storage_result
-                .body_delete_failures
-                .iter()
-                .map(|failure| {
-                    serde_json::json!({
-                        "sessionId": failure.session_id,
-                        "message": failure.message,
-                    })
-                })
-                .collect::<Vec<_>>();
-            return Err(serde_json::json!({
-                "code": "BODY_DELETE_FAILED",
-                "message": format!(
-                    "{} sessions were removed from the database, but {} body directory cleanup operation(s) failed.",
-                    storage_result.deleted_count,
-                    body_delete_failures.len()
-                ),
-                "details": {
-                    "deletedCount": storage_result.deleted_count,
-                    "missingSessionIds": storage_result.missing_session_ids,
-                    "sessionsDeleted": true,
-                    "bodyDeleteFailures": body_delete_failures,
-                },
-            })
-            .to_string());
+        self.emit_sessions_removed_event(unique_ids);
+        if let Some(error) = body_delete_failed_error(&storage_result) {
+            return Err(error);
         }
         Ok(DeleteSessionsResult {
             deleted_count: storage_result.deleted_count,
@@ -762,8 +775,8 @@ impl AppState {
             .repository
             .persist_session_full(detail, &active_workspace_id)
             .await;
-        let evicted = self.update_session_cache_and_emit(&detail);
-        self.delete_evicted_sessions(evicted).await;
+        self.update_session_cache_and_emit(std::slice::from_ref(&detail))
+            .await;
     }
 
     pub(crate) async fn upsert_session_batch_async_at_generation(
@@ -784,11 +797,7 @@ impl AppState {
             .repository
             .persist_session_batch_full(sessions, &active_workspace_id)
             .await;
-        let mut evicted = Vec::new();
-        for session in &sessions {
-            evicted.extend(self.update_session_cache_and_emit(session));
-        }
-        self.delete_evicted_sessions(evicted).await;
+        self.update_session_cache_and_emit(&sessions).await;
     }
 
     /// Persist a WebSocket message only if the session generation that produced
@@ -837,82 +846,191 @@ impl AppState {
         }
     }
 
-    /// Update the in-memory caches and emit frontend events for a session.
-    /// A new detail is NOT inserted into the LRU here — only the summary Vec
-    /// is; details enter the LRU only when explicitly viewed via
+    /// Update the in-memory caches and emit frontend events for persisted
+    /// session details.
+    ///
+    /// A new detail is NOT inserted into the detail LRU here — only the summary
+    /// Vec is; details enter the LRU only when explicitly viewed via
     /// `read_session_detail()`. An already-cached detail for this session is,
     /// however, refreshed in place so a viewer does not keep reading a stale
     /// snapshot (e.g. one captured before the response body arrived).
     ///
-    /// Returns the summaries the cap evicted; the caller must remove those
-    /// sessions from storage too (see `delete_evicted_sessions`).
-    fn update_session_cache_and_emit(&self, session_detail: &ProxySessionDetail) -> Vec<String> {
-        let session_summary = session_detail.summary.clone();
-        let focused_hosts = self.read_focused_hosts();
-
-        let removed_ids = self
-            .cache
-            .upsert_summary(session_summary.clone(), &focused_hosts);
-
-        // A session update (e.g. the response arriving for a request that was
-        // captured while still in flight) makes any previously-cached detail
-        // stale. Refresh it in place if present so viewers do not keep reading
-        // the old snapshot; unviewed sessions are left out of the LRU.
-        self.cache
-            .refresh_detail_if_cached(&session_detail.id, session_detail.clone());
-
-        if !removed_ids.is_empty() {
-            tracing::warn!(
-                component = "desktop.sessions",
-                event = "session_summary_evicted",
-                session_id = %session_detail.id,
-                removed_count = removed_ids.len(),
-                removed_session_ids = %removed_ids.join(","),
-                focused_hosts_count = focused_hosts.len(),
-                focused_hosts_sample = %focused_hosts.iter().take(10).cloned().collect::<Vec<_>>().join(","),
-                "session_summary_evicted"
-            );
-            let removed_set: HashSet<String> = removed_ids.iter().cloned().collect();
-            self.cache.remove_details(&removed_set);
-
-            for removed_id in &removed_ids {
-                if let Some(handle) = self.read_app_handle() {
-                    emit_session_remove(&handle, removed_id);
-                }
-            }
-        }
-
-        if let Some(handle) = self.read_app_handle() {
-            emit_session_upsert(&handle, session_summary);
-        }
-
-        removed_ids
-    }
-
     /// P2-3: the summary cache is bounded (`SESSION_SUMMARY_MAX`, 15 000). An
-    /// evicted summary is a session the UI no longer lists, so remove its
-    /// persisted row and body files as well. Before this the rows, bodies and
-    /// WebSocket messages lived on invisibly for the rest of the run: the list
-    /// hid them, `search_sessions` / `get_insights` / `get_session` still saw
-    /// them, and the disk usage kept growing.
+    /// evicted summary is a session the UI no longer lists, so its persisted row
+    /// and body files are removed as well. Eviction uses the strict delete path
+    /// and only mirrors the removal (detail cache, `session-remove` events)
+    /// after SQLite committed:
     ///
-    /// Runs while the caller holds `session_lifecycle_lock`, so the delete is
-    /// serialized with other upserts/deletes. Best-effort: `Repository` logs
-    /// storage failures instead of failing the capture path.
-    async fn delete_evicted_sessions(&self, evicted_ids: Vec<String>) {
+    /// - DB delete fails: the repository has not touched any body file. The
+    ///   evicted summaries are rolled back into the cache at the front of the
+    ///   eviction order and re-emitted via `session-upsert` (in case a list read
+    ///   raced the failed delete); no `session-remove` event is emitted. The
+    ///   cache may sit above its cap temporarily, and the next upsert evicts the
+    ///   restored oldest summaries again, retrying the strict storage delete.
+    /// - DB delete commits but body cleanup fails: the rows are gone, so the
+    ///   cache/UI still drop the sessions (truthful) and the orphaned body dirs
+    ///   are logged; they are reclaimed by the next clear or startup cleanup.
+    ///
+    /// Runs while the caller holds `session_lifecycle_lock`, so evictions are
+    /// serialized with other upserts/deletes.
+    async fn update_session_cache_and_emit(&self, session_details: &[ProxySessionDetail]) {
+        if session_details.is_empty() {
+            return;
+        }
+        let focused_hosts = self.read_focused_hosts();
+        let mut latest: HashMap<String, ProxySessionSummary> = self
+            .cache
+            .read_summaries()
+            .into_iter()
+            .map(|summary| (summary.id.clone(), summary))
+            .collect();
+        let mut evicted_ids: Vec<String> = Vec::new();
+        let mut evicted_summaries: Vec<ProxySessionSummary> = Vec::new();
+        let mut upserted_summaries: Vec<ProxySessionSummary> = Vec::new();
+
+        for session_detail in session_details {
+            let session_summary = session_detail.summary.clone();
+            let removed_ids = self
+                .cache
+                .upsert_summary(session_summary.clone(), &focused_hosts);
+            latest.insert(session_summary.id.clone(), session_summary.clone());
+
+            // A session update (e.g. the response arriving for a request that was
+            // captured while still in flight) makes any previously-cached detail
+            // stale. Refresh it in place if present so viewers do not keep reading
+            // the old snapshot; unviewed sessions are left out of the LRU.
+            self.cache
+                .refresh_detail_if_cached(&session_detail.id, session_detail.clone());
+
+            if !removed_ids.is_empty() {
+                tracing::warn!(
+                    component = "desktop.sessions",
+                    event = "session_summary_evicted",
+                    session_id = %session_detail.id,
+                    removed_count = removed_ids.len(),
+                    removed_session_ids = %removed_ids.join(","),
+                    focused_hosts_count = focused_hosts.len(),
+                    focused_hosts_sample = %focused_hosts.iter().take(10).cloned().collect::<Vec<_>>().join(","),
+                    "session_summary_evicted"
+                );
+            }
+            for removed_id in removed_ids {
+                if evicted_ids.contains(&removed_id) {
+                    continue;
+                }
+                if let Some(summary) = latest.get(&removed_id) {
+                    evicted_summaries.push(summary.clone());
+                }
+                evicted_ids.push(removed_id);
+            }
+            upserted_summaries.push(session_summary);
+        }
+
+        // Guard against an id that was evicted and re-inserted by a later item
+        // in the same batch: it is live in the cache again, so it must not be
+        // deleted from storage.
+        let current_ids: HashSet<String> = self
+            .cache
+            .read_summaries()
+            .into_iter()
+            .map(|summary| summary.id)
+            .collect();
+        evicted_ids.retain(|id| !current_ids.contains(id));
+        evicted_summaries.retain(|summary| !current_ids.contains(&summary.id));
+
         if evicted_ids.is_empty() {
+            for summary in upserted_summaries {
+                self.emit_session_upsert_event(summary);
+            }
             return;
         }
 
-        tracing::warn!(
-            component = "desktop.sessions",
-            event = "session_summary_evicted_and_deleted",
-            evicted_count = evicted_ids.len(),
-            "session summary cache cap reached; evicted sessions are removed from storage"
-        );
-        self.repository
-            .delete_sessions_and_bodies_async(evicted_ids)
-            .await;
+        let removed_set: HashSet<String> = evicted_ids.iter().cloned().collect();
+        match self
+            .repository
+            .delete_sessions_and_bodies_result(evicted_ids.clone())
+            .await
+        {
+            Ok(storage_result) => {
+                tracing::warn!(
+                    component = "desktop.sessions",
+                    event = "session_summary_evicted_and_deleted",
+                    evicted_count = evicted_ids.len(),
+                    deleted_count = storage_result.deleted_count,
+                    "session summary cache cap reached; evicted sessions are removed from storage"
+                );
+                self.cache.remove_details(&removed_set);
+                for removed_id in &evicted_ids {
+                    self.emit_session_remove_event(removed_id);
+                }
+                if !storage_result.body_delete_failures.is_empty() {
+                    let failed_session_ids = storage_result
+                        .body_delete_failures
+                        .iter()
+                        .map(|failure| failure.session_id.clone())
+                        .collect::<Vec<_>>();
+                    tracing::error!(
+                        component = "desktop.sessions",
+                        event = "evicted_session_body_delete_failed",
+                        evicted_count = evicted_ids.len(),
+                        deleted_count = storage_result.deleted_count,
+                        failed_body_session_ids = %failed_session_ids.join(","),
+                        "evicted session rows were deleted, but some body directories could not be removed; they are orphaned until the next clear or startup cleanup"
+                    );
+                }
+                for summary in upserted_summaries {
+                    // A summary upserted earlier in this batch may itself have
+                    // been evicted later in the same batch. Its storage row was
+                    // just deleted, so never follow its `session-remove` with a
+                    // resurrecting `session-upsert`.
+                    if removed_set.contains(&summary.id) {
+                        continue;
+                    }
+                    self.emit_session_upsert_event(summary);
+                }
+            }
+            Err(error) => {
+                // The strict delete failed before touching any body file and the
+                // rows are still durable. Roll the evicted summaries back to the
+                // front of the cache so cache/UI/DB keep agreeing.
+                let current = self.cache.read_summaries();
+                let current_ids: HashSet<String> =
+                    current.iter().map(|summary| summary.id.clone()).collect();
+                let restored: Vec<ProxySessionSummary> = evicted_summaries
+                    .into_iter()
+                    .filter(|summary| !current_ids.contains(&summary.id))
+                    .collect();
+                let mut combined = restored.clone();
+                combined.extend(current);
+                self.cache.seed_summaries(combined);
+
+                tracing::error!(
+                    component = "desktop.sessions",
+                    event = "evicted_session_delete_failed",
+                    evicted_count = evicted_ids.len(),
+                    restored_count = restored.len(),
+                    retry = "next_upsert",
+                    evicted_session_ids = %evicted_ids.join(","),
+                    error = %error,
+                    "session eviction storage delete failed; evicted summaries were restored to the cache and deletion will be retried on the next upsert"
+                );
+
+                // Re-assert the restored summaries: while the delete was in
+                // flight the cache omitted them, so a concurrent list read may
+                // have dropped them from the UI. No `session-remove` was sent.
+                let restored_ids: HashSet<String> =
+                    restored.iter().map(|summary| summary.id.clone()).collect();
+                for summary in restored {
+                    self.emit_session_upsert_event(summary);
+                }
+                for summary in upserted_summaries {
+                    if restored_ids.contains(&summary.id) {
+                        continue;
+                    }
+                    self.emit_session_upsert_event(summary);
+                }
+            }
+        }
     }
 
     pub fn read_db_connection(&self) -> &Arc<Mutex<aiproxy_db::rusqlite::Connection>> {
@@ -1130,6 +1248,59 @@ impl AppState {
             .clone()
     }
 
+    // ── session events ──────────────────────────────────────────────
+
+    /// Emit `sessions-removed` and, under `cfg(test)`, record the emission so
+    /// bootstrap tests can assert that a DB failure never emits it early.
+    fn emit_sessions_removed_event(&self, ids: Vec<String>) {
+        #[cfg(test)]
+        {
+            self.record_session_event(SessionEventRecord::SessionsRemoved(ids.clone()));
+        }
+        if let Some(handle) = self.read_app_handle() {
+            emit_sessions_removed(&handle, ids);
+        }
+    }
+
+    fn emit_session_remove_event(&self, session_id: &str) {
+        #[cfg(test)]
+        {
+            self.record_session_event(SessionEventRecord::SessionRemove(session_id.to_string()));
+        }
+        if let Some(handle) = self.read_app_handle() {
+            emit_session_remove(&handle, session_id);
+        }
+    }
+
+    fn emit_session_upsert_event(&self, summary: ProxySessionSummary) {
+        #[cfg(test)]
+        {
+            self.record_session_event(SessionEventRecord::SessionUpsert(summary.id.clone()));
+        }
+        if let Some(handle) = self.read_app_handle() {
+            emit_session_upsert(&handle, summary);
+        }
+    }
+
+    #[cfg(test)]
+    fn record_session_event(&self, event: SessionEventRecord) {
+        self.session_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(event);
+    }
+
+    /// Test-only: drain the recorded session events in emission order.
+    #[cfg(test)]
+    pub(crate) fn take_session_events(&self) -> Vec<SessionEventRecord> {
+        std::mem::take(
+            &mut *self
+                .session_events
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+
     // ── focused hosts ───────────────────────────────────────────────
 
     pub fn set_focused_hosts(&self, hosts: Vec<String>) {
@@ -1167,6 +1338,43 @@ fn normalize_hosts(hosts: Vec<String>) -> HashSet<String> {
         .collect()
 }
 
+/// Build the structured partial-success error shared by explicit batch delete
+/// and "clear other sessions": the SQLite rows were committed, but at least one
+/// body directory could not be removed. `sessionsDeleted: true` tells callers
+/// that the durable removal happened even though an error is returned.
+fn body_delete_failed_error(storage_result: &DeleteSessionsStorageResult) -> Option<String> {
+    if storage_result.body_delete_failures.is_empty() {
+        return None;
+    }
+    let body_delete_failures = storage_result
+        .body_delete_failures
+        .iter()
+        .map(|failure| {
+            serde_json::json!({
+                "sessionId": failure.session_id,
+                "message": failure.message,
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(
+        serde_json::json!({
+            "code": "BODY_DELETE_FAILED",
+            "message": format!(
+                "{} sessions were removed from the database, but {} body directory cleanup operation(s) failed.",
+                storage_result.deleted_count,
+                body_delete_failures.len()
+            ),
+            "details": {
+                "deletedCount": storage_result.deleted_count,
+                "missingSessionIds": storage_result.missing_session_ids,
+                "sessionsDeleted": true,
+                "bodyDeleteFailures": body_delete_failures,
+            },
+        })
+        .to_string(),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1174,7 +1382,7 @@ fn normalize_hosts(hosts: Vec<String>) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::converters::{proxy_detail_to_row, proxy_summary_to_row};
-    use super::AppState;
+    use super::{AppState, SessionEventRecord};
     use aiproxy_db::body_store::BodyStore;
     use aiproxy_proxy_core::{
         format_timestamp, EncryptedTunnelSummary, ProxyBodyReference, ProxySessionDetail,
@@ -1673,6 +1881,67 @@ mod tests {
         )
     }
 
+    /// A session whose response body is large enough to be spilled into the
+    /// BodyStore, so tests can assert that a failed delete leaves it on disk.
+    fn spilled_detail(id: &str, host: &str) -> ProxySessionDetail {
+        let summary = build_summary(id, host);
+        let mut detail = build_detail(&summary);
+        detail.response_body = Some(ProxyBodyReference::from_decoded_bytes(
+            vec![b'x'; 300 * 1024],
+            Some("text/plain".to_string()),
+            300 * 1024,
+            false,
+            true,
+        ));
+        detail
+    }
+
+    fn session_ids(state: &AppState) -> Vec<String> {
+        state
+            .read_sessions()
+            .into_iter()
+            .map(|session| session.id)
+            .collect()
+    }
+
+    fn session_row_count(state: &AppState) -> usize {
+        let conn = state
+            .repository
+            .db()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        conn.query_row("SELECT COUNT(*) FROM session_summaries", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap() as usize
+    }
+
+    /// Inject a real SQLite error for matching DELETE statements without
+    /// poisoning the connection or blocking the lock. `DELETE` failures use the
+    /// same strict error path as a lock conflict or I/O failure.
+    fn install_delete_abort_trigger(state: &AppState, condition: &str) {
+        let conn = state
+            .repository
+            .db()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_session_delete BEFORE DELETE ON session_summaries \
+             WHEN {condition} BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;"
+        ))
+        .unwrap();
+    }
+
+    fn drop_delete_abort_trigger(state: &AppState) {
+        let conn = state
+            .repository
+            .db()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        conn.execute_batch("DROP TRIGGER reject_session_delete;")
+            .unwrap();
+    }
+
     // P1-2: a failed start/restart must not keep reporting `running = true`
     // after the previous listener was torn down — the renderer polled "running",
     // the Agent status file claimed capture was live, and the OS proxy could stay
@@ -1762,5 +2031,369 @@ mod tests {
         assert_eq!(restored[0].sent_bytes, 4096);
         assert_eq!(restored[0].received_bytes, 8192);
         let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    // P0-5: "clear other sessions" must commit the SQLite delete before it
+    // touches the cache, emits `sessions-removed`, or reports success. A DB
+    // error (injected here via a DELETE trigger, which takes the same strict
+    // error path as a lock or I/O failure) leaves rows, bodies, cache and UI
+    // unchanged and returns Err (the renderer's existing catch shows
+    // `clearOthersFailed`). A retry after the error clears must remove all four
+    // representations together.
+    #[test]
+    fn delete_sessions_except_db_failure_keeps_rows_bodies_cache_and_emits_no_removal() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            for id in ["s-1", "s-2", "s-3"] {
+                let detail = if id == "s-2" {
+                    build_detail(&build_summary(id, "keep.example.com"))
+                } else {
+                    spilled_detail(id, "api.example.com")
+                };
+                state.upsert_session_async(detail).await;
+            }
+            state.take_session_events();
+            assert!(body_store_dir.join("s-1").is_dir());
+            assert!(body_store_dir.join("s-3").is_dir());
+
+            install_delete_abort_trigger(&state, "OLD.id <> 's-2'");
+            let error = state
+                .delete_sessions_except("s-2")
+                .await
+                .expect_err("a failed DB delete must not report success");
+            let payload: serde_json::Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(payload["code"], "DB_ERROR");
+
+            assert_eq!(
+                session_ids(&state),
+                vec!["s-1".to_string(), "s-2".to_string(), "s-3".to_string()],
+                "cache must not drop sessions whose DB rows survived"
+            );
+            assert_eq!(session_row_count(&state), 3, "all DB rows must survive");
+            assert!(
+                body_store_dir.join("s-1").is_dir() && body_store_dir.join("s-3").is_dir(),
+                "DB failure must not delete body directories"
+            );
+            assert!(
+                state.read_session_detail("s-1").unwrap().is_some()
+                    && state.read_session_detail("s-3").unwrap().is_some(),
+                "surviving rows must still be readable with their bodies"
+            );
+            assert!(
+                state.take_session_events().is_empty(),
+                "no sessions-removed event may be emitted before the DB commit"
+            );
+
+            drop_delete_abort_trigger(&state);
+            state
+                .delete_sessions_except("s-2")
+                .await
+                .expect("retry after the DB error is cleared must succeed");
+
+            assert_eq!(session_ids(&state), vec!["s-2".to_string()]);
+            assert_eq!(session_row_count(&state), 1);
+            assert!(!body_store_dir.join("s-1").exists());
+            assert!(!body_store_dir.join("s-3").exists());
+            assert!(state.read_session_detail("s-1").unwrap().is_none());
+            assert!(state.read_session_detail("s-3").unwrap().is_none());
+            assert!(state.read_session_detail("s-2").unwrap().is_some());
+            assert_eq!(
+                state.take_session_events(),
+                vec![SessionEventRecord::SessionsRemoved(vec![
+                    "s-1".to_string(),
+                    "s-3".to_string()
+                ])],
+                "the removal event follows the successful DB delete"
+            );
+
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    // P0-5: same contract under a real SQLite lock conflict. A second connection
+    // holds the write lock; the SELECT half of the strict delete still runs, but
+    // the DELETE fails with SQLITE_BUSY, so no body may be deleted and the cache
+    // must keep both sessions. Releasing the lock and retrying must converge.
+    #[test]
+    fn delete_sessions_except_sqlite_lock_conflict_keeps_rows_bodies_cache_and_retries() {
+        tauri::async_runtime::block_on(async {
+            let db_dir = std::env::temp_dir().join(format!("aiproxy-db-lock-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&db_dir).unwrap();
+            let db_path = db_dir.join("aiproxy.db");
+            let conn = aiproxy_db::rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=50;",
+            )
+            .unwrap();
+            aiproxy_db::schema::run_migrations(&conn).unwrap();
+            let body_store_dir =
+                std::env::temp_dir().join(format!("aiproxy-body-store-{}", Uuid::new_v4()));
+            let body_store = Arc::new(BodyStore::new(body_store_dir.clone()));
+            body_store.ensure_dir().unwrap();
+            let state = AppState::new(Arc::new(Mutex::new(conn)), body_store);
+
+            state
+                .upsert_session_async(spilled_detail("s-1", "api.example.com"))
+                .await;
+            state
+                .upsert_session_async(build_detail(&build_summary("s-2", "keep.example.com")))
+                .await;
+            state.take_session_events();
+            assert!(body_store_dir.join("s-1").is_dir());
+
+            let blocker = aiproxy_db::rusqlite::Connection::open(&db_path).unwrap();
+            blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            let error = state
+                .delete_sessions_except("s-2")
+                .await
+                .expect_err("a held SQLite write lock must fail the strict delete");
+            let payload: serde_json::Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(payload["code"], "DB_ERROR");
+
+            assert_eq!(
+                session_ids(&state),
+                vec!["s-1".to_string(), "s-2".to_string()]
+            );
+            assert_eq!(session_row_count(&state), 2);
+            assert!(
+                body_store_dir.join("s-1").is_dir(),
+                "a locked DB must not lose body files"
+            );
+            assert!(state.read_session_detail("s-1").unwrap().is_some());
+            assert!(state.take_session_events().is_empty());
+
+            blocker.execute_batch("ROLLBACK;").unwrap();
+            drop(blocker);
+
+            state
+                .delete_sessions_except("s-2")
+                .await
+                .expect("retry after the lock is released succeeds");
+            assert_eq!(session_ids(&state), vec!["s-2".to_string()]);
+            assert_eq!(session_row_count(&state), 1);
+            assert!(!body_store_dir.join("s-1").exists());
+            assert_eq!(
+                state.take_session_events(),
+                vec![SessionEventRecord::SessionsRemoved(vec!["s-1".to_string()])]
+            );
+
+            drop(state);
+            let _ = std::fs::remove_dir_all(body_store_dir);
+            let _ = std::fs::remove_dir_all(db_dir);
+        });
+    }
+
+    // P0-5: partial success after a DB commit. The rows are gone, so the cache
+    // and UI must mirror that removal and the event must be emitted; the error
+    // must still be structured with `sessionsDeleted: true` and the failing
+    // body cleanup reported, rather than pretending the whole command failed
+    // with rows still present.
+    #[test]
+    fn delete_sessions_except_body_cleanup_failure_reports_partial_success_and_mirrors_commit() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            for id in ["s-1", "s-2"] {
+                state
+                    .upsert_session_async(build_detail(&build_summary(id, "api.example.com")))
+                    .await;
+            }
+            // A regular file at the session's body-dir path makes `remove_bodies`
+            // fail after the DB rows have already been committed as deleted.
+            std::fs::write(body_store_dir.join("s-1"), b"not a directory").unwrap();
+            state.take_session_events();
+
+            let error = state
+                .delete_sessions_except("s-2")
+                .await
+                .expect_err("body cleanup failure must be surfaced after the DB commit");
+            let payload: serde_json::Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(payload["code"], "BODY_DELETE_FAILED");
+            assert_eq!(payload["details"]["sessionsDeleted"], true);
+            assert_eq!(payload["details"]["deletedCount"], 1);
+            assert_eq!(
+                payload["details"]["bodyDeleteFailures"][0]["sessionId"],
+                "s-1"
+            );
+
+            assert_eq!(session_ids(&state), vec!["s-2".to_string()]);
+            assert_eq!(session_row_count(&state), 1);
+            assert!(state.read_session_detail("s-1").unwrap().is_none());
+            assert!(state.read_session_detail("s-2").unwrap().is_some());
+            assert_eq!(
+                state.take_session_events(),
+                vec![SessionEventRecord::SessionsRemoved(vec!["s-1".to_string()])],
+                "cache/UI mirror the durable deletion even when body cleanup is partial"
+            );
+            assert!(
+                body_store_dir.join("s-1").exists(),
+                "the undeletable body path remains for the next clear/startup cleanup"
+            );
+
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    // P0-5: cache-cap eviction uses the same strict delete. When the DB delete
+    // fails, the evicted summary is rolled back into the cache (at the front of
+    // the eviction order), its body and row survive, and no `session-remove`
+    // event is emitted. The next upsert re-evicts those restored oldest
+    // summaries and retries the delete, converging DB/body/cache/events.
+    #[test]
+    fn eviction_db_failure_rolls_back_to_cache_and_retries_on_next_upsert() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            state.set_summary_max_for_tests(2);
+            state
+                .upsert_session_async(spilled_detail("s-1", "api.example.com"))
+                .await;
+            state
+                .upsert_session_async(build_detail(&build_summary("s-2", "api.example.com")))
+                .await;
+            state.take_session_events();
+            assert!(body_store_dir.join("s-1").is_dir());
+
+            install_delete_abort_trigger(&state, "OLD.id = 's-1'");
+            state
+                .upsert_session_async(build_detail(&build_summary("s-3", "api.example.com")))
+                .await;
+
+            assert_eq!(
+                session_ids(&state),
+                vec!["s-1".to_string(), "s-2".to_string(), "s-3".to_string()],
+                "a failed eviction must keep the evicted summary visible in the cache"
+            );
+            assert_eq!(session_row_count(&state), 3);
+            assert!(
+                body_store_dir.join("s-1").is_dir(),
+                "a failed eviction must not remove body files"
+            );
+            assert!(
+                state.read_session_detail("s-1").unwrap().is_some(),
+                "the still-durable row must remain readable with its body"
+            );
+            let failed_events = state.take_session_events();
+            assert!(
+                !failed_events.iter().any(|event| {
+                    matches!(event, SessionEventRecord::SessionRemove(id) if id == "s-1")
+                }),
+                "no session-remove event may be emitted for a failed eviction, got {failed_events:?}"
+            );
+            assert!(
+                failed_events.contains(&SessionEventRecord::SessionUpsert("s-3".to_string())),
+                "the newly persisted session is still announced"
+            );
+
+            drop_delete_abort_trigger(&state);
+            state
+                .upsert_session_async(build_detail(&build_summary("s-4", "api.example.com")))
+                .await;
+
+            assert_eq!(
+                session_ids(&state),
+                vec!["s-3".to_string(), "s-4".to_string()],
+                "the next upsert retries and completes the pending evictions"
+            );
+            assert_eq!(session_row_count(&state), 2);
+            assert!(!body_store_dir.join("s-1").exists());
+            assert!(state.read_session_detail("s-1").unwrap().is_none());
+            assert!(state.read_session_detail("s-2").unwrap().is_none());
+            assert!(state.read_session_detail("s-3").unwrap().is_some());
+            assert!(state.read_session_detail("s-4").unwrap().is_some());
+            assert_eq!(
+                state.take_session_events(),
+                vec![
+                    SessionEventRecord::SessionRemove("s-1".to_string()),
+                    SessionEventRecord::SessionRemove("s-2".to_string()),
+                    SessionEventRecord::SessionUpsert("s-4".to_string()),
+                ]
+            );
+
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    // P0-5 regression guard for the existing strict explicit-id delete: a DB
+    // failure must keep the row, body, cache and UI untouched and return Err;
+    // after the error clears the retry must still produce the existing success
+    // result/event shape.
+    #[test]
+    fn delete_sessions_db_failure_keeps_rows_bodies_cache_and_emits_no_removal() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            state
+                .upsert_session_async(spilled_detail("s-1", "api.example.com"))
+                .await;
+            state
+                .upsert_session_async(build_detail(&build_summary("s-2", "api.example.com")))
+                .await;
+            state.take_session_events();
+            assert!(body_store_dir.join("s-1").is_dir());
+
+            install_delete_abort_trigger(&state, "OLD.id = 's-1'");
+            let error = state
+                .delete_sessions(vec!["s-1".to_string()])
+                .await
+                .expect_err("explicit delete must keep its strict DB error semantics");
+            let payload: serde_json::Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(payload["code"], "DB_ERROR");
+
+            assert_eq!(
+                session_ids(&state),
+                vec!["s-1".to_string(), "s-2".to_string()]
+            );
+            assert_eq!(session_row_count(&state), 2);
+            assert!(body_store_dir.join("s-1").is_dir());
+            assert!(state.read_session_detail("s-1").unwrap().is_some());
+            assert!(state.take_session_events().is_empty());
+
+            drop_delete_abort_trigger(&state);
+            let result = state
+                .delete_sessions(vec!["s-1".to_string()])
+                .await
+                .expect("retry after the DB error clears succeeds");
+            assert_eq!(result.deleted_count, 1);
+            assert!(result.missing_session_ids.is_empty());
+            assert_eq!(session_ids(&state), vec!["s-2".to_string()]);
+            assert_eq!(session_row_count(&state), 1);
+            assert!(!body_store_dir.join("s-1").exists());
+            assert_eq!(
+                state.take_session_events(),
+                vec![SessionEventRecord::SessionsRemoved(vec!["s-1".to_string()])]
+            );
+
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    // P0-5 regression: when the cache cap evicts the summary upserted in the
+    // same call (focused older host protected), that summary must be removed
+    // without a trailing `session-upsert` resurrecting an id whose storage row
+    // was just deleted.
+    #[test]
+    fn eviction_of_the_new_summary_emits_only_remove_never_remove_then_upsert() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            state.set_summary_max_for_tests(1);
+            state.set_focused_hosts(vec!["focused.example.com".to_string()]);
+            state
+                .upsert_session_async(build_detail(&build_summary("s-1", "focused.example.com")))
+                .await;
+            state.take_session_events();
+
+            state
+                .upsert_session_async(build_detail(&build_summary("s-2", "other.example.com")))
+                .await;
+
+            assert_eq!(session_ids(&state), vec!["s-1".to_string()]);
+            assert_eq!(session_row_count(&state), 1);
+            assert!(state.read_session_detail("s-2").unwrap().is_none());
+            assert_eq!(
+                state.take_session_events(),
+                vec![SessionEventRecord::SessionRemove("s-2".to_string())],
+                "evicting a newly upserted summary must not follow remove with upsert"
+            );
+
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
     }
 }

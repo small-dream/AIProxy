@@ -536,6 +536,8 @@ type ThrottleRule = {
 
 ## 5.8 ThrottleRuntimeStats
 
+运行统计来自单进程的 `ThrottleManager`，**没有 `workspaceId` 维度**：它是本轮代理进程启动以来所有工作区请求的累计值，切换工作区不会重置或分离。前端对应使用单一全局查询键 `THROTTLE_STATS_QUERY_KEY`，弱网页在统计旁明确显示这一口径。
+
 ```ts
 type ThrottleRuntimeStats = {
   matchedRequests: number;
@@ -1200,6 +1202,13 @@ type DeleteSessionsExceptInput = {
 ```ts
 type DeleteSessionsExceptOutput = void;
 ```
+
+说明：
+
+- 保留 `keepSessionId`，删除其余持久化会话与 Body 文件；与 `delete_sessions` 共用严格删除路径：数据库提交成功后才移除缓存、发射 `sessions-removed` 并对真实存在的行清理 Body。
+- 数据库删除失败（含锁等待超时/中毒）时返回结构化错误，缓存、UI、数据库行与正文均保持不变，不发射 `sessions-removed`；前端现有 catch 会展示 `clearOthersFailed`。
+- 数据库已提交但部分 Body 清理失败时返回 `BODY_DELETE_FAILED`，`details` 含 `deletedCount`、`missingSessionIds`、`sessionsDeleted=true` 与 `bodyDeleteFailures`；此时缓存与事件已按已提交状态更新，前端会像 `delete_sessions` 一样清理对应的 HAR 导入会话。
+- 会话缓存达到上限时触发的淘汰复用同一严格删除结果：数据库失败时正文不会被删除，已移出缓存的摘要会立即恢复到队首并重新发射 `session-upsert`，并在下一次 upsert 重试删除；因此淘汰进行中/失败回滚窗口内仍持久化的会话可能短暂从缓存视图中缺席，但不会丢正文，也不会产生没有终态的删除事件。
 
 ### `set_focused_hosts`
 
@@ -1880,6 +1889,8 @@ type GetThrottleRuntimeStatsInput = void;
 ```ts
 type GetThrottleRuntimeStatsOutput = ThrottleRuntimeStats;
 ```
+
+`get_throttle_runtime_stats` 不接受工作区参数；返回值为进程级累计计数（进程重启归零）。
 
 ### `list_throttle_session_trace`
 

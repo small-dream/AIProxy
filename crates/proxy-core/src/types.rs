@@ -773,8 +773,8 @@ impl ProxyServerHandle {
 pub struct StartedProxyServer {
     pub bound_port: u16,
     pub server_handle: ProxyServerHandle,
-    pub session_receiver: mpsc::Receiver<ProxySessionDetail>,
-    pub ws_message_receiver: mpsc::Receiver<crate::ws::WsMessageData>,
+    pub session_receiver: crate::capture_budget::CaptureReceiver<ProxySessionDetail>,
+    pub ws_message_receiver: crate::capture_budget::CaptureReceiver<crate::ws::WsMessageData>,
     pub encrypted_tunnel_receiver: mpsc::Receiver<crate::EncryptedTunnelSummary>,
 }
 
@@ -874,6 +874,10 @@ pub(crate) struct UpstreamResponse {
 impl UpstreamResponse {
     pub(crate) fn clear_spooled_response(&mut self) {
         if let Some(path) = self.spooled_response_path.take() {
+            // Release the spool quota immediately on this drop path; the
+            // ledger also self-heals missing files on the next reservation,
+            // but an explicit release avoids holding quota until then.
+            crate::upstream::release_response_spool_bytes(&path);
             // L1: this is invoked from the Drop impl, which runs on the Tokio
             // worker thread that owned the UpstreamResponse. A blocking
             // `fs::remove_file` (slow temp dir, AV scan, networked profile)

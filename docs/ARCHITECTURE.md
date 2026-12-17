@@ -1120,3 +1120,15 @@ erDiagram
 - Desktop shutdown must restore the previously captured system proxy snapshot before process exit.
 - Proxy runtime shutdown and system proxy restoration must run even when the user closes the window directly instead of clicking in-app stop controls.
 - Exit cleanup failures must be written to the structured desktop log for diagnosis.
+
+## 18. v0.15.0 P0 加固后的运行时约束
+
+以下约束来自对 `docs/CODE_REVIEW_v0.15.0.md` 六项高影响问题的修复，后续改动必须保持：
+
+- **捕获队列字节预算**：`proxy-core` 为每个代理 server 的 session 与 WebSocket 捕获队列共享 `CaptureBudget`（默认 256 MiB，按 payload 驻留字节计）。pending 捕获只用 `try_send`，预算/队列满立即丢弃并记结构化日志；终态捕获最多等待 `TimeoutKind::CaptureSend`（100 ms），不得让慢收集器阻塞转发。`CaptureReceiver` 在消息离开队列时释放字节；`ws_upgrade` 的 relay 必须走带预算的 `relay_websocket_frames_with_budget`。
+- **relay 有界写入**：CONNECT 盲转发与 WebSocket relay 的每次写都必须有进度感知的有界等待：一次写入无进展达到对应 idle 窗口即终止 relay 并释放连接 permit；持续有进展的慢写不能按整体墙钟时间误杀。`shutdown()`/Close 应答同样受该窗口约束。
+- **SSE 透传范围**：只有 `Content-Type: text/event-stream` 且响应阶段不需要任何 rewrite/script/breakpoint/throttle 的响应走流式；其余响应仍走完整缓冲 + 超 20 MiB spool 路径。流式路径逐帧转发、转发 trailers、只捕获前 20 MiB、流结束或客户端断开后异步发送终态会话；headers 发出后的上游错误只能中止下游 body 并记录失败，不能再改写成 502。缓冲路径的既有语义保持不变。流式 body 由独立后台泵任务（`StreamingBody` + 有界 16 帧下游通道）驱动并持有 h1 生命周期，空闲上限同时约束上游静默和下游不读：即使 hyper 因客户端停止读取而不再 poll 客户端 body，通道满/上游静默超过 `ResponseBodyReadIdle` 也会终止流、释放上游连接/池租约并记录终态（下游停滞记 `client_write_stalled`，上游静默记 `upstream_timeout`）；客户端断开记 `client_closed`。
+- **响应 spool 约束**：`aiproxy-response-spool` 默认单进程上限 1 GiB，写前预留、失败释放；Unix 下目录 0700、文件 0600；启动与每次创建前清理超过 6 小时的文件并对账。配额超限返回明确错误而不是写满磁盘。
+- **系统代理生命周期锁**：`start`/`stop`/`enable` 按 `proxy_op_lock → system_proxy_op_lock` 顺序串行化；独立 `disable` 只取 `system_proxy_op_lock`。退出清理尚未接入该锁，属于已知后续治理项。
+- **严格删除顺序**：会话删除与 `delete_sessions_except` 先提交 SQLite 删除，成功后才更新缓存/UI、发射事件并清理 Body；DB 失败不得删除正文、不得更新缓存或发射事件。缓存上限淘汰复用严格删除结果，但为给新会话腾位会先把被淘汰摘要移出缓存：DB 失败时立即恢复到队首并重新发射 `session-upsert`，下一次 upsert 重试删除；正文不会提前删除，淘汰进行中/回滚窗口内仍持久化的会话可能短暂缺席缓存视图。`delete_sessions_except` 的数据库失败返回结构化错误，Body 部分失败返回 `BODY_DELETE_FAILED` + `sessionsDeleted=true`。
+- **活动工作区贯穿前端**：Rules/Throttling 的列表、保存、删除、批量更新、新建草稿与缓存键均显式使用 `useActiveWorkspaceId()`（`activeWorkspaceId ?? "default"`）；切换工作区/Agent 修改工作区后必须失效全部 workspace-scoped 查询前缀。共享的 query key 位于 `src/lib/workspace-query-keys.ts`，活动工作区 hook 位于 `src/hooks/use-active-workspace.ts`，避免新增 feature 间依赖。导入预览在打开文件时捕获目标工作区并作为 prop 传入（页面常驻挂载时不得在组件挂载时冻结工作区）；跨工作区导入的 throttle profile 只在目标工作区已存在时保留 id，否则生成新 id 并重映射规则，未导入/保存失败/目标不存在的 profile 所依赖规则不得保存为悬空引用（`planImportedThrottleImport`）。弱网运行统计（Hits/Drops/Delay）是进程级累计、无工作区维度，使用单一全局缓存键 `THROTTLE_STATS_QUERY_KEY`，不放进 workspace-scoped key 集合；Throttling 页明确标注该口径。

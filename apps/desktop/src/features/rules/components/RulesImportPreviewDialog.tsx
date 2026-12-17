@@ -12,13 +12,18 @@ import {
   Typography,
 } from "@mui/material";
 import type { RulesExportFile } from "@aiproxy/shared-types";
+import { useQueryClient } from "@tanstack/react-query";
 
-import { useBreakpointRules } from "@/features/breakpoints/use-breakpoint-rules";
+import {
+  BREAKPOINT_RULES_QUERY_KEY,
+  useBreakpointRules,
+} from "@/features/breakpoints/use-breakpoint-rules";
+import { WORKSPACE_SCOPED_QUERY_KEYS } from "@/lib/workspace-query-keys";
 import { useThrottleProfiles } from "@/features/throttling/use-throttle-profiles";
 import {
+  planImportedThrottleImport,
   planRulesImport,
   regenerateImportedBreakpointRules,
-  regenerateImportedProfiles,
   regenerateImportedRules,
   type RulesImportCounts,
 } from "@/features/rules/rules-import-export.helpers";
@@ -46,10 +51,18 @@ const KIND_LABELS: Array<{ key: TranslationKey; kind: ImportKind }> = [
 
 export function RulesImportPreviewDialog(props: {
   file: RulesExportFile | null;
+  /**
+   * Workspace captured when the preview opened. The dialog stays mounted for
+   * the lifetime of the Rules page in some callers, so reading the live active
+   * workspace here would follow later Agent switches instead of the target
+   * the user saw when picking the file.
+   */
+  workspaceId: string;
   onClose: () => void;
 }) {
   const { t } = useI18n();
-  const { file, onClose } = props;
+  const { file, workspaceId: importWorkspaceId, onClose } = props;
+  const queryClient = useQueryClient();
   const plan = useMemo(() => (file ? planRulesImport(file) : null), [file]);
   const [selected, setSelected] = useState<Set<ImportKind>>(new Set());
   // P2-19: guard against a second click while the (sequential, awaited) import
@@ -58,7 +71,7 @@ export function RulesImportPreviewDialog(props: {
   const [importing, setImporting] = useState(false);
 
   const { data: existingBreakpoints = [] } = useBreakpointRules();
-  const { data: existingProfiles = [] } = useThrottleProfiles();
+  const { data: existingProfiles = [] } = useThrottleProfiles(importWorkspaceId);
 
   useEffect(() => {
     if (!plan) return;
@@ -116,36 +129,57 @@ export function RulesImportPreviewDialog(props: {
     };
 
     try {
+      // Resolve profiles and rules together before saving anything: rule
+      // references never point at a profile that is neither imported nor
+      // already present in the target workspace.
+      const throttlePlan = planImportedThrottleImport({
+        profiles: file.rules.throttleProfiles,
+        rules: file.rules.throttle,
+        existingProfiles,
+        importProfiles: selected.has("throttleProfiles"),
+        workspaceId: importWorkspaceId,
+      });
+      const failedProfileIds = new Set<string>();
       if (selected.has("rewrite")) {
-        for (const rule of regenerateImportedRules(file.rules.rewrite)) {
+        for (const rule of regenerateImportedRules(file.rules.rewrite, importWorkspaceId)) {
           await settle(saveRewriteRule(rule));
         }
       }
       if (selected.has("map")) {
-        for (const rule of regenerateImportedRules(file.rules.map)) {
+        for (const rule of regenerateImportedRules(file.rules.map, importWorkspaceId)) {
           await settle(saveMapRule(rule));
         }
       }
       if (selected.has("dns")) {
-        for (const rule of regenerateImportedRules(file.rules.dns)) {
+        for (const rule of regenerateImportedRules(file.rules.dns, importWorkspaceId)) {
           await settle(saveDnsMapping(rule));
         }
       }
       if (selected.has("script")) {
-        for (const rule of regenerateImportedRules(file.rules.script)) {
+        for (const rule of regenerateImportedRules(file.rules.script, importWorkspaceId)) {
           await settle(saveScriptRule(rule));
         }
       }
       if (selected.has("throttleProfiles")) {
-        for (const profile of regenerateImportedProfiles(
-          file.rules.throttleProfiles,
-          existingProfiles,
-        )) {
-          await settle(saveThrottleProfile(profile));
+        for (const profile of throttlePlan.profiles) {
+          try {
+            await saveThrottleProfile(profile);
+            succeeded += 1;
+          } catch {
+            failed += 1;
+            failedProfileIds.add(profile.id);
+          }
         }
       }
       if (selected.has("throttle")) {
-        for (const rule of regenerateImportedRules(file.rules.throttle)) {
+        // A rule whose profile import was skipped or failed is not saved with
+        // a dangling profileId; it counts as a failed rule instead.
+        failed += throttlePlan.skippedRules.length;
+        for (const rule of throttlePlan.rules) {
+          if (failedProfileIds.has(rule.profileId)) {
+            failed += 1;
+            continue;
+          }
           await settle(saveThrottleRule(rule));
         }
       }
@@ -153,6 +187,16 @@ export function RulesImportPreviewDialog(props: {
         const imported = regenerateImportedBreakpointRules(file.rules.breakpoint);
         await settle(setBreakpointRules([...existingBreakpoints, ...imported]), imported.length);
       }
+
+      // Imports bypass the normal mutation hooks, so invalidate the workspace-
+      // scoped rule/throttling/throttle-profile caches explicitly; otherwise
+      // staleTime: Infinity lists keep showing the pre-import data.
+      await Promise.all([
+        ...WORKSPACE_SCOPED_QUERY_KEYS.map((queryKey) =>
+          queryClient.invalidateQueries({ queryKey }),
+        ),
+        queryClient.invalidateQueries({ queryKey: BREAKPOINT_RULES_QUERY_KEY }),
+      ]);
 
       useNotificationStore
         .getState()

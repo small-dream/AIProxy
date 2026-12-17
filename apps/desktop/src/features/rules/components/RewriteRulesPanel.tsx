@@ -1,4 +1,4 @@
-import AddRoundedIcon from "@mui/icons-material/AddRounded";
+﻿import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import ArrowDownwardRoundedIcon from "@mui/icons-material/ArrowDownwardRounded";
 import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import BugReportRoundedIcon from "@mui/icons-material/BugReportRounded";
@@ -63,6 +63,7 @@ import { useUnsavedChangesGuard } from "@/hooks/use-unsaved-changes-guard";
 
 import { deleteRule } from "@/services/commands";
 import { useNotificationStore } from "@/services/notification.store";
+import { useActiveWorkspaceId } from "@/hooks/use-active-workspace";
 import {
   REWRITE_RULES_QUERY_KEY,
   useBulkUpdateRules,
@@ -134,8 +135,8 @@ export type RuleTestInput = {
   url: string;
 };
 
-function createSeededRule(seed: RewriteSeed): RewriteRule {
-  const rule = createEmptyRewriteRule("header");
+function createSeededRule(seed: RewriteSeed, workspaceId: string): RewriteRule {
+  const rule = createEmptyRewriteRule("header", workspaceId);
   const pattern =
     seed.host && seed.path ? `${seed.host}${seed.path === "/" ? "" : seed.path}` : seed.url;
 
@@ -369,10 +370,11 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
     const queryClient = useQueryClient();
     const location = useLocation();
     const navigate = useNavigate();
-    const { data: rules = [], isError: isRulesError } = useRewriteRules();
-    const saveMutation = useSaveRewriteRule();
-    const deleteMutation = useDeleteManagedRule();
-    const bulkMutation = useBulkUpdateRules();
+    const workspaceId = useActiveWorkspaceId();
+    const { data: rules = [], isError: isRulesError } = useRewriteRules(workspaceId);
+    const saveMutation = useSaveRewriteRule(workspaceId);
+    const deleteMutation = useDeleteManagedRule(workspaceId);
+    const bulkMutation = useBulkUpdateRules(workspaceId);
     const [searchValue, setSearchValue] = useState("");
     const [selectedRuleId, setSelectedRuleId] = useState<string>();
     const [selectedRuleIds, setSelectedRuleIds] = useState<Set<string>>(new Set());
@@ -382,7 +384,9 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
     const [sessionPickerOpen, setSessionPickerOpen] = useState(false);
     const [shortcutsDialogOpen, setShortcutsDialogOpen] = useState(false);
     const [advancedOpen, setAdvancedOpen] = useState(false);
-    const [draft, setDraft] = useState<RewriteRule>(createEmptyRewriteRule("header"));
+    const [draft, setDraft] = useState<RewriteRule>(() =>
+      createEmptyRewriteRule("header", workspaceId),
+    );
     // Priority handed to the current draft while it is still unsaved, so the
     // save path can re-derive "append at the end" against the list as it looks
     // THEN (see resolveNewRulePriority).
@@ -398,12 +402,27 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
     // (new rules[]/filteredRules[] array identity) does NOT re-run the draft-
     // sync and clobber an in-flight edit. Mirrors `use-throttle-editor.ts`.
     const lastSyncedRuleIdRef = useRef<string | undefined>(undefined);
+    const previousWorkspaceIdRef = useRef(workspaceId);
+
+    // P0-6: a workspace switch means a different rule list; drop the previous
+    // workspace's selection/draft so it can never be persisted into the new
+    // active workspace. The page also remounts this panel via `key`.
+    useEffect(() => {
+      if (previousWorkspaceIdRef.current === workspaceId) return;
+      previousWorkspaceIdRef.current = workspaceId;
+      autoPriorityRef.current = null;
+      lastSyncedRuleIdRef.current = undefined;
+      setSelectedRuleId(undefined);
+      setSelectedRuleIds(new Set());
+      setDraft(createEmptyRewriteRule("header", workspaceId));
+      setValidationAttempted(false);
+    }, [workspaceId]);
 
     const templates = useMemo<RewriteTemplate[]>(
       () => [
         {
           build: () => {
-            const rule = createEmptyRewriteRule("header");
+            const rule = createEmptyRewriteRule("header", workspaceId);
             return {
               ...rule,
               match: { methods: [], stage: "either", urlPattern: "*" },
@@ -428,7 +447,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
         },
         {
           build: () => {
-            const rule = createEmptyRewriteRule("header");
+            const rule = createEmptyRewriteRule("header", workspaceId);
             return {
               ...rule,
               match: { methods: [], stage: "response", urlPattern: "*" },
@@ -453,7 +472,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
         },
         {
           build: () => {
-            const rule = createEmptyRewriteRule("query");
+            const rule = createEmptyRewriteRule("query", workspaceId);
             return {
               ...rule,
               match: { methods: [], stage: "request", urlPattern: "*" },
@@ -473,7 +492,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
         },
         {
           build: () => {
-            const rule = createEmptyRewriteRule("redirect");
+            const rule = createEmptyRewriteRule("redirect", workspaceId);
             return {
               ...rule,
               match: { methods: [], stage: "request", urlPattern: "api.example.com/*" },
@@ -497,7 +516,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
         },
         {
           build: () => {
-            const rule = createEmptyRewriteRule("body");
+            const rule = createEmptyRewriteRule("body", workspaceId);
             return {
               ...rule,
               match: { methods: [], stage: "response", urlPattern: "*" },
@@ -522,7 +541,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
           type: "body",
         },
       ],
-      [t],
+      [t, workspaceId],
     );
 
     const filteredRules = useMemo(() => {
@@ -575,9 +594,9 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
     );
     const isDirty = useMemo(() => {
       if (isAgentRule) return false;
-      const baseline = selectedSavedRule ?? createEmptyRewriteRule(draft.rewriteType);
+      const baseline = selectedSavedRule ?? createEmptyRewriteRule(draft.rewriteType, workspaceId);
       return !isRewriteRuleEqual(draft, baseline);
-    }, [draft, isAgentRule, selectedSavedRule]);
+    }, [draft, isAgentRule, selectedSavedRule, workspaceId]);
 
     // Guards route navigation away AND in-component transitions that would
     // replace the in-flight draft; both share one confirmation dialog.
@@ -613,7 +632,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
           seedHandlingRef.current = false;
           return;
         }
-        const seededRule = createSeededRule(seed);
+        const seededRule = createSeededRule(seed, workspaceId);
         // Seeded drafts keep their own priority: only create / duplicate /
         // template drafts are auto-appended by the save path.
         autoPriorityRef.current = null;
@@ -632,7 +651,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
         seedHandlingRef.current = false;
         navigate(location.pathname, { replace: true, state: null });
       })();
-    }, [location.pathname, location.state, location.key, navigate, confirmLeave]);
+    }, [location.pathname, location.state, location.key, navigate, confirmLeave, workspaceId]);
 
     async function selectRule(rule: RewriteRule) {
       if (!(await guard.confirmLeave())) return;
@@ -644,7 +663,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
 
     async function handleCreateRule() {
       if (!(await guard.confirmLeave())) return;
-      const d = createEmptyRewriteRule("header");
+      const d = createEmptyRewriteRule("header", workspaceId);
       d.name = t("rulesPage.rewrite.newRuleDefaultName");
       // New rules append at the END of the list: the draft keeps the neutral
       // default for now and resolveNewRulePriority derives the real value at
@@ -661,6 +680,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
       const priority = nextAppendedPriority(rules.map((rule) => rule.priority));
       const copy: RewriteRule = {
         ...draft,
+        workspaceId,
         id: crypto.randomUUID(),
         name: `${draft.name.trim() || t("rulesPage.untitledRule")}${t("rulesPage.copySuffix")}`,
         priority,
@@ -679,6 +699,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
     async function applyTemplate(template: RewriteTemplate) {
       if (!(await guard.confirmLeave())) return;
       const next = template.build();
+      next.workspaceId = workspaceId;
       next.priority = nextAppendedPriority(rules.map((rule) => rule.priority));
       autoPriorityRef.current = next.priority;
       lastSyncedRuleIdRef.current = next.id;
@@ -717,7 +738,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
       if (selectedRule?.changeId) return;
       if (!selectedRuleId || !rules.some((r) => r.id === selectedRuleId)) {
         lastSyncedRuleIdRef.current = undefined;
-        setDraft(createEmptyRewriteRule());
+        setDraft(createEmptyRewriteRule("header", workspaceId));
         setSelectedRuleId(undefined);
         return;
       }
@@ -733,7 +754,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
           onSuccess: () => {
             lastSyncedRuleIdRef.current = undefined;
             setSelectedRuleId(undefined);
-            setDraft(createEmptyRewriteRule());
+            setDraft(createEmptyRewriteRule("header", workspaceId));
             setDeleteConfirmOpen(false);
           },
         },
@@ -789,7 +810,7 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
         return;
       }
       void Promise.allSettled(
-        ids.map((ruleId) => deleteRule({ ruleId, ruleType: "rewrite" })),
+        ids.map((ruleId) => deleteRule({ ruleId, ruleType: "rewrite", workspaceId })),
       ).then((results) => {
         const failed = results.filter((result) => result.status === "rejected").length;
         useNotificationStore.getState().push(
@@ -805,7 +826,9 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
         // The raw command bypasses `useDeleteManagedRule`'s cache invalidation.
         // Refresh explicitly, otherwise deleted rows stay in the list and a
         // later save/toggle can resurrect them (P2-29).
-        void queryClient.invalidateQueries({ queryKey: REWRITE_RULES_QUERY_KEY });
+        void queryClient.invalidateQueries({
+          queryKey: [...REWRITE_RULES_QUERY_KEY, workspaceId],
+        });
       });
     }
 
@@ -836,13 +859,15 @@ export const RewriteRulesPanel = forwardRef<RewriteRulesPanelHandle>(
       const reordered = fullOrder
         .map((id) => rules.find((rule) => rule.id === id))
         .filter((rule): rule is RewriteRule => rule !== undefined);
-      queryClient.setQueryData(REWRITE_RULES_QUERY_KEY, reordered);
+      queryClient.setQueryData([...REWRITE_RULES_QUERY_KEY, workspaceId], reordered);
       bulkMutation.mutate(
         { ruleType: "rewrite", updates },
         {
           onError: () => {
-            queryClient.setQueryData(REWRITE_RULES_QUERY_KEY, previous);
-            queryClient.invalidateQueries({ queryKey: REWRITE_RULES_QUERY_KEY });
+            queryClient.setQueryData([...REWRITE_RULES_QUERY_KEY, workspaceId], previous);
+            queryClient.invalidateQueries({
+              queryKey: [...REWRITE_RULES_QUERY_KEY, workspaceId],
+            });
           },
         },
       );

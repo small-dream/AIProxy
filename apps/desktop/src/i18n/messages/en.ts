@@ -2213,6 +2213,8 @@ export const enMessages = {
       drops: "Drops",
       delay: "Delay",
     },
+    statsScopeNote:
+      "Hits, drops, and delay are process-wide totals across all workspaces since the proxy started.",
     tabs: {
       profiles: "Profiles",
       rules: "Rules",
@@ -2967,6 +2969,7 @@ export const enMessages = {
       throttling: "Throttling",
       breakpoints: "Breakpoints",
       mapRules: "Map (Local / Remote)",
+      streamingAndWorkspaceScope: "Streaming Responses & Workspace Scope",
       collectionsAndEnvironments: "Collections & Environments",
       compose: "Compose",
       insights: "Insights",

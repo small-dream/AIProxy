@@ -181,6 +181,7 @@ export type BulkRuleType = "rewrite" | "map" | "dns" | "script" | "throttle";
 export async function bulkUpdateRules(
   ruleType: BulkRuleType,
   updates: BulkRuleUpdate[],
+  workspaceId = DEFAULT_WORKSPACE_ID,
 ): Promise<number> {
   if (isTauriRuntime()) {
     try {
@@ -188,7 +189,7 @@ export async function bulkUpdateRules(
         input: { ruleType, updates },
       });
     } catch (error) {
-      reportCommandFailure("bulk_update_rules", error);
+      reportCommandFailure("bulk_update_rules", error, { workspaceId });
       if (!shouldFallbackToLocalStore(error)) {
         throw coerceAppError(error);
       }
@@ -199,7 +200,7 @@ export async function bulkUpdateRules(
   // the localStorage store stays consistent with the Tauri path.
   let applied = 0;
   for (const update of updates) {
-    const saved = await applyLocalBulkUpdate(ruleType, update);
+    const saved = await applyLocalBulkUpdate(ruleType, update, workspaceId);
     if (saved) applied += 1;
   }
   return applied;
@@ -208,6 +209,7 @@ export async function bulkUpdateRules(
 async function applyLocalBulkUpdate(
   ruleType: BulkRuleType,
   update: BulkRuleUpdate,
+  workspaceId: string,
 ): Promise<boolean> {
   const patch = (rule: { enabled: boolean; priority: number }) => ({
     ...rule,
@@ -218,7 +220,9 @@ async function applyLocalBulkUpdate(
   switch (ruleType) {
     case "rewrite": {
       const rules = readStoredRules(REWRITE_RULES_STORAGE_KEY, parseRewriteRules);
-      const target = rules.find((rule) => rule.id === update.id);
+      const target = rules.find(
+        (rule) => rule.id === update.id && rule.workspaceId === workspaceId,
+      );
       if (!target) return false;
       const next = { ...target, ...patch(target) } as RewriteRule;
       writeStoredRules(REWRITE_RULES_STORAGE_KEY, upsertStoredEntity(rules, next));
@@ -226,7 +230,9 @@ async function applyLocalBulkUpdate(
     }
     case "map": {
       const rules = readStoredRules(MAP_RULES_STORAGE_KEY, parseMapRules);
-      const target = rules.find((rule) => rule.id === update.id);
+      const target = rules.find(
+        (rule) => rule.id === update.id && rule.workspaceId === workspaceId,
+      );
       if (!target) return false;
       const next = { ...target, ...patch(target) } as MapRule;
       writeStoredRules(MAP_RULES_STORAGE_KEY, upsertStoredEntity(rules, next));
@@ -234,7 +240,9 @@ async function applyLocalBulkUpdate(
     }
     case "dns": {
       const rules = readStoredRules(DNS_MAPPINGS_STORAGE_KEY, parseDnsMappings);
-      const target = rules.find((rule) => rule.id === update.id);
+      const target = rules.find(
+        (rule) => rule.id === update.id && rule.workspaceId === workspaceId,
+      );
       if (!target) return false;
       const next = { ...target, ...patch(target) } as DnsMappingRule;
       writeStoredRules(DNS_MAPPINGS_STORAGE_KEY, upsertStoredEntity(rules, next));
@@ -242,7 +250,9 @@ async function applyLocalBulkUpdate(
     }
     case "script": {
       const rules = readStoredRules(SCRIPT_RULES_STORAGE_KEY, parseScriptRules);
-      const target = rules.find((rule) => rule.id === update.id);
+      const target = rules.find(
+        (rule) => rule.id === update.id && rule.workspaceId === workspaceId,
+      );
       if (!target) return false;
       const next = { ...target, ...patch(target) } as ScriptRule;
       writeStoredRules(SCRIPT_RULES_STORAGE_KEY, upsertStoredEntity(rules, next));
@@ -508,15 +518,22 @@ export async function saveDnsMapping(
 export async function deleteRule(input: {
   ruleId: string;
   ruleType: "rewrite" | "map" | "dns" | "script";
+  workspaceId?: string;
 }): Promise<void> {
+  const workspaceId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
+
   if (isTauriRuntime()) {
     try {
+      const backendInput = { ...input };
+      delete backendInput.workspaceId;
       await invoke("delete_rule", {
-        input,
+        // The Tauri command deletes by globally unique id; workspaceId is a
+        // frontend/local-store scope only and is not part of the IPC payload.
+        input: backendInput,
       });
       return;
     } catch (error) {
-      reportCommandFailure("delete_rule", error);
+      reportCommandFailure("delete_rule", error, { workspaceId });
 
       if (!shouldFallbackToLocalStore(error)) {
         throw coerceAppError(error);
@@ -528,7 +545,7 @@ export async function deleteRule(input: {
     writeStoredRules(
       REWRITE_RULES_STORAGE_KEY,
       readStoredRules(REWRITE_RULES_STORAGE_KEY, parseRewriteRules).filter(
-        (rule) => rule.id !== input.ruleId,
+        (rule) => rule.id !== input.ruleId || rule.workspaceId !== workspaceId,
       ),
     );
     return;
@@ -538,7 +555,7 @@ export async function deleteRule(input: {
     writeStoredRules(
       DNS_MAPPINGS_STORAGE_KEY,
       readStoredRules(DNS_MAPPINGS_STORAGE_KEY, parseDnsMappings).filter(
-        (rule) => rule.id !== input.ruleId,
+        (rule) => rule.id !== input.ruleId || rule.workspaceId !== workspaceId,
       ),
     );
     return;
@@ -548,7 +565,7 @@ export async function deleteRule(input: {
     writeStoredRules(
       SCRIPT_RULES_STORAGE_KEY,
       readStoredRules(SCRIPT_RULES_STORAGE_KEY, parseScriptRules).filter(
-        (rule) => rule.id !== input.ruleId,
+        (rule) => rule.id !== input.ruleId || rule.workspaceId !== workspaceId,
       ),
     );
     return;
@@ -557,7 +574,7 @@ export async function deleteRule(input: {
   writeStoredRules(
     MAP_RULES_STORAGE_KEY,
     readStoredRules(MAP_RULES_STORAGE_KEY, parseMapRules).filter(
-      (rule) => rule.id !== input.ruleId,
+      (rule) => rule.id !== input.ruleId || rule.workspaceId !== workspaceId,
     ),
   );
 }

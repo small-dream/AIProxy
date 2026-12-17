@@ -66,7 +66,16 @@ describe("useAgentControlEvents", () => {
       });
     });
 
-    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(4));
+    // Base refreshes (proxy status, workspaces, certificate, sessions) plus
+    // the six workspace-scoped rule/throttling base keys invalidated on
+    // startCapture. Runtime stats are process-global and not workspace-scoped.
+    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(10));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["rewrite-rules"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["map-rules"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["dns-mappings"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["script-rules"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["throttle-profiles"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["throttle-rules"] });
     expect(useNotificationStore.getState().queue[0]).toMatchObject({
       message: "appShell.agentControlActionSuccess:appShell.agentControlStartCapture:",
       severity: "success",
@@ -204,7 +213,7 @@ describe("useAgentControlEvents", () => {
 
     renderHook(() => useAgentControlEvents(), { wrapper });
 
-    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(10));
     expect(useNotificationStore.getState().queue[0]?.message).toContain(
       "appShell.agentControlStartCapture",
     );

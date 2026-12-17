@@ -41,6 +41,7 @@ pub(crate) fn classify_upstream_failure(message: &str) -> &'static str {
 
 async fn send_connect_failure_session(
     sender: &mpsc::Sender<ProxySessionDetail>,
+    budget: Option<&crate::capture_budget::CaptureBudget>,
     host: &str,
     port: u16,
     client_addr: SocketAddr,
@@ -109,13 +110,14 @@ async fn send_connect_failure_session(
         failure: None,
     };
     detail.set_failure(Some(failure));
-    if sender.send(detail).await.is_err() {
-        tracing::debug!(
-            event = "session_send_dropped",
-            reason = "receiver_disconnected",
-            "session_send_dropped"
-        );
-    }
+    let result = crate::capture_budget::send_session_capture(
+        sender,
+        budget,
+        detail,
+        crate::capture_budget::CaptureSendMode::Terminal,
+    )
+    .await;
+    crate::capture_budget::log_capture_send_result("session_send_dropped", result);
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +190,7 @@ pub(crate) struct TunnelConnectContext<'a> {
     pub(crate) host: &'a str,
     pub(crate) port: u16,
     pub(crate) session_sender: &'a mpsc::Sender<ProxySessionDetail>,
+    pub(crate) capture_budget: Option<&'a crate::capture_budget::CaptureBudget>,
     pub(crate) client_addr: SocketAddr,
 }
 
@@ -213,6 +216,7 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
         host,
         port,
         session_sender,
+        capture_budget,
         client_addr,
     } = connect;
     // Created before the dial so the Overview can show the attempt immediately,
@@ -278,6 +282,7 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
             let message = format!("failed to connect to upstream {host}:{port}: {e}");
             send_connect_failure_session(
                 session_sender,
+                capture_budget,
                 host,
                 port,
                 client_addr,
@@ -306,6 +311,7 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
             );
             send_connect_failure_session(
                 session_sender,
+                capture_budget,
                 host,
                 port,
                 client_addr,
@@ -365,6 +371,12 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
     // non-zero chunk is relayed in EITHER direction. Default 10 min, so a truly
     // silent tunnel ends within that window instead of holding the connection
     // permit forever (max 1024 concurrent) and rejecting all new connections.
+    //
+    // P0-2: every write (data chunk and half-close shutdown) is bounded by the
+    // same idle window, and the window restarts on each accepted partial write.
+    // A peer that stops reading therefore cannot park the branch body (and the
+    // connection permit) forever, while a slow peer that keeps draining bytes
+    // is still treated as making progress and is NOT disconnected as idle.
     let idle = crate::timeout_for(crate::TimeoutKind::TunnelIdle);
     let result = idle_reset_relay(client_stream, upstream, idle, encrypted_reporter.as_mut()).await;
 
@@ -526,7 +538,15 @@ where
                     Ok(0) => {
                         // Client EOF: half-close the upstream writer so a server
                         // waiting on EOF proceeds, and stop reading the client.
-                        let _ = upstream_write.shutdown().await;
+                        if shutdown_relay_writer(&mut upstream_write, idle)
+                            .await
+                            .is_err()
+                        {
+                            return RelayOutcome::IdleTimeout {
+                                client_to_upstream_bytes,
+                                upstream_to_client_bytes,
+                            };
+                        }
                         client_to_upstream_done = true;
                     }
                     Ok(n) => {
@@ -538,24 +558,39 @@ where
                         // BEFORE write_all keeps slow-write long-lived tunnels
                         // alive — the core H4 guarantee.
                         let read_completed_at = Instant::now();
-                        let (write_result, written) =
-                            write_chunk_counted(&mut upstream_write, &buf_client[..n]).await;
-                        client_to_upstream_bytes += written;
+                        let write = write_chunk_counted_bounded(
+                            &mut upstream_write,
+                            &buf_client[..n],
+                            idle,
+                            read_completed_at,
+                        )
+                        .await;
+                        client_to_upstream_bytes += write.written;
                         if let Some(reporter) = reporter.as_deref_mut() {
                             reporter.observe(
                                 client_to_upstream_bytes,
                                 upstream_to_client_bytes,
-                                read_completed_at,
+                                write.last_progress,
                             );
                         }
-                        if let Err(error) = write_result {
+                        if let Err(error) = write.result {
+                            if error.kind() == io::ErrorKind::TimedOut {
+                                return RelayOutcome::IdleTimeout {
+                                    client_to_upstream_bytes,
+                                    upstream_to_client_bytes,
+                                };
+                            }
                             return RelayOutcome::Error {
                                 client_to_upstream_bytes,
                                 error,
                                 upstream_to_client_bytes,
                             };
                         }
-                        idle_deadline = read_completed_at + idle;
+                        // Progress-aware idle reset (P0-2): the deadline follows
+                        // the last accepted partial write, so a slow but
+                        // continuously draining peer is never mistaken for an
+                        // idle one even when the write outlasts the idle window.
+                        idle_deadline = write.last_progress + idle;
                     }
                     Err(error) => return RelayOutcome::Error {
                         client_to_upstream_bytes,
@@ -578,7 +613,15 @@ where
                         // Upstream EOF: half-close the client writer so the
                         // client learns the response is complete, and stop
                         // reading the upstream.
-                        let _ = client_write.shutdown().await;
+                        if shutdown_relay_writer(&mut client_write, idle)
+                            .await
+                            .is_err()
+                        {
+                            return RelayOutcome::IdleTimeout {
+                                client_to_upstream_bytes,
+                                upstream_to_client_bytes,
+                            };
+                        }
                         upstream_to_client_done = true;
                     }
                     Ok(n) => {
@@ -586,24 +629,35 @@ where
                         // client->upstream direction — anchor the deadline on
                         // the read-completion instant, not post-write.
                         let read_completed_at = Instant::now();
-                        let (write_result, written) =
-                            write_chunk_counted(&mut client_write, &buf_upstream[..n]).await;
-                        upstream_to_client_bytes += written;
+                        let write = write_chunk_counted_bounded(
+                            &mut client_write,
+                            &buf_upstream[..n],
+                            idle,
+                            read_completed_at,
+                        )
+                        .await;
+                        upstream_to_client_bytes += write.written;
                         if let Some(reporter) = reporter.as_deref_mut() {
                             reporter.observe(
                                 client_to_upstream_bytes,
                                 upstream_to_client_bytes,
-                                read_completed_at,
+                                write.last_progress,
                             );
                         }
-                        if let Err(error) = write_result {
+                        if let Err(error) = write.result {
+                            if error.kind() == io::ErrorKind::TimedOut {
+                                return RelayOutcome::IdleTimeout {
+                                    client_to_upstream_bytes,
+                                    upstream_to_client_bytes,
+                                };
+                            }
                             return RelayOutcome::Error {
                                 client_to_upstream_bytes,
                                 error,
                                 upstream_to_client_bytes,
                             };
                         }
-                        idle_deadline = read_completed_at + idle;
+                        idle_deadline = write.last_progress + idle;
                     }
                     Err(error) => return RelayOutcome::Error {
                         client_to_upstream_bytes,
@@ -616,33 +670,94 @@ where
     }
 }
 
+/// Result of a bounded, progress-aware relay chunk write.
+struct BoundedRelayWrite {
+    /// `Err(TimedOut)` means the peer accepted zero bytes for the whole stall
+    /// window; the relay must return instead of parking indefinitely.
+    result: io::Result<()>,
+    /// Bytes the peer accepted, valid even on failure/timeout.
+    written: u64,
+    /// Instant of the most recent accepted write (or the read-completion time
+    /// when no byte was accepted). Used to reset the relay idle deadline.
+    last_progress: Instant,
+}
+
 /// Write a full chunk while reporting how many bytes the peer accepted even
-/// when a later write fails. `write_all` leaves the partial count unspecified,
-/// which would under-count a failed tunnel's forwarded traffic.
-async fn write_chunk_counted<W: AsyncWrite + Unpin>(
+/// when a later write fails, and bound how long the peer may accept NO bytes.
+///
+/// P0-2: `write_all` used to park the select! branch body forever when the
+/// peer stopped reading, so neither the idle deadline nor the other direction
+/// was polled and the connection permit stayed pinned. Each individual write
+/// is now wrapped in the relay idle timeout; a successful (partial) write is
+/// progress and restarts the clock, preserving H4 I1's "slow but alive is not
+/// idle" guarantee while a peer that makes no progress for the whole window
+/// makes the relay return.
+async fn write_chunk_counted_bounded<W: AsyncWrite + Unpin>(
     writer: &mut W,
     mut data: &[u8],
-) -> (io::Result<()>, u64) {
+    stall_timeout: Duration,
+    started_at: Instant,
+) -> BoundedRelayWrite {
     let mut written = 0_u64;
+    let mut last_progress = started_at;
     while !data.is_empty() {
-        match writer.write(data).await {
-            Ok(0) => {
-                return (
-                    Err(io::Error::new(
+        match timeout(stall_timeout, writer.write(data)).await {
+            Ok(Ok(0)) => {
+                return BoundedRelayWrite {
+                    result: Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "failed to write the whole relayed chunk",
                     )),
                     written,
-                );
+                    last_progress,
+                };
             }
-            Ok(count) => {
+            Ok(Ok(count)) => {
                 written += count as u64;
+                last_progress = Instant::now();
                 data = &data[count..];
             }
-            Err(error) => return (Err(error), written),
+            Ok(Err(error)) => {
+                return BoundedRelayWrite {
+                    result: Err(error),
+                    written,
+                    last_progress,
+                };
+            }
+            Err(_elapsed) => {
+                return BoundedRelayWrite {
+                    result: Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("relay write stalled for {stall_timeout:?} with no accepted bytes"),
+                    )),
+                    written,
+                    last_progress,
+                };
+            }
         }
     }
-    (Ok(()), written)
+    BoundedRelayWrite {
+        result: Ok(()),
+        written,
+        last_progress,
+    }
+}
+
+/// Half-close a relay writer with the same idle window as data writes.
+///
+/// A TLS/upstream-proxy write half may try to flush a close_notify while the
+/// peer has stopped reading; an unbounded `shutdown().await` would reintroduce
+/// the P0-2 hang on the EOF path. Non-stall shutdown errors keep the previous
+/// best-effort behavior (they are ignored); `Err(())` means the shutdown made
+/// no progress for the full idle window and the relay must terminate.
+async fn shutdown_relay_writer<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    idle: Duration,
+) -> Result<(), ()> {
+    match timeout(idle, writer.shutdown()).await {
+        Ok(_result) => Ok(()),
+        Err(_elapsed) => Err(()),
+    }
 }
 
 /// Read a complete HTTP response head (status line + headers) from a stream.
@@ -721,6 +836,8 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
     // Server-level connection semaphore, forwarded into the ConnectionContext
     // so the WS relay can reserve a slot for its own lifetime.
     connection_semaphore: Arc<Semaphore>,
+    // Byte budget shared with the capture queue, forwarded into the context.
+    capture_budget: Option<Arc<crate::capture_budget::CaptureBudget>>,
 ) -> Result<(), ProxyError> {
     // Send 200 Connection Established
     stream
@@ -793,6 +910,7 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
             };
             send_connect_failure_session(
                 &session_sender,
+                capture_budget.as_deref(),
                 &host,
                 port,
                 client_addr,
@@ -820,6 +938,7 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
             );
             send_connect_failure_session(
                 &session_sender,
+                capture_budget.as_deref(),
                 &host,
                 port,
                 client_addr,
@@ -885,6 +1004,7 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
         },
         client_addr,
         session_sender,
+        capture_budget,
         ws_message_sender,
         rewrite_manager,
         map_manager,
@@ -986,6 +1106,10 @@ fn format_tls_cipher_suite(suite: tokio_rustls::rustls::CipherSuite) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     // M4: `read_http_response_head` must accept a head containing non-UTF-8
     // bytes (legal HTTP obs-text in header values) and return the raw bytes
@@ -1014,5 +1138,258 @@ mod tests {
         let (head, prefix) = read_http_response_head(&mut &input[..]).await.unwrap();
         assert!(head.ends_with(b"\r\n\r\n"));
         assert_eq!(prefix, b"extra-body-bytes");
+    }
+
+    // -----------------------------------------------------------------------
+    // P0-2: bounded, progress-aware CONNECT relay writes
+    // -----------------------------------------------------------------------
+
+    /// Peer whose read half yields `read` once and then stays pending, and
+    /// whose write half never accepts a byte (the peer stopped reading).
+    struct PendingWritePeer {
+        read: Vec<u8>,
+        read_offset: usize,
+    }
+
+    impl PendingWritePeer {
+        fn with_read(read: Vec<u8>) -> Self {
+            Self {
+                read,
+                read_offset: 0,
+            }
+        }
+
+        fn silent() -> Self {
+            Self {
+                read: Vec::new(),
+                read_offset: 0,
+            }
+        }
+    }
+
+    impl AsyncRead for PendingWritePeer {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.read_offset < this.read.len() {
+                let remaining = &this.read[this.read_offset..];
+                let n = remaining.len().min(buf.remaining());
+                buf.put_slice(&remaining[..n]);
+                this.read_offset += n;
+                Poll::Ready(Ok(()))
+            } else {
+                // Still open, just quiet: wait forever like a stalled peer.
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncWrite for PendingWritePeer {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    /// Upstream whose read half stays pending and whose write half accepts
+    /// bytes but never completes `shutdown()` (e.g. a pending close_notify /
+    /// FIN with the peer no longer reading).
+    struct StallingShutdownUpstream;
+
+    impl AsyncRead for StallingShutdownUpstream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for StallingShutdownUpstream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_reset_relay_returns_when_peer_stops_reading() {
+        // The client sends one chunk; the upstream peer never accepts a byte.
+        // Before P0-2 the branch body sat in `write(...).await` forever while
+        // the idle timer and the other direction were never polled. The relay
+        // runs in its own task holding a connection-slot permit (mirroring the
+        // server's per-connection permit) so we can assert both the task and
+        // the permit are released.
+        let idle = Duration::from_millis(100);
+        let started = Instant::now();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let relay_task = tokio::spawn(async move {
+            let _permit = permit;
+            idle_reset_relay(
+                PendingWritePeer::with_read(b"a full chunk".to_vec()),
+                PendingWritePeer::silent(),
+                idle,
+                None,
+            )
+            .await
+        });
+        let outcome = timeout(Duration::from_secs(2), relay_task)
+            .await
+            .expect("relay task must not hang when the write peer stops reading")
+            .expect("relay task must not panic");
+        let elapsed = started.elapsed();
+
+        match outcome {
+            RelayOutcome::IdleTimeout {
+                client_to_upstream_bytes,
+                upstream_to_client_bytes,
+            } => {
+                assert_eq!(client_to_upstream_bytes, 0);
+                assert_eq!(upstream_to_client_bytes, 0);
+            }
+            _ => panic!("stalled write must end the relay as an idle timeout"),
+        }
+        assert!(
+            elapsed >= idle,
+            "relay returned before the write-stall window elapsed: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stalled write must be bounded by the idle window, took {elapsed:?}"
+        );
+        assert_eq!(
+            semaphore.available_permits(),
+            1,
+            "the connection-slot permit must be released once the relay task returns"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reset_relay_bounds_half_close_shutdown_stall() {
+        // Client EOF asks the relay to half-close the upstream writer. The
+        // upstream never completes shutdown; the relay must return within the
+        // idle window instead of parking in `shutdown().await`.
+        let idle = Duration::from_millis(100);
+        let started = Instant::now();
+        let outcome = timeout(
+            Duration::from_secs(2),
+            idle_reset_relay(tokio::io::empty(), StallingShutdownUpstream, idle, None),
+        )
+        .await
+        .expect("relay must not hang in a stalled half-close shutdown");
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(outcome, RelayOutcome::IdleTimeout { .. }),
+            "stalled shutdown must end the relay as an idle timeout"
+        );
+        assert!(
+            elapsed >= idle && elapsed < Duration::from_secs(1),
+            "stalled shutdown must be bounded by the idle window, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reset_relay_keeps_slow_progressing_write_alive() {
+        // H4 I1 + P0-2: a peer that drains its TCP window slowly but keeps
+        // making progress for LONGER than the idle window must NOT be treated
+        // as idle. Here the upstream reads 8 bytes every 25ms while the idle
+        // window is 120ms: each chunk's 256-byte write takes ~800ms (6x the
+        // idle window) yet every write makes progress within the window.
+        //
+        // The second chunk is queued as soon as the relay reads the first, so
+        // an implementation that anchors the deadline at read-completion time
+        // expires right after the first slow write and never forwards chunk 2.
+        let idle = Duration::from_millis(120);
+        const CHUNK: usize = 256;
+        const TOTAL: usize = CHUNK * 2;
+        let (mut client_outer, client_inner) = tokio::io::duplex(CHUNK);
+        let (upstream_outer, upstream_inner) = tokio::io::duplex(16);
+
+        // Fill the client buffer with chunk 1 before the relay starts. Once
+        // the relay reads it, the feeder can enqueue chunk 2 immediately.
+        client_outer.write_all(&vec![b'a'; CHUNK]).await.unwrap();
+        let feeder = tokio::spawn(async move {
+            // Wakes when the relay drains chunk 1 from the client buffer.
+            let _ = client_outer.write_all(&vec![b'b'; CHUNK]).await;
+            let _ = client_outer.shutdown().await;
+            // Keep the client read half open so the relay ends via EOF/other
+            // direction rather than this handle being dropped mid-test.
+            sleep(Duration::from_secs(4)).await;
+        });
+
+        let received = Arc::new(AtomicUsize::new(0));
+        let received_reader = Arc::clone(&received);
+        let reader = tokio::spawn(async move {
+            let mut upstream_outer = upstream_outer;
+            let mut buf = [0u8; 8];
+            let mut count = 0usize;
+            while count < TOTAL {
+                match upstream_outer.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        count += n;
+                        received_reader.store(count, Ordering::SeqCst);
+                        if count < TOTAL {
+                            // Slow reader: progress every 25ms, never idle for
+                            // the 120ms window, but the whole write outlasts it.
+                            sleep(Duration::from_millis(25)).await;
+                        }
+                    }
+                }
+            }
+            // Dropping the handle lets the relay's upstream read observe EOF.
+        });
+
+        let outcome = timeout(
+            Duration::from_secs(6),
+            idle_reset_relay(client_inner, upstream_inner, idle, None),
+        )
+        .await
+        .expect("relay must not hang with a slow but progressing peer");
+
+        let reader_finished = timeout(Duration::from_secs(2), reader).await;
+        feeder.abort();
+
+        assert!(
+            reader_finished.is_ok(),
+            "slow reader should finish after the relay exits"
+        );
+        assert!(
+            matches!(outcome, RelayOutcome::Done { .. }),
+            "slow but progressing writes must finish as Done, not IdleTimeout"
+        );
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            TOTAL,
+            "both slowly-written chunks must reach the peer"
+        );
     }
 }

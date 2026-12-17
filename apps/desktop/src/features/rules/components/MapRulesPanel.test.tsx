@@ -9,6 +9,7 @@ import { MapRulesPanel } from "./MapRulesPanel";
 // query hook, so we drive it through a module-level mutable holder exactly the
 // way use-throttle-editor.test.tsx does.
 const rulesState: { current: MapRule[] } = { current: [] };
+const activeWorkspaceState = vi.hoisted(() => ({ current: "default" }));
 // Module-level so the delete-confirmation tests can assert on it.
 const deleteMutateMock = vi.fn();
 // Module-level so the validation test can assert the save was never called.
@@ -16,6 +17,10 @@ const saveMutateMock = vi.fn();
 const bulkMutateMock = vi.fn();
 const clearAgentMutateMock = vi.fn();
 const deleteRuleMock = vi.hoisted(() => vi.fn(() => Promise.resolve()));
+const queryClientMock = vi.hoisted(() => ({
+  invalidateQueries: vi.fn(() => Promise.resolve()),
+  setQueryData: vi.fn(),
+}));
 
 vi.mock("@/services/commands", () => ({
   deleteRule: deleteRuleMock,
@@ -31,11 +36,15 @@ vi.mock("@/features/rules/use-rule-center", () => ({
   MAP_RULES_QUERY_KEY: ["mapRules"],
 }));
 
+vi.mock("@/hooks/use-active-workspace", () => ({
+  useActiveWorkspaceId: () => activeWorkspaceState.current,
+}));
+
 vi.mock("@tanstack/react-query", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@tanstack/react-query")>();
   return {
     ...actual,
-    useQueryClient: () => ({ invalidateQueries: vi.fn(), setQueryData: vi.fn() }),
+    useQueryClient: () => queryClientMock,
   };
 });
 
@@ -103,8 +112,11 @@ beforeEach(() => {
   // implementation that must not leak into the next test.
   bulkMutateMock.mockReset();
   deleteRuleMock.mockClear();
+  queryClientMock.invalidateQueries.mockClear();
+  queryClientMock.setQueryData.mockClear();
   routerState.current = null;
   locationKey.current = "initial";
+  activeWorkspaceState.current = "default";
 });
 
 describe("MapRulesPanel — batch operations (R5)", () => {
@@ -166,7 +178,16 @@ describe("MapRulesPanel — batch operations (R5)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "common.actions.delete" }));
     await waitFor(() => expect(deleteRuleMock).toHaveBeenCalledTimes(1));
-    expect(deleteRuleMock).toHaveBeenCalledWith({ ruleId: "rule-a", ruleType: "map" });
+    expect(deleteRuleMock).toHaveBeenCalledWith({
+      ruleId: "rule-a",
+      ruleType: "map",
+      workspaceId: "default",
+    });
+    await waitFor(() =>
+      expect(queryClientMock.invalidateQueries).toHaveBeenCalledWith({
+        queryKey: ["mapRules", "default"],
+      }),
+    );
   });
 });
 
@@ -433,6 +454,21 @@ describe("MapRulesPanel — priority hygiene", () => {
       { id: "rule-mike", priority: 20 },
       { id: "rule-zulu", priority: 10 },
     ]);
+  });
+
+  it("creates a new map rule draft in the active (non-default) workspace (P0-6)", async () => {
+    activeWorkspaceState.current = "ws-2";
+    rulesState.current = [
+      makeRule({ id: "rule-ws2", workspaceId: "ws-2", name: "WS2", priority: 100 }),
+    ];
+
+    render(<MapRulesPanel mode="remote" />);
+    await createDraft();
+    requiredDraftFields();
+    fireEvent.click(screen.getByRole("button", { name: "rulesPage.editor.saveRule" }));
+
+    await waitFor(() => expect(saveMutateMock).toHaveBeenCalledTimes(1));
+    expect((saveMutateMock.mock.calls[0]?.[0] as MapRule).workspaceId).toBe("ws-2");
   });
 
   it("marks temporary Agent rules as read-only with their expiry", () => {

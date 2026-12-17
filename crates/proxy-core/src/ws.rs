@@ -2,6 +2,7 @@ use crate::ProxyError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -362,11 +363,19 @@ pub async fn parse_ws_frame<R: AsyncReadExt + Unpin>(
 /// Write one WebSocket frame to an async stream.
 /// Frames sent to the client are NOT masked (server-to-client).
 /// Frames sent to the upstream server ARE masked (client-to-server simulation).
+///
+/// P0-2: this is called from inside the relay's `select!` branch bodies, so
+/// every write and the final flush are bounded: the peer may accept no bytes
+/// for at most the frame-idle window (`TimeoutKind::WsFrameIdle`), after which
+/// the write fails with an I/O `TimedOut` error and the relay returns. Each
+/// accepted (partial) write restarts the clock, so a slow peer that keeps
+/// draining its socket is never mistaken for an idle/stalled one.
 pub async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     frame: &WsFrame,
     mask_output: bool,
 ) -> Result<(), ProxyError> {
+    let stall_timeout = crate::timeout_for(crate::TimeoutKind::WsFrameIdle);
     let mut head = [0u8; 2];
 
     if frame.fin {
@@ -379,29 +388,24 @@ pub async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
 
     if payload_len < 126 {
         head[1] = mask_bit | payload_len as u8;
-        writer.write_all(&head).await.map_err(ProxyError::IoError)?;
+        write_all_progress_bounded(writer, &head, stall_timeout).await?;
     } else if payload_len <= 65535 {
         head[1] = mask_bit | 126;
-        writer.write_all(&head).await.map_err(ProxyError::IoError)?;
-        writer
-            .write_all(&(payload_len as u16).to_be_bytes())
-            .await
-            .map_err(ProxyError::IoError)?;
+        let mut header = [0u8; 4];
+        header[..2].copy_from_slice(&head);
+        header[2..].copy_from_slice(&(payload_len as u16).to_be_bytes());
+        write_all_progress_bounded(writer, &header, stall_timeout).await?;
     } else {
         head[1] = mask_bit | 127;
-        writer.write_all(&head).await.map_err(ProxyError::IoError)?;
-        writer
-            .write_all(&(payload_len as u64).to_be_bytes())
-            .await
-            .map_err(ProxyError::IoError)?;
+        let mut header = [0u8; 10];
+        header[..2].copy_from_slice(&head);
+        header[2..].copy_from_slice(&(payload_len as u64).to_be_bytes());
+        write_all_progress_bounded(writer, &header, stall_timeout).await?;
     }
 
     if mask_output {
         let mask_key = rand::random::<[u8; 4]>();
-        writer
-            .write_all(&mask_key)
-            .await
-            .map_err(ProxyError::IoError)?;
+        write_all_progress_bounded(writer, &mask_key, stall_timeout).await?;
         let mut offset = 0;
         let mut masked_chunk = vec![0u8; WS_MASK_CHUNK_BYTES.min(frame.payload.len().max(1))];
         while offset < frame.payload.len() {
@@ -410,22 +414,79 @@ pub async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
             for (i, byte) in chunk.iter().enumerate() {
                 masked_chunk[i] = *byte ^ mask_key[(offset + i) % 4];
             }
-            writer
-                .write_all(&masked_chunk[..chunk.len()])
-                .await
-                .map_err(ProxyError::IoError)?;
+            write_all_progress_bounded(writer, &masked_chunk[..chunk.len()], stall_timeout).await?;
             offset = end;
         }
     } else {
-        writer
-            .write_all(&frame.payload)
-            .await
-            .map_err(ProxyError::IoError)?;
+        write_all_progress_bounded(writer, &frame.payload, stall_timeout).await?;
     }
 
-    writer.flush().await.map_err(ProxyError::IoError)?;
+    match timeout(stall_timeout, writer.flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(ProxyError::IoError(error)),
+        Err(_elapsed) => return Err(ws_write_stall_error("flush", stall_timeout)),
+    }
 
     Ok(())
+}
+
+/// Build the I/O error reported when a peer accepts no bytes for the whole WS
+/// write-stall window. `ErrorKind::TimedOut` lets the relay separate a stalled
+/// write (must terminate immediately) from an ordinary broken/closed socket.
+fn ws_write_stall_error(stage: &str, stall: Duration) -> ProxyError {
+    ProxyError::IoError(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "ws {stage} stalled for {}ms with no accepted bytes",
+            stall.as_millis()
+        ),
+    ))
+}
+
+/// Returns true when `err` is the write-stall timeout produced by
+/// [`write_ws_frame`] / [`shutdown_ws_writer`].
+fn is_ws_write_stall(err: &ProxyError) -> bool {
+    matches!(
+        err,
+        ProxyError::IoError(io) if io.kind() == std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Write a whole byte slice while bounding how long the peer may accept NO
+/// bytes. Every accepted (partial) write is progress and restarts the clock.
+async fn write_all_progress_bounded<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    mut data: &[u8],
+    stall_timeout: Duration,
+) -> Result<(), ProxyError> {
+    while !data.is_empty() {
+        match timeout(stall_timeout, writer.write(data)).await {
+            Ok(Ok(0)) => {
+                return Err(ProxyError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write the whole ws frame",
+                )));
+            }
+            Ok(Ok(count)) => data = &data[count..],
+            Ok(Err(error)) => return Err(ProxyError::IoError(error)),
+            Err(_elapsed) => return Err(ws_write_stall_error("frame write", stall_timeout)),
+        }
+    }
+    Ok(())
+}
+
+/// Half-close a WS writer with the same no-progress window as frame writes.
+///
+/// Returns `Ok(())` for both a clean shutdown and a non-stall I/O error
+/// (preserving the relay's previous best-effort shutdown behavior). `Err` is
+/// only returned when the shutdown made no progress for the whole window; the
+/// relay must then return instead of parking in a close/half-close path.
+async fn shutdown_ws_writer<W: AsyncWriteExt + Unpin>(writer: &mut W) -> Result<(), ProxyError> {
+    let stall_timeout = crate::timeout_for(crate::TimeoutKind::WsFrameIdle);
+    match timeout(stall_timeout, writer.shutdown()).await {
+        Ok(_result) => Ok(()),
+        Err(_elapsed) => Err(ws_write_stall_error("shutdown", stall_timeout)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -527,43 +588,34 @@ fn build_ws_message_raw(
     }
 }
 
-/// Hand one captured WS message to the bounded capture channel.
+/// Hand one captured WS message to the byte-budgeted capture channel.
 ///
 /// The capture pipeline is a side channel: a stalled consumer (full bounded
 /// channel, stopped UI collector) must never freeze frame forwarding, which
 /// used to hold the whole relay select loop — and its connection permit —
-/// indefinitely. The send is bounded by the centralized
-/// [`crate::TimeoutKind::WsCaptureSend`] deadline; on timeout or channel
-/// closure the single frame is dropped with a debug log (capture continuity
-/// for that frame is lost, forwarding is not) (review M-12).
+/// indefinitely (review M-12).
+///
+/// P0-3: admission goes through [`crate::capture_budget::send_capture`] in
+/// [`crate::capture_budget::CaptureSendMode::Ws`]. Byte-budget exhaustion (or
+/// an oversized message) drops the capture immediately without waiting;
+/// when budget is available but the bounded channel is full, the existing
+/// [`crate::TimeoutKind::WsCaptureSend`] wait still applies. Budget-less
+/// callers keep that same timeout, so the legacy relay behavior is unchanged.
 async fn send_capture_message(
     ws_sender: &mpsc::Sender<WsMessageData>,
-    session_id: &str,
-    direction: WsDirection,
+    capture_budget: Option<&crate::capture_budget::CaptureBudget>,
     msg: WsMessageData,
 ) {
-    let deadline = crate::timeout_for(crate::TimeoutKind::WsCaptureSend);
-    match tokio::time::timeout(deadline, ws_sender.send(msg)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => {
-            tracing::debug!(
-                event = "ws_capture_send_dropped",
-                session_id = %session_id,
-                direction = ?direction,
-                reason = "receiver_disconnected",
-                "ws_capture_send_dropped"
-            );
-        }
-        Err(_) => {
-            tracing::debug!(
-                event = "ws_capture_send_dropped",
-                session_id = %session_id,
-                direction = ?direction,
-                reason = "capture_consumer_stalled",
-                "ws_capture_send_dropped"
-            );
-        }
-    }
+    let cost = crate::capture_budget::capture_cost_ws_message(&msg);
+    let result = crate::capture_budget::send_capture(
+        ws_sender,
+        capture_budget,
+        msg,
+        cost,
+        crate::capture_budget::CaptureSendMode::Ws,
+    )
+    .await;
+    crate::capture_budget::log_capture_send_result("ws_capture_send_dropped", result);
 }
 
 /// Feed one data frame into the assembler and return the reassembled message to
@@ -887,11 +939,56 @@ fn close_frame(code: u16) -> WsFrame {
 ///   timeout) so a peer that stays silent after one side ends cannot pin the
 ///   relay either. The normal both-sides-close path still exits immediately
 ///   when both sides are done.
+///
+/// Bounded writes (P0-2): every write performed inside a `select!` branch body
+/// — data frames, forwarded Close frames, synthesized Close(1002) answers,
+/// half-close `shutdown()` calls, and injected frames — is progress-aware and
+/// bounded by `TimeoutKind::WsFrameIdle`. A peer that accepts no bytes for the
+/// whole window makes the write fail and the relay return (releasing the
+/// caller's connection slot); each accepted partial write restarts the clock so
+/// a slow peer that keeps draining data is not treated as idle.
+///
+/// This compatibility entry point keeps the original signature and runs with
+/// no capture byte budget. Production callers use
+/// [`relay_websocket_frames_with_budget`] so captured frames are admitted
+/// through the server's capture byte budget.
 pub async fn relay_websocket_frames<C, U>(
     client_stream: &mut C,
     upstream_stream: &mut U,
     session_id: &str,
     ws_sender: &mpsc::Sender<WsMessageData>,
+    inject_rx: &mut mpsc::Receiver<WsInjectRequest>,
+) where
+    C: AsyncReadExt + AsyncWriteExt + Unpin,
+    U: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    relay_websocket_frames_with_budget(
+        client_stream,
+        upstream_stream,
+        session_id,
+        ws_sender,
+        None,
+        inject_rx,
+    )
+    .await;
+}
+
+/// Production relay entry point with capture byte-budget admission.
+///
+/// Same relay semantics as [`relay_websocket_frames`], but each captured
+/// message is admitted through `capture_budget` with
+/// [`crate::capture_budget::CaptureSendMode::Ws`]:
+/// - byte-budget exhaustion (or an oversized message) drops that capture
+///   immediately without waiting, while frame forwarding continues;
+/// - when budget is available but the capture channel is full, the existing
+///   bounded `TimeoutKind::WsCaptureSend` wait still applies;
+/// - `None` preserves the legacy budget-less behavior.
+pub(crate) async fn relay_websocket_frames_with_budget<C, U>(
+    client_stream: &mut C,
+    upstream_stream: &mut U,
+    session_id: &str,
+    ws_sender: &mpsc::Sender<WsMessageData>,
+    capture_budget: Option<&crate::capture_budget::CaptureBudget>,
     inject_rx: &mut mpsc::Receiver<WsInjectRequest>,
 ) where
     C: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -976,7 +1073,7 @@ pub async fn relay_websocket_frames<C, U>(
                             &frame,
                             &mut client_assembler,
                         );
-                        send_capture_message(ws_sender, session_id, WsDirection::ClientToServer, msg).await;
+                        send_capture_message(ws_sender, capture_budget, msg).await;
 
                         if frame.opcode == WsOpcode::Close {
                             // Legitimate Close from the client: forward masked
@@ -987,13 +1084,38 @@ pub async fn relay_websocket_frames<C, U>(
                             // making Close the only unmasked client→upstream frame
                             // and causing strict upstreams to fail the handshake
                             // with Close(1002).
-                            let _ = forward_raw_frame(upstream_stream, &frame, true).await;
+                            if let Err(e) =
+                                forward_raw_frame(upstream_stream, &frame, true).await
+                            {
+                                if is_ws_write_stall(&e) {
+                                    tracing::debug!(
+                                        event = "ws_relay_client_close_write_stalled",
+                                        session_id = %session_id,
+                                        error = %e,
+                                        "ws_relay_client_close_write_stalled"
+                                    );
+                                    break;
+                                }
+                                tracing::debug!(
+                                    event = "ws_relay_client_to_upstream_close_write_failed",
+                                    error = %e,
+                                    "ws_relay_client_to_upstream_close_write_failed"
+                                );
+                            }
                             client_done = true;
                             // H9: shutdown the upstream write side so a compliant
                             // upstream sees its peer close and echoes a Close
                             // back. Arm the grace deadline to bound the wait for
                             // non-compliant upstreams.
-                            let _ = upstream_stream.shutdown().await;
+                            if let Err(e) = shutdown_ws_writer(upstream_stream).await {
+                                tracing::debug!(
+                                    event = "ws_relay_upstream_shutdown_stalled",
+                                    session_id = %session_id,
+                                    error = %e,
+                                    "ws_relay_upstream_shutdown_stalled"
+                                );
+                                break;
+                            }
                             if close_grace_deadline.is_none() {
                                 close_grace_deadline =
                                     Some(tokio::time::Instant::now() + close_grace);
@@ -1017,7 +1139,24 @@ pub async fn relay_websocket_frames<C, U>(
                                 error = %e,
                                 "answering Close(1002) to client for protocol violation"
                             );
-                            let _ = write_ws_frame(client_stream, &close_frame(1002), false).await;
+                            if let Err(e) =
+                                write_ws_frame(client_stream, &close_frame(1002), false).await
+                            {
+                                if is_ws_write_stall(&e) {
+                                    tracing::debug!(
+                                        event = "ws_relay_client_close_answer_stalled",
+                                        session_id = %session_id,
+                                        error = %e,
+                                        "ws_relay_client_close_answer_stalled"
+                                    );
+                                    break;
+                                }
+                                tracing::debug!(
+                                    event = "ws_relay_client_close_answer_failed",
+                                    error = %e,
+                                    "ws_relay_client_close_answer_failed"
+                                );
+                            }
                         }
                         client_done = true;
                         // A stream ending (EOF/protocol error/timeout) is itself a
@@ -1046,18 +1185,43 @@ pub async fn relay_websocket_frames<C, U>(
                             &frame,
                             &mut upstream_assembler,
                         );
-                        send_capture_message(ws_sender, session_id, WsDirection::ServerToClient, msg).await;
+                        send_capture_message(ws_sender, capture_budget, msg).await;
 
                         if frame.opcode == WsOpcode::Close {
                             // Legitimate Close from the upstream: forward to the
                             // client unmasked (server→client frames are never
                             // masked per RFC 6455 §5.3).
-                            let _ = forward_raw_frame(client_stream, &frame, false).await;
+                            if let Err(e) =
+                                forward_raw_frame(client_stream, &frame, false).await
+                            {
+                                if is_ws_write_stall(&e) {
+                                    tracing::debug!(
+                                        event = "ws_relay_upstream_close_write_stalled",
+                                        session_id = %session_id,
+                                        error = %e,
+                                        "ws_relay_upstream_close_write_stalled"
+                                    );
+                                    break;
+                                }
+                                tracing::debug!(
+                                    event = "ws_relay_upstream_to_client_close_write_failed",
+                                    error = %e,
+                                    "ws_relay_upstream_to_client_close_write_failed"
+                                );
+                            }
                             upstream_done = true;
                             // H9: shutdown the client write side so a compliant
                             // client echoes a Close back. Arm the grace deadline
                             // to bound the wait for non-compliant clients.
-                            let _ = client_stream.shutdown().await;
+                            if let Err(e) = shutdown_ws_writer(client_stream).await {
+                                tracing::debug!(
+                                    event = "ws_relay_client_shutdown_stalled",
+                                    session_id = %session_id,
+                                    error = %e,
+                                    "ws_relay_client_shutdown_stalled"
+                                );
+                                break;
+                            }
                             if close_grace_deadline.is_none() {
                                 close_grace_deadline =
                                     Some(tokio::time::Instant::now() + close_grace);
@@ -1081,7 +1245,24 @@ pub async fn relay_websocket_frames<C, U>(
                                 error = %e,
                                 "answering Close(1002) to upstream for protocol violation"
                             );
-                            let _ = write_ws_frame(upstream_stream, &close_frame(1002), true).await;
+                            if let Err(e) =
+                                write_ws_frame(upstream_stream, &close_frame(1002), true).await
+                            {
+                                if is_ws_write_stall(&e) {
+                                    tracing::debug!(
+                                        event = "ws_relay_upstream_close_answer_stalled",
+                                        session_id = %session_id,
+                                        error = %e,
+                                        "ws_relay_upstream_close_answer_stalled"
+                                    );
+                                    break;
+                                }
+                                tracing::debug!(
+                                    event = "ws_relay_upstream_close_answer_failed",
+                                    error = %e,
+                                    "ws_relay_upstream_close_answer_failed"
+                                );
+                            }
                         }
                         upstream_done = true;
                         if close_grace_deadline.is_none() {
@@ -1120,7 +1301,7 @@ pub async fn relay_websocket_frames<C, U>(
                             break;
                         }
                         let msg = build_ws_message(session_id, req.direction, &frame);
-                        send_capture_message(ws_sender, session_id, req.direction, msg).await;
+                        send_capture_message(ws_sender, capture_budget, msg).await;
                     }
                     None => {
                         // Injection channel closed; stop listening for injects
@@ -1142,7 +1323,12 @@ pub async fn relay_websocket_frames<C, U>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::time::sleep;
 
     #[test]
     fn opcode_round_trip() {
@@ -1158,6 +1344,7 @@ mod tests {
     // WsCaptureSend deadline instead of parking forever.
     #[tokio::test]
     async fn send_capture_message_drops_the_frame_when_the_channel_is_stalled() {
+        let _ws_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
         let (sender, receiver) = tokio::sync::mpsc::channel::<WsMessageData>(1);
         // Occupy the single slot so the next send would park.
         let filler = build_ws_message(
@@ -1191,12 +1378,71 @@ mod tests {
             },
         );
         // Must return (not hang) and drop the stalled frame.
-        send_capture_message(&sender, "sess-1", WsDirection::ClientToServer, stalled).await;
+        send_capture_message(&sender, None, stalled).await;
         assert_eq!(
             receiver.len(),
             1,
             "the stalled frame must be dropped, not queued"
         );
+    }
+
+    // P0-3: with a capture byte budget, a full channel still keeps the
+    // bounded WsCaptureSend wait (budget was available), and a timed-out send
+    // must release the bytes it reserved before waiting.
+    #[tokio::test]
+    async fn send_capture_message_with_budget_bounds_full_queue_and_releases_bytes() {
+        let _ws_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        const LIMIT: usize = 1_000_000;
+        let _guard = crate::override_timeout_for_test(
+            crate::TimeoutKind::WsCaptureSend,
+            Duration::from_millis(100),
+        );
+        let budget = crate::capture_budget::CaptureBudget::new(LIMIT);
+        let (sender, mut receiver) = mpsc::channel::<WsMessageData>(1);
+        let filler = build_ws_message(
+            "filler",
+            WsDirection::ClientToServer,
+            &WsFrame {
+                fin: true,
+                opcode: WsOpcode::Text,
+                mask: false,
+                payload: b"first".to_vec(),
+            },
+        );
+        sender
+            .send(filler)
+            .await
+            .expect("channel has capacity for the filler");
+
+        let stalled = build_ws_message(
+            "sess-budget-full",
+            WsDirection::ClientToServer,
+            &WsFrame {
+                fin: true,
+                opcode: WsOpcode::Text,
+                mask: false,
+                payload: b"second".to_vec(),
+            },
+        );
+        let started = std::time::Instant::now();
+        send_capture_message(&sender, Some(&budget), stalled).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(1),
+            "budget-available queue-full send must keep the bounded WsCaptureSend wait, took {elapsed:?}"
+        );
+        assert_eq!(
+            receiver.len(),
+            1,
+            "the stalled frame must be dropped, not queued"
+        );
+        assert_eq!(
+            budget.available_bytes(),
+            LIMIT,
+            "a timed-out budgeted send must release its reserved bytes"
+        );
+        let _ = receiver.recv().await;
     }
 
     // M-12 guard: a disconnected capture consumer resolves immediately
@@ -1216,7 +1462,7 @@ mod tests {
                 payload: b"x".to_vec(),
             },
         );
-        send_capture_message(&sender, "sess-1", WsDirection::ServerToClient, message).await;
+        send_capture_message(&sender, None, message).await;
         assert!(sender.is_closed());
     }
 
@@ -2150,5 +2396,587 @@ mod tests {
 
         relay_task.abort();
         let _ = client_outer;
+    }
+
+    // -----------------------------------------------------------------------
+    // P0-2: bounded, progress-aware WebSocket relay writes
+    // -----------------------------------------------------------------------
+
+    /// Encode a short unmasked client->proxy text frame (payload <= 125 bytes).
+    fn raw_unmasked_text_frame(payload_len: usize) -> Vec<u8> {
+        assert!(payload_len <= 125, "helper only encodes short frames");
+        let mut bytes = vec![0x81, payload_len as u8];
+        bytes.extend(std::iter::repeat_n(b'x', payload_len));
+        bytes
+    }
+
+    /// Upstream whose write half accepts frames but never completes
+    /// `shutdown()` (e.g. a pending FIN / close_notify when the peer stopped
+    /// reading). The relay must not park in the half-close path.
+    struct ShutdownStalledUpstream;
+
+    impl AsyncRead for ShutdownStalledUpstream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for ShutdownStalledUpstream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_ends_when_upstream_stops_reading_client_frames() {
+        // The client sends a 100-byte text frame; forwarding it masked needs
+        // 2 + 4 + 100 bytes. The upstream only buffers 16 bytes and never
+        // reads, so before P0-2 the relay's select! branch body parked in
+        // write_all forever (holding the connection permit). The relay runs in
+        // its own task holding a connection-slot permit (mirroring the
+        // ws_upgrade relay task) so we can assert the task/permit are released.
+        let _ws_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _idle = crate::override_timeout_for_test(
+            crate::TimeoutKind::WsFrameIdle,
+            Duration::from_millis(150),
+        );
+
+        let (mut client_outer, mut client_inner) = tokio::io::duplex(256);
+        let (upstream_outer, mut upstream_inner) = tokio::io::duplex(16);
+        client_outer
+            .write_all(&raw_unmasked_text_frame(100))
+            .await
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel::<WsMessageData>(16);
+        let mut inject_rx = mpsc::channel::<WsInjectRequest>(WS_INJECT_CHANNEL_CAPACITY).1;
+
+        let started = std::time::Instant::now();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let relay_task = tokio::spawn(async move {
+            let _permit = permit;
+            relay_websocket_frames(
+                &mut client_inner,
+                &mut upstream_inner,
+                "sess-write-stall-upstream",
+                &tx,
+                &mut inject_rx,
+            )
+            .await;
+        });
+        let result = tokio::time::timeout(Duration::from_secs(2), relay_task).await;
+        let elapsed = started.elapsed();
+
+        // Hold both outer handles open for the duration so the relay cannot
+        // end early via a clean EOF; only the stalled write can end it.
+        let _ = client_outer;
+        let _ = upstream_outer;
+
+        assert!(
+            result.is_ok(),
+            "relay must not hang when the upstream stops reading client frames"
+        );
+        assert!(result.unwrap().is_ok(), "relay task must not panic");
+        assert!(
+            elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(1),
+            "stalled write must end the relay within the write-stall bound, took {elapsed:?}"
+        );
+        assert_eq!(
+            semaphore.available_permits(),
+            1,
+            "the connection-slot permit must be released once the relay task returns"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_ends_when_client_stops_reading_upstream_frames() {
+        // Mirror of the previous test: the upstream sends a server->client
+        // frame, the client only buffers 16 bytes and never reads. The relay
+        // must return within the bounded write window instead of parking in
+        // forward_raw_frame.
+        let _ws_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _idle = crate::override_timeout_for_test(
+            crate::TimeoutKind::WsFrameIdle,
+            Duration::from_millis(150),
+        );
+
+        let (client_outer, mut client_inner) = tokio::io::duplex(16);
+        let (mut upstream_outer, mut upstream_inner) = tokio::io::duplex(256);
+        upstream_outer
+            .write_all(&raw_unmasked_text_frame(100))
+            .await
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel::<WsMessageData>(16);
+        let mut inject_rx = mpsc::channel::<WsInjectRequest>(WS_INJECT_CHANNEL_CAPACITY).1;
+
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_websocket_frames(
+                &mut client_inner,
+                &mut upstream_inner,
+                "sess-write-stall-client",
+                &tx,
+                &mut inject_rx,
+            ),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        let _ = client_outer;
+        let _ = upstream_outer;
+
+        assert!(
+            result.is_ok(),
+            "relay must not hang when the client stops reading upstream frames"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(1),
+            "stalled write must end the relay within the write-stall bound, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_ends_when_close_frame_forward_write_stalls() {
+        // Client sends a legitimate Close frame; the relay forwards it masked
+        // (2 + 4 + 2 = 8 bytes) to an upstream that buffers only 4 bytes and
+        // never reads. The close-frame write must also be bounded: before
+        // P0-2 this `let _ = forward_raw_frame(...).await` sat in write_all
+        // before the grace deadline was even armed.
+        let _ws_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _idle = crate::override_timeout_for_test(
+            crate::TimeoutKind::WsFrameIdle,
+            Duration::from_millis(150),
+        );
+
+        let (mut client_outer, mut client_inner) = tokio::io::duplex(64);
+        let (upstream_outer, mut upstream_inner) = tokio::io::duplex(4);
+        // Close(1000), unmasked as a client frame enters the proxy.
+        client_outer
+            .write_all(&[0x88, 0x02, 0x03, 0xE8])
+            .await
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel::<WsMessageData>(16);
+        let mut inject_rx = mpsc::channel::<WsInjectRequest>(WS_INJECT_CHANNEL_CAPACITY).1;
+
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_websocket_frames(
+                &mut client_inner,
+                &mut upstream_inner,
+                "sess-close-write-stall",
+                &tx,
+                &mut inject_rx,
+            ),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        let _ = client_outer;
+        let _ = upstream_outer;
+
+        assert!(
+            result.is_ok(),
+            "relay must not hang forwarding a Close frame to a non-reading peer"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(1),
+            "stalled Close forward must end the relay within the write-stall bound, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_ends_when_protocol_error_close_answer_stalls() {
+        // A protocol violation makes the relay synthesize Close(1002) toward
+        // the violating peer. That write is inside the select! branch body as
+        // well; if the offending peer has stopped reading, it must be bounded
+        // (previously `let _ = write_ws_frame(...).await` could park forever).
+        let _ws_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _idle = crate::override_timeout_for_test(
+            crate::TimeoutKind::WsFrameIdle,
+            Duration::from_millis(150),
+        );
+
+        // 0x83 = FIN + reserved opcode 3 → protocol error. Two bytes fit the
+        // tiny destination buffer, but the Close(1002) answer (4 unmasked bytes
+        // toward the client, 8 masked bytes toward upstream) cannot.
+        for offender_is_client in [true, false] {
+            let (client_cap, upstream_cap) = if offender_is_client { (2, 64) } else { (64, 4) };
+            let (mut client_outer, mut client_inner) = tokio::io::duplex(client_cap);
+            let (mut upstream_outer, mut upstream_inner) = tokio::io::duplex(upstream_cap);
+            if offender_is_client {
+                client_outer.write_all(&[0x83, 0x00]).await.unwrap();
+            } else {
+                upstream_outer.write_all(&[0x83, 0x00]).await.unwrap();
+            }
+
+            let (tx, _rx) = mpsc::channel::<WsMessageData>(16);
+            let mut inject_rx = mpsc::channel::<WsInjectRequest>(WS_INJECT_CHANNEL_CAPACITY).1;
+
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                relay_websocket_frames(
+                    &mut client_inner,
+                    &mut upstream_inner,
+                    "sess-close-answer-stall",
+                    &tx,
+                    &mut inject_rx,
+                ),
+            )
+            .await;
+            let elapsed = started.elapsed();
+
+            let _ = (client_outer, upstream_outer);
+
+            assert!(
+                result.is_ok(),
+                "relay must not hang writing Close(1002) (offender_is_client={offender_is_client})"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(1),
+                "stalled Close(1002) answer must be bounded (offender_is_client={offender_is_client}), took {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_ends_when_half_close_shutdown_stalls() {
+        // Client sends Close; the upstream write half accepts the forwarded
+        // Close frame but its shutdown never completes. The relay must bound
+        // the shutdown instead of parking in `shutdown().await` forever after
+        // the Close has already been forwarded.
+        let _ws_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _idle = crate::override_timeout_for_test(
+            crate::TimeoutKind::WsFrameIdle,
+            Duration::from_millis(150),
+        );
+
+        let (mut client_outer, mut client_inner) = tokio::io::duplex(64);
+        client_outer
+            .write_all(&[0x88, 0x02, 0x03, 0xE8])
+            .await
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel::<WsMessageData>(16);
+        let mut inject_rx = mpsc::channel::<WsInjectRequest>(WS_INJECT_CHANNEL_CAPACITY).1;
+
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_websocket_frames(
+                &mut client_inner,
+                &mut ShutdownStalledUpstream,
+                "sess-shutdown-stall",
+                &tx,
+                &mut inject_rx,
+            ),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        let _ = client_outer;
+
+        assert!(
+            result.is_ok(),
+            "relay must not hang when a WS half-close shutdown stalls"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(1),
+            "stalled WS shutdown must end the relay within the write-stall bound, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_ends_when_injected_frame_write_stalls() {
+        // Injected frames are written synchronously inside the select! branch
+        // body too. Both directions must be bounded when the destination peer
+        // has stopped reading.
+        let _ws_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _idle = crate::override_timeout_for_test(
+            crate::TimeoutKind::WsFrameIdle,
+            Duration::from_millis(150),
+        );
+
+        for direction in [WsDirection::ClientToServer, WsDirection::ServerToClient] {
+            // Shrink ONLY the destination's buffer: the injected 100-byte
+            // frame cannot fit, and nobody reads that side.
+            let (client_cap, upstream_cap) = match direction {
+                WsDirection::ClientToServer => (256, 16),
+                WsDirection::ServerToClient => (16, 256),
+            };
+            let (client_outer, mut client_inner) = tokio::io::duplex(client_cap);
+            let (upstream_outer, mut upstream_inner) = tokio::io::duplex(upstream_cap);
+
+            let (tx, _rx) = mpsc::channel::<WsMessageData>(16);
+            let (inject_tx, mut inject_rx) =
+                mpsc::channel::<WsInjectRequest>(WS_INJECT_CHANNEL_CAPACITY);
+            inject_tx
+                .send(WsInjectRequest {
+                    direction,
+                    opcode: WsOpcode::Text,
+                    payload: "x".repeat(100),
+                    fin: true,
+                })
+                .await
+                .unwrap();
+            drop(inject_tx);
+
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                relay_websocket_frames(
+                    &mut client_inner,
+                    &mut upstream_inner,
+                    "sess-inject-write-stall",
+                    &tx,
+                    &mut inject_rx,
+                ),
+            )
+            .await;
+            let elapsed = started.elapsed();
+
+            let _ = (client_outer, upstream_outer);
+
+            assert!(
+                result.is_ok(),
+                "relay must not hang when an injected {direction:?} frame write stalls"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(1),
+                "stalled injected write toward {direction:?} must be bounded, took {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_survives_slow_progressing_frame_write() {
+        // P0-2 + H4 I1: the upstream drains 4 bytes every 20ms while the
+        // write-stall window is 120ms. Forwarding the masked 106-byte frame
+        // takes ~400ms (over 3x the window), yet every write makes progress
+        // inside the window. A naive "whole frame must finish within the
+        // idle timeout" bound would cut the connection off mid-frame; the
+        // relay must deliver the complete frame and not classify it as idle.
+        let _ws_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _idle = crate::override_timeout_for_test(
+            crate::TimeoutKind::WsFrameIdle,
+            Duration::from_millis(120),
+        );
+
+        let (mut client_outer, mut client_inner) = tokio::io::duplex(256);
+        let (upstream_outer, mut upstream_inner) = tokio::io::duplex(32);
+        const PAYLOAD: usize = 100;
+        // Masked client->upstream frame: 2-byte header + 4-byte mask key + payload.
+        const EXPECTED: usize = 2 + 4 + PAYLOAD;
+        client_outer
+            .write_all(&raw_unmasked_text_frame(PAYLOAD))
+            .await
+            .unwrap();
+
+        let received = Arc::new(AtomicUsize::new(0));
+        let received_reader = Arc::clone(&received);
+        let reader = tokio::spawn(async move {
+            let mut upstream_outer = upstream_outer;
+            let mut buf = [0u8; 4];
+            let mut count = 0usize;
+            while count < EXPECTED {
+                match upstream_outer.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        count += n;
+                        received_reader.store(count, Ordering::SeqCst);
+                        if count < EXPECTED {
+                            sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let (tx, _rx) = mpsc::channel::<WsMessageData>(16);
+        let mut inject_rx = mpsc::channel::<WsInjectRequest>(WS_INJECT_CHANNEL_CAPACITY).1;
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            relay_websocket_frames(
+                &mut client_inner,
+                &mut upstream_inner,
+                "sess-slow-write",
+                &tx,
+                &mut inject_rx,
+            ),
+        )
+        .await;
+
+        let reader_finished = tokio::time::timeout(Duration::from_secs(2), reader).await;
+        let _ = client_outer;
+
+        assert!(
+            result.is_ok(),
+            "relay must not hang with a slow but progressing WS peer"
+        );
+        assert!(
+            reader_finished.is_ok(),
+            "slow WS reader should finish after the relay exits"
+        );
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            EXPECTED,
+            "the complete frame must reach the slow peer; a naive whole-write timeout truncates it"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // P0-3: WS capture admission through the shared capture byte budget
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn relay_with_capture_budget_admits_message_and_receiver_releases_bytes() {
+        use crate::capture_budget::{capture_cost_ws_message, CaptureBudget, CaptureReceiver};
+
+        const LIMIT: usize = 1_000_000;
+        let budget = Arc::new(CaptureBudget::new(LIMIT));
+        let (mut client_outer, mut client_inner) = tokio::io::duplex(256);
+        let (mut upstream_outer, mut upstream_inner) = tokio::io::duplex(256);
+        client_outer
+            .write_all(&raw_unmasked_text_frame(5))
+            .await
+            .unwrap();
+        // Close the client write side so the relay can end after this frame.
+        client_outer.shutdown().await.unwrap();
+
+        let (tx, rx) = mpsc::channel::<WsMessageData>(16);
+        let mut rx = CaptureReceiver::new(rx, Some(Arc::clone(&budget)), capture_cost_ws_message);
+        let mut inject_rx = mpsc::channel::<WsInjectRequest>(WS_INJECT_CHANNEL_CAPACITY).1;
+
+        let budget_for_relay = Arc::clone(&budget);
+        let relay_task = tokio::spawn(async move {
+            relay_websocket_frames_with_budget(
+                &mut client_inner,
+                &mut upstream_inner,
+                "sess-budget-admit",
+                &tx,
+                Some(budget_for_relay.as_ref()),
+                &mut inject_rx,
+            )
+            .await;
+        });
+
+        // Forwarded masked frame: 2-byte header + 4-byte mask key + 5-byte payload.
+        let mut forwarded = [0u8; 11];
+        timeout(
+            Duration::from_secs(2),
+            upstream_outer.read_exact(&mut forwarded),
+        )
+        .await
+        .expect("relay must forward the frame promptly")
+        .expect("forwarded frame bytes");
+        // Let the relay's upstream read observe EOF and finish.
+        upstream_outer.shutdown().await.unwrap();
+        timeout(Duration::from_secs(2), relay_task)
+            .await
+            .expect("relay task must finish")
+            .expect("relay task must not panic");
+
+        assert!(
+            budget.available_bytes() < LIMIT,
+            "capture admission must reserve payload bytes until the receiver takes the message"
+        );
+        let message = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("captured message must be queued")
+            .expect("capture receiver still open");
+        assert_eq!(message.payload_text.as_deref(), Some("xxxxx"));
+        assert_eq!(
+            budget.available_bytes(),
+            LIMIT,
+            "CaptureReceiver::recv must release the message's reserved bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_with_capture_budget_exhausted_still_forwards_frames() {
+        use crate::capture_budget::CaptureBudget;
+
+        // One byte of budget cannot admit any WS message: admission must drop
+        // the capture immediately (no WsCaptureSend 2s wait) and forwarding
+        // must continue unaffected.
+        let budget = Arc::new(CaptureBudget::new(1));
+        let (mut client_outer, mut client_inner) = tokio::io::duplex(256);
+        let (mut upstream_outer, mut upstream_inner) = tokio::io::duplex(256);
+        client_outer
+            .write_all(&raw_unmasked_text_frame(5))
+            .await
+            .unwrap();
+        client_outer.shutdown().await.unwrap();
+
+        let (tx, rx) = mpsc::channel::<WsMessageData>(16);
+        let mut inject_rx = mpsc::channel::<WsInjectRequest>(WS_INJECT_CHANNEL_CAPACITY).1;
+
+        let started = std::time::Instant::now();
+        let budget_for_relay = Arc::clone(&budget);
+        let relay_task = tokio::spawn(async move {
+            relay_websocket_frames_with_budget(
+                &mut client_inner,
+                &mut upstream_inner,
+                "sess-budget-exhausted",
+                &tx,
+                Some(budget_for_relay.as_ref()),
+                &mut inject_rx,
+            )
+            .await;
+        });
+
+        // The 1s upper bound is deliberately below the default 2s
+        // WsCaptureSend wait: budget exhaustion must not wait at all.
+        let mut forwarded = [0u8; 11];
+        timeout(
+            Duration::from_secs(1),
+            upstream_outer.read_exact(&mut forwarded),
+        )
+        .await
+        .expect("capture budget exhaustion must not block frame forwarding")
+        .expect("forwarded frame bytes");
+        upstream_outer.shutdown().await.unwrap();
+        timeout(Duration::from_secs(1), relay_task)
+            .await
+            .expect("relay task must finish")
+            .expect("relay task must not panic");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "budget-exhausted WS capture must drop immediately (not wait WsCaptureSend), took {elapsed:?}"
+        );
+        assert_eq!(
+            rx.len(),
+            0,
+            "the frame must be dropped before enqueueing when the budget is exhausted"
+        );
+        assert_eq!(
+            budget.available_bytes(),
+            1,
+            "a rejected admission must not consume any budget"
+        );
     }
 }

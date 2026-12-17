@@ -106,13 +106,11 @@ async fn send_ws_upstream_error_session(
         error,
     )));
 
-    if ctx.session_sender.send(detail).await.is_err() {
-        tracing::debug!(
-            event = "session_send_dropped",
-            reason = "receiver_disconnected",
-            "session_send_dropped"
-        );
-    }
+    crate::capture_budget::log_capture_send_result(
+        "session_send_dropped",
+        ctx.send_session(detail, crate::capture_budget::CaptureSendMode::Terminal)
+            .await,
+    );
 
     tracing::error!(
         event = "ws_upstream_error",
@@ -641,13 +639,11 @@ pub(crate) async fn handle_ws_upgrade_via_hyper(
         );
         detail.summary.size_bytes = body_length;
 
-        if ctx.session_sender.send(detail).await.is_err() {
-            tracing::debug!(
-                event = "session_send_dropped",
-                reason = "receiver_disconnected",
-                "session_send_dropped"
-            );
-        }
+        crate::capture_budget::log_capture_send_result(
+            "session_send_dropped",
+            ctx.send_session(detail, crate::capture_budget::CaptureSendMode::Terminal)
+                .await,
+        );
 
         return Ok(response);
     }
@@ -678,13 +674,11 @@ pub(crate) async fn handle_ws_upgrade_via_hyper(
             // session sent at stage 4 does not linger forever.
             detail.summary.status_code = StatusCode::SERVICE_UNAVAILABLE.as_u16();
             detail.summary.response_mime_type = None;
-            if ctx.session_sender.send(detail).await.is_err() {
-                tracing::debug!(
-                    event = "session_send_dropped",
-                    reason = "receiver_disconnected",
-                    "session_send_dropped"
-                );
-            }
+            crate::capture_budget::log_capture_send_result(
+                "session_send_dropped",
+                ctx.send_session(detail, crate::capture_budget::CaptureSendMode::Terminal)
+                    .await,
+            );
             let message = "The proxy is at its connection limit; try again later.";
             return Ok(crate::http_proxy::build_plain_text_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -743,15 +737,14 @@ pub(crate) async fn handle_ws_upgrade_via_hyper(
     // M-low: a dropped session send on the 101 success path used to be
     // swallowed silently (the other send sites log session_send_dropped) —
     // the WS session then vanished from the capture list with no trace.
-    if ctx.session_sender.send(detail).await.is_err() {
-        tracing::debug!(
-            event = "session_send_dropped",
-            reason = "receiver_disconnected",
-            "session_send_dropped"
-        );
-    }
+    crate::capture_budget::log_capture_send_result(
+        "session_send_dropped",
+        ctx.send_session(detail, crate::capture_budget::CaptureSendMode::Terminal)
+            .await,
+    );
 
     let ws_message_sender = ctx.ws_message_sender.clone();
+    let ws_capture_budget = ctx.capture_budget.clone();
     let event_emitter = ctx.event_emitter.clone();
 
     // Spawn background task for bidirectional relay.
@@ -782,11 +775,12 @@ pub(crate) async fn handle_ws_upgrade_via_hyper(
         let mut client = hyper_util::rt::TokioIo::new(client_io);
         let mut upstream = OwnedPrefixedStream::new(leftover_bytes, upstream);
 
-        crate::ws::relay_websocket_frames(
+        crate::ws::relay_websocket_frames_with_budget(
             &mut client,
             &mut upstream,
             &session_id_for_relay,
             &ws_message_sender,
+            ws_capture_budget.as_deref(),
             &mut inject_rx,
         )
         .await;
@@ -1954,6 +1948,7 @@ mod tests {
             mode: ConnectionMode::PlainHttp,
             client_addr: "127.0.0.1:0".parse().unwrap(),
             session_sender,
+            capture_budget: None,
             ws_message_sender: ws_sender,
             rewrite_manager: None,
             map_manager: None,
