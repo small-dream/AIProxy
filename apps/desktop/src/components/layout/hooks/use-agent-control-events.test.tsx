@@ -218,4 +218,59 @@ describe("useAgentControlEvents", () => {
       "appShell.agentControlStartCapture",
     );
   });
+
+  it("skips malformed replayed and live events with a warning and keeps handling valid ones", async () => {
+    const queryClient = new QueryClient();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries").mockResolvedValue();
+    const malformedReplay = {
+      eventId: "bad-replay",
+      timestamp: "2026-10-26T00:00:00Z",
+      method: "startCapture",
+      ok: "yes",
+      durationMs: 12,
+    } as unknown as AgentControlActionEvent;
+    eventMocks.recentEvents = [malformedReplay];
+    const wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    renderHook(() => useAgentControlEvents(), { wrapper });
+    await waitFor(() => expect(eventMocks.handler).toBeTypeOf("function"));
+
+    act(() => {
+      eventMocks.handler?.({
+        eventId: "bad-live",
+        timestamp: "",
+        method: "startCapture",
+        ok: true,
+        durationMs: 12,
+      } as unknown as AgentControlActionEvent);
+    });
+
+    await waitFor(() =>
+      expect(
+        window.__AIPROXY_DEV_LOGS__?.filter(
+          (entry) =>
+            entry.component === "events" && entry.event === "agent_control_action_parse_failed",
+        ),
+      ).toHaveLength(2),
+    );
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(useNotificationStore.getState().queue).toHaveLength(0);
+
+    act(() => {
+      eventMocks.handler?.({
+        eventId: "good-live",
+        timestamp: "2026-10-26T00:00:01Z",
+        actionSummary: "Start capture",
+        durationMs: 12,
+        errorCode: null,
+        method: "startCapture",
+        ok: true,
+      });
+    });
+
+    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(10));
+    expect(useNotificationStore.getState().queue).toHaveLength(1);
+  });
 });

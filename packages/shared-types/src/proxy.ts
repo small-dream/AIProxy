@@ -1,4 +1,10 @@
-import { AppError, DEFAULT_PROXY_PORT, DEFAULT_WORKSPACE_ID } from "./common";
+import {
+  createContractError,
+  DEFAULT_PROXY_PORT,
+  DEFAULT_WORKSPACE_ID,
+  isRecord,
+  previewContractPayload,
+} from "./common";
 
 export type ProxyStatus = {
   running: boolean;
@@ -35,110 +41,93 @@ export function createDefaultProxyStatus(): ProxyStatus {
 }
 
 export function isProxyStatus(value: unknown): value is ProxyStatus {
-  if (typeof value !== "object" || value === null) {
-    return false;
-  }
+  return proxyStatusIssue(value) === null;
+}
 
-  const candidate = value as Partial<ProxyStatus> & {
-    activeWorkspaceId?: string | null;
-    startedAt?: string | null;
-  };
-
-  if (typeof candidate.running !== "boolean") {
-    return false;
-  }
-
+function proxyStatusIssue(value: unknown): string | null {
+  if (!isRecord(value)) return "expected an object";
+  if (typeof value.running !== "boolean") return "running must be a boolean";
   if (
-    typeof candidate.port !== "number" ||
-    !Number.isInteger(candidate.port) ||
-    candidate.port <= 0 ||
-    candidate.port > 65535
+    typeof value.port !== "number" ||
+    !Number.isInteger(value.port) ||
+    value.port <= 0 ||
+    value.port > 65535
   ) {
-    return false;
+    return "port must be an integer between 1 and 65535";
   }
-
+  if (typeof value.sslEnabled !== "boolean") return "sslEnabled must be a boolean";
+  if (typeof value.systemProxyEnabled !== "boolean") {
+    return "systemProxyEnabled must be a boolean";
+  }
   if (
-    typeof candidate.sslEnabled !== "boolean" ||
-    typeof candidate.systemProxyEnabled !== "boolean"
+    value.http2Enabled !== undefined &&
+    value.http2Enabled !== null &&
+    typeof value.http2Enabled !== "boolean"
   ) {
-    return false;
+    return "http2Enabled must be a boolean, null, or omitted";
   }
-
+  for (const key of ["activeWorkspaceId", "startedAt", "systemProxyRecoveryWarning"] as const) {
+    if (value[key] !== undefined && value[key] !== null && typeof value[key] !== "string") {
+      return `${key} must be a string, null, or omitted`;
+    }
+  }
   if (
-    candidate.activeWorkspaceId !== undefined &&
-    candidate.activeWorkspaceId !== null &&
-    typeof candidate.activeWorkspaceId !== "string"
+    value.launchSource !== undefined &&
+    value.launchSource !== null &&
+    value.launchSource !== "user" &&
+    value.launchSource !== "agent"
   ) {
-    return false;
+    return 'launchSource must be "user", "agent", null, or omitted';
   }
-
-  if (
-    candidate.startedAt !== undefined &&
-    candidate.startedAt !== null &&
-    typeof candidate.startedAt !== "string"
-  ) {
-    return false;
-  }
-
-  if (
-    candidate.systemProxyRecoveryWarning !== undefined &&
-    candidate.systemProxyRecoveryWarning !== null &&
-    typeof candidate.systemProxyRecoveryWarning !== "string"
-  ) {
-    return false;
-  }
-
-  if (
-    candidate.launchSource !== undefined &&
-    candidate.launchSource !== null &&
-    candidate.launchSource !== "user" &&
-    candidate.launchSource !== "agent"
-  ) {
-    return false;
-  }
-
-  return true;
+  return null;
 }
 
 export function parseProxyStatus(value: unknown): ProxyStatus {
-  if (isProxyStatus(value)) {
-    const candidate = value as ProxyStatus & {
-      activeWorkspaceId?: string | null;
-      startedAt?: string | null;
-      http2Enabled?: boolean | null;
-    };
-
+  const issue = proxyStatusIssue(value);
+  if (issue === null && isRecord(value)) {
     return {
-      port: candidate.port,
-      running: candidate.running,
-      sslEnabled: candidate.sslEnabled,
-      systemProxyEnabled: candidate.systemProxyEnabled,
-      ...(candidate.activeWorkspaceId !== null && candidate.activeWorkspaceId !== undefined
-        ? { activeWorkspaceId: candidate.activeWorkspaceId }
+      port: value.port as number,
+      running: value.running as boolean,
+      sslEnabled: value.sslEnabled as boolean,
+      systemProxyEnabled: value.systemProxyEnabled as boolean,
+      ...(typeof value.activeWorkspaceId === "string"
+        ? { activeWorkspaceId: value.activeWorkspaceId }
         : {}),
-      ...(candidate.startedAt !== null && candidate.startedAt !== undefined
-        ? { startedAt: candidate.startedAt }
+      ...(typeof value.startedAt === "string" ? { startedAt: value.startedAt } : {}),
+      ...(typeof value.systemProxyRecoveryWarning === "string"
+        ? { systemProxyRecoveryWarning: value.systemProxyRecoveryWarning }
         : {}),
-      ...(candidate.systemProxyRecoveryWarning !== null &&
-      candidate.systemProxyRecoveryWarning !== undefined
-        ? { systemProxyRecoveryWarning: candidate.systemProxyRecoveryWarning }
-        : {}),
-      ...(candidate.http2Enabled !== null && candidate.http2Enabled !== undefined
-        ? { http2Enabled: candidate.http2Enabled }
-        : {}),
-      ...(candidate.launchSource !== null && candidate.launchSource !== undefined
-        ? { launchSource: candidate.launchSource }
+      ...(typeof value.http2Enabled === "boolean" ? { http2Enabled: value.http2Enabled } : {}),
+      ...(value.launchSource === "user" || value.launchSource === "agent"
+        ? { launchSource: value.launchSource }
         : {}),
     };
   }
 
-  throw {
-    code: "INVALID_PROXY_STATUS",
-    message: "The proxy status payload does not match the shared contract.",
-    details: {
-      payload: value,
+  throw createContractError(
+    "INVALID_PROXY_STATUS",
+    `The proxy status payload does not match the shared contract: ${issue ?? "expected an object"}.`,
+    {
+      issue: issue ?? "expected an object",
+      payloadPreview: previewContractPayload(value),
     },
-  } satisfies AppError;
+  );
+}
+
+/** Validate the string list returned by `get_local_ip` (P1-8). */
+export function parseLocalIps(value: unknown): string[] {
+  if (Array.isArray(value) && value.every((entry) => typeof entry === "string")) {
+    return value;
+  }
+
+  throw createContractError(
+    "INVALID_LOCAL_IPS",
+    "Local IP list payload failed validation: expected an array of strings.",
+    {
+      issue: "expected an array of strings",
+      payloadPreview: previewContractPayload(value),
+    },
+  );
 }
 
 export function normalizeStartProxyInput(input: StartProxyInput): StartProxyInput {

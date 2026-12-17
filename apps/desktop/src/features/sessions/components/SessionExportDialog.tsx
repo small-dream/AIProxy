@@ -12,19 +12,11 @@ import {
   Stack,
   Typography,
 } from "@mui/material";
-import { type QueryClient, useQueryClient } from "@tanstack/react-query";
-import { downloadTextFile } from "@/lib/download";
 import type { ExportScope, SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 
 import { useI18n } from "@/i18n";
-import { ensureSessionDetailContent } from "@/features/sessions/session-detail-content";
-import { SESSION_DETAIL_QUERY_KEY } from "@/features/sessions/use-session-detail";
-import {
-  buildHarArchive,
-  loadSessionDetailsBatched,
-  DEFAULT_EXPORT_CONTENT_OPTIONS,
-} from "../session-export.helpers";
+import { exportHarSessions } from "../session-export.helpers";
 
 export type SessionExportDialogScope = ExportScope | "host";
 export type SessionExportHostScope = {
@@ -54,7 +46,6 @@ export function SessionExportDialog({
   selectedSessionDetail,
 }: Props) {
   const { t } = useI18n();
-  const queryClient = useQueryClient();
   const [scope, setScope] = useState<SessionExportDialogScope>(
     initialScope ?? (selectedSession ? "selected" : "filtered"),
   );
@@ -107,22 +98,27 @@ export function SessionExportDialog({
     setIsExporting(true);
 
     try {
-      const details = await loadDetailsForScope({
+      const sessions = resolveExportScopeSessions({
         allSessions,
         filteredSessions,
-        queryClient,
         scope,
         selectedSession,
-        selectedSessionDetail,
         ...(hostScope ? { hostScope } : {}),
       });
-
-      await downloadTextFile(
-        `aiproxy-sessions-${Date.now()}.har`,
-        JSON.stringify(buildHarArchive(details), null, 2),
-        "application/json",
-        { revealInFolder: true },
-      );
+      // P1-6: shared bounded exporter — batches detail hydration, requests one
+      // body representation per direction, drops each batch after serializing
+      // it, and never writes the export bodies into the Query cache.
+      await exportHarSessions(sessions, {
+        fileName: `aiproxy-sessions-${Date.now()}.har`,
+        // The selected preview may already hold the full detail (or be a
+        // pending composed frame with no backend row yet). Seed it locally
+        // one-shot so the export neither refetches nor loses those bytes.
+        ...(scope === "selected" &&
+        selectedSession &&
+        selectedSessionDetail?.id === selectedSession.id
+          ? { initialDetails: [selectedSessionDetail] }
+          : {}),
+      });
       setFeedbackMessage(t("sessionsExport.messages.exportedHar"));
       onClose();
     } catch (error) {
@@ -330,42 +326,17 @@ function SessionScopePreview({ session }: { session: SessionSummary }) {
   );
 }
 
-async function loadDetailsForScope(props: {
+export function resolveExportScopeSessions(props: {
   allSessions: SessionSummary[];
   filteredSessions: SessionSummary[];
   hostScope?: SessionExportHostScope;
-  queryClient: QueryClient;
   scope: SessionExportDialogScope;
   selectedSession: SessionSummary | undefined;
-  selectedSessionDetail: SessionDetail | undefined;
-}) {
-  const {
-    allSessions,
-    filteredSessions,
-    hostScope,
-    queryClient,
-    scope,
-    selectedSession,
-    selectedSessionDetail,
-  } = props;
+}): SessionSummary[] {
+  const { allSessions, filteredSessions, hostScope, scope, selectedSession } = props;
 
   if (scope === "selected") {
-    if (!selectedSession) {
-      return [];
-    }
-
-    if (selectedSessionDetail && selectedSessionDetail.id === selectedSession.id) {
-      queryClient.setQueryData(
-        [SESSION_DETAIL_QUERY_KEY, selectedSession.id],
-        selectedSessionDetail,
-      );
-    }
-
-    return [
-      await ensureSessionDetailContent(queryClient, selectedSession.id, {
-        ...DEFAULT_EXPORT_CONTENT_OPTIONS,
-      }),
-    ];
+    return selectedSession ? [selectedSession] : [];
   }
 
   const summaries =
@@ -375,5 +346,5 @@ async function loadDetailsForScope(props: {
         ? filteredSessions
         : allSessions;
 
-  return loadSessionDetailsBatched(queryClient, summaries);
+  return summaries;
 }

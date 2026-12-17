@@ -26,6 +26,14 @@ type ComposeEditorState = {
   url: string;
   headers: HeaderEntry[];
   body: string;
+  /**
+   * True when a captured non-text (base64-only) request body was loaded.
+   * The body is shown read-only and sent unchanged from `bodyBase64`.
+   */
+  bodyReadOnly: boolean;
+  bodyBase64: string | undefined;
+  bodySizeBytes: number | undefined;
+  bodyMimeType: string | undefined;
   bodyType: BodyType;
   rawLanguage: RawLanguage;
   formDataEntries: HeaderEntry[];
@@ -44,6 +52,10 @@ type ComposeEditorState = {
   setActiveTab: (tab: "headers" | "body" | "query") => void;
   loadFromSession: (data: {
     bodyType?: BodyType;
+    bodyBase64?: string;
+    bodyReadOnly?: boolean;
+    bodySizeBytes?: number;
+    bodyMimeType?: string;
     formFiles?: FormFileEntry[];
     formDataEntries?: HeaderEntry[];
     method: string;
@@ -61,6 +73,10 @@ const INITIAL_STATE = {
   url: "",
   headers: [] as HeaderEntry[],
   body: "",
+  bodyReadOnly: false,
+  bodyBase64: undefined,
+  bodySizeBytes: undefined,
+  bodyMimeType: undefined,
   bodyType: "none" as BodyType,
   rawLanguage: "json" as RawLanguage,
   formDataEntries: [] as HeaderEntry[],
@@ -69,33 +85,50 @@ const INITIAL_STATE = {
   activeTab: "headers" as const,
 };
 
+// Any explicit body edit leaves read-only binary mode so stale base64 bytes can
+// never be sent alongside newly edited text/form content.
+const CLEAR_READ_ONLY_BINARY = {
+  bodyReadOnly: false,
+  bodyBase64: undefined,
+  bodySizeBytes: undefined,
+  bodyMimeType: undefined,
+} as const;
+
 export const useComposeEditorStore = create<ComposeEditorState>((set) => ({
   ...INITIAL_STATE,
   setMethod: (method) => set({ method }),
   setUrl: (url) => set({ url }),
   setHeaders: (headers) => set({ headers }),
-  setBody: (body) => set({ body }),
-  setBodyType: (bodyType) => set({ bodyType }),
+  setBody: (body) => set({ body, ...CLEAR_READ_ONLY_BINARY }),
+  setBodyType: (bodyType) => set({ bodyType, ...CLEAR_READ_ONLY_BINARY }),
   setRawLanguage: (rawLanguage) => set({ rawLanguage }),
-  setFormDataEntries: (formDataEntries) => set({ formDataEntries }),
-  setUrlEncodedEntries: (urlEncodedEntries) => set({ urlEncodedEntries }),
-  setFormFiles: (formFiles) => set({ formFiles }),
+  setFormDataEntries: (formDataEntries) => set({ formDataEntries, ...CLEAR_READ_ONLY_BINARY }),
+  setUrlEncodedEntries: (urlEncodedEntries) =>
+    set({ urlEncodedEntries, ...CLEAR_READ_ONLY_BINARY }),
+  setFormFiles: (formFiles) => set({ formFiles, ...CLEAR_READ_ONLY_BINARY }),
   setActiveTab: (activeTab) => set({ activeTab }),
   loadFromSession: (data) => {
-    const body = data.body ?? "";
-    const bodyType = data.bodyType ?? (body ? "raw" : "none");
+    // A base64-only captured body cannot be represented as editable text
+    // without corrupting it, so keep it read-only and preserve the exact bytes.
+    const bodyReadOnly = data.bodyReadOnly === true && data.bodyBase64 !== undefined;
+    const body = bodyReadOnly ? "" : (data.body ?? "");
+    const bodyType = bodyReadOnly ? "raw" : (data.bodyType ?? (body ? "raw" : "none"));
 
     return set({
       method: data.method,
       url: data.url,
       headers: [...data.headers],
       body,
+      bodyReadOnly,
+      bodyBase64: bodyReadOnly ? data.bodyBase64 : undefined,
+      bodySizeBytes: bodyReadOnly ? data.bodySizeBytes : undefined,
+      bodyMimeType: bodyReadOnly ? data.bodyMimeType : undefined,
       bodyType,
       rawLanguage: data.rawLanguage ?? "json",
       formDataEntries: data.formDataEntries ? [...data.formDataEntries] : [],
       urlEncodedEntries: data.urlEncodedEntries ? [...data.urlEncodedEntries] : [],
       formFiles: data.formFiles ? [...data.formFiles] : [],
-      activeTab: bodyType === "none" ? "headers" : "body",
+      activeTab: bodyReadOnly ? "body" : bodyType === "none" ? "headers" : "body",
     });
   },
   reset: () => set(INITIAL_STATE),

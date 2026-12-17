@@ -65,6 +65,7 @@ mod error;
 mod host_pattern;
 mod http_io;
 mod http_proxy;
+mod request_stream;
 mod rules;
 mod server;
 mod ssl_proxying;
@@ -179,8 +180,10 @@ pub(crate) use http_proxy::HttpProxyService;
 pub(crate) use rules::{
     apply_request_runtime_rules_with_snapshot, apply_request_script_rules, apply_request_throttle,
     apply_response_rewrite_rules_with_snapshot, apply_response_script_rules, capture_rule_snapshot,
-    evaluate_response_throttle, method_matches, pattern_matches, resolve_dns_override,
-    rule_stage_matches, throttle_response_body, throttle_selection_matches_stage,
-    RequestRuntimeOutcome, RuntimeRuleSnapshot, ThrottleRuntimeSelection,
+    evaluate_response_throttle, method_matches, pattern_matches, request_map_rule_matches,
+    request_rewrite_rules_match, request_script_rules_match, resolve_dns_override,
+    response_script_rules_match, rule_stage_matches, throttle_response_body,
+    throttle_selection_for_request, throttle_selection_matches_stage, RequestRuntimeOutcome,
+    RuntimeRuleSnapshot, ThrottleRuntimeSelection,
 };
 pub(crate) use types::{ParsedProxyRequest, UpstreamResponse};

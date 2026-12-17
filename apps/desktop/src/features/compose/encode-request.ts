@@ -3,6 +3,7 @@ import type { FormFileEntry, HeaderEntry, MultipartEntry } from "@aiproxy/shared
 import { substituteVariables } from "@/features/environments/use-environments";
 
 import { RAW_LANGUAGE_CONTENT_TYPE, URLENCODED_CONTENT_TYPE } from "./compose-editor.store";
+import { stripStaleBinaryReplayHeaders } from "@/lib/request-headers";
 import type { BodyType, RawLanguage } from "./types";
 
 /** Append a Content-Type header if one is not already present. */
@@ -13,6 +14,10 @@ export function ensureContentType(headers: HeaderEntry[], contentType: string): 
 
 export type ComposedRequestEncodingInput = {
   body: string;
+  /** When true, the body is a read-only captured binary payload. */
+  bodyReadOnly?: boolean;
+  /** Standard base64 raw bytes sent unchanged when `bodyReadOnly` is true. */
+  bodyBase64?: string;
   bodyType: BodyType;
   formDataEntries: HeaderEntry[];
   formFiles?: FormFileEntry[];
@@ -26,6 +31,7 @@ export type ComposedRequestEncoding = {
   headers: HeaderEntry[];
   multipartEntries?: MultipartEntry[];
   textBody?: string;
+  bodyBase64?: string;
   url: string;
 };
 
@@ -49,6 +55,18 @@ export function encodeComposedRequest(
   }));
   let textBody: string | undefined;
   let multipartEntries: MultipartEntry[] | undefined;
+
+  if (input.bodyReadOnly === true && input.bodyBase64 !== undefined) {
+    // Read-only bodies only come from captured, already-decoded session
+    // details: drop stale wire-encoding/checksum/framing headers. Ordinary
+    // user-composed requests never take this branch and keep their headers.
+    finalHeaders = stripStaleBinaryReplayHeaders(finalHeaders);
+    return {
+      headers: finalHeaders,
+      bodyBase64: input.bodyBase64,
+      url,
+    };
+  }
 
   switch (input.bodyType) {
     case "none":

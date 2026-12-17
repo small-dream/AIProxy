@@ -2,7 +2,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 import { useEffect } from "react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { I18nProvider } from "@/i18n";
 
@@ -14,6 +14,22 @@ import {
 import { SESSIONS_QUERY_KEY } from "./session-cache.helpers";
 import { useSessionContainerStore } from "./session-container.store";
 import { useSessionImportExport, type SessionImportExportState } from "./use-session-import-export";
+
+const exportCommandMocks = vi.hoisted(() => ({
+  getSessionDetail: vi.fn(),
+  getSessionDetailContent: vi.fn(),
+  isCapturedSessionNotFoundError: vi.fn(
+    (error: unknown) => (error as { code?: string } | null)?.code === "SESSION_NOT_FOUND",
+  ),
+}));
+
+vi.mock("@/services/commands/sessions", () => exportCommandMocks);
+
+const downloadMocks = vi.hoisted(() => ({
+  downloadTextFile: vi.fn(),
+}));
+
+vi.mock("@/lib/download", () => downloadMocks);
 
 function buildDetail(index: number): SessionDetail {
   const id = `har-${String(index).padStart(3, "0")}`;
@@ -119,6 +135,9 @@ beforeEach(() => {
   clearImportedSessions();
   useSessionContainerStore.getState().clearSessions();
   useSessionContainerStore.getState().init();
+  exportCommandMocks.getSessionDetail.mockReset();
+  exportCommandMocks.getSessionDetailContent.mockReset();
+  downloadMocks.downloadTextFile.mockReset().mockResolvedValue(undefined);
 });
 
 describe("HAR import derived cache consistency", () => {
@@ -225,5 +244,107 @@ describe("HAR import derived cache consistency", () => {
     const cached = queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY) ?? [];
     expect(cached.map((summary) => summary.id)).toEqual(["har-001", "har-002"]);
     expect(useSessionContainerStore.getState().activeSessionIds).toEqual(["har-001", "har-002"]);
+  });
+});
+
+describe("HAR export from the sessions page hook", () => {
+  it("exports without retaining hydrated detail bodies in QueryClient", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // A pre-existing cached detail must be left exactly as it was.
+    queryClient.setQueryData(["session-detail", "api-1"], { id: "api-1", marker: "pre-existing" });
+
+    exportCommandMocks.getSessionDetail.mockImplementation(async (sessionId: string) => ({
+      ...buildDetail(0),
+      id: sessionId,
+      summary: buildCapturedSummary(sessionId),
+      requestBody: {
+        mimeType: "text/plain",
+        sizeBytes: 3,
+        textDeferred: true,
+        base64Deferred: true,
+      },
+      responseBody: {
+        mimeType: "text/plain",
+        sizeBytes: 3,
+        textDeferred: true,
+        base64Deferred: true,
+      },
+    }));
+    exportCommandMocks.getSessionDetailContent.mockImplementation(
+      async (input: { sessionId: string }) => ({
+        sessionId: input.sessionId,
+        requestBody: { inlineText: "req", textDeferred: false },
+        responseBody: { inlineText: "res", textDeferred: false },
+      }),
+    );
+
+    const apiRef = renderHarness(queryClient);
+    act(() => {
+      apiRef.current!.handleExportSessions([
+        buildCapturedSummary("api-1"),
+        buildCapturedSummary("api-2"),
+      ]);
+    });
+
+    await waitFor(() => {
+      expect(downloadMocks.downloadTextFile).toHaveBeenCalledTimes(1);
+    });
+    const content = downloadMocks.downloadTextFile.mock.calls[0]?.[1] as string;
+    const archive = JSON.parse(content);
+    expect(archive.log.entries).toHaveLength(2);
+    expect(archive.log.entries[0].request.postData).toMatchObject({ text: "req" });
+    expect(archive.log.entries[1].response.content).toMatchObject({ text: "res" });
+
+    // Export must not populate the query cache with hydrated bodies (or merge
+    // them into an existing cached entry).
+    expect(queryClient.getQueryData(["session-detail", "api-1"])).toEqual({
+      id: "api-1",
+      marker: "pre-existing",
+    });
+    expect(queryClient.getQueryData(["session-detail", "api-2"])).toBeUndefined();
+    expect(queryClient.getQueryCache().findAll({ queryKey: ["session-detail"] })).toHaveLength(1);
+
+    expect(exportCommandMocks.getSessionDetailContent).toHaveBeenCalledTimes(2);
+    for (const call of exportCommandMocks.getSessionDetailContent.mock.calls) {
+      const request = call[0] as Record<string, unknown>;
+      expect(request).not.toHaveProperty("includeRawRequest");
+      expect(request).not.toHaveProperty("includeRawResponse");
+      expect(request).not.toHaveProperty("includeRequestBodyBase64");
+      expect(request).not.toHaveProperty("includeResponseBodyBase64");
+    }
+  });
+
+  it("reuses an already cached detail (pending frame) without refetching or rewriting it", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const summary: SessionSummary = {
+      ...buildCapturedSummary("pending-1"),
+      statusCode: 0,
+    };
+    const cachedDetail: SessionDetail = {
+      ...buildDetail(0),
+      id: "pending-1",
+      summary,
+      rawRequest: "POST /pending HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+      requestBody: { inlineText: "draft body", mimeType: "text/plain", sizeBytes: 10 },
+    };
+    queryClient.setQueryData(["session-detail", "pending-1"], cachedDetail);
+    exportCommandMocks.getSessionDetail.mockRejectedValue({ code: "SESSION_NOT_FOUND" });
+
+    const apiRef = renderHarness(queryClient);
+    act(() => {
+      apiRef.current!.handleExportSessions([summary]);
+    });
+
+    await waitFor(() => {
+      expect(downloadMocks.downloadTextFile).toHaveBeenCalledTimes(1);
+    });
+    expect(exportCommandMocks.getSessionDetail).not.toHaveBeenCalled();
+    expect(exportCommandMocks.getSessionDetailContent).not.toHaveBeenCalled();
+    const archive = JSON.parse(downloadMocks.downloadTextFile.mock.calls[0]?.[1] as string);
+    expect(archive.log.entries).toHaveLength(1);
+    expect(archive.log.entries[0].request.postData).toMatchObject({ text: "draft body" });
+    // The seed is read-only: the cache keeps the exact same detail object.
+    expect(queryClient.getQueryData(["session-detail", "pending-1"])).toBe(cachedDetail);
+    expect(queryClient.getQueryCache().findAll({ queryKey: ["session-detail"] })).toHaveLength(1);
   });
 });

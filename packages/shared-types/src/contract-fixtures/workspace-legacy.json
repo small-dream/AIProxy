@@ -1,0 +1,10 @@
+{
+  "id": "legacy-workspace",
+  "name": "Legacy",
+  "proxyPort": 8899,
+  "sslEnabled": true,
+  "systemProxyEnabled": false,
+  "storagePath": "/tmp/aiproxy-data",
+  "createdAt": "2026-01-01T00:00:00Z",
+  "updatedAt": "2026-01-01T00:00:00Z"
+}

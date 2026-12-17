@@ -1,9 +1,46 @@
 import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
-import type { QueryClient } from "@tanstack/react-query";
+import { mergeSessionDetailContent } from "@aiproxy/shared-types";
 
 import { generateCurlCommand } from "@/features/compose/curl-export";
-import { ensureSessionDetailContent } from "./session-detail-content";
+import { downloadTextFile } from "@/lib/download";
+import {
+  getSessionDetail,
+  getSessionDetailContent,
+  isCapturedSessionNotFoundError,
+} from "@/services/commands/sessions";
+
 import { getSessionProtocolMetadata } from "./session-protocol.helpers";
+
+/**
+ * P1-6 export budgets and batching.
+ *
+ * The former `loadSessionDetailsBatched` requested raw + text + base64 for both
+ * directions of every session and wrote all of them into the TanStack Query
+ * cache, then built one giant `SessionDetail[]` + HAR object + JSON string.
+ * The exporter now:
+ *
+ * - never asks for raw request/response text (HAR does not contain it);
+ * - requests one representation per body direction — inline text first, and
+ *   only falls back to base64 when the body is not renderable text — so the
+ *   same body never exists as text + base64 at once;
+ * - hydrates a bounded batch, serializes each entry to a JSON chunk, drops the
+ *   detail reference, and only then fetches the next batch, never touching the
+ *   Query cache;
+ * - clips bodies to a documented export budget (matching the 20 MiB capture
+ *   cap) and records a HAR `comment` whenever a body was cut or captured
+ *   truncated, instead of silently emitting a partial body.
+ *
+ * A future append-capable Tauri writer can consume `streamHarArchive` chunks
+ * directly (see the task report for the proposed command contract). Until then
+ * `exportHarSessions` accumulates the serialized chunks once, because the
+ * desktop `save_text_file` IPC accepts a single string.
+ */
+export const EXPORT_BATCH_SIZE = 5;
+
+/** Per-body budget applied to request and response bodies in an exported HAR. */
+export const HAR_EXPORT_BODY_BUDGET_BYTES = 20 * 1024 * 1024;
+
+const HAR_EXPORT_BODY_BUDGET_LABEL = "20 MiB";
 
 export function buildSessionSnapshot(details: SessionDetail[]) {
   return {
@@ -14,11 +51,15 @@ export function buildSessionSnapshot(details: SessionDetail[]) {
 }
 
 export function buildCurlCommand(detail: SessionDetail) {
+  // Compute the text body once instead of calling the helper twice in the
+  // conditional and the object literal.
+  const bodyText = getBodyText(detail.requestBody);
+
   return generateCurlCommand({
     method: detail.summary.method,
     url: detail.summary.url,
     headers: detail.requestHeaders,
-    ...(getBodyText(detail.requestBody) ? { body: getBodyText(detail.requestBody) } : {}),
+    ...(bodyText ? { body: bodyText } : {}),
   });
 }
 
@@ -26,7 +67,80 @@ export function buildCurlBundle(details: SessionDetail[]) {
   return details.map((detail) => buildCurlCommand(detail));
 }
 
-export function buildHarArchive(details: SessionDetail[]) {
+export interface BuildHarArchiveOptions {
+  /** Per-body byte budget; exposed for tests. Defaults to 20 MiB. */
+  bodyBytesBudget?: number | undefined;
+}
+
+export function buildHarEntry(detail: SessionDetail, options: BuildHarArchiveOptions = {}) {
+  return buildHarEntryObject(detail, options);
+}
+
+function buildHarEntryObject(detail: SessionDetail, options: BuildHarArchiveOptions) {
+  const protocolMetadata = getSessionProtocolMetadata(detail.summary);
+  const httpVersion = `HTTP/${protocolMetadata.httpVersion}`;
+  const bodyOptions: HarBodyPayloadOptions = {
+    maxBytes: options.bodyBytesBudget ?? HAR_EXPORT_BODY_BUDGET_BYTES,
+  };
+
+  return {
+    startedDateTime: detail.summary.startedAt,
+    time: detail.summary.durationMs,
+    request: {
+      method: detail.summary.method,
+      url: detail.summary.url,
+      httpVersion,
+      headers: detail.requestHeaders.map((header) => ({
+        name: header.name,
+        value: header.value,
+      })),
+      queryString: detail.queryParams.map((query) => ({
+        name: query.name,
+        value: query.value,
+      })),
+      headersSize: -1,
+      bodySize: detail.requestBody?.sizeBytes ?? 0,
+      postData: detail.requestBody
+        ? {
+            mimeType: detail.requestBody.mimeType ?? "application/octet-stream",
+            ...harBodyPayload(detail.requestBody, bodyOptions),
+          }
+        : undefined,
+    },
+    response: {
+      status: detail.summary.statusCode,
+      statusText: "",
+      httpVersion,
+      headers: detail.responseHeaders.map((header) => ({
+        name: header.name,
+        value: header.value,
+      })),
+      content: {
+        size: detail.responseBody?.sizeBytes ?? detail.summary.sizeBytes,
+        mimeType:
+          detail.responseBody?.mimeType ??
+          detail.summary.responseMimeType ??
+          "application/octet-stream",
+        ...harBodyPayload(detail.responseBody, bodyOptions),
+      },
+      redirectURL: "",
+      headersSize: -1,
+      bodySize: detail.responseBody?.sizeBytes ?? detail.summary.sizeBytes,
+    },
+    cache: {},
+    timings: {
+      blocked: 0,
+      dns: detail.timing?.dnsMs ?? 0,
+      connect: detail.timing?.connectMs ?? 0,
+      send: detail.timing?.requestSendMs ?? 0,
+      wait: detail.timing?.waitingMs ?? 0,
+      receive: detail.timing?.responseReadMs ?? 0,
+      ssl: detail.timing?.tlsMs ?? 0,
+    },
+  };
+}
+
+export function buildHarArchive(details: SessionDetail[], options: BuildHarArchiveOptions = {}) {
   return {
     log: {
       version: "1.2",
@@ -34,69 +148,25 @@ export function buildHarArchive(details: SessionDetail[]) {
         name: "AIProxy",
         version: __APP_VERSION__,
       },
-      entries: details.map((detail) => {
-        const protocolMetadata = getSessionProtocolMetadata(detail.summary);
-        const httpVersion = `HTTP/${protocolMetadata.httpVersion}`;
-
-        return {
-          startedDateTime: detail.summary.startedAt,
-          time: detail.summary.durationMs,
-          request: {
-            method: detail.summary.method,
-            url: detail.summary.url,
-            httpVersion,
-            headers: detail.requestHeaders.map((header) => ({
-              name: header.name,
-              value: header.value,
-            })),
-            queryString: detail.queryParams.map((query) => ({
-              name: query.name,
-              value: query.value,
-            })),
-            headersSize: -1,
-            bodySize: detail.requestBody?.sizeBytes ?? 0,
-            postData: detail.requestBody
-              ? {
-                  mimeType: detail.requestBody.mimeType ?? "application/octet-stream",
-                  ...harBodyPayload(detail.requestBody),
-                }
-              : undefined,
-          },
-          response: {
-            status: detail.summary.statusCode,
-            statusText: "",
-            httpVersion,
-            headers: detail.responseHeaders.map((header) => ({
-              name: header.name,
-              value: header.value,
-            })),
-            content: {
-              size: detail.responseBody?.sizeBytes ?? detail.summary.sizeBytes,
-              mimeType:
-                detail.responseBody?.mimeType ??
-                detail.summary.responseMimeType ??
-                "application/octet-stream",
-              ...harBodyPayload(detail.responseBody),
-            },
-            redirectURL: "",
-            headersSize: -1,
-            bodySize: detail.responseBody?.sizeBytes ?? detail.summary.sizeBytes,
-          },
-          cache: {},
-          timings: {
-            blocked: 0,
-            dns: detail.timing?.dnsMs ?? 0,
-            connect: detail.timing?.connectMs ?? 0,
-            send: detail.timing?.requestSendMs ?? 0,
-            wait: detail.timing?.waitingMs ?? 0,
-            receive: detail.timing?.responseReadMs ?? 0,
-            ssl: detail.timing?.tlsMs ?? 0,
-          },
-        };
-      }),
+      entries: details.map((detail) => buildHarEntry(detail, options)),
     },
   };
 }
+
+export interface HarBodyPayloadOptions {
+  /**
+   * Maximum bytes of body content kept for this body. Content beyond the
+   * budget is clipped on a UTF-8/base64 boundary and marked with a HAR
+   * `comment`. Defaults to `HAR_EXPORT_BODY_BUDGET_BYTES` (20 MiB).
+   */
+  maxBytes?: number | undefined;
+}
+
+export type HarBodyPayload = {
+  encoding?: "base64";
+  text: string;
+  comment?: string;
+};
 
 /**
  * HAR body payload for `postData` / `content`.
@@ -106,22 +176,178 @@ export function buildHarArchive(details: SessionDetail[]) {
  * plain UTF-8 text, so every binary body (images, fonts, archives) was corrupted
  * and could not round-trip through this app's own importer or another HAR tool.
  * Text bodies keep their readable inline text.
+ *
+ * P1-6: bodies above the export budget are clipped instead of allowing a
+ * single body (e.g. an oversized imported HAR body) to bypass the documented
+ * memory budget. A `comment` records both export clipping and capture-time
+ * truncation so consumers can distinguish a complete body from a prefix.
  */
 export function harBodyPayload(
   body: SessionDetail["requestBody"] | SessionDetail["responseBody"],
-): { encoding?: "base64"; text: string } {
+  options: HarBodyPayloadOptions = {},
+): HarBodyPayload {
   if (!body) {
     return { text: "" };
   }
 
+  const maxBytes = Math.max(0, Math.floor(options.maxBytes ?? HAR_EXPORT_BODY_BUDGET_BYTES));
+  const captureTruncated = body.truncated === true;
+
   if (body.inlineText !== undefined) {
-    return { text: body.inlineText };
+    const clipped = truncateTextToUtf8Budget(body.inlineText, maxBytes);
+    return attachHarTruncationComment(
+      { text: clipped.text },
+      clipped.truncated,
+      captureTruncated,
+      maxBytes,
+    );
   }
   if (body.base64Text !== undefined) {
-    return { encoding: "base64", text: body.base64Text };
+    const clipped = truncateBase64ToByteBudget(body.base64Text, maxBytes);
+    return attachHarTruncationComment(
+      { encoding: "base64" as const, text: clipped.text },
+      clipped.truncated,
+      captureTruncated,
+      maxBytes,
+    );
   }
 
-  return { text: "" };
+  return captureTruncated
+    ? { text: "", comment: buildCaptureTruncatedComment(maxBytes) }
+    : { text: "" };
+}
+
+function attachHarTruncationComment(
+  payload: { text: string; encoding?: "base64" },
+  clippedByBudget: boolean,
+  captureTruncated: boolean,
+  maxBytes: number,
+): HarBodyPayload {
+  if (clippedByBudget) {
+    return {
+      ...payload,
+      comment: `Body was truncated to the ${formatBudgetLabel(maxBytes)} HAR export budget; only a prefix is exported.`,
+    };
+  }
+  if (captureTruncated) {
+    return { ...payload, comment: buildCaptureTruncatedComment(maxBytes) };
+  }
+  return payload;
+}
+
+function buildCaptureTruncatedComment(maxBytes: number): string {
+  return `Captured body was truncated at the ${formatBudgetLabel(maxBytes)} capture limit; only the captured prefix is exported.`;
+}
+
+function formatBudgetLabel(maxBytes: number): string {
+  if (maxBytes === HAR_EXPORT_BODY_BUDGET_BYTES) {
+    return HAR_EXPORT_BODY_BUDGET_LABEL;
+  }
+  if (maxBytes >= 1024 * 1024) {
+    return `${Number((maxBytes / (1024 * 1024)).toFixed(1))} MiB`;
+  }
+  if (maxBytes >= 1024) {
+    return `${Number((maxBytes / 1024).toFixed(1))} KiB`;
+  }
+  return `${maxBytes} bytes`;
+}
+
+function truncateTextToUtf8Budget(
+  text: string,
+  maxBytes: number,
+): { text: string; truncated: boolean } {
+  if (text.length === 0) {
+    return { text, truncated: false };
+  }
+  if (maxBytes <= 0) {
+    return { text: "", truncated: true };
+  }
+
+  // Fast paths for ordinary small bodies: every UTF-16 code unit encodes to at
+  // most 3 UTF-8 bytes, and at least 1 byte, so these bounds decide without a
+  // full encode copy.
+  if (text.length * 3 <= maxBytes) {
+    return { text, truncated: false };
+  }
+
+  // Every code unit costs at least one UTF-8 byte, so when the string itself is
+  // longer than the byte budget, the cut lies inside its first `maxBytes` code
+  // units. Encode only that prefix instead of copying a potentially unbounded
+  // imported body in full.
+  const prefixWasClipped = text.length > maxBytes;
+  let candidate = prefixWasClipped ? text.slice(0, maxBytes) : text;
+  if (prefixWasClipped) {
+    const lastCodeUnit = candidate.charCodeAt(candidate.length - 1);
+    if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+      // Do not leave half of a surrogate pair: TextEncoder would turn it into
+      // U+FFFD and the exported prefix would gain a replacement character.
+      candidate = candidate.slice(0, -1);
+    }
+  }
+
+  const encoded = new TextEncoder().encode(candidate);
+  if (!prefixWasClipped && encoded.length <= maxBytes) {
+    return { text, truncated: false };
+  }
+
+  if (prefixWasClipped && encoded.length <= maxBytes) {
+    // All-ASCII candidate filled the budget exactly; the original is longer.
+    return { text: candidate, truncated: true };
+  }
+
+  // Never cut through a multi-byte UTF-8 sequence: back up to the leading byte
+  // of the code point that would have straddled the budget.
+  let cut = Math.min(maxBytes, encoded.length);
+  let lead = cut - 1;
+  while (lead >= 0 && (encoded[lead]! & 0xc0) === 0x80) {
+    lead -= 1;
+  }
+  if (lead >= 0) {
+    const byte = encoded[lead]!;
+    const sequenceLength =
+      byte < 0x80 ? 1 : byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+    if (lead + sequenceLength > cut) {
+      cut = lead;
+    }
+  }
+
+  return {
+    text: new TextDecoder().decode(encoded.slice(0, cut)),
+    truncated: true,
+  };
+}
+
+function truncateBase64ToByteBudget(
+  base64: string,
+  maxBytes: number,
+): { text: string; truncated: boolean } {
+  const compact = /\s/.test(base64) ? base64.replace(/\s+/g, "") : base64;
+  const decodedBytes = compactBase64DecodedLength(compact);
+  const safeMaxBytes = Math.max(0, Math.floor(maxBytes));
+
+  if (decodedBytes <= safeMaxBytes) {
+    return { text: base64, truncated: false };
+  }
+
+  const fullGroups = Math.floor(safeMaxBytes / 3);
+  const remainderBytes = safeMaxBytes % 3;
+  const dataChars = fullGroups * 4 + (remainderBytes === 0 ? 0 : remainderBytes + 1);
+  let clipped = compact.slice(0, dataChars);
+  if (remainderBytes === 1) {
+    clipped += "==";
+  } else if (remainderBytes === 2) {
+    clipped += "=";
+  }
+
+  return { text: clipped, truncated: true };
+}
+
+function compactBase64DecodedLength(compact: string): number {
+  if (compact.length === 0) {
+    return 0;
+  }
+  const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((compact.length * 3) / 4) - padding);
 }
 
 export function buildHarExportFilename(scope: "request" | "host" | "sessions", label?: string) {
@@ -140,53 +366,284 @@ export function buildHarExportFilename(scope: "request" | "host" | "sessions", l
   return `${filenameParts.join("-")}.har`;
 }
 
+/**
+ * Lossless text view of a captured body, for callers that can only carry text
+ * (cURL export, response-file text save).
+ *
+ * Only `inlineText` has an unambiguous string form. `base64Text` is raw bytes:
+ * the old `atob` fallback returned a Latin-1 string which callers then encoded
+ * as UTF-8, corrupting every byte >= 0x80. There is no lossless string form for
+ * a binary body in a text channel, so this returns "" for base64-only bodies
+ * instead of silently corrupting them; binary-safe callers must use
+ * `getBodyBase64` (or the HAR exporter's `encoding: "base64"` path).
+ */
 export function getBodyText(body: SessionDetail["requestBody"] | SessionDetail["responseBody"]) {
-  if (!body) {
-    return "";
-  }
-
-  if (body.inlineText) {
-    return body.inlineText;
-  }
-
-  if (body.base64Text) {
-    try {
-      return atob(body.base64Text);
-    } catch {
-      return body.base64Text;
-    }
-  }
-
-  return "";
+  return body?.inlineText ?? "";
 }
 
-export const EXPORT_BATCH_SIZE = 10;
+/**
+ * Base64 view of a captured body for binary-preserving callers. Never decodes
+ * to a Latin-1 string. Returns "" when the body has no captured base64 content.
+ */
+export function getBodyBase64(body: SessionDetail["requestBody"] | SessionDetail["responseBody"]) {
+  return body?.base64Text ?? "";
+}
 
-export const DEFAULT_EXPORT_CONTENT_OPTIONS = {
-  includeRawRequest: true,
-  includeRawResponse: true,
-  includeRequestBodyText: true,
-  includeResponseBodyText: true,
-  includeRequestBodyBase64: true,
-  includeResponseBodyBase64: true,
-} as const;
+export type HarExportDetailLoader = (
+  session: SessionSummary,
+  signal?: AbortSignal,
+) => Promise<SessionDetail>;
 
-export async function loadSessionDetailsBatched(
-  queryClient: QueryClient,
-  sessions: SessionSummary[],
-  batchSize: number = EXPORT_BATCH_SIZE,
-): Promise<SessionDetail[]> {
-  if (sessions.length === 0) return [];
-
-  const details: SessionDetail[] = [];
-  for (let i = 0; i < sessions.length; i += batchSize) {
-    const batch = sessions.slice(i, i + batchSize);
-    const batchResults = await Promise.all(
-      batch.map((session) =>
-        ensureSessionDetailContent(queryClient, session.id, { ...DEFAULT_EXPORT_CONTENT_OPTIONS }),
-      ),
-    );
-    details.push(...batchResults);
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) {
+    return;
   }
-  return details;
+  throw signal.reason instanceof Error ? signal.reason : new Error("HAR export aborted");
+}
+
+/**
+ * Load the data a HAR entry needs without caching large bodies in QueryClient.
+ *
+ * HAR entries do not contain raw HTTP text, so raw request/response are never
+ * requested. For each direction only one body representation is fetched:
+ * inline text when the body is renderable text, otherwise its base64 form.
+ * A second content request is only issued when the text request came back
+ * without inline text (i.e. the body is not renderable as text).
+ */
+export async function loadSessionDetailForHar(
+  session: SessionSummary | string,
+  signal?: AbortSignal,
+  initialDetail?: SessionDetail,
+): Promise<SessionDetail> {
+  const sessionId = typeof session === "string" ? session : session.id;
+  throwIfAborted(signal);
+
+  // A detail already held by the caller (e.g. the selected-session preview or
+  // a pending composed frame that has no DB row yet) can seed the export. It
+  // is read locally only; the loader never writes it back into QueryClient.
+  let detail =
+    initialDetail && initialDetail.id === sessionId
+      ? initialDetail
+      : await getSessionDetail(sessionId);
+  throwIfAborted(signal);
+
+  const needsRequestText = Boolean(
+    detail.requestBody?.textDeferred && detail.requestBody.inlineText === undefined,
+  );
+  const needsResponseText = Boolean(
+    detail.responseBody?.textDeferred && detail.responseBody.inlineText === undefined,
+  );
+
+  if (needsRequestText || needsResponseText) {
+    try {
+      const patch = await getSessionDetailContent({
+        sessionId,
+        ...(needsRequestText ? { includeRequestBodyText: true } : {}),
+        ...(needsResponseText ? { includeResponseBodyText: true } : {}),
+      });
+      detail = mergeSessionDetailContent(detail, patch);
+    } catch (error) {
+      if (!isCapturedSessionNotFoundError(error)) {
+        throw error;
+      }
+      // The session was deleted between the two commands. The summary-level
+      // metadata already loaded is still exportable; do not fail the batch and
+      // do not issue more body requests for a vanished row.
+      return detail;
+    }
+    throwIfAborted(signal);
+  }
+
+  const needsRequestBase64 = bodyNeedsBase64(detail.requestBody);
+  const needsResponseBase64 = bodyNeedsBase64(detail.responseBody);
+
+  if (needsRequestBase64 || needsResponseBase64) {
+    try {
+      const patch = await getSessionDetailContent({
+        sessionId,
+        ...(needsRequestBase64 ? { includeRequestBodyBase64: true } : {}),
+        ...(needsResponseBase64 ? { includeResponseBodyBase64: true } : {}),
+      });
+      detail = mergeSessionDetailContent(detail, patch);
+    } catch (error) {
+      if (!isCapturedSessionNotFoundError(error)) {
+        throw error;
+      }
+    }
+    throwIfAborted(signal);
+  }
+
+  return detail;
+}
+
+function bodyNeedsBase64(
+  body: SessionDetail["requestBody"] | SessionDetail["responseBody"],
+): boolean {
+  return body !== undefined && body.inlineText === undefined && body.base64Text === undefined;
+}
+
+export interface StreamHarArchiveOptions {
+  batchSize?: number | undefined;
+  signal?: AbortSignal | undefined;
+  /**
+   * Details the caller already holds (one-shot seeds). They are consumed from
+   * a local map and never written to QueryClient; entries without deferred
+   * bodies need no IPC at all.
+   */
+  initialDetails?: readonly SessionDetail[] | undefined;
+  /** Receives the JSON prefix, each serialized entry and the closing suffix. */
+  onChunk: (chunk: string) => void | Promise<void>;
+  /** Called after every batch's entries have been serialized and released. */
+  onBatch?: ((completedSessions: number, totalSessions: number) => void) | undefined;
+  loadDetail?: HarExportDetailLoader | undefined;
+  bodyBytesBudget?: number | undefined;
+}
+
+export interface HarArchiveStreamSummary {
+  sessionCount: number;
+}
+
+/**
+ * Stream a HAR archive as JSON chunks while hydrating sessions in bounded
+ * batches. Details from one batch are serialized one entry at a time and their
+ * references dropped before the next batch is requested, so at most
+ * `batchSize` hydrated details (and their bodies) are alive at once.
+ */
+export async function streamHarArchive(
+  sessions: SessionSummary[],
+  options: StreamHarArchiveOptions,
+): Promise<HarArchiveStreamSummary> {
+  const batchSize = Math.max(1, Math.floor(options.batchSize ?? EXPORT_BATCH_SIZE));
+  const signal = options.signal;
+  const initialById = new Map((options.initialDetails ?? []).map((detail) => [detail.id, detail]));
+  const loadDetail =
+    options.loadDetail ??
+    ((session: SessionSummary, loaderSignal?: AbortSignal) => {
+      const initialDetail = initialById.get(session.id);
+      initialById.delete(session.id);
+      return loadSessionDetailForHar(session, loaderSignal, initialDetail);
+    });
+  // Avoid passing an explicit undefined through exactOptionalPropertyTypes when
+  // no test budget was supplied.
+  const entryOptions: BuildHarArchiveOptions =
+    options.bodyBytesBudget === undefined ? {} : { bodyBytesBudget: options.bodyBytesBudget };
+
+  await options.onChunk(harArchivePrefix());
+
+  let completedSessions = 0;
+
+  for (let start = 0; start < sessions.length; start += batchSize) {
+    throwIfAborted(signal);
+    const batch = sessions.slice(start, start + batchSize);
+    const details = await Promise.all(
+      batch.map((session) => (signal ? loadDetail(session, signal) : loadDetail(session))),
+    );
+    throwIfAborted(signal);
+
+    for (let index = 0; index < details.length; index += 1) {
+      throwIfAborted(signal);
+      const serializedEntry = serializeAndReleaseEntry(details, index, entryOptions);
+      if (!serializedEntry) continue;
+      await options.onChunk(`${completedSessions === 0 ? "" : ","}${serializedEntry}`);
+      completedSessions += 1;
+    }
+
+    options.onBatch?.(completedSessions, sessions.length);
+  }
+
+  await options.onChunk(HAR_ARCHIVE_SUFFIX);
+
+  return { sessionCount: completedSessions };
+}
+
+/**
+ * Serialize one hydrated entry and drop every reference to it before returning:
+ * the caller awaits `onChunk` afterwards, so the batch slot no longer keeps the
+ * entry's body strings alive while the consumer flushes.
+ */
+function serializeAndReleaseEntry(
+  details: SessionDetail[],
+  index: number,
+  options: BuildHarArchiveOptions,
+): string {
+  const detail = details[index];
+  if (!detail) {
+    return "";
+  }
+  details[index] = undefined as unknown as SessionDetail;
+  return JSON.stringify(buildHarEntry(detail, options));
+}
+
+function harArchivePrefix(): string {
+  const creator = JSON.stringify({ name: "AIProxy", version: __APP_VERSION__ });
+  return `{"log":{"version":"1.2","creator":${creator},"entries":[`;
+}
+
+const HAR_ARCHIVE_SUFFIX = "]}}";
+
+export interface ExportHarSessionsOptions {
+  fileName: string;
+  batchSize?: number | undefined;
+  signal?: AbortSignal | undefined;
+  initialDetails?: readonly SessionDetail[] | undefined;
+  onProgress?: ((completedSessions: number, totalSessions: number) => void) | undefined;
+  /** Injection seams for tests. */
+  loadDetail?: HarExportDetailLoader | undefined;
+  saveFile?: ((input: { fileName: string; content: string }) => Promise<void>) | undefined;
+  bodyBytesBudget?: number | undefined;
+}
+
+export interface ExportHarSessionsResult {
+  fileName: string;
+  sessionCount: number;
+  /** UTF-16 code units in the serialized HAR document. */
+  contentLength: number;
+}
+
+async function defaultSaveHarFile(input: { fileName: string; content: string }): Promise<void> {
+  await downloadTextFile(input.fileName, input.content, "application/json", {
+    revealInFolder: true,
+  });
+}
+
+/**
+ * Export sessions as one HAR file through the bounded streaming pipeline.
+ *
+ * Returns `null` when there is nothing to export (no file is saved). A failure
+ * while loading or serializing throws before `saveFile`, so no partial file is
+ * written.
+ */
+export async function exportHarSessions(
+  sessions: SessionSummary[],
+  options: ExportHarSessionsOptions,
+): Promise<ExportHarSessionsResult | null> {
+  if (sessions.length === 0) {
+    return null;
+  }
+
+  const chunks: string[] = [];
+  const summary = await streamHarArchive(sessions, {
+    ...(options.batchSize !== undefined ? { batchSize: options.batchSize } : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    ...(options.initialDetails !== undefined ? { initialDetails: options.initialDetails } : {}),
+    ...(options.loadDetail !== undefined ? { loadDetail: options.loadDetail } : {}),
+    ...(options.bodyBytesBudget !== undefined ? { bodyBytesBudget: options.bodyBytesBudget } : {}),
+    onChunk: (chunk) => {
+      chunks.push(chunk);
+    },
+    ...(options.onProgress !== undefined ? { onBatch: options.onProgress } : {}),
+  });
+
+  const content = chunks.join("");
+  // Release the chunk parts before handing the full string to the IPC layer.
+  chunks.length = 0;
+
+  const saveFile = options.saveFile ?? defaultSaveHarFile;
+  await saveFile({ fileName: options.fileName, content });
+
+  return {
+    fileName: options.fileName,
+    sessionCount: summary.sessionCount,
+    contentLength: content.length,
+  };
 }

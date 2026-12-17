@@ -17,8 +17,7 @@ pub(super) use aiproxy_proxy_core::{
     WsDirection, WsOpcode,
 };
 pub(super) use aiproxy_tls_manager::{
-    detect_platform, is_cert_trusted_on_platform, remove_cert_trust_on_platform, CertStorage,
-    RootCaPair, TrustRemovalReport,
+    detect_platform, remove_cert_trust_on_platform, CertStorage, RootCaPair, TrustRemovalReport,
 };
 pub(super) use serde::{Deserialize, Serialize};
 pub(super) use std::{
@@ -75,7 +74,16 @@ pub(super) fn app_error_with_details(
     .to_string()
 }
 
-pub(super) async fn run_blocking_command<T, F>(
+/// Run blocking work (DB wait, file I/O, subprocess, large CPU/JSON work) on
+/// Tauri's blocking pool from an async command.
+///
+/// P1-3 contract: commands that touch any of those domains must be
+/// `pub async fn` and route the blocking part through this helper. The helper
+/// is `pub(crate)` so the directly registered commands in `agent_control.rs`
+/// and `agent_grants.rs` share the same boundary. `commands/sync_command_audit_tests.rs`
+/// plus `scripts/check-sync-commands.mjs` enforce the allowlist of synchronous
+/// commands.
+pub(crate) async fn run_blocking_command<T, F>(
     command_name: &'static str,
     task: F,
 ) -> Result<T, String>
@@ -169,5 +177,127 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&error).unwrap();
         assert_eq!(parsed["code"], "INTERNAL_ERROR");
         assert_eq!(parsed["details"]["operation"], "list_sessions");
+    }
+
+    // P1-3: every migrated command relies on `run_blocking_command` moving its
+    // DB/file/subprocess work off the async executor. This test drives a
+    // single-threaded runtime and gates the blocking closure on a signal that
+    // only the async side can send. If the closure ever runs inline, the
+    // runtime is parked until the gate times out (2s) and the test fails.
+    #[test]
+    fn run_blocking_command_offloads_work_so_a_single_threaded_executor_stays_responsive() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current-thread runtime");
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let started_at = Instant::now();
+
+        let result = runtime.block_on(async move {
+            let blocking = run_blocking_command("blocking_gate", move || {
+                let _ = started_tx.send(());
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .map_err(|error| {
+                        format!("blocking gate was not released by the async side: {error}")
+                    })?;
+                Ok(())
+            });
+            // Runs on the async executor while `blocking` waits on the blocking
+            // pool: waits for the closure to start, then releases it.
+            let release = async move {
+                while started_rx.try_recv().is_err() {
+                    tokio::task::yield_now().await;
+                }
+                let _ = release_tx.send(());
+            };
+            let (blocking_result, ()) = tokio::join!(blocking, release);
+            blocking_result
+        });
+
+        assert!(
+            result.is_ok(),
+            "run_blocking_command must not occupy the async executor: {result:?}"
+        );
+        assert!(
+            started_at.elapsed() < std::time::Duration::from_secs(1),
+            "blocking work was serialized with the async executor: {:?}",
+            started_at.elapsed()
+        );
+    }
+
+    // P1-3: the blocking pool must run independent commands in parallel (and
+    // on distinct threads), otherwise concurrent DB waits would still queue
+    // behind each other. All three closures meet at a condvar gate that can
+    // only open if they execute concurrently.
+    #[test]
+    fn run_blocking_command_runs_independent_blocking_tasks_concurrently() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        fn meet_at_gate(
+            gate: &Arc<(Mutex<usize>, Condvar)>,
+        ) -> Result<std::thread::ThreadId, String> {
+            let (lock, condvar) = &**gate;
+            let mut arrived = lock.lock().expect("gate lock");
+            *arrived += 1;
+            condvar.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while *arrived < 3 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(
+                        "blocking commands did not run concurrently (gate timed out)".to_string(),
+                    );
+                }
+                let (next, timeout) = condvar.wait_timeout(arrived, remaining).expect("gate wait");
+                arrived = next;
+                if timeout.timed_out() && *arrived < 3 {
+                    return Err(
+                        "blocking commands did not run concurrently (gate timed out)".to_string(),
+                    );
+                }
+            }
+            Ok(std::thread::current().id())
+        }
+
+        let gate: Arc<(Mutex<usize>, Condvar)> = Arc::new((Mutex::new(0), Condvar::new()));
+        let (a, b, c) = tauri::async_runtime::block_on(async {
+            let first = {
+                let gate = Arc::clone(&gate);
+                run_blocking_command("concurrent_gate", move || meet_at_gate(&gate))
+            };
+            let second = {
+                let gate = Arc::clone(&gate);
+                run_blocking_command("concurrent_gate", move || meet_at_gate(&gate))
+            };
+            let third = {
+                let gate = Arc::clone(&gate);
+                run_blocking_command("concurrent_gate", move || meet_at_gate(&gate))
+            };
+            tokio::join!(first, second, third)
+        });
+
+        let ids = [a, b, c].map(|result| result.expect("all three closures reached the gate"));
+        let unique: std::collections::HashSet<_> = ids.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            3,
+            "each blocking task should occupy its own blocking-pool thread: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn run_blocking_command_maps_panics_to_a_named_error() {
+        let error = tauri::async_runtime::block_on(run_blocking_command::<(), _>(
+            "panicking_command",
+            || panic!("simulated blocking task panic"),
+        ))
+        .expect_err("a panicking blocking task must return an error, not unwind the IPC path");
+
+        assert!(
+            error.contains("panicking_command blocking task failed"),
+            "error should name the failed command: {error}"
+        );
     }
 }

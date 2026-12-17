@@ -731,6 +731,8 @@ async fn read_header_only<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
     let parsed = ParsedProxyRequest {
         body: Vec::new(),
+        body_size_bytes: 0,
+        body_truncated: false,
         client_address: None,
         headers: header_map,
         host,

@@ -1,4 +1,4 @@
-import { coerceAppError } from "./common";
+import { coerceAppError, createContractError, isRecord, previewContractPayload } from "./common";
 import defaultSslProxyingExclusionsJson from "./ssl-proxying-defaults.json";
 
 /**
@@ -135,40 +135,60 @@ export function isUpstreamProxyProtocol(value: unknown): value is UpstreamProxyP
 }
 
 export function isUpstreamProxySettings(value: unknown): value is UpstreamProxySettings {
-  if (typeof value !== "object" || value === null) return false;
-
-  const candidate = value as Partial<UpstreamProxySettings>;
+  if (!isRecord(value)) return false;
 
   return (
-    typeof candidate.enabled === "boolean" &&
-    isUpstreamProxyProtocol(candidate.protocol) &&
-    typeof candidate.host === "string" &&
-    typeof candidate.port === "number" &&
-    Array.isArray(candidate.bypass) &&
-    candidate.bypass.every((entry) => typeof entry === "string")
+    typeof value.enabled === "boolean" &&
+    isUpstreamProxyProtocol(value.protocol) &&
+    typeof value.host === "string" &&
+    typeof value.port === "number" &&
+    Number.isInteger(value.port) &&
+    value.port >= 1 &&
+    value.port <= 65535 &&
+    (value.username === undefined ||
+      value.username === null ||
+      typeof value.username === "string") &&
+    (value.password === undefined ||
+      value.password === null ||
+      typeof value.password === "string") &&
+    Array.isArray(value.bypass) &&
+    value.bypass.every((entry) => typeof entry === "string")
   );
 }
 
+function upstreamProxyProbeIssue(value: unknown): string | null {
+  if (!isRecord(value)) return "expected an object";
+  if (typeof value.success !== "boolean") return "success must be a boolean";
+  if (
+    typeof value.elapsedMs !== "number" ||
+    !Number.isFinite(value.elapsedMs) ||
+    value.elapsedMs < 0
+  ) {
+    return "elapsedMs must be a non-negative finite number";
+  }
+  if (typeof value.probeTarget !== "string") return "probeTarget must be a string";
+  if (value.error !== undefined && value.error !== null && typeof value.error !== "string") {
+    return "error must be a string, null, or omitted";
+  }
+  return null;
+}
+
 export function parseUpstreamProxyProbeResult(value: unknown): UpstreamProxyProbeResult {
-  if (typeof value === "object" && value !== null) {
-    const candidate = value as Partial<UpstreamProxyProbeResult>;
-    if (
-      typeof candidate.success === "boolean" &&
-      typeof candidate.elapsedMs === "number" &&
-      typeof candidate.probeTarget === "string"
-    ) {
-      return {
-        success: candidate.success,
-        elapsedMs: candidate.elapsedMs,
-        probeTarget: candidate.probeTarget,
-        ...(candidate.error !== null && candidate.error !== undefined
-          ? { error: candidate.error }
-          : {}),
-      };
-    }
+  const issue = upstreamProxyProbeIssue(value);
+  if (issue === null && isRecord(value)) {
+    return {
+      success: value.success as boolean,
+      elapsedMs: value.elapsedMs as number,
+      probeTarget: value.probeTarget as string,
+      ...(typeof value.error === "string" ? { error: value.error } : {}),
+    };
   }
 
-  throw coerceAppError(value);
+  throw createContractError(
+    "INVALID_UPSTREAM_PROXY_PROBE_RESULT",
+    `Upstream proxy probe payload failed validation: ${issue ?? "expected an object"}.`,
+    { issue: issue ?? "expected an object", payloadPreview: previewContractPayload(value) },
+  );
 }
 
 export type Workspace = {
@@ -216,40 +236,82 @@ export type Workspace = {
 };
 
 export function isWorkspace(value: unknown): value is Workspace {
-  if (typeof value !== "object" || value === null) return false;
+  return workspaceIssue(value) === null;
+}
 
-  const candidate = value as Partial<Workspace>;
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
 
-  return (
-    typeof candidate.id === "string" &&
-    typeof candidate.name === "string" &&
-    typeof candidate.proxyPort === "number" &&
-    typeof candidate.sslEnabled === "boolean" &&
-    typeof candidate.systemProxyEnabled === "boolean" &&
-    typeof candidate.storagePath === "string" &&
-    typeof candidate.createdAt === "string" &&
-    typeof candidate.updatedAt === "string"
-  );
+function workspaceIssue(value: unknown): string | null {
+  if (!isRecord(value)) return "expected an object";
+  for (const key of ["id", "name", "storagePath", "createdAt", "updatedAt"] as const) {
+    if (typeof value[key] !== "string") return `${key} must be a string`;
+  }
+  if (
+    typeof value.proxyPort !== "number" ||
+    !Number.isInteger(value.proxyPort) ||
+    value.proxyPort < 1 ||
+    value.proxyPort > 65535
+  ) {
+    return "proxyPort must be an integer between 1 and 65535";
+  }
+  if (typeof value.sslEnabled !== "boolean") return "sslEnabled must be a boolean";
+  if (typeof value.systemProxyEnabled !== "boolean") {
+    return "systemProxyEnabled must be a boolean";
+  }
+  for (const key of ["http2Enabled", "verifyUpstreamTls"] as const) {
+    if (value[key] !== undefined && typeof value[key] !== "boolean") {
+      return `${key} must be a boolean`;
+    }
+  }
+  for (const key of ["tlsVerifyHosts", "sslBlindHosts"] as const) {
+    if (value[key] !== undefined && !isStringArray(value[key])) {
+      return `${key} must be an array of strings`;
+    }
+  }
+  if (value.upstreamProxy !== undefined && !isUpstreamProxySettings(value.upstreamProxy)) {
+    return "upstreamProxy is invalid";
+  }
+  if (value.sslProxying !== undefined && !isSslProxyingSettings(value.sslProxying)) {
+    return "sslProxying is invalid";
+  }
+  return null;
 }
 
 export function parseWorkspaces(value: unknown): Workspace[] {
   if (!Array.isArray(value)) {
-    throw coerceAppError(value);
+    throw createContractError(
+      "INVALID_WORKSPACES",
+      "Workspace list payload failed validation: expected an array.",
+      { issue: "expected an array", payloadPreview: previewContractPayload(value) },
+    );
   }
 
-  if (value.every(isWorkspace)) {
-    return value;
+  for (const [index, entry] of value.entries()) {
+    const issue = workspaceIssue(entry);
+    if (issue) {
+      throw createContractError(
+        "INVALID_WORKSPACES",
+        `Workspace list payload failed validation at index ${index}: ${issue}.`,
+        { index, issue, payloadPreview: previewContractPayload(entry) },
+      );
+    }
   }
 
-  throw coerceAppError(value);
+  return value as Workspace[];
 }
 
 export function parseWorkspace(value: unknown): Workspace {
-  if (isWorkspace(value)) {
-    return value;
+  const issue = workspaceIssue(value);
+  if (issue === null) {
+    return value as Workspace;
   }
 
-  throw coerceAppError(value);
+  throw createContractError("INVALID_WORKSPACE", `Workspace payload failed validation: ${issue}.`, {
+    issue,
+    payloadPreview: previewContractPayload(value),
+  });
 }
 
 // ---------------------------------------------------------------------------

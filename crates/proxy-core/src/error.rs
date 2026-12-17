@@ -22,6 +22,14 @@ pub enum ProxyError {
     #[error("upstream did not respond within {timeout_secs}s")]
     UpstreamTimeout { timeout_secs: u64 },
 
+    /// A streaming client request body did not complete within its
+    /// `ClientBodyRead` budget while the send phase was waiting for the
+    /// upstream (P1-2). Distinct from [`ProxyError::UpstreamTimeout`] so the
+    /// handler answers the legacy 408 Request Timeout (client-side stall)
+    /// instead of a 504 Gateway Timeout.
+    #[error("client request body did not complete within {timeout_secs}s")]
+    RequestBodyTimeout { timeout_secs: u64 },
+
     #[error("TLS handshake failed: {0}")]
     TlsError(String),
 

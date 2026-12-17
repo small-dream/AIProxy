@@ -559,8 +559,8 @@ fn build_request_stage_hit(request: &ParsedProxyRequest) -> BreakpointHit {
             &request.body,
             content_type,
             content_encoding,
-            request.body.len(),
-            false,
+            request.body_size_bytes,
+            request.body_truncated,
         ),
         response_status_code: None,
         response_headers: None,
@@ -591,8 +591,8 @@ fn build_response_stage_hit(
             &request.body,
             req_content_type,
             req_content_encoding,
-            request.body.len(),
-            false,
+            request.body_size_bytes,
+            request.body_truncated,
         ),
         response_status_code: Some(status_code),
         response_headers: Some(
@@ -942,6 +942,8 @@ mod tests {
         }];
         ParsedProxyRequest {
             body: Vec::new(),
+            body_size_bytes: 0,
+            body_truncated: false,
             client_address: Some("127.0.0.1:54321".to_string()),
             headers: build_upstream_headers_from_entries(&request_headers)
                 .unwrap_or_else(|_| HeaderMap::new()),

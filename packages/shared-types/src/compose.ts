@@ -11,6 +11,12 @@ export type ComposedRequestInput = {
   url: string;
   headers: HeaderEntry[];
   body?: string;
+  /**
+   * Raw request body bytes encoded as standard base64 (used by Repeat/Compose
+   * for binary or base64-only captured bodies). When present it takes
+   * precedence over `body` and is sent byte-for-byte.
+   */
+  bodyBase64?: string;
   /** Structured multipart parts for the Rust byte builder (C3/D1). */
   multipartEntries?: MultipartEntry[];
 };
@@ -54,6 +60,7 @@ export function isComposedRequestInput(value: unknown): value is ComposedRequest
     Array.isArray(candidate.headers) &&
     candidate.headers.every(isHeaderEntry) &&
     (candidate.body === undefined || typeof candidate.body === "string") &&
+    (candidate.bodyBase64 === undefined || typeof candidate.bodyBase64 === "string") &&
     (candidate.multipartEntries === undefined ||
       (Array.isArray(candidate.multipartEntries) &&
         candidate.multipartEntries.every(
@@ -69,11 +76,33 @@ export function isComposedRequestInput(value: unknown): value is ComposedRequest
   );
 }
 
+function estimateBase64DecodedBytes(base64: string): number {
+  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
+}
+
 export function createMockComposeSessionDetail(input: ComposedRequestInput): SessionDetail {
   const now = new Date().toISOString();
   const id = "mock-compose-" + Math.random().toString(36).slice(2, 10);
   const url = new URL(input.url);
   const scheme = url.protocol.replace(":", "");
+  const contentTypeHeader = input.headers.find(
+    (header) => header.name.toLowerCase() === "content-type",
+  )?.value;
+  const requestBody: BodyReference | undefined =
+    input.bodyBase64 !== undefined && input.bodyBase64.length > 0
+      ? {
+          base64Text: input.bodyBase64,
+          sizeBytes: estimateBase64DecodedBytes(input.bodyBase64),
+          mimeType: contentTypeHeader ?? "application/octet-stream",
+        }
+      : input.body
+        ? {
+            inlineText: input.body,
+            sizeBytes: input.body.length,
+            mimeType: "text/plain",
+          }
+        : undefined;
   return {
     id,
     summary: {
@@ -101,15 +130,7 @@ export function createMockComposeSessionDetail(input: ComposedRequestInput): Ses
     ],
     queryParams: [],
     cookies: [],
-    ...(input.body
-      ? {
-          requestBody: {
-            inlineText: input.body,
-            sizeBytes: input.body.length,
-            mimeType: "text/plain",
-          } as BodyReference,
-        }
-      : {}),
+    ...(requestBody ? { requestBody } : {}),
     responseBody: {
       inlineText: JSON.stringify(
         { ok: true, method: input.method, url: input.url, mock: true },

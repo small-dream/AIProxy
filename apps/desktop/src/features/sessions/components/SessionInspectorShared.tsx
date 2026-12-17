@@ -35,6 +35,7 @@ import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 
 import { useI18n } from "@/i18n";
 import { copyText } from "@/lib/clipboard";
+import { useSessionRepeatPendingSessionIds } from "@/features/sessions/use-session-repeat";
 import { getSelectionHighlightColor, getSyntaxColors } from "@/themes/app-theme";
 import { appFontCssVars, defaultAppFontSize } from "@/themes/fonts";
 import {
@@ -139,6 +140,8 @@ export function InspectorSummaryBar({
   session: SessionSummary;
 }) {
   const { t } = useI18n();
+  const repeatPendingSessionIds = useSessionRepeatPendingSessionIds();
+  const isRepeatPending = repeatPendingSessionIds.has(session.id);
   const totalDuration = detail?.timing?.totalMs ?? session.durationMs;
   const durationLabel =
     totalDuration === 0
@@ -256,15 +259,25 @@ export function InspectorSummaryBar({
           }}
         >
           {onRepeat ? (
-            <Tooltip arrow title={t("inspector.summary.repeatInCompose")}>
-              <IconButton
-                aria-label={t("common.actions.repeat")}
-                onClick={onRepeat}
-                size="small"
-                sx={{ p: 0.75 }}
-              >
-                <ReplayRoundedIcon fontSize="small" />
-              </IconButton>
+            <Tooltip
+              arrow
+              title={
+                isRepeatPending
+                  ? t("composePage.sendingRequest")
+                  : t("inspector.summary.repeatInCompose")
+              }
+            >
+              <span>
+                <IconButton
+                  aria-label={t("common.actions.repeat")}
+                  disabled={isRepeatPending}
+                  onClick={onRepeat}
+                  size="small"
+                  sx={{ p: 0.75 }}
+                >
+                  <ReplayRoundedIcon fontSize="small" />
+                </IconButton>
+              </span>
             </Tooltip>
           ) : null}
           {onCopyUrl ? (

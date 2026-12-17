@@ -3210,14 +3210,12 @@ impl AppState {
                     ));
                 }
                 let platform = aiproxy_tls_manager::detect_platform();
-                if !aiproxy_tls_manager::is_cert_trusted_on_platform(
+                let trust = aiproxy_tls_manager::probe_cert_trust_on_platform(
                     storage.root_cert_path(),
                     platform,
-                ) {
-                    return Err(proxy_verification_unavailable(
-                        "CERTIFICATE_UNTRUSTED",
-                        "Trust the AIProxy root certificate before HTTPS proxy verification.",
-                    ));
+                );
+                if let Some(error) = proxy_verification_trust_error(trust) {
+                    return Err(error);
                 }
                 Ok(())
             })
@@ -3830,6 +3828,31 @@ fn proxy_verification_unavailable(reason: &str, message: impl Into<String>) -> A
     let message = message.into();
     AutomationError::new("PROXY_VERIFICATION_UNAVAILABLE", message.clone())
         .with_details(json!({ "reason": reason, "message": message }))
+}
+
+/// Map the tri-state certificate trust probe to the HTTPS proxy-verification
+/// gate. Only a definitive `NotTrusted` keeps the `CERTIFICATE_UNTRUSTED`
+/// guidance; an `Unknown` probe (command failed, permission denied, ...) is
+/// reported as `CERTIFICATE_TRUST_CHECK_FAILED` with the structured reason
+/// instead of telling the user to (re)trust the certificate (O-2).
+fn proxy_verification_trust_error(
+    trust: aiproxy_tls_manager::TrustStatus,
+) -> Option<AutomationError> {
+    use aiproxy_tls_manager::TrustStatus;
+    match trust {
+        TrustStatus::Trusted => None,
+        TrustStatus::NotTrusted => Some(proxy_verification_unavailable(
+            "CERTIFICATE_UNTRUSTED",
+            "Trust the AIProxy root certificate before HTTPS proxy verification.",
+        )),
+        TrustStatus::Unknown(error) => Some(proxy_verification_unavailable(
+            "CERTIFICATE_TRUST_CHECK_FAILED",
+            format!(
+                "Could not verify whether the AIProxy root certificate is trusted ({}): {error}. Check the platform trust-check tool or retry; do not reinstall the certificate based on this failure alone.",
+                error.kind
+            ),
+        )),
+    }
 }
 
 fn validate_proxy_verification_target(
@@ -7207,5 +7230,41 @@ pub(crate) mod tests {
             "api.example.com",
             Some("other.example.com")
         ));
+    }
+
+    // O-2: HTTPS proxy verification must not turn a failed trust probe into
+    // "trust the certificate" guidance; Unknown gets its own reason code.
+    #[test]
+    fn proxy_verification_trust_gate_keeps_unknown_distinct_from_untrusted() {
+        assert!(
+            proxy_verification_trust_error(aiproxy_tls_manager::TrustStatus::Trusted).is_none()
+        );
+
+        let untrusted =
+            proxy_verification_trust_error(aiproxy_tls_manager::TrustStatus::NotTrusted).unwrap();
+        assert_eq!(untrusted.code, "PROXY_VERIFICATION_UNAVAILABLE");
+        let details = untrusted.details.unwrap();
+        assert_eq!(details["reason"], "CERTIFICATE_UNTRUSTED");
+        assert!(details["message"]
+            .as_str()
+            .unwrap()
+            .contains("Trust the AIProxy root certificate"));
+
+        let unknown = proxy_verification_trust_error(aiproxy_tls_manager::TrustStatus::Unknown(
+            aiproxy_tls_manager::TrustProbeError::command_spawn_failed(
+                "powershell",
+                "spawn blocked by EDR",
+            ),
+        ))
+        .unwrap();
+        assert_eq!(unknown.code, "PROXY_VERIFICATION_UNAVAILABLE");
+        let details = unknown.details.unwrap();
+        assert_eq!(details["reason"], "CERTIFICATE_TRUST_CHECK_FAILED");
+        let message = details["message"].as_str().unwrap();
+        assert!(
+            message.contains("Could not verify whether the AIProxy root certificate is trusted")
+        );
+        assert!(message.contains("spawn blocked by EDR"));
+        assert!(!message.contains("Trust the AIProxy root certificate before"));
     }
 }

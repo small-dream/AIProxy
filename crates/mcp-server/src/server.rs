@@ -438,7 +438,7 @@ impl AiProxyMcpServer {
         title = "Get session body",
         annotations(read_only_hint = true, open_world_hint = false),
         output_schema = crate::protocol::envelope_output_schema(),
-        description = "Read a request or response body. `part` is required: request | response. When a field is known, you MUST use jsonPaths (for example $.preferences.local_premade_wizard_config_rc) with part=response instead of paging the full body. jsonPaths uses streaming JSON extraction so a target field can be read from bodies up to 64 MiB. If a large target returns truncated=true with valueSummary, inspect its direct keys and request a deeper jsonPath; do not download the full body to discover keys. If a path returns omittedByResultLimit=true, split the paths into smaller calls. Use formParamNames or includeFormParams with part=request for POST form fields (file parts return metadata only). textQuery searches redacted text with streaming redaction and is limited to 16 MiB; for larger bodies, use jsonPaths to read the specific fields you need. Default mode redacts known secrets before extraction or pagination. Modes: metadata, redacted-text, base64, raw. compare wireSizeBytes, decodedSizeBytes, and viewSizeBytes; use hasMore and truncatedReasons rather than inferring truncation from returnedBytes. Raw and base64 require an explicit high-risk permission."
+        description = "Read a request or response body. Requires readSessions and readBodies; raw and base64 also require the explicit high-risk readRawBodies permission. `part` is required: request | response. When a field is known, you MUST use jsonPaths (for example $.preferences.local_premade_wizard_config_rc) with part=response instead of paging the full body. jsonPaths uses streaming JSON extraction so a target field can be read from bodies up to 64 MiB. If a large target returns truncated=true with valueSummary, inspect its direct keys and request a deeper jsonPath; do not download the full body to discover keys. If a path returns omittedByResultLimit=true, split the paths into smaller calls. Use formParamNames or includeFormParams with part=request for POST form fields (file parts return metadata only). textQuery searches redacted text with streaming redaction and is limited to 16 MiB; for larger bodies, use jsonPaths to read the specific fields you need. Default mode redacts known secrets before extraction or pagination. Modes: metadata, redacted-text, base64, raw. compare wireSizeBytes, decodedSizeBytes, and viewSizeBytes; use hasMore and truncatedReasons rather than inferring truncation from returnedBytes."
     )]
     async fn get_session_body_tool(
         &self,
@@ -518,7 +518,7 @@ impl AiProxyMcpServer {
         title = "Extract session fields",
         annotations(read_only_hint = true, open_world_hint = false),
         output_schema = crate::protocol::envelope_output_schema(),
-        description = "Extract the same streaming JSON paths from up to 20 sessions in one call. `part` is required: request | response. Use this to compare experiment groups, flags, or status fields without reading each full body. Each JSON body may be up to 64 MiB and the batch JSON scan budget is 256 MiB; a session that exceeds either budget returns its own BODY_TOO_LARGE error. Values are redacted by default."
+        description = "Extract the same streaming JSON paths from up to 20 sessions in one call. Requires readSessions and readBodies; raw also requires the explicit high-risk readRawBodies permission. `part` is required: request | response. Use this to compare experiment groups, flags, or status fields without reading each full body. Each JSON body may be up to 64 MiB and the batch JSON scan budget is 256 MiB; a session that exceeds either budget returns its own BODY_TOO_LARGE error. The assembled page is bounded by maxResponseBytes: when the page budget is reached, meta.truncated=true with truncatedReason=responseBudget and data.hasMore=true, data.nextSessionIndex is the index of the first omitted sessionIds entry to retry; paths that no longer fit are marked omittedByResultLimit=true. Values are redacted by default."
     )]
     async fn get_session_fields_tool(
         &self,
@@ -589,7 +589,7 @@ impl AiProxyMcpServer {
         title = "Get WebSocket messages",
         annotations(read_only_hint = true, open_world_hint = false),
         output_schema = crate::protocol::envelope_output_schema(),
-        description = "Read persisted WebSocket messages for a session with stable cursor pagination. Text payloads are redacted; binary payloads return metadata only. Requires the readWebSocket permission."
+        description = "Read persisted WebSocket messages for a session with stable cursor pagination. Text payloads are redacted; binary payloads return metadata only. Requires the readWebSocket permission. Each page is bounded by maxResponseBytes before payloads are loaded: an oversized text payload is returned as a redacted prefix with payloadTruncated=true, payloadTruncatedReason=responseBudget and payloadReturnedBytes, and nextCursor continues after that message. If even one metadata item cannot fit, the call returns RESULT_TOO_LARGE."
     )]
     async fn get_websocket_messages_tool(
         &self,

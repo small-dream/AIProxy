@@ -62,7 +62,7 @@ impl hyper::service::Service<hyper::Request<hyper::body::Incoming>> for HttpProx
 
 /// Build a `ParsedProxyRequest` from the raw hyper request parts and body.
 fn build_parsed_request_from_hyper(
-    parts: hyper::http::request::Parts,
+    parts: &hyper::http::request::Parts,
     body_bytes: bytes::Bytes,
     ctx: &ConnectionContext,
     request_id: &str,
@@ -73,7 +73,7 @@ fn build_parsed_request_from_hyper(
     let is_h2 = ctx.mode.is_h2();
 
     // Build URL from hyper parts according to ConnectionMode.
-    let url = build_url_from_hyper(&parts, &ctx.mode)?;
+    let url = build_url_from_hyper(parts, &ctx.mode)?;
 
     let host = url
         .host_str()
@@ -83,7 +83,7 @@ fn build_parsed_request_from_hyper(
     let query_params = build_query_params(&url);
 
     // Build header entries (for display/logging) and upstream HeaderMap.
-    let request_headers = build_request_headers_from_hyper(&parts, is_h2);
+    let request_headers = build_request_headers_from_hyper(parts, is_h2);
     let headers = build_upstream_headers_from_hyper(&parts.headers)?;
 
     let raw_request = build_raw_http_head(
@@ -98,6 +98,8 @@ fn build_parsed_request_from_hyper(
 
     Ok(ParsedProxyRequest {
         body: body_bytes.to_vec(),
+        body_size_bytes: body_bytes.len(),
+        body_truncated: false,
         client_address: Some(ctx.client_addr.to_string()),
         headers,
         host: host.clone(),
@@ -243,21 +245,44 @@ struct ParsedRequest {
     ws_on_upgrade: Option<hyper::upgrade::OnUpgrade>,
 }
 
-/// Outcome of Stage 1 (request parsing).
+/// The client request after splitting headers from the still-unread body.
 ///
-/// `PayloadTooLarge` (R6-2) is a graceful degradation path: a request body
-/// exceeding `MAX_CAPTURED_BODY_BYTES` is NOT a hard error that closes the
-/// connection. Instead the proxy returns `413 Payload Too Large` with a session
-/// record. The `request` here is a minimal `ParsedProxyRequest` (empty body)
-/// built from the request line/headers, just enough to populate the session.
+/// `request` is fully populated except for the body fields (`body`,
+/// `body_size_bytes`, `body_truncated`), which Stage 1 fills in once the body
+/// has been read or a streaming plan has been chosen.
+struct PreparedHttpRequest {
+    request: ParsedProxyRequest,
+    body: hyper::body::Incoming,
+    ws_on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    is_ws_upgrade: bool,
+    declared_content_length: Option<u64>,
+}
+
+/// Outcome of Stage 1 (request body acquisition).
+///
+/// `Rejected` carries the already-built 408/413 response. A body exceeding
+/// `MAX_CAPTURED_BODY_BYTES` is no longer rejected outright: when the
+/// request-stage pipeline does not need the full body it streams upstream
+/// through `Stage1Outcome::Streaming` (P1-2). Only bodies whose request-stage
+/// rules require the complete body (rewrite / Map Local / script / breakpoint /
+/// throttle), or WebSocket upgrades, keep the historical 413 path.
 enum Stage1Outcome {
     Parsed(ParsedRequest),
+    Streaming {
+        request: ParsedProxyRequest,
+        streaming: crate::request_stream::StreamingRequestBody,
+    },
+    Rejected(ProxyResponse),
+}
+
+/// Outcome of a legacy bounded buffered body read.
+enum BufferedBodyOutcome {
+    Buffered(ParsedProxyRequest),
+    /// Body exceeded `MAX_CAPTURED_BODY_BYTES` on the buffered path.
     PayloadTooLarge {
         request: ParsedProxyRequest,
-        limit: usize,
     },
-    /// The client sent headers but did not finish its body within the
-    /// `ClientBodyRead` budget (P2-2). Answered with 408 + a session record.
+    /// Client stalled before finishing the body within `ClientBodyRead`.
     RequestTimeout {
         request: ParsedProxyRequest,
     },
@@ -303,11 +328,12 @@ async fn reject_stage1_request(
     build_plain_text_response(status, &message).map_err(|error| error.to_string())
 }
 
-/// Detect WebSocket upgrades, read the body, and build a [`ParsedProxyRequest`].
-async fn stage_parse_request(
+/// Detect WebSocket upgrades, split headers from the body, and build the probe
+/// [`ParsedProxyRequest`] used by the body-mode gate. Does NOT read the body.
+fn stage_prepare_request(
     req: hyper::Request<hyper::body::Incoming>,
     ctx: &ConnectionContext,
-) -> Result<Stage1Outcome, crate::ProxyError> {
+) -> Result<PreparedHttpRequest, crate::ProxyError> {
     let request_id = Uuid::new_v4().to_string();
 
     // Detect WebSocket upgrade and capture OnUpgrade before consuming req.
@@ -329,54 +355,219 @@ async fn stage_parse_request(
         None
     };
 
-    // Build ParsedProxyRequest from the hyper Request.
+    // A well-formed Content-Length lets the streaming path forward from the
+    // first byte and preserve the upstream framing. Anything else is
+    // prefetched up to the capture limit first.
+    let declared_content_length = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+
     let (parts, body) = req.into_parts();
+    let request = build_parsed_request_from_hyper(&parts, bytes::Bytes::new(), ctx, &request_id)?;
+    Ok(PreparedHttpRequest {
+        request,
+        body,
+        ws_on_upgrade,
+        is_ws_upgrade,
+        declared_content_length,
+    })
+}
+
+/// Legacy bounded body read: collect the whole body, capped at
+/// `MAX_CAPTURED_BODY_BYTES`, within one `ClientBodyRead` budget.
+async fn stage_read_buffered_request_body(
+    mut request: ParsedProxyRequest,
+    body: hyper::body::Incoming,
+) -> Result<BufferedBodyOutcome, crate::ProxyError> {
     let limited_body = http_body_util::Limited::new(body, MAX_CAPTURED_BODY_BYTES);
     // P2-2: bound the whole body read. Without this a client that sends the
     // headers and then stalls (phone sleep, Wi-Fi switch, half-open upload)
     // holds a connection permit forever, with no response, session or log.
     let body_read_timeout = crate::timeout_for(crate::TimeoutKind::ClientBodyRead);
-    let body_bytes = match tokio::time::timeout(body_read_timeout, BodyExt::collect(limited_body))
-        .await
-    {
-        Ok(Ok(collected)) => collected.to_bytes(),
-        Ok(Err(error)) => {
-            // R6-2: a `LengthLimitError` means the request body exceeded the
-            // 20 MiB capture limit. Downgrade to a 413 + session instead of
-            // aborting the connection (which previously left the client with a
-            // reset and no session record). Any OTHER body-read error is still
-            // a hard failure.
-            if error
-                .downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some()
-            {
-                // Build a minimal request (empty body) for the session record.
-                let request =
-                    build_parsed_request_from_hyper(parts, bytes::Bytes::new(), ctx, &request_id)?;
-                return Ok(Stage1Outcome::PayloadTooLarge {
-                    request,
-                    limit: MAX_CAPTURED_BODY_BYTES,
-                });
+    let body_bytes =
+        match tokio::time::timeout(body_read_timeout, BodyExt::collect(limited_body)).await {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(error)) => {
+                // R6-2: a `LengthLimitError` means the request body exceeded the
+                // 20 MiB capture limit while a request-stage rule needs the full
+                // body. Downgrade to a 413 + session instead of aborting the
+                // connection. Any OTHER body-read error is still a hard failure.
+                if error
+                    .downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some()
+                {
+                    return Ok(BufferedBodyOutcome::PayloadTooLarge { request });
+                }
+                return Err(crate::ProxyError::Other(format!(
+                    "failed to read request body: {error}"
+                )));
             }
-            return Err(crate::ProxyError::Other(format!(
-                "failed to read request body: {error}"
-            )));
-        }
-        Err(_) => {
-            // Timed out: record the request with an empty body so the client
-            // gets a 408 and the Inspector shows what was attempted.
-            let request =
-                build_parsed_request_from_hyper(parts, bytes::Bytes::new(), ctx, &request_id)?;
-            return Ok(Stage1Outcome::RequestTimeout { request });
-        }
+            Err(_) => {
+                // Timed out: record the request with an empty body so the client
+                // gets a 408 and the Inspector shows what was attempted.
+                return Ok(BufferedBodyOutcome::RequestTimeout { request });
+            }
+        };
+
+    request.body = body_bytes.to_vec();
+    request.body_size_bytes = request.body.len();
+    request.body_truncated = false;
+    Ok(BufferedBodyOutcome::Buffered(request))
+}
+
+/// Decide and perform the Stage 1 body read for `prepared`.
+///
+/// For the streaming gate:
+/// - a declared `Content-Length` over the capture limit streams from the first
+///   byte (the client body itself still errors if it ends early);
+/// - any other body is prefetched up to the limit: bodies that fit stay on the
+///   exact legacy buffered path, and only a body that crosses the limit
+///   continues as a prefix + tail stream.
+///
+/// For `BufferForFullBody` the legacy capped read applies and oversized bodies
+/// still yield 413, so request-stage rewrite/script/breakpoint/throttle
+/// semantics that rely on the complete body are unchanged.
+async fn stage_acquire_request_body(
+    prepared: PreparedHttpRequest,
+    mode: crate::request_stream::RequestBodyMode,
+    ctx: &ConnectionContext,
+    started_at: DateTime<Utc>,
+    started_at_instant: Instant,
+) -> Result<Stage1Outcome, crate::ProxyError> {
+    use crate::request_stream::{
+        prefetch_request_body_up_to_limit, PrefetchOutcome, StreamingRequestBody,
     };
 
-    let request = build_parsed_request_from_hyper(parts, body_bytes, ctx, &request_id)?;
-
-    Ok(Stage1Outcome::Parsed(ParsedRequest {
-        request,
+    let PreparedHttpRequest {
+        mut request,
+        body,
         ws_on_upgrade,
-    }))
+        is_ws_upgrade,
+        declared_content_length,
+    } = prepared;
+    let limit = MAX_CAPTURED_BODY_BYTES;
+
+    if mode.allows_streaming() && !is_ws_upgrade {
+        // Known large Content-Length: stream from the first byte, preserving
+        // the exact upstream length via the body's exact size hint.
+        if declared_content_length.is_some_and(|len| len > limit as u64) {
+            let streaming = StreamingRequestBody::from_start(
+                body,
+                declared_content_length,
+                crate::timeout_for(crate::TimeoutKind::ClientBodyRead),
+            );
+            return Ok(Stage1Outcome::Streaming { request, streaming });
+        }
+
+        // Unknown (chunked / h2 without Content-Length) or small declared
+        // length: read up to the cap. Bodies that fit keep every legacy
+        // behaviour; only an overflow switches to streaming.
+        match prefetch_request_body_up_to_limit(body).await {
+            PrefetchOutcome::Complete { body } => {
+                request.body_size_bytes = body.len();
+                request.body = body;
+                request.body_truncated = false;
+                return Ok(Stage1Outcome::Parsed(ParsedRequest {
+                    request,
+                    ws_on_upgrade,
+                }));
+            }
+            PrefetchOutcome::OverLimit(over_limit) => {
+                let streaming = over_limit.into_streaming();
+                return Ok(Stage1Outcome::Streaming { request, streaming });
+            }
+            PrefetchOutcome::Timeout => {
+                let host = request.host.clone();
+                let response_message = format!(
+                    "Timed out after {}s while reading the request body.",
+                    crate::timeout_for(crate::TimeoutKind::ClientBodyRead).as_secs()
+                );
+                tracing::warn!(
+                    event = "request_body_read_timeout",
+                    request_id = %request.request_id,
+                    host = %host,
+                    url = %request.url,
+                    "request_body_read_timeout"
+                );
+                let response = reject_stage1_request(
+                    ctx,
+                    &request,
+                    StatusCode::REQUEST_TIMEOUT,
+                    response_message,
+                    started_at,
+                    started_at_instant,
+                )
+                .await
+                .map_err(crate::ProxyError::Other)?;
+                return Ok(Stage1Outcome::Rejected(response));
+            }
+            PrefetchOutcome::Error(message) => {
+                return Err(crate::ProxyError::Other(message));
+            }
+        }
+    }
+
+    let buffer_reason = mode.reason();
+    match stage_read_buffered_request_body(request, body).await? {
+        BufferedBodyOutcome::Buffered(request) => Ok(Stage1Outcome::Parsed(ParsedRequest {
+            request,
+            ws_on_upgrade,
+        })),
+        BufferedBodyOutcome::PayloadTooLarge { request } => {
+            let host = request.host.clone();
+            let response_message = format!(
+                "Request body exceeds the {} byte capture limit and was rejected: {} requires buffering the complete request body.",
+                limit, buffer_reason
+            );
+            tracing::warn!(
+                event = "request_body_too_large",
+                request_id = %request.request_id,
+                host = %host,
+                url = %request.url,
+                limit,
+                reason = buffer_reason,
+                "request_body_too_large"
+            );
+            let response = reject_stage1_request(
+                ctx,
+                &request,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                response_message,
+                started_at,
+                started_at_instant,
+            )
+            .await
+            .map_err(crate::ProxyError::Other)?;
+            Ok(Stage1Outcome::Rejected(response))
+        }
+        BufferedBodyOutcome::RequestTimeout { request } => {
+            let host = request.host.clone();
+            let response_message = format!(
+                "Timed out after {}s while reading the request body.",
+                crate::timeout_for(crate::TimeoutKind::ClientBodyRead).as_secs()
+            );
+            tracing::warn!(
+                event = "request_body_read_timeout",
+                request_id = %request.request_id,
+                host = %host,
+                url = %request.url,
+                "request_body_read_timeout"
+            );
+            let response = reject_stage1_request(
+                ctx,
+                &request,
+                StatusCode::REQUEST_TIMEOUT,
+                response_message,
+                started_at,
+                started_at_instant,
+            )
+            .await
+            .map_err(crate::ProxyError::Other)?;
+            Ok(Stage1Outcome::Rejected(response))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -396,10 +587,10 @@ struct RequestRulesResult {
 /// Apply runtime rewrite/map/throttle rules, then script rules if no local response yet.
 async fn stage_apply_request_rules(
     ctx: &ConnectionContext,
+    rule_snapshot: Arc<crate::RuntimeRuleSnapshot>,
     request: &mut ParsedProxyRequest,
     is_h2: bool,
 ) -> Result<RequestRulesResult, crate::ProxyError> {
-    let rule_snapshot = crate::capture_rule_snapshot(&ctx.rewrite_manager, &ctx.map_manager);
     let RequestRuntimeOutcome {
         local_response,
         map_traces,
@@ -866,15 +1057,20 @@ enum ForwardOutcome {
 ///
 /// If a `local_response` was produced by request rules it is wrapped in
 /// [`ForwardOutcome::Completed`] without making an upstream call.
+#[allow(clippy::too_many_arguments)]
 async fn stage_forward_upstream(
-    request: &ParsedProxyRequest,
+    request: &mut ParsedProxyRequest,
     local_response: Option<UpstreamResponse>,
     response_mode: ResponseMode,
     ctx: &ConnectionContext,
+    streaming_body: Option<crate::request_stream::StreamingRequestBody>,
     mut cancellation_guard: PendingRequestCancellationGuard,
     started_at: DateTime<Utc>,
     started_at_instant: Instant,
 ) -> Result<ForwardOutcome, crate::ProxyError> {
+    let streaming_state = streaming_body
+        .as_ref()
+        .map(crate::request_stream::StreamingRequestBody::state);
     // --- Forward upstream ---
     // P1-5: no outer total-duration wrapper. forward_request bounds each head
     // phase (dial / handshake / head arrival) by the upstream request timeout
@@ -894,6 +1090,7 @@ async fn stage_forward_upstream(
                 Arc::clone(&ctx.tls_verify_hosts),
                 ctx.upstream_proxy.clone(),
                 response_mode,
+                streaming_body,
             )
             .await
             {
@@ -901,6 +1098,12 @@ async fn stage_forward_upstream(
                 // A head phase exceeded its budget: keep the existing 504
                 // gateway-timeout session/response behavior.
                 Err(crate::ProxyError::UpstreamTimeout { timeout_secs }) => {
+                    // A streamed oversized upload may have captured a prefix
+                    // before the upstream head timed out; carry it into the
+                    // 504 session (true total + truncated marker).
+                    if let Some(state) = streaming_state.as_ref() {
+                        state.apply_to_request(request);
+                    }
                     let response_message =
                         format!("The upstream server did not respond within {timeout_secs}s.",);
                     tracing::warn!(
@@ -1587,71 +1790,67 @@ pub(crate) async fn handle_http_request(
     started_at: DateTime<Utc>,
     started_at_instant: Instant,
 ) -> Result<ProxyResponse, String> {
-    // --- Stage 1: Parse request ---
-    let (request, ws_on_upgrade) = match stage_parse_request(req, ctx).await? {
-        Stage1Outcome::Parsed(ParsedRequest {
-            request,
-            ws_on_upgrade,
-        }) => (request, ws_on_upgrade),
-        // R6-2: request body exceeded the 20 MiB capture limit. Return 413 and
-        // record a session instead of closing the connection silently. Stage 4's
-        // cancellation guard has not been created yet, so this never trips 499.
-        Stage1Outcome::PayloadTooLarge { request, limit } => {
-            let host = request.host.clone();
-            let response_message = format!(
-                "Request body exceeds the {} byte capture limit and was rejected.",
-                limit
-            );
-            tracing::warn!(
-                event = "request_body_too_large",
-                request_id = %request.request_id,
-                host = %host,
-                url = %request.url,
-                limit,
-                "request_body_too_large"
-            );
-            return reject_stage1_request(
-                ctx,
-                &request,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                response_message,
-                started_at,
-                started_at_instant,
-            )
-            .await;
-        }
-        // P2-2: the client stalled before finishing its body. Return 408 and
-        // record a session so the permit is released and the attempt is visible.
-        Stage1Outcome::RequestTimeout { request } => {
-            let host = request.host.clone();
-            let response_message = format!(
-                "Timed out after {}s while reading the request body.",
-                crate::timeout_for(crate::TimeoutKind::ClientBodyRead).as_secs()
-            );
-            tracing::warn!(
-                event = "request_body_read_timeout",
-                request_id = %request.request_id,
-                host = %host,
-                url = %request.url,
-                "request_body_read_timeout"
-            );
-            return reject_stage1_request(
-                ctx,
-                &request,
-                StatusCode::REQUEST_TIMEOUT,
-                response_message,
-                started_at,
-                started_at_instant,
-            )
-            .await;
-        }
-    };
-    let mut request = request;
+    // --- Stage 1: Prepare request, gate the body mode, acquire the body ---
+    //
+    // The request-stage rule snapshot is taken BEFORE the body is consumed so
+    // the streaming gate, the buffered request pipeline and the response gate
+    // all agree on one rule generation for this request (P1-2).
+    let prepared = stage_prepare_request(req, ctx)?;
+    let is_ws_upgrade = prepared.is_ws_upgrade;
+    let probe_request = &prepared.request;
+    let rule_snapshot_pre_body =
+        crate::capture_rule_snapshot(&ctx.rewrite_manager, &ctx.map_manager);
+    let probe_throttle_selection = crate::throttle_selection_for_request(
+        &ctx.throttle_manager,
+        &ctx.workspace_id,
+        probe_request,
+    );
+    let body_mode = crate::request_stream::request_body_mode_for_request(
+        probe_request,
+        is_ws_upgrade,
+        &ctx.workspace_id,
+        &rule_snapshot_pre_body,
+        &ctx.script_manager,
+        &ctx.breakpoint_manager,
+        &probe_throttle_selection,
+    );
+    if !body_mode.allows_streaming() {
+        tracing::debug!(
+            event = "request_body_buffered_for_rules",
+            request_id = %probe_request.request_id,
+            url = %probe_request.url,
+            reason = body_mode.reason(),
+            "request_body_buffered_for_rules"
+        );
+    }
+
+    let (mut request, ws_on_upgrade, mut streaming_body) =
+        match stage_acquire_request_body(prepared, body_mode, ctx, started_at, started_at_instant)
+            .await?
+        {
+            // 413/408 rejections are already recorded as a terminal session.
+            Stage1Outcome::Rejected(response) => return Ok(response),
+            Stage1Outcome::Parsed(ParsedRequest {
+                request,
+                ws_on_upgrade,
+            }) => (request, ws_on_upgrade, None),
+            Stage1Outcome::Streaming { request, streaming } => (request, None, Some(streaming)),
+        };
+    let is_streaming = streaming_body.is_some();
+    let streaming_state = streaming_body
+        .as_ref()
+        .map(crate::request_stream::StreamingRequestBody::state);
 
     let host = request.host.clone();
     let is_h2 = ctx.mode.is_h2();
 
-    // --- Stage 2: Apply request rules ---
+    // --- Stage 2 & 3: Apply request rules + request-stage breakpoint ---
+    // The streaming gate guarantees that no request-stage rewrite, Map Local,
+    // script, breakpoint or request-throttle rule matches a streaming request,
+    // so those stages are skipped for it. The pre-body snapshot and probe
+    // throttle selection (possibly a response-only selection) are carried into
+    // the response gate/stage instead.
+    let mut throttle_traces: Vec<crate::ThrottleTrace> = Vec::new();
     let RequestRulesResult {
         rule_snapshot,
         local_response,
@@ -1659,19 +1858,27 @@ pub(crate) async fn handle_http_request(
         rewrite_traces,
         script_traces,
         throttle_selection,
-    } = stage_apply_request_rules(ctx, &mut request, is_h2).await?;
-
-    // --- Stage 3: Request-stage breakpoint ---
-    let (map_traces, rewrite_traces, script_traces, mut throttle_traces) =
+    } = if is_streaming {
+        RequestRulesResult {
+            rule_snapshot: rule_snapshot_pre_body,
+            local_response: None,
+            map_traces: Vec::new(),
+            rewrite_traces: Vec::new(),
+            script_traces: Vec::new(),
+            throttle_selection: probe_throttle_selection,
+        }
+    } else {
+        let applied =
+            stage_apply_request_rules(ctx, rule_snapshot_pre_body, &mut request, is_h2).await?;
         match stage_intercept_request_breakpoint(
             ctx,
-            &rule_snapshot,
+            &applied.rule_snapshot,
             &request,
             is_h2,
-            &throttle_selection,
-            map_traces,
-            rewrite_traces,
-            script_traces,
+            &applied.throttle_selection,
+            applied.map_traces,
+            applied.rewrite_traces,
+            applied.script_traces,
             started_at,
             started_at_instant,
         )
@@ -1683,7 +1890,7 @@ pub(crate) async fn handle_http_request(
                 map_traces,
                 rewrite_traces,
                 script_traces,
-                throttle_traces,
+                throttle_traces: forward_throttle_traces,
                 edited_request,
             } => {
                 // Adopt the breakpoint-edited request (if any) so stages 4/5
@@ -1691,9 +1898,18 @@ pub(crate) async fn handle_http_request(
                 if let Some(edited) = edited_request {
                     request = edited;
                 }
-                (map_traces, rewrite_traces, script_traces, throttle_traces)
+                throttle_traces = forward_throttle_traces;
+                RequestRulesResult {
+                    rule_snapshot: applied.rule_snapshot,
+                    local_response: applied.local_response,
+                    map_traces,
+                    rewrite_traces,
+                    script_traces,
+                    throttle_selection: applied.throttle_selection,
+                }
             }
-        };
+        }
+    };
 
     // --- Stage 4: Pending session + request throttle ---
     let mut cancellation_guard = match stage_send_pending_and_throttle(
@@ -1772,10 +1988,11 @@ pub(crate) async fn handle_http_request(
         )
     };
     let (forwarded_response, cancellation_guard) = match stage_forward_upstream(
-        &request,
+        &mut request,
         local_response,
         response_mode,
         ctx,
+        streaming_body.take(),
         cancellation_guard,
         started_at,
         started_at_instant,
@@ -1787,6 +2004,55 @@ pub(crate) async fn handle_http_request(
             error,
             mut cancellation_guard,
         } => {
+            // Snapshot the captured prefix + true total before building ANY
+            // terminal record for a streamed request.
+            if let Some(state) = streaming_state.as_ref() {
+                state.apply_to_request(&mut request);
+            }
+            let client_failure = streaming_state.as_ref().and_then(|state| state.failure());
+            let is_body_timeout = matches!(error, crate::ProxyError::RequestBodyTimeout { .. })
+                || client_failure
+                    == Some(crate::request_stream::RequestBodyCaptureFailure::ClientBodyTimeout);
+            if is_body_timeout {
+                let response_message = format!(
+                    "Timed out after {}s while reading the request body.",
+                    crate::timeout_for(crate::TimeoutKind::ClientBodyRead).as_secs()
+                );
+                tracing::warn!(
+                    event = "request_body_read_timeout",
+                    request_id = %request.request_id,
+                    host = %host,
+                    url = %request.url,
+                    "request_body_read_timeout"
+                );
+                cancellation_guard.disarm();
+                return reject_stage1_request(
+                    ctx,
+                    &request,
+                    StatusCode::REQUEST_TIMEOUT,
+                    response_message,
+                    started_at,
+                    started_at_instant,
+                )
+                .await;
+            }
+            if client_failure
+                == Some(crate::request_stream::RequestBodyCaptureFailure::ClientBodyError)
+            {
+                // Client reset / broken body mid-upload: like the legacy
+                // Stage-1 body read error, close the connection without a
+                // response. Leave the guard armed so its Drop emits the
+                // terminal 499 client_closed record that closes the pending row.
+                tracing::warn!(
+                    event = "request_body_read_failed",
+                    request_id = %request.request_id,
+                    host = %host,
+                    url = %request.url,
+                    error = %error,
+                    "request_body_read_failed"
+                );
+                return Err(error.to_string());
+            }
             cancellation_guard.disarm();
             return build_upstream_error_response_and_session(
                 &request,
@@ -1802,7 +2068,27 @@ pub(crate) async fn handle_http_request(
         ForwardOutcome::Completed {
             upstream_response,
             cancellation_guard,
-        } => (upstream_response, *cancellation_guard),
+        } => {
+            if let Some(state) = streaming_state.as_ref() {
+                let completed = state.is_completed();
+                state.apply_to_request(&mut request);
+                if !completed {
+                    // The upstream answered before the client finished sending
+                    // (e.g. an early 4xx/redirect). Capture holds only what was
+                    // forwarded so far; mark it truncated (apply_to_request
+                    // already does) and make the early-response case visible.
+                    tracing::warn!(
+                        event = "request_body_forwarding_incomplete",
+                        request_id = %request.request_id,
+                        url = %request.url,
+                        captured_size = request.body.len(),
+                        total_size = request.body_size_bytes,
+                        "request_body_forwarding_incomplete"
+                    );
+                }
+            }
+            (upstream_response, *cancellation_guard)
+        }
     };
 
     // --- Stage 6: Process upstream response ---
@@ -2890,6 +3176,8 @@ mod tests {
         let parsed_url = Url::parse("http://example.com/test").unwrap();
         ParsedProxyRequest {
             body: Vec::new(),
+            body_size_bytes: 0,
+            body_truncated: false,
             client_address: Some("127.0.0.1:54321".to_string()),
             headers: HeaderMap::new(),
             host: "example.com".to_string(),

@@ -2,6 +2,18 @@ import { invoke } from "@tauri-apps/api/core";
 
 import {
   coerceAppError,
+  createContractError,
+  isAgentClient as isSharedAgentClient,
+  parseAgentAccessGrantList,
+  parseAgentAccessSettings,
+  parseAgentAccessTestResult,
+  parseAgentAuditLog,
+  parseAgentGrant,
+  parseInstallAgentClientConfigResult,
+  parseInstallAgentSkillResult,
+  parseRemoveAgentClientConfigResult,
+  parseRevokeAgentControlResult,
+  previewContractPayload,
   type AgentAccessGrantInput,
   type AgentAccessGrantList,
   type AgentAccessSettings,
@@ -230,7 +242,8 @@ export async function getAgentAccessSettings(): Promise<AgentAccessSettings> {
   }
 
   try {
-    return await invoke<AgentAccessSettings>("get_agent_access_settings");
+    const payload = await invoke<unknown>("get_agent_access_settings");
+    return parseAgentAccessSettings(payload);
   } catch (error) {
     reportCommandFailure("get_agent_access_settings", error);
     throw coerceAppError(error);
@@ -260,7 +273,8 @@ export async function updateAgentAccessSettings(
       readRawBodies: input.permissions.readRawBodies,
       readWebSocket: input.permissions.readWebSocket,
     });
-    return await invoke<AgentAccessSettings>("update_agent_access_settings", { input });
+    const payload = await invoke<unknown>("update_agent_access_settings", { input });
+    return parseAgentAccessSettings(payload);
   } catch (error) {
     reportCommandFailure("update_agent_access_settings", error);
     throw coerceAppError(error);
@@ -270,7 +284,8 @@ export async function updateAgentAccessSettings(
 export async function listAgentAccessGrants(): Promise<AgentAccessGrantList> {
   if (!isTauriRuntime()) return fallbackGrants;
   try {
-    return await invoke<AgentAccessGrantList>("list_agent_access_grants");
+    const payload = await invoke<unknown>("list_agent_access_grants");
+    return parseAgentAccessGrantList(payload);
   } catch (error) {
     reportCommandFailure("list_agent_access_grants", error);
     throw coerceAppError(error);
@@ -282,7 +297,8 @@ export async function approveAgentAccessGrant(
 ): Promise<AgentGrant> {
   if (!isTauriRuntime()) throw new Error("Agent approvals require the desktop runtime.");
   try {
-    return await invoke<AgentGrant>("approve_agent_access_grant", { input });
+    const payload = await invoke<unknown>("approve_agent_access_grant", { input });
+    return parseAgentGrant(payload);
   } catch (error) {
     reportCommandFailure("approve_agent_access_grant", error);
     throw coerceAppError(error);
@@ -292,7 +308,8 @@ export async function approveAgentAccessGrant(
 export async function denyAgentAccessGrant(input: AgentAccessGrantInput): Promise<AgentGrant> {
   if (!isTauriRuntime()) throw new Error("Agent approvals require the desktop runtime.");
   try {
-    return await invoke<AgentGrant>("deny_agent_access_grant", { input });
+    const payload = await invoke<unknown>("deny_agent_access_grant", { input });
+    return parseAgentGrant(payload);
   } catch (error) {
     reportCommandFailure("deny_agent_access_grant", error);
     throw coerceAppError(error);
@@ -304,7 +321,8 @@ export async function revokeAgentAccessGrant(
 ): Promise<AgentGrant> {
   if (!isTauriRuntime()) throw new Error("Agent approvals require the desktop runtime.");
   try {
-    return await invoke<AgentGrant>("revoke_agent_access_grant", { input });
+    const payload = await invoke<unknown>("revoke_agent_access_grant", { input });
+    return parseAgentGrant(payload);
   } catch (error) {
     reportCommandFailure("revoke_agent_access_grant", error);
     throw coerceAppError(error);
@@ -329,7 +347,8 @@ export async function revokeAgentControlPermissions(): Promise<RevokeAgentContro
     };
   }
   try {
-    return await invoke<RevokeAgentControlResult>("revoke_agent_control_permissions");
+    const payload = await invoke<unknown>("revoke_agent_control_permissions");
+    return parseRevokeAgentControlResult(payload);
   } catch (error) {
     reportCommandFailure("revoke_agent_control_permissions", error);
     throw coerceAppError(error);
@@ -353,7 +372,8 @@ export async function testAgentAccess(): Promise<AgentAccessTestResult> {
 
   try {
     logDevInfo("ui.commands", "test_agent_access_requested");
-    return await invoke<AgentAccessTestResult>("test_agent_access");
+    const payload = await invoke<unknown>("test_agent_access");
+    return parseAgentAccessTestResult(payload);
   } catch (error) {
     reportCommandFailure("test_agent_access", error);
     throw coerceAppError(error);
@@ -377,7 +397,8 @@ export async function installAgentSkill(
       client: input.client,
       overwrite: input.overwrite ?? false,
     });
-    return await invoke<InstallAgentSkillResult>("install_agent_skill", { input });
+    const payload = await invoke<unknown>("install_agent_skill", { input });
+    return parseInstallAgentSkillResult(payload);
   } catch (error) {
     reportCommandFailure("install_agent_skill", error);
     throw coerceAppError(error);
@@ -400,7 +421,8 @@ export async function installAgentClientConfig(
     logDevInfo("ui.commands", "install_agent_client_config_requested", {
       client: input.client,
     });
-    return await invoke<InstallAgentClientConfigResult>("install_agent_client_config", { input });
+    const payload = await invoke<unknown>("install_agent_client_config", { input });
+    return parseInstallAgentClientConfigResult(payload);
   } catch (error) {
     reportCommandFailure("install_agent_client_config", error);
     throw coerceAppError(error);
@@ -426,7 +448,8 @@ export async function removeAgentClientConfig(
       client: input.client,
       removeSkill: input.removeSkill ?? false,
     });
-    return await invoke<RemoveAgentClientConfigResult>("remove_agent_client_config", { input });
+    const payload = await invoke<unknown>("remove_agent_client_config", { input });
+    return parseRemoveAgentClientConfigResult(payload);
   } catch (error) {
     reportCommandFailure("remove_agent_client_config", error);
     throw coerceAppError(error);
@@ -439,7 +462,8 @@ export async function getAgentAuditLog(limit = 50): Promise<AgentAuditLog> {
   }
 
   try {
-    return await invoke<AgentAuditLog>("get_agent_audit_log", { limit });
+    const payload = await invoke<unknown>("get_agent_audit_log", { limit });
+    return parseAgentAuditLog(payload);
   } catch (error) {
     reportCommandFailure("get_agent_audit_log", error);
     throw coerceAppError(error);
@@ -452,7 +476,15 @@ export async function pickAutomationApprovedRoot(title: string): Promise<string 
   }
 
   try {
-    return await invoke<string | null>("pick_automation_approved_root", { title });
+    const payload = await invoke<unknown>("pick_automation_approved_root", { title });
+    if (payload === null || typeof payload === "string") {
+      return payload;
+    }
+    throw createContractError(
+      "INVALID_APPROVED_ROOT_PATH",
+      "Automation approved root payload failed validation: expected a string or null.",
+      { payloadPreview: previewContractPayload(payload) },
+    );
   } catch (error) {
     reportCommandFailure("pick_automation_approved_root", error);
     throw coerceAppError(error);
@@ -460,11 +492,5 @@ export async function pickAutomationApprovedRoot(title: string): Promise<string 
 }
 
 export function isAgentClient(value: string): value is AgentClient {
-  return (
-    value === "codex" ||
-    value === "claude" ||
-    value === "cursor" ||
-    value === "antigravity" ||
-    value === "deepseekHarness"
-  );
+  return isSharedAgentClient(value);
 }

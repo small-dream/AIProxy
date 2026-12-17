@@ -1,4 +1,9 @@
-import type { ComposedRequestInput, HeaderEntry, SessionSummary } from "@aiproxy/shared-types";
+import type {
+  ComposedRequestInput,
+  HeaderEntry,
+  SessionDetail,
+  SessionSummary,
+} from "@aiproxy/shared-types";
 import { coerceAppError, DEFAULT_WORKSPACE_ID } from "@aiproxy/shared-types";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
@@ -13,6 +18,7 @@ import { logDevWarn } from "@/services/logger/dev-logger";
 
 import { getRawMessageText } from "@/features/sessions/components/session-inspector.helpers";
 import type { SaveResponseFilesTarget } from "@/features/sessions/components/SaveResponseFilesDialog";
+import { stripStaleBinaryReplayHeaders, stripStaleDecodedBodyHeaders } from "@/lib/request-headers";
 import type { BodyType, RawLanguage } from "@/features/compose/types";
 import { buildComposeLoadInput } from "@/features/sessions/session-compose.helpers";
 import {
@@ -25,6 +31,11 @@ import { ensureSessionDetailContent } from "@/features/sessions/session-detail-c
 import { buildCurlCommand, getBodyText } from "@/features/sessions/session-export.helpers";
 import { guessExtension } from "@/features/sessions/session-ui.helpers";
 import { SESSION_DETAIL_QUERY_KEY } from "@/features/sessions/use-session-detail";
+import {
+  beginSessionRepeat,
+  finishSessionRepeat,
+  registerSessionRepeatPendingAlias,
+} from "@/features/sessions/use-session-repeat";
 import { SESSIONS_QUERY_KEY } from "@/features/sessions/use-sessions";
 
 type LoadFromSessionInput = {
@@ -50,6 +61,50 @@ type RepeatSessionCallbacks = {
   onPending?: (summary: SessionSummary) => void;
   onSuccess?: (pendingSessionId: string, summary: SessionSummary) => void;
 };
+
+function buildRepeatRequestInput(
+  session: SessionSummary,
+  detail: SessionDetail,
+  workspaceId: string,
+): ComposedRequestInput {
+  const headers = detail.requestHeaders.map((header) => ({
+    name: header.name,
+    value: header.value,
+  }));
+  const requestBody = detail.requestBody;
+
+  if (!requestBody) {
+    return { workspaceId, method: session.method, url: session.url, headers };
+  }
+
+  if (requestBody.inlineText) {
+    return {
+      workspaceId,
+      method: session.method,
+      url: session.url,
+      // The captured text is decoded: never replay the original Content-Encoding
+      // or body checksum headers as if they described these plain bytes.
+      headers: stripStaleDecodedBodyHeaders(headers),
+      body: requestBody.inlineText,
+    };
+  }
+
+  if (requestBody.base64Text !== undefined) {
+    return {
+      workspaceId,
+      method: session.method,
+      url: session.url,
+      // P1-7: the decoded raw bytes must not inherit the captured
+      // Content-Encoding/checksum headers, and the sender recomputes transport
+      // framing from the actual bytes. Content-Type (e.g. the multipart
+      // boundary) and other headers are preserved verbatim.
+      headers: stripStaleBinaryReplayHeaders(headers),
+      bodyBase64: requestBody.base64Text,
+    };
+  }
+
+  throw new Error("Captured request body is not available as text or base64");
+}
 
 export function useSessionContextActions({
   loadFromSession,
@@ -312,9 +367,22 @@ export function useSessionContextActions({
 
   const handleCompose = useCallback(
     async (session: SessionSummary) => {
-      const detail = await ensureSessionDetailContent(queryClient, session.id, {
+      let detail = await ensureSessionDetailContent(queryClient, session.id, {
         includeRequestBodyText: true,
       });
+
+      // base64-only / non-text bodies are not editable text: hydrate the raw
+      // bytes so Compose can keep them read-only instead of dropping them or
+      // corrupting them through a Latin-1 round-trip.
+      if (
+        detail?.requestBody &&
+        detail.requestBody.inlineText === undefined &&
+        detail.requestBody.base64Text === undefined
+      ) {
+        detail = await ensureSessionDetailContent(queryClient, session.id, {
+          includeRequestBodyBase64: true,
+        });
+      }
 
       loadFromSession(buildComposeLoadInput(session, detail));
       navigate("/compose");
@@ -327,80 +395,111 @@ export function useSessionContextActions({
       session: SessionSummary,
       callbacks: RepeatSessionCallbacks = {},
     ): Promise<SessionSummary | null> => {
-      const pendingSessionId = `pending-repeat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const pendingInput: ComposedRequestInput = {
-        workspaceId: activeWorkspaceId,
-        method: session.method,
-        url: session.url,
-        headers: [],
-      };
-      const pendingDetail = buildPendingComposedSessionDetail(pendingInput, pendingSessionId);
-
-      if (!pendingDetail) {
-        showSnackbar(t("contextMenu.repeatFailed"));
+      // P1-7: at most one in-flight repeat per session. A fast double click
+      // reaches this guard synchronously before React can disable the button.
+      if (!beginSessionRepeat(session.id)) {
         return null;
       }
 
-      queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (currentSessions = []) =>
-        upsertSessionSummary(currentSessions, pendingDetail.summary),
-      );
-      queryClient.setQueryData([SESSION_DETAIL_QUERY_KEY, pendingSessionId], pendingDetail);
-      callbacks.onPending?.(pendingDetail.summary);
-
       try {
-        const detail = await ensureSessionDetailContent(queryClient, session.id, {
-          includeRequestBodyText: true,
-        });
-
-        if (!detail) {
-          throw new Error("Session detail is unavailable");
-        }
-
-        const bodyText = detail.requestBody?.inlineText;
-        const input: ComposedRequestInput = {
+        const pendingSessionId = `pending-repeat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const pendingInput: ComposedRequestInput = {
           workspaceId: activeWorkspaceId,
           method: session.method,
           url: session.url,
-          headers: detail.requestHeaders.map((header) => ({
-            name: header.name,
-            value: header.value,
-          })),
-          ...(bodyText ? { body: bodyText } : {}),
+          headers: [],
         };
-        const hydratedPendingDetail = buildPendingComposedSessionDetail(input, pendingSessionId);
+        const pendingDetail = buildPendingComposedSessionDetail(pendingInput, pendingSessionId);
 
-        if (hydratedPendingDetail) {
-          queryClient.setQueryData(
-            [SESSION_DETAIL_QUERY_KEY, pendingSessionId],
-            hydratedPendingDetail,
-          );
+        if (!pendingDetail) {
+          showSnackbar(t("contextMenu.repeatFailed"));
+          return null;
         }
 
-        const repeatedDetail = await sendComposedRequest(input);
+        // The optimistic pending row becomes the selected session while the
+        // request is in flight; alias it to this lock so clicking Repeat on
+        // that row cannot start a second upstream request.
+        registerSessionRepeatPendingAlias(session.id, pendingSessionId);
 
         queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (currentSessions = []) =>
-          replaceSessionSummary(currentSessions, pendingSessionId, repeatedDetail.summary),
+          upsertSessionSummary(currentSessions, pendingDetail.summary),
         );
-        queryClient.removeQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY, pendingSessionId] });
-        queryClient.setQueryData([SESSION_DETAIL_QUERY_KEY, repeatedDetail.id], repeatedDetail);
-        callbacks.onSuccess?.(pendingSessionId, repeatedDetail.summary);
-        showSnackbar(t("contextMenu.repeatSucceeded"));
-        return repeatedDetail.summary;
-      } catch (error) {
-        // M-low: the catch used to discard the error object entirely —
-        // neither a log nor the message reached the user, so a repeat
-        // failure (detail load, network, command error) was undiagnosable.
-        logDevWarn("ui.sessions", "repeat_session_failed", {
-          error: coerceAppError(error).message,
-          sessionId: pendingSessionId,
-        });
-        queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (currentSessions = []) =>
-          removeSessionSummary(currentSessions, pendingSessionId),
-        );
-        queryClient.removeQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY, pendingSessionId] });
-        callbacks.onFailure?.(pendingSessionId);
-        showSnackbar(t("contextMenu.repeatFailed"));
-        return null;
+        queryClient.setQueryData([SESSION_DETAIL_QUERY_KEY, pendingSessionId], pendingDetail);
+        callbacks.onPending?.(pendingDetail.summary);
+
+        try {
+          let detail = await ensureSessionDetailContent(queryClient, session.id, {
+            includeRequestBodyText: true,
+          });
+
+          if (!detail) {
+            throw new Error("Session detail is unavailable");
+          }
+
+          // A binary / base64-only request body has no inlineText. Fetch the
+          // captured raw bytes so Repeat forwards them instead of dropping the
+          // body while keeping its original headers.
+          if (
+            detail.requestBody &&
+            detail.requestBody.inlineText === undefined &&
+            detail.requestBody.base64Text === undefined
+          ) {
+            detail = await ensureSessionDetailContent(queryClient, session.id, {
+              includeRequestBodyBase64: true,
+            });
+          }
+
+          if (!detail) {
+            throw new Error("Session detail is unavailable");
+          }
+
+          // A truncated capture cannot be repeated faithfully (same policy as
+          // Agent replay); fail and release the lock instead of sending a
+          // partial body as if it were complete.
+          if (detail.requestBody?.truncated) {
+            throw new Error(
+              "Captured request body was truncated and cannot be repeated faithfully",
+            );
+          }
+
+          const input = buildRepeatRequestInput(session, detail, activeWorkspaceId);
+          const hydratedPendingDetail = buildPendingComposedSessionDetail(input, pendingSessionId);
+
+          if (hydratedPendingDetail) {
+            queryClient.setQueryData(
+              [SESSION_DETAIL_QUERY_KEY, pendingSessionId],
+              hydratedPendingDetail,
+            );
+          }
+
+          const repeatedDetail = await sendComposedRequest(input);
+
+          queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (currentSessions = []) =>
+            replaceSessionSummary(currentSessions, pendingSessionId, repeatedDetail.summary),
+          );
+          queryClient.removeQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY, pendingSessionId] });
+          queryClient.setQueryData([SESSION_DETAIL_QUERY_KEY, repeatedDetail.id], repeatedDetail);
+          callbacks.onSuccess?.(pendingSessionId, repeatedDetail.summary);
+          showSnackbar(t("contextMenu.repeatSucceeded"));
+          return repeatedDetail.summary;
+        } catch (error) {
+          // M-low: the catch used to discard the error object entirely —
+          // neither a log nor the message reached the user, so a repeat
+          // failure (detail load, network, command error) was undiagnosable.
+          logDevWarn("ui.sessions", "repeat_session_failed", {
+            error: coerceAppError(error).message,
+            sessionId: pendingSessionId,
+          });
+          queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (currentSessions = []) =>
+            removeSessionSummary(currentSessions, pendingSessionId),
+          );
+          queryClient.removeQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY, pendingSessionId] });
+          callbacks.onFailure?.(pendingSessionId);
+          showSnackbar(t("contextMenu.repeatFailed"));
+          return null;
+        }
+      } finally {
+        finishSessionRepeat(session.id);
       }
     },
     [activeWorkspaceId, queryClient, showSnackbar, t],

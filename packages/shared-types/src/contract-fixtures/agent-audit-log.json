@@ -1,0 +1,34 @@
+{
+  "entries": [
+    {
+      "timestamp": "2026-12-17T04:02:00Z",
+      "clientName": "codex",
+      "clientVersion": "0.48.0",
+      "tool": "get_sessions",
+      "actionSummary": "List captured sessions",
+      "agentControl": false,
+      "outcome": "success",
+      "durationMs": 12,
+      "returnedBytes": 2048,
+      "redacted": true,
+      "truncated": false,
+      "errorCode": null
+    },
+    {
+      "timestamp": "2026-12-17T04:02:05Z",
+      "clientName": "codex",
+      "clientVersion": "0.48.0",
+      "tool": "start_capture",
+      "actionSummary": "Start capture for workspace default",
+      "agentControl": true,
+      "outcome": "failed",
+      "durationMs": 4,
+      "returnedBytes": 0,
+      "redacted": false,
+      "truncated": false,
+      "errorCode": "CONTROL_PERMISSION_DENIED"
+    }
+  ],
+  "path": "/tmp/aiproxy-data/agent-audit.jsonl",
+  "truncated": false
+}

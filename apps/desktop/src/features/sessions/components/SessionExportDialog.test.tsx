@@ -1,10 +1,32 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AppProviders } from "@/app/providers/AppProviders";
 
 import { SessionExportDialog } from "./SessionExportDialog";
+
+const commandMocks = vi.hoisted(() => ({
+  getSessionDetail: vi.fn(),
+  getSessionDetailContent: vi.fn(),
+  isCapturedSessionNotFoundError: vi.fn(
+    (error: unknown) => (error as { code?: string } | null)?.code === "SESSION_NOT_FOUND",
+  ),
+}));
+
+vi.mock("@/services/commands/sessions", () => commandMocks);
+
+const downloadMocks = vi.hoisted(() => ({
+  downloadTextFile: vi.fn(),
+}));
+
+vi.mock("@/lib/download", () => downloadMocks);
+
+beforeEach(() => {
+  commandMocks.getSessionDetail.mockReset();
+  commandMocks.getSessionDetailContent.mockReset();
+  downloadMocks.downloadTextFile.mockReset().mockResolvedValue(undefined);
+});
 
 function createSessionSummary(overrides: Partial<SessionSummary> = {}): SessionSummary {
   return {
@@ -67,5 +89,122 @@ describe("SessionExportDialog", () => {
     fireEvent.click(screen.getByText("Selected Session"));
 
     expect(screen.getByText("GET")).toBeInTheDocument();
+  });
+
+  it("exports the host scope through the batched HAR pipeline without requesting raw/base64", async () => {
+    const firstSession = createSessionSummary({
+      id: "session-1",
+      path: "/one",
+      url: "https://api.example.com/one",
+    });
+    const secondSession = createSessionSummary({
+      id: "session-2",
+      path: "/two",
+      url: "https://api.example.com/two",
+    });
+    commandMocks.getSessionDetail.mockImplementation(async (sessionId: string) =>
+      createSessionDetail({
+        id: sessionId,
+        summary: createSessionSummary({ id: sessionId }),
+        requestBody: {
+          mimeType: "text/plain",
+          sizeBytes: 3,
+          textDeferred: true,
+          base64Deferred: true,
+        },
+        responseBody: {
+          mimeType: "text/plain",
+          sizeBytes: 3,
+          textDeferred: true,
+          base64Deferred: true,
+        },
+      }),
+    );
+    commandMocks.getSessionDetailContent.mockImplementation(
+      async (input: { sessionId: string }) => ({
+        sessionId: input.sessionId,
+        requestBody: { inlineText: "req", textDeferred: false },
+        responseBody: { inlineText: "res", textDeferred: false },
+      }),
+    );
+    const onClose = vi.fn();
+
+    render(
+      <AppProviders>
+        <SessionExportDialog
+          allSessions={[firstSession, secondSession]}
+          filteredSessions={[firstSession, secondSession]}
+          hostScope={{ host: "api.example.com", sessions: [firstSession, secondSession] }}
+          initialScope="host"
+          onClose={onClose}
+          open
+          selectedSession={firstSession}
+          selectedSessionDetail={createSessionDetail()}
+        />
+      </AppProviders>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Export HAR" }));
+
+    await waitFor(() => {
+      expect(downloadMocks.downloadTextFile).toHaveBeenCalledTimes(1);
+    });
+    const [fileName, content, mimeType, options] = downloadMocks.downloadTextFile.mock.calls[0]!;
+    expect(fileName).toMatch(/^aiproxy-sessions-\d+\.har$/);
+    expect(mimeType).toBe("application/json");
+    expect(options).toEqual({ revealInFolder: true });
+    const archive = JSON.parse(content as string);
+    expect(archive.log.entries).toHaveLength(2);
+    expect(archive.log.entries[0].request.postData).toMatchObject({ text: "req" });
+    expect(archive.log.entries[1].response.content).toMatchObject({ text: "res" });
+    expect(commandMocks.getSessionDetailContent).toHaveBeenCalledTimes(2);
+    for (const call of commandMocks.getSessionDetailContent.mock.calls) {
+      const request = call[0] as Record<string, unknown>;
+      expect(request).not.toHaveProperty("includeRawRequest");
+      expect(request).not.toHaveProperty("includeRawResponse");
+      expect(request).not.toHaveProperty("includeRequestBodyBase64");
+      expect(request).not.toHaveProperty("includeResponseBodyBase64");
+    }
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+  });
+
+  it("seeds the selected scope from the already-held detail (pending frame)", async () => {
+    const pendingSession = createSessionSummary({
+      id: "pending-repeat-1",
+      statusCode: 0,
+      url: "https://api.example.com/pending",
+    });
+    const pendingDetail = createSessionDetail({
+      id: pendingSession.id,
+      summary: pendingSession,
+      rawRequest: "POST /pending HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+      requestBody: { inlineText: "draft body", mimeType: "text/plain", sizeBytes: 10 },
+    });
+    commandMocks.getSessionDetail.mockRejectedValue({ code: "SESSION_NOT_FOUND" });
+
+    render(
+      <AppProviders>
+        <SessionExportDialog
+          allSessions={[pendingSession]}
+          filteredSessions={[pendingSession]}
+          initialScope="selected"
+          onClose={vi.fn()}
+          open
+          selectedSession={pendingSession}
+          selectedSessionDetail={pendingDetail}
+        />
+      </AppProviders>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Export HAR" }));
+
+    await waitFor(() => {
+      expect(downloadMocks.downloadTextFile).toHaveBeenCalledTimes(1);
+    });
+    expect(commandMocks.getSessionDetail).not.toHaveBeenCalled();
+    expect(commandMocks.getSessionDetailContent).not.toHaveBeenCalled();
+    const archive = JSON.parse(downloadMocks.downloadTextFile.mock.calls[0]?.[1] as string);
+    expect(archive.log.entries).toHaveLength(1);
+    expect(archive.log.entries[0].request.postData).toMatchObject({ text: "draft body" });
   });
 });

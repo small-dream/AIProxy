@@ -1,6 +1,7 @@
 import ExpandLessRoundedIcon from "@mui/icons-material/ExpandLessRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import {
+  Alert,
   Box,
   Button,
   Divider,
@@ -17,7 +18,7 @@ import {
 } from "@mui/material";
 import { alpha } from "@mui/material/styles";
 import type { HeaderEntry } from "@aiproxy/shared-types";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 
 import type { FormFileEntry } from "@aiproxy/shared-types";
 import type { BodyType, RawLanguage } from "@/features/compose/types";
@@ -48,6 +49,9 @@ const BODY_TYPE_DESCRIPTION_KEYS: Record<BodyType, TranslationKey> = {
 type ComposeRequestSectionProps = {
   activeTab: "headers" | "body" | "query";
   body: string;
+  bodyMimeType?: string | undefined;
+  bodyReadOnly?: boolean;
+  bodySizeBytes?: number | undefined;
   bodyType: BodyType;
   chromeless?: boolean;
   formDataEntries: HeaderEntry[];
@@ -72,6 +76,9 @@ type ComposeRequestSectionProps = {
 export function ComposeRequestSection({
   activeTab,
   body,
+  bodyMimeType,
+  bodyReadOnly = false,
+  bodySizeBytes,
   bodyType,
   chromeless = false,
   formDataEntries,
@@ -93,6 +100,14 @@ export function ComposeRequestSection({
   urlEncodedEntries,
 }: ComposeRequestSectionProps) {
   const { t } = useI18n();
+  const readOnlyMeta = [
+    bodyMimeType,
+    typeof bodySizeBytes === "number"
+      ? t("comparePage.diffText.bytes", { value: bodySizeBytes })
+      : undefined,
+  ]
+    .filter(Boolean)
+    .join(" • ");
 
   return (
     <Box
@@ -163,6 +178,7 @@ export function ComposeRequestSection({
                 sx={{ alignItems: "center", flexWrap: "wrap", rowGap: 1 }}
               >
                 <ToggleButtonGroup
+                  disabled={bodyReadOnly}
                   exclusive
                   size="small"
                   sx={(theme) => ({
@@ -201,11 +217,21 @@ export function ComposeRequestSection({
                     }
                   }}
                 >
-                  {(["none", "formdata", "urlencoded", "raw"] as const).map((type) => (
-                    <Tooltip key={type} describeChild title={t(BODY_TYPE_DESCRIPTION_KEYS[type])}>
+                  {(["none", "formdata", "urlencoded", "raw"] as const).map((type) => {
+                    const toggle = (
                       <ToggleButton value={type}>{t(BODY_TYPE_KEYS[type])}</ToggleButton>
-                    </Tooltip>
-                  ))}
+                    );
+                    // MUI Tooltip warns when wrapping a disabled child; a
+                    // read-only binary body disables the whole group, so skip
+                    // the descriptions instead of triggering that warning.
+                    return bodyReadOnly ? (
+                      <Fragment key={type}>{toggle}</Fragment>
+                    ) : (
+                      <Tooltip key={type} describeChild title={t(BODY_TYPE_DESCRIPTION_KEYS[type])}>
+                        {toggle}
+                      </Tooltip>
+                    );
+                  })}
                 </ToggleButtonGroup>
                 {bodyType === "raw" && (
                   <Select
@@ -266,28 +292,48 @@ export function ComposeRequestSection({
                 />
               )}
 
-              {bodyType === "raw" && (
-                <TextField
-                  fullWidth
-                  minRows={8}
-                  multiline
-                  placeholder={t("composePage.bodyPlaceholder")}
-                  size="small"
-                  sx={{
-                    fontFamily: appFontCssVars.content,
-                    "& .MuiOutlinedInput-root": {
-                      alignItems: "flex-start",
-                    },
-                    "& .MuiInputBase-input": {
+              {bodyType === "raw" &&
+                (bodyReadOnly ? (
+                  // P1-7: base64-only/non-text bodies cannot be edited as text.
+                  // Reuse existing bilingual keys until dedicated compose keys
+                  // land; never decode raw bytes through a lossy string.
+                  <Alert severity="info" variant="outlined">
+                    <Stack spacing={0.5}>
+                      <Typography sx={{ fontSize: 13, fontWeight: 600 }}>
+                        {t("comparePage.diffText.binary")}
+                      </Typography>
+                      <Typography sx={{ fontSize: 12 }}>
+                        {t("comparePage.diffText.notText")}
+                      </Typography>
+                      {readOnlyMeta ? (
+                        <Typography sx={{ color: "text.secondary", fontSize: 12 }}>
+                          {readOnlyMeta}
+                        </Typography>
+                      ) : null}
+                    </Stack>
+                  </Alert>
+                ) : (
+                  <TextField
+                    fullWidth
+                    minRows={8}
+                    multiline
+                    placeholder={t("composePage.bodyPlaceholder")}
+                    size="small"
+                    sx={{
                       fontFamily: appFontCssVars.content,
-                      fontSize: 13,
-                      lineHeight: 1.5,
-                    },
-                  }}
-                  value={body}
-                  onChange={(event) => onBodyChange(event.target.value)}
-                />
-              )}
+                      "& .MuiOutlinedInput-root": {
+                        alignItems: "flex-start",
+                      },
+                      "& .MuiInputBase-input": {
+                        fontFamily: appFontCssVars.content,
+                        fontSize: 13,
+                        lineHeight: 1.5,
+                      },
+                    }}
+                    value={body}
+                    onChange={(event) => onBodyChange(event.target.value)}
+                  />
+                ))}
             </Stack>
           )}
 

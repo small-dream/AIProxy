@@ -89,6 +89,7 @@ Compose requests are **inserted into the Sessions list as sessions**, so you can
 - **Does not go through proxy rules** (direct connection)
 - **No standalone request history** (persistence goes through [Collections](./collections-and-environments.md))
 - Bodies are truncated past **20 MB**
+- Binary/non-text bodies loaded from Sessions are **read-only** here and are sent from the original bytes; this version does not offer hex/text editing or binary cURL export for them
 
 ## FAQ
 
@@ -106,7 +107,7 @@ Pick an environment in the Compose toolbar; `{{var}}` occurrences in the URL, he
 
 ### Q: How do I quickly resend a captured request?
 
-Right-click the request in Sessions → **Repeat**; it loads into Compose for editing and resending.
+Right-click the request in Sessions or use the Inspector summary's **Repeat** action; it loads into Compose for editing and resending. Only one Repeat per source session runs at a time, so the action is disabled while the first request is in flight. A captured request whose body was truncated past 20 MB cannot be repeated. Text bodies load as editable text; binary/non-text bodies load read-only with their original bytes intact (stale `Content-Encoding` and length headers are dropped before sending).
 
 ### Q: Can I save a crafted request for reuse?
 

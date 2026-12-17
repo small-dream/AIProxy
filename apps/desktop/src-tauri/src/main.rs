@@ -34,6 +34,8 @@ mod agent_throttling;
 mod automation;
 mod bootstrap;
 mod commands;
+#[cfg(test)]
+mod contract_parity_tests;
 mod dev_logger;
 mod menu;
 mod port_manager;

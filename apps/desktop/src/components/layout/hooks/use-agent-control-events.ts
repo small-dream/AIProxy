@@ -1,5 +1,5 @@
-﻿import { useQueryClient } from "@tanstack/react-query";
-import type { AgentControlActionEvent } from "@aiproxy/shared-types";
+import { useQueryClient } from "@tanstack/react-query";
+import { parseAgentControlActionEvent } from "@aiproxy/shared-types";
 import { useEffect } from "react";
 
 import { CERTIFICATE_STATUS_QUERY_KEY } from "@/features/certificate-center/use-certificate-status";
@@ -86,7 +86,16 @@ export function useAgentControlEvents() {
     let unlisten: (() => void) | undefined;
     const seen = readSeenEventIds();
 
-    const processEvent = (event: AgentControlActionEvent) => {
+    // Both the live listener and the replay buffer cross the IPC boundary.
+    // Re-validate here so a malformed entry (for example from an older backend
+    // or a test seam) is skipped with a warning instead of partially updating
+    // query cache or notification state.
+    const processEvent = (value: unknown) => {
+      const event = parseAgentControlActionEvent(value);
+      if (!event) {
+        logDevWarn("events", "agent_control_action_parse_failed", { source: "hook" });
+        return;
+      }
       if (cancelled || seen.has(event.eventId)) return;
       rememberSeenEventId(seen, event.eventId);
 

@@ -39,3 +39,15 @@ Request-stage rules can still apply — their request changes happen before the 
 2. Disable the rule and call again: each `event:` / `data:` event should appear as upstream flushes it.
 3. Open the session: the streamed body capture stops at 20 MiB. Breaking the upstream after headers interrupts the client stream and records an upstream failure.
 4. On Throttling, generate hits in two workspaces and switch between them: the Hits / Drops / Delay pills show the same process-wide cumulative values, matching the note under the stats.
+
+## Uploads larger than 20 MiB
+
+Capture and forwarding now have separate limits. A request body larger than **20 MiB** is still forwarded to upstream **in full** when the request does not need its complete body in the proxy pipeline:
+
+- Requests with `Content-Length` over 20 MiB start streaming to upstream immediately; chunked or unknown-length uploads are read up to 20 MiB first, then handed off to streaming. Upstream receives every byte.
+- The session captures only the **first 20 MiB** of the request body. The inspector shows **Truncated**; for a complete upload `sizeBytes` reflects the full client body size, while an incomplete upload (timeout, disconnect or early upstream response) keeps the bytes actually read — or the declared `Content-Length` when upstream responds before any of the body was read. The captured prefix is what would be exported; Repeat refuses a truncated request body.
+- Any matching **request-stage** Rewrite, Map Local, request Script, Breakpoint or request Throttle rule still requires the complete body: such an upload keeps the buffered path and over-20 MiB requests are rejected with **413** and an explanatory message. A matching **response-stage Script** also needs the complete request body and takes the same buffered/413 path. WebSocket upgrades likewise stay buffered.
+- A streaming upload that stalls past the client body-read timeout returns **408** and records the bytes already forwarded; a client disconnect is recorded as `client_closed`; upstream failures keep the normal error status/session semantics.
+- If upstream responds before the upload body finishes, only bytes already forwarded are captured (or zero bytes with the declared size when nothing was read yet) and the session is marked incomplete/truncated.
+
+This does not change response capture: buffered responses still truncate at 20 MiB and streamed SSE responses capture their first 20 MiB as described above.

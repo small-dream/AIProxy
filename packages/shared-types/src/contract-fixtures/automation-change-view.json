@@ -1,0 +1,180 @@
+{
+  "changeId": "chg-1d9a77",
+  "scope": "workspace",
+  "workspaceId": "default",
+  "lifecycle": "ephemeral",
+  "status": "active",
+  "planHash": "sha256:3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b",
+  "scopeHashBefore": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "scopeHashAfter": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+  "runtimeGeneration": 7,
+  "createdAt": "2026-12-17T03:00:00Z",
+  "activatedAt": "2026-12-17T03:00:01Z",
+  "expiresAt": "2026-12-17T03:30:00Z",
+  "items": [
+    {
+      "resourceKind": "rewrite",
+      "resourceId": "rule-agent-1",
+      "operation": "create",
+      "versionBefore": null,
+      "versionAfter": "1",
+      "before": null,
+      "after": {
+        "id": "rule-agent-1",
+        "workspaceId": "default",
+        "name": "Agent rewrite for api.example.com",
+        "enabled": true,
+        "priority": 100,
+        "match": {
+          "urlPattern": "api.example.com",
+          "methods": ["GET"],
+          "stage": "request",
+          "matchType": "wildcard"
+        },
+        "actions": [
+          {
+            "rewriteType": "header",
+            "payload": {
+              "target": "request",
+              "operation": "set",
+              "headerName": "x-agent-fixture",
+              "value": "1"
+            }
+          }
+        ]
+      },
+      "dependencies": null
+    }
+  ],
+  "experiment": {
+    "id": "exp-1",
+    "changeId": "chg-1d9a77",
+    "objective": "Verify automation change chg-1d9a77",
+    "baselineSessionIds": ["sess-baseline-1"],
+    "status": "passed",
+    "cleanupState": "not_started",
+    "createdAt": "2026-12-17T03:01:00Z",
+    "updatedAt": "2026-12-17T03:01:30Z"
+  },
+  "verifications": [
+    {
+      "id": "ver-1",
+      "experimentId": "exp-1",
+      "mode": "offline",
+      "request": [
+        {
+          "ref": "req-1",
+          "baselineSessionId": "sess-baseline-1",
+          "method": "GET",
+          "url": "https://api.example.com/items",
+          "headers": [
+            {
+              "name": "accept",
+              "value": "application/json"
+            }
+          ],
+          "body": "{\"limit\":10}",
+          "jsonSet": {
+            "limit": 10
+          }
+        }
+      ],
+      "assertions": [
+        {
+          "id": "assert-1",
+          "subject": "status",
+          "operator": "equals",
+          "expected": 200
+        }
+      ],
+      "result": {
+        "verificationId": null,
+        "changeId": "chg-1d9a77",
+        "experimentId": "exp-1",
+        "mode": "offline",
+        "evidenceLevel": "offline",
+        "runtimeGeneration": 7,
+        "status": "passed",
+        "requests": [
+          {
+            "ref": "req-1",
+            "status": "passed",
+            "matchedRuleIds": ["rule-agent-1"],
+            "assertions": [
+              {
+                "id": "assert-1",
+                "subject": "status",
+                "path": null,
+                "passed": true,
+                "message": "status equals 200",
+                "actual": 200
+              }
+            ],
+            "evidenceSessionIds": ["sess-baseline-1"],
+            "ruleTraceRefs": ["trace-1"],
+            "responseStatus": 200,
+            "finalUrl": "https://api.example.com/items",
+            "conflict": null
+          }
+        ],
+        "baselineSessionIds": ["sess-baseline-1"],
+        "evidenceSessionIds": ["sess-baseline-1"],
+        "limitations": []
+      },
+      "evidenceSessionIds": ["sess-baseline-1"],
+      "limitations": [],
+      "createdAt": "2026-12-17T03:01:30Z"
+    },
+    {
+      "id": "ver-2",
+      "experimentId": "exp-1",
+      "mode": "external",
+      "request": [],
+      "assertions": [],
+      "result": {
+        "verificationId": "ver-2",
+        "changeId": "chg-1d9a77",
+        "experimentId": "exp-1",
+        "mode": "external",
+        "evidenceLevel": "external",
+        "runtimeGeneration": 7,
+        "status": "shadowed",
+        "requests": [
+          {
+            "ref": "external-1",
+            "status": "shadowed",
+            "matchedRuleIds": [],
+            "assertions": [],
+            "evidenceSessionIds": ["sess-external-1"],
+            "ruleTraceRefs": [],
+            "responseStatus": 200,
+            "finalUrl": "https://api.example.com/items",
+            "conflict": {
+              "winningRuleId": "rule-agent-1",
+              "candidates": [
+                {
+                  "ruleId": "rule-agent-1",
+                  "ruleName": "Agent rewrite for api.example.com",
+                  "priority": 100,
+                  "matchType": "wildcard",
+                  "scope": "workspace",
+                  "workspaceId": "default",
+                  "sourcePattern": "api.example.com",
+                  "outcome": "winning",
+                  "reason": "Higher priority match."
+                }
+              ]
+            }
+          }
+        ],
+        "baselineSessionIds": ["sess-baseline-1"],
+        "evidenceSessionIds": ["sess-external-1"],
+        "limitations": ["External evidence came from captured real-client traffic."]
+      },
+      "evidenceSessionIds": ["sess-external-1"],
+      "limitations": ["External evidence came from captured real-client traffic."],
+      "createdAt": "2026-12-17T03:02:00Z"
+    }
+  ],
+  "rollbackScopeHash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+}

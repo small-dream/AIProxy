@@ -5,6 +5,15 @@ export type CertificateStatus = {
   fingerprint?: string;
   trusted: boolean;
   platform: "windows" | "macos" | "linux";
+  /**
+   * True when the platform trust probe failed: `trusted` is then only a
+   * conservative default (`false`) and must not be presented as an explicit
+   * "not trusted" state. Optional for backward compatibility with older
+   * backends that predate the tri-state probe (O-2).
+   */
+  trustCheckFailed?: boolean;
+  /** Human-readable reason for a failed trust probe; set only with trustCheckFailed. */
+  trustError?: string | null;
 };
 
 export type GenerateRootCertificateInput = {
@@ -91,10 +100,18 @@ export function isCertificateStatus(value: unknown): value is CertificateStatus 
   const candidate = value as Partial<CertificateStatus> & {
     certPath?: string | null;
     fingerprint?: string | null;
+    trustError?: string | null;
   };
   if (typeof candidate.trusted !== "boolean") return false;
   if (typeof candidate.platform !== "string") return false;
   if (!["windows", "macos", "linux"].includes(candidate.platform)) return false;
+  if (!isNullableString(candidate.certPath) || !isNullableString(candidate.fingerprint)) {
+    return false;
+  }
+  if (candidate.trustCheckFailed !== undefined && typeof candidate.trustCheckFailed !== "boolean") {
+    return false;
+  }
+  if (!isNullableString(candidate.trustError)) return false;
   return true;
 }
 
@@ -105,6 +122,7 @@ export function parseCertificateStatus(value: unknown): CertificateStatus {
   const candidate = value as CertificateStatus & {
     certPath?: string | null;
     fingerprint?: string | null;
+    trustError?: string | null;
   };
   return {
     trusted: candidate.trusted,
@@ -115,6 +133,10 @@ export function parseCertificateStatus(value: unknown): CertificateStatus {
     ...(candidate.fingerprint !== null && candidate.fingerprint !== undefined
       ? { fingerprint: candidate.fingerprint }
       : {}),
+    ...(typeof candidate.trustCheckFailed === "boolean"
+      ? { trustCheckFailed: candidate.trustCheckFailed }
+      : {}),
+    ...(typeof candidate.trustError === "string" ? { trustError: candidate.trustError } : {}),
   };
 }
 
@@ -157,6 +179,10 @@ export type SetupDiagnostic = {
   certPresent: boolean;
   certPath?: string;
   certTrusted: boolean;
+  /** See {@link CertificateStatus.trustCheckFailed}. Optional for old backends. */
+  trustCheckFailed?: boolean;
+  /** Reason for the failed trust probe; set only with trustCheckFailed. */
+  trustError?: string | null;
   adbAvailable: boolean;
   hdcAvailable: boolean;
   iosSimulatorTooling: boolean;
@@ -165,7 +191,10 @@ export type SetupDiagnostic = {
 
 export function isSetupDiagnostic(value: unknown): value is SetupDiagnostic {
   if (typeof value !== "object" || value === null) return false;
-  const candidate = value as Partial<SetupDiagnostic>;
+  const candidate = value as Partial<SetupDiagnostic> & {
+    certPath?: string | null;
+    trustError?: string | null;
+  };
   if (
     typeof candidate.platform !== "string" ||
     typeof candidate.certPresent !== "boolean" ||
@@ -177,6 +206,11 @@ export function isSetupDiagnostic(value: unknown): value is SetupDiagnostic {
   ) {
     return false;
   }
+  if (!isNullableString(candidate.certPath)) return false;
+  if (candidate.trustCheckFailed !== undefined && typeof candidate.trustCheckFailed !== "boolean") {
+    return false;
+  }
+  if (!isNullableString(candidate.trustError)) return false;
   // Each check must match the DiagnosticCheck shape (M14).
   return candidate.checks.every(
     (check): check is DiagnosticCheck =>
@@ -184,7 +218,7 @@ export function isSetupDiagnostic(value: unknown): value is SetupDiagnostic {
       check !== null &&
       typeof check.key === "string" &&
       typeof check.ok === "boolean" &&
-      (check.message === undefined || typeof check.message === "string"),
+      (check.message === undefined || check.message === null || typeof check.message === "string"),
   );
 }
 
@@ -192,7 +226,29 @@ export function parseSetupDiagnostic(value: unknown): SetupDiagnostic {
   if (!isSetupDiagnostic(value)) {
     throw coerceAppError(value);
   }
-  return value as SetupDiagnostic;
+  const candidate = value as SetupDiagnostic & {
+    certPath?: string | null;
+    trustError?: string | null;
+    checks: Array<DiagnosticCheck & { message?: string | null }>;
+  };
+  return {
+    platform: candidate.platform,
+    certPresent: candidate.certPresent,
+    ...(typeof candidate.certPath === "string" ? { certPath: candidate.certPath } : {}),
+    certTrusted: candidate.certTrusted,
+    ...(typeof candidate.trustCheckFailed === "boolean"
+      ? { trustCheckFailed: candidate.trustCheckFailed }
+      : {}),
+    ...(typeof candidate.trustError === "string" ? { trustError: candidate.trustError } : {}),
+    adbAvailable: candidate.adbAvailable,
+    hdcAvailable: candidate.hdcAvailable,
+    iosSimulatorTooling: candidate.iosSimulatorTooling,
+    checks: candidate.checks.map((check) => ({
+      key: check.key,
+      ok: check.ok,
+      ...(typeof check.message === "string" ? { message: check.message } : {}),
+    })),
+  };
 }
 
 export function isAndroidAdbCertificateInstallResult(

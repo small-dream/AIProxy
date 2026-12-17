@@ -92,6 +92,15 @@ Keychain prompts, administrator passwords, and Windows certificate confirmations
 - **Symptom**: generation errors (`rcgen` / disk write failure).
 - **Fix**: retry; if it keeps failing, check the dev log `logs/dev/aiproxy-desktop-dev.log` for disk permission or free-space issues.
 
+### <a id="trust-check-failed"></a>Certificate trust status cannot be verified
+- **Symptom**: the Certificates page, setup wizard, or status bar says the certificate trust status **could not be verified** (instead of "not trusted"), shows a diagnostic reason, and offers **Retry**.
+- **Cause**: the platform trust probe failed or returned unexpected output — for example PowerShell/certutil/security/gsettings could not run or a trust store could not be read. This is deliberately shown as **Unknown**, not as "not trusted": AIProxy cannot tell whether the certificate is trusted, so it does not prompt you to reinstall or re-trust it.
+- **Fix**: click **Retry** after resolving the diagnostic reason (check the platform trust tool and permissions); use the setup diagnostics for details. Do not reinstall the root certificate based only on an Unknown result.
+
+### <a id="windows-key-permissions"></a>Windows certificate key permissions
+
+On Windows, AIProxy explicitly restricts the CA private key and certificate directories to the current user (clearing inherited/old explicit ACEs where needed) when generating or loading them; failure to apply the ACL aborts the write and returns a permission error instead of leaving a key readable by others. Other files that inherit the data directory ACL — such as the local database and captured bodies — are not individually hardened, so a shared/headless `--data-dir` must still be dedicated to the current user.
+
 ### <a id="troubleshooting"></a>Installed but still no traffic
 If `captureReady` is satisfied but the **Sessions** page shows no traffic, check each of these:
 

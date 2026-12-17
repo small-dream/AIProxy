@@ -21,9 +21,16 @@ export async function getRecentAgentControlActions(): Promise<AgentControlAction
       logDevWarn("commands", "recent_agent_control_actions_not_an_array");
       return [];
     }
-    return payload
-      .map(parseAgentControlActionEvent)
-      .filter((event): event is AgentControlActionEvent => event !== null);
+    const events: AgentControlActionEvent[] = [];
+    payload.forEach((entry, index) => {
+      const parsed = parseAgentControlActionEvent(entry);
+      if (parsed) {
+        events.push(parsed);
+      } else {
+        logDevWarn("commands", "recent_agent_control_action_parse_failed", { index });
+      }
+    });
+    return events;
   } catch (error) {
     logDevWarn("commands", "recent_agent_control_actions_failed", { error });
     return [];

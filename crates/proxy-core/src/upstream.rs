@@ -170,6 +170,122 @@ where
     }
 }
 
+/// Bound the request-send + response-head phase.
+///
+/// Buffered requests keep the historical single `UpstreamRequest` bound. A
+/// streaming request body is bounded in two stages:
+///
+/// 1. **Body phase** — the tee body enforces the lazy `ClientBodyRead` deadline
+///    itself; as an outer safety net (for an upstream that stops reading, so
+///    hyper never polls the body) the send future may take at most
+///    `ClientBodyRead + one UpstreamRequest` from the start of this phase. If
+///    that safety net fires while the client body is still incomplete, the
+///    stall is reported as a client body timeout (408).
+/// 2. **Head phase** — once the body stream finishes (clean EOF or failure),
+///    the upstream response head gets its OWN full `UpstreamRequest` budget,
+///    measured from body completion. A fast body upload followed by a silent
+///    upstream therefore times out after one `UpstreamRequest`, not
+///    `ClientBodyRead + UpstreamRequest`.
+async fn bound_send_phase<F, T>(
+    fut: F,
+    streaming: Option<&crate::request_stream::StreamingSendMeta>,
+) -> Result<T, ProxyError>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(streaming) = streaming else {
+        return bound_head_phase(fut).await;
+    };
+    use crate::request_stream::RequestBodyCaptureFailure;
+
+    let head_timeout = crate::timeout_for(crate::TimeoutKind::UpstreamRequest);
+    let body_timeout_secs = streaming.body_budget.as_secs();
+
+    fn body_failure_error(
+        failure: Option<RequestBodyCaptureFailure>,
+        body_timeout_secs: u64,
+    ) -> ProxyError {
+        match failure {
+            Some(RequestBodyCaptureFailure::ClientBodyError) => {
+                ProxyError::Other("failed to read client request body".to_string())
+            }
+            // `ClientBodyTimeout` (or a body that is not complete and carries no
+            // explicit failure) is a client-side stall -> legacy 408.
+            _ => ProxyError::RequestBodyTimeout {
+                timeout_secs: body_timeout_secs,
+            },
+        }
+    }
+
+    let mut done = streaming.state.done_receiver();
+    let mut fut = std::pin::pin!(fut);
+
+    if !*done.borrow() {
+        // Stage 1: body upload + (possibly early) response head.
+        let outer_deadline =
+            tokio::time::Instant::now() + streaming.body_budget.saturating_add(head_timeout);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut fut => return Ok(result),
+                changed = done.changed() => {
+                    if changed.is_err() || *done.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(outer_deadline) => {
+                    match streaming.state.failure() {
+                        Some(failure) => {
+                            return Err(body_failure_error(Some(failure), body_timeout_secs));
+                        }
+                        None if !streaming.state.is_completed() => {
+                            streaming.state.mark_client_timeout();
+                            tracing::warn!(
+                                event = "request_body_read_timeout",
+                                timeout_secs = body_timeout_secs,
+                                "request_body_read_timeout"
+                            );
+                            return Err(ProxyError::RequestBodyTimeout {
+                                timeout_secs: body_timeout_secs,
+                            });
+                        }
+                        // The body completed between the watch check and the
+                        // safety-net timer firing: fall through to the head
+                        // phase with a fresh `UpstreamRequest` budget.
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
+    // Body finished with a failure: classify promptly (the send future may not
+    // resolve cleanly once the body errored).
+    if let Some(failure) = streaming.state.failure() {
+        return Err(body_failure_error(Some(failure), body_timeout_secs));
+    }
+
+    // Stage 2: body completed — the response head gets its own full
+    // `UpstreamRequest` budget counted from body completion.
+    let head_timeout_secs = head_timeout.as_secs();
+    match tokio::time::timeout(head_timeout, &mut fut).await {
+        Ok(value) => Ok(value),
+        Err(_) => {
+            if let Some(failure) = streaming.state.failure() {
+                return Err(body_failure_error(Some(failure), body_timeout_secs));
+            }
+            tracing::warn!(
+                event = "upstream_head_phase_timed_out",
+                timeout_secs = head_timeout_secs,
+                "upstream_head_phase_timed_out"
+            );
+            Err(ProxyError::UpstreamTimeout {
+                timeout_secs: head_timeout_secs,
+            })
+        }
+    }
+}
+
 /// Forward a parsed proxy request to the upstream server and return the
 /// full response (status, headers, body, timing).
 ///
@@ -193,6 +309,9 @@ pub(crate) async fn forward_request(
     // Upstream (chained) proxy to tunnel this request through, when configured.
     upstream_proxy: Option<Arc<crate::upstream_proxy::UpstreamProxyConfig>>,
     response_mode: ResponseMode,
+    // P1-2: when `Some`, the client body is teed upstream instead of being
+    // read from `request.body`. `None` keeps the legacy buffered forwarding.
+    streaming_body: Option<crate::request_stream::StreamingRequestBody>,
 ) -> Result<ForwardedResponse, ProxyError> {
     use http_body_util::BodyExt;
 
@@ -230,6 +349,15 @@ pub(crate) async fn forward_request(
         }),
     };
     let is_poolable_scheme = matches!(request.url.scheme(), "http" | "https");
+    let mut streaming_body = streaming_body;
+    // Snapshot the send-timing metadata at entry — BEFORE any request builder
+    // consumes the streaming body. Both the h1 and h2 paths use this snapshot;
+    // in particular the h2 builder `take()`s the body to attach it to the
+    // request, so recomputing the meta after building the request would
+    // silently drop the client-body safety net for h2 uploads.
+    let streaming_send_meta = streaming_body
+        .as_ref()
+        .map(crate::request_stream::StreamingRequestBody::send_meta);
     let mut connection_wait_ms = 0;
     let mut pool_result = if is_poolable_scheme {
         if let Some(ref p) = pool {
@@ -278,8 +406,13 @@ pub(crate) async fn forward_request(
         // Factory that rebuilds the h2 request from scratch each call, so it can
         // be used for both the initial send and a single retry (M3). The h1
         // branch below still uses the shared `http_req_builder` since it sends
-        // exactly once.
-        let build_h2_req = || -> Result<http::Request<http_body_util::combinators::BoxBody<bytes::Bytes, String>>, ProxyError> {
+        // exactly once. A streaming request body (P1-2) is consumed by the
+        // first build; streaming requests therefore never take the retry path.
+        let h2_request_is_streaming = streaming_body.is_some();
+        let build_h2_req = |streaming: &mut Option<crate::request_stream::StreamingRequestBody>| -> Result<
+            http::Request<http_body_util::combinators::BoxBody<bytes::Bytes, String>>,
+            ProxyError,
+        > {
             // H2 carries the target in the `:authority` pseudo-header, which
             // hyper derives from the URI — so the URI must be absolute here,
             // unlike the origin-form request-target the h1 branch uses.
@@ -300,7 +433,23 @@ pub(crate) async fn forward_request(
                 // dropping the header.
                 builder = builder.header(name.clone(), value.clone());
             }
-            if request.body.is_empty() {
+            if let Some(stream) = streaming.take() {
+                // Preserve the client's declared length when known so the h2
+                // upstream request carries the same framing metadata.
+                if let Some(length) = stream.declared_content_length() {
+                    builder = builder.header(CONTENT_LENGTH, length.to_string());
+                }
+                builder
+                    .body::<http_body_util::combinators::BoxBody<bytes::Bytes, String>>(
+                        stream.into_boxed_body(),
+                    )
+                    .map_err(|e| {
+                        ProxyError::upstream(
+                            UpstreamFailureKind::Other,
+                            format!("failed to build upstream request body: {e}"),
+                        )
+                    })
+            } else if request.body.is_empty() {
                 builder
                     .body::<http_body_util::combinators::BoxBody<bytes::Bytes, String>>(
                         http_body_util::Empty::new()
@@ -331,7 +480,13 @@ pub(crate) async fn forward_request(
 
         // send_request + read
         let waiting_started_at = Instant::now();
-        let response = match bound_head_phase(h2_sender.send_request(build_h2_req()?)).await {
+        let initial_request = build_h2_req(&mut streaming_body)?;
+        let response = match bound_send_phase(
+            h2_sender.send_request(initial_request),
+            streaming_send_meta.as_ref(),
+        )
+        .await
+        {
             Ok(Ok(r)) => r,
             Ok(Err(error)) => {
                 // M3: the pooled connection is likely half-open (the local side
@@ -344,6 +499,26 @@ pub(crate) async fn forward_request(
                 // though the stream errored.
                 if let Some(ref p) = pool {
                     p.evict_key(&pool_key).await;
+                }
+                if h2_request_is_streaming {
+                    // The streaming body was consumed by the failed send; a
+                    // retry would silently drop the body (and could duplicate an
+                    // upload). Fail instead of retrying.
+                    tracing::error!(
+                        event = "upstream_request_send_failed",
+                        request_id = %request.request_id,
+                        method = %request.method,
+                        scheme = %request.url.scheme(),
+                        host = %request.host,
+                        url = %request.url,
+                        error = %error,
+                        streaming_request_body = true,
+                        "upstream_request_send_failed"
+                    );
+                    return Err(ProxyError::upstream_from_hyper(
+                        "failed to send streaming upstream h2 request",
+                        &error,
+                    ));
                 }
                 let is_idempotent = matches!(
                     request.method.as_ref(),
@@ -424,7 +599,8 @@ pub(crate) async fn forward_request(
                     }
                 };
                 let mut fresh_sender = retry_sender;
-                match bound_head_phase(fresh_sender.send_request(build_h2_req()?)).await {
+                let retry_request = build_h2_req(&mut streaming_body)?;
+                match bound_head_phase(fresh_sender.send_request(retry_request)).await {
                     Ok(Ok(r)) => r,
                     Ok(Err(retry_error)) => {
                         if let Some(ref p) = pool {
@@ -456,7 +632,12 @@ pub(crate) async fn forward_request(
                 }
                 return Err(error);
             }
-            Err(other) => return Err(other),
+            Err(other) => {
+                if let Some(ref p) = pool {
+                    p.evict_key(&pool_key).await;
+                }
+                return Err(other);
+            }
         };
         let waiting_ms = waiting_started_at.elapsed().as_millis();
 
@@ -536,6 +717,8 @@ pub(crate) async fn forward_request(
         },
         pooled_h1,
         response_mode,
+        streaming_body,
+        streaming_send_meta,
     )
     .await
 }
@@ -678,6 +861,8 @@ async fn forward_h1_request(
         Option<crate::timing_connector::ConnectionTiming>,
     )>,
     response_mode: ResponseMode,
+    mut streaming_body: Option<crate::request_stream::StreamingRequestBody>,
+    streaming_send_meta: Option<crate::request_stream::StreamingSendMeta>,
 ) -> Result<ForwardedResponse, ProxyError> {
     use http_body_util::BodyExt;
 
@@ -713,7 +898,22 @@ async fn forward_h1_request(
         None => request.host.clone(),
     };
     http_req_builder = http_req_builder.header("host", &host_header);
-    let http_req = if request.body.is_empty() {
+    let streaming_unknown_length = streaming_body
+        .as_ref()
+        .is_some_and(|stream| stream.declared_content_length().is_none());
+    if streaming_unknown_length {
+        // Hyper's h1 client sends no body at all for an unknown-length GET /
+        // HEAD / CONNECT request (and otherwise adds `Transfer-Encoding:
+        // chunked` itself). Be explicit for a streamed unknown-length body so
+        // every method forwards the client's bytes.
+        http_req_builder =
+            http_req_builder.header(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    }
+    let http_req = if let Some(stream) = streaming_body.take() {
+        http_req_builder
+            .body::<crate::upstream_pool::H1RequestBody>(stream.into_boxed_body())
+            .map_err(|e| format!("failed to build upstream request body: {e}"))?
+    } else if request.body.is_empty() {
         http_req_builder
             .body::<crate::upstream_pool::H1RequestBody>(
                 http_body_util::Empty::new()
@@ -806,7 +1006,12 @@ async fn forward_h1_request(
 
     let was_pooled = sender_handle.is_pooled();
     let waiting_started_at = Instant::now();
-    let response = match bound_head_phase(sender_handle.sender_mut().send_request(http_req)).await {
+    let response = match bound_send_phase(
+        sender_handle.sender_mut().send_request(http_req),
+        streaming_send_meta.as_ref(),
+    )
+    .await
+    {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             tracing::error!(
@@ -1922,5 +2127,150 @@ mod spool_guard_tests {
 
         let _ = fs::remove_file(&path);
         release_response_spool_bytes(&path);
+    }
+}
+
+#[cfg(test)]
+mod streaming_send_tests {
+    use super::*;
+    use crate::request_stream::{
+        RequestBodyCaptureFailure, RequestBodyCaptureState, StreamingSendMeta,
+    };
+    use std::time::Duration;
+
+    fn meta(state: Arc<RequestBodyCaptureState>, body_budget: Duration) -> StreamingSendMeta {
+        StreamingSendMeta { state, body_budget }
+    }
+
+    /// Regression (staged timeout): a request body that completes quickly must
+    /// get a FRESH `UpstreamRequest` budget for the response head, counted from
+    /// body completion — not `body_budget + head_timeout` from the send start.
+    /// Before the staged rewrite, a fast upload with a silent upstream would
+    /// have waited `body_budget` (5s here) + head timeout before timing out.
+    #[tokio::test]
+    async fn head_timeout_is_counted_from_body_completion_not_send_start() {
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _guard =
+            override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_millis(200));
+        let state = Arc::new(RequestBodyCaptureState::test_new(Some(1024)));
+        let send_meta = meta(Arc::clone(&state), Duration::from_secs(5));
+        let finisher = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            finisher.test_finish_ok();
+        });
+
+        let started = tokio::time::Instant::now();
+        let result: Result<(), ProxyError> =
+            bound_send_phase(std::future::pending::<()>(), Some(&send_meta)).await;
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(ProxyError::UpstreamTimeout { .. })),
+            "a silent upstream head after body completion must be an upstream timeout, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(180),
+            "head timeout fired before the UpstreamRequest budget elapsed: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "the head budget must not be inflated by body_budget (5s): took {elapsed:?}"
+        );
+    }
+
+    /// A body that never finishes (e.g. hyper stops polling because the
+    /// upstream is not reading) is still caught by the outer safety net and
+    /// classified as a client body timeout (legacy 408), not as a head timeout.
+    #[tokio::test]
+    async fn stalled_body_without_completion_hits_client_body_timeout_safety_net() {
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _guard =
+            override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_millis(100));
+        let state = Arc::new(RequestBodyCaptureState::test_new(Some(1024)));
+        let send_meta = meta(Arc::clone(&state), Duration::from_millis(150));
+
+        let started = tokio::time::Instant::now();
+        let result: Result<(), ProxyError> =
+            bound_send_phase(std::future::pending::<()>(), Some(&send_meta)).await;
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(ProxyError::RequestBodyTimeout { .. })),
+            "expected RequestBodyTimeout, got {result:?}"
+        );
+        assert_eq!(
+            state.failure(),
+            Some(RequestBodyCaptureFailure::ClientBodyTimeout)
+        );
+        assert!(!state.is_completed());
+        assert!(
+            elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(1200),
+            "outer safety net should fire at ~body_budget + head_timeout: {elapsed:?}"
+        );
+    }
+
+    /// A body failure reported by the tee body is classified promptly instead
+    /// of waiting for the head phase to elapse.
+    #[tokio::test]
+    async fn body_failure_is_classified_promptly() {
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _guard =
+            override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_secs(5));
+        let state = Arc::new(RequestBodyCaptureState::test_new(Some(1024)));
+        let send_meta = meta(Arc::clone(&state), Duration::from_secs(30));
+        let finisher = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            finisher.test_finish_error(RequestBodyCaptureFailure::ClientBodyTimeout);
+        });
+
+        let started = tokio::time::Instant::now();
+        let result: Result<(), ProxyError> =
+            bound_send_phase(std::future::pending::<()>(), Some(&send_meta)).await;
+        assert!(
+            matches!(result, Err(ProxyError::RequestBodyTimeout { .. })),
+            "client body timeout must map to RequestBodyTimeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "classification should not wait for the head budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_read_error_is_reported_as_other_not_upstream_timeout() {
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _guard =
+            override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_secs(5));
+        let state = Arc::new(RequestBodyCaptureState::test_new(Some(1024)));
+        let send_meta = meta(Arc::clone(&state), Duration::from_secs(30));
+        let finisher = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            finisher.test_finish_error(RequestBodyCaptureFailure::ClientBodyError);
+        });
+        let result: Result<(), ProxyError> =
+            bound_send_phase(std::future::pending::<()>(), Some(&send_meta)).await;
+        assert!(
+            matches!(result, Err(ProxyError::Other(_))),
+            "client body read error must not masquerade as a timeout, got {result:?}"
+        );
+    }
+
+    /// An upstream that answers before the request body completes (early
+    /// 401/413) resolves the send future immediately; the body is then reported
+    /// as incomplete rather than waiting for the body/head deadlines.
+    #[tokio::test]
+    async fn early_response_resolves_before_body_completes() {
+        let state = Arc::new(RequestBodyCaptureState::test_new(Some(
+            MAX_CAPTURED_BODY_BYTES + 1024 * 1024,
+        )));
+        let send_meta = meta(Arc::clone(&state), Duration::from_secs(30));
+        let result = bound_send_phase(
+            std::future::ready(Ok::<u16, hyper::Error>(401)),
+            Some(&send_meta),
+        )
+        .await;
+        assert_eq!(result.unwrap().unwrap(), 401);
+        assert!(!state.is_completed());
     }
 }

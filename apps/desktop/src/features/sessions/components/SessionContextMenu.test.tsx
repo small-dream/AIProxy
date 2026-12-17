@@ -1,8 +1,9 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { SessionSummary } from "@aiproxy/shared-types";
 import { describe, expect, it, vi } from "vitest";
 
 import { AppProviders } from "@/app/providers/AppProviders";
+import { beginSessionRepeat, finishSessionRepeat } from "@/features/sessions/use-session-repeat";
 
 import { SessionContextMenu } from "./SessionContextMenu";
 
@@ -112,5 +113,61 @@ describe("SessionContextMenu", () => {
     await Promise.resolve();
 
     expect(handleCopyUrl).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables Repeat while that session's repeat is in flight and re-enables after it settles", () => {
+    const handleRepeat = vi.fn();
+    const session = createSessionSummary();
+    beginSessionRepeat(session.id);
+    try {
+      render(
+        <AppProviders>
+          <SessionContextMenu
+            anchorPosition={{ left: 20, top: 20 }}
+            isHostFocused={false}
+            isHostIgnored={false}
+            onClearOthers={vi.fn()}
+            onClose={vi.fn()}
+            onCompose={vi.fn()}
+            onCompareWith={vi.fn()}
+            onCopyCurl={vi.fn()}
+            onCopyRequest={vi.fn()}
+            onCopyResponse={vi.fn()}
+            onCopyUrl={vi.fn()}
+            onCreateMapLocal={vi.fn()}
+            onCreateRewrite={vi.fn()}
+            onCreateThrottleRule={vi.fn()}
+            onExportSession={vi.fn()}
+            onFocusHost={vi.fn()}
+            onGoToBreakpoints={vi.fn()}
+            onGoToRules={vi.fn()}
+            onIgnoreHost={vi.fn()}
+            onRepeat={handleRepeat}
+            onSaveResponse={vi.fn()}
+            onSaveToCollection={vi.fn()}
+            onSetCompareBase={vi.fn()}
+            onStopIgnoringHost={vi.fn()}
+            onUnfocusHost={vi.fn()}
+            session={session}
+          />
+        </AppProviders>,
+      );
+
+      const pendingItem = screen.getByRole("menuitem", { name: "Repeat" });
+      expect(pendingItem).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(pendingItem);
+      expect(handleRepeat).not.toHaveBeenCalled();
+
+      act(() => {
+        finishSessionRepeat(session.id);
+      });
+
+      const enabledItem = screen.getByRole("menuitem", { name: "Repeat" });
+      expect(enabledItem).not.toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(enabledItem);
+      expect(handleRepeat).toHaveBeenCalledWith(session);
+    } finally {
+      finishSessionRepeat(session.id);
+    }
   });
 });

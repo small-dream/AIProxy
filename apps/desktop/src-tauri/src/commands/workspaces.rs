@@ -2,6 +2,9 @@ use super::common::*;
 
 #[tauri::command]
 pub fn list_workspaces(state: State<'_, Arc<AppState>>) -> Result<Vec<WorkspaceData>, String> {
+    // Kept synchronous (P1-3 allowlist): clones the small in-memory workspace
+    // list; no DB/file access. DB writes happen in `create_workspace` /
+    // `update_workspace`, which are async and offload to the blocking pool.
     Ok(state.read_workspace_manager().list())
 }
 
@@ -121,6 +124,8 @@ pub fn load_workspace(
     input: LoadWorkspaceInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<WorkspaceData, String> {
+    // Kept synchronous (P1-3 allowlist): looks up and clones one in-memory
+    // workspace record; no DB/file access.
     tracing::info!(
         component = "desktop.commands",
         event = "load_workspace_requested",

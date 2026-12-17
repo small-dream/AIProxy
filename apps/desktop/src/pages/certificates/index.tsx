@@ -367,6 +367,7 @@ export function CertificatesPage() {
               loading: isLoading,
               hasCert: Boolean(status?.certPath),
               trusted: Boolean(status?.trusted),
+              trustCheckFailed: status?.trustCheckFailed === true,
             }}
           />
         </Box>
@@ -396,7 +397,9 @@ export function CertificatesPage() {
                   onDismiss={() => setRemoveFeedback(null)}
                 />
               )}
-              {status?.trusted && <MobileCaptureCallout onOpen={() => handleTabChange("mobile")} />}
+              {status?.trusted && !status?.trustCheckFailed && (
+                <MobileCaptureCallout onOpen={() => handleTabChange("mobile")} />
+              )}
               <PlatformTrustGuide currentPlatform={status?.platform ?? "windows"} />
               <CertificateRiskNotes />
             </Stack>

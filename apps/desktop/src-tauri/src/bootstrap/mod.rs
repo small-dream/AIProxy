@@ -64,6 +64,13 @@ pub struct CertificateStateSnapshot {
     pub fingerprint: Option<String>,
     pub trusted: bool,
     pub platform: String,
+    /// True when the platform trust probe failed (O-2). `trusted` is then
+    /// `false` only as a conservative default and must not be presented as an
+    /// explicit "not trusted" state or trigger a re-install prompt.
+    pub trust_check_failed: bool,
+    /// Why the trust probe failed (only set when `trust_check_failed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

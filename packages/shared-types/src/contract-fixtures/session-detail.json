@@ -1,0 +1,25 @@
+{
+  "cookies": [],
+  "id": "session-1",
+  "queryParams": [],
+  "requestHeaders": [],
+  "responseHeaders": [],
+  "summary": {
+    "id": "session-1",
+    "method": "GET",
+    "host": "example.com",
+    "path": "/",
+    "protocol": "HTTP/1.1",
+    "scheme": "http",
+    "httpVersion": "1.1",
+    "transportProtocol": "tcp",
+    "applicationProtocol": "http",
+    "startedAt": "2026-09-18T00:00:00Z",
+    "finishedAt": "2026-09-18T00:00:01Z",
+    "durationMs": 1000,
+    "sizeBytes": 0,
+    "statusCode": 200,
+    "url": "http://example.com/",
+    "responseMimeType": null
+  }
+}

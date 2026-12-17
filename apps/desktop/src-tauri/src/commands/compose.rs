@@ -1,5 +1,6 @@
 use super::common::*;
 use super::multipart::{build_multipart_body_bytes, MultipartEntry};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -10,8 +11,103 @@ pub struct SendComposedRequestInput {
     pub url: String,
     pub headers: Vec<ProxyHeaderEntry>,
     pub body: Option<String>,
+    /// Standard base64 raw request bytes. When present (and no structured
+    /// multipart parts are supplied) it takes precedence over `body`, so binary
+    /// or base64-only captured bodies are sent byte-for-byte.
+    #[serde(default)]
+    pub body_base64: Option<String>,
     #[serde(default)]
     pub multipart_entries: Option<Vec<MultipartEntry>>,
+}
+
+fn decode_body_base64(encoded: &str) -> Result<Vec<u8>, String> {
+    BASE64_STANDARD.decode(encoded.as_bytes()).map_err(|error| {
+        app_error(
+            ERR_INVALID_INPUT,
+            format!("invalid request bodyBase64: {error}"),
+        )
+    })
+}
+
+async fn execute_composed_request(
+    input: SendComposedRequestInput,
+) -> Result<ProxySessionDetail, String> {
+    let has_multipart = matches!(&input.multipart_entries, Some(entries) if !entries.is_empty());
+    let detail = if has_multipart {
+        // C3: Rust is the single multipart-encoding authority. The
+        // renderer supplies structured parts (text values + file paths);
+        // bytes are read and assembled here, and the content-type header
+        // is guaranteed to carry the generated boundary.
+        let entries = input.multipart_entries.unwrap_or_default();
+        let boundary = format!(
+            "----AIProxyBoundary{}",
+            chrono::Utc::now().timestamp_millis()
+        );
+        // Attachment problems (expired token, unreadable/oversized file,
+        // invalid part Content-Type) are request-input failures, so they
+        // surface as INVALID_INPUT rather than a bare string (API_SPEC 4.2).
+        // Building multipart reads attachment files and takes the global
+        // attachment-token lock, so keep it off the async executor (P1-3).
+        let boundary_for_build = boundary.clone();
+        let built = run_blocking_command("send_composed_request_multipart", move || {
+            // Return the build result inside Ok so the structured
+            // INVALID_INPUT payload is not mistaken for a blocking-task
+            // join failure by the outer map_err below.
+            Ok::<_, String>(
+                build_multipart_body_bytes(&entries, &boundary_for_build)
+                    .map_err(|error| app_error(ERR_INVALID_INPUT, error)),
+            )
+        })
+        .await
+        .map_err(|error| {
+            app_error(
+                ERR_INTERNAL,
+                format!("send composed request multipart: {error}"),
+            )
+        })?;
+        let body_bytes = built?.unwrap_or_default();
+        let mut headers = input.headers;
+        if !headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push(ProxyHeaderEntry {
+                name: "Content-Type".to_string(),
+                value: format!("multipart/form-data; boundary={boundary}"),
+                is_pseudo: None,
+            });
+        }
+        send_direct_request_bytes(input.method, input.url, headers, Some(body_bytes))
+            .await
+            .map_err(|error| app_error(ERR_INTERNAL, format!("send composed request: {error}")))?
+    } else if input.body_base64.is_some() {
+        // P1-7: raw request bytes (binary or base64-only captured bodies) are
+        // decoded here and passed straight to the byte send path. The transport
+        // recomputes Content-Length from the actual bytes (stale captured
+        // Content-Length/Transfer-Encoding headers are stripped downstream).
+        // Base64 decoding of a large captured body is CPU-bound, so run it on
+        // the blocking pool rather than parking the async executor.
+        let encoded = input.body_base64.unwrap_or_default();
+        let decoded = run_blocking_command("send_composed_request_base64", move || {
+            Ok::<_, String>(decode_body_base64(&encoded))
+        })
+        .await
+        .map_err(|error| {
+            app_error(
+                ERR_INTERNAL,
+                format!("send composed request base64: {error}"),
+            )
+        })?;
+        let body_bytes = decoded?;
+        send_direct_request_bytes(input.method, input.url, input.headers, Some(body_bytes))
+            .await
+            .map_err(|error| app_error(ERR_INTERNAL, format!("send composed request: {error}")))?
+    } else {
+        send_direct_request(input.method, input.url, input.headers, input.body)
+            .await
+            .map_err(|error| app_error(ERR_INTERNAL, format!("send composed request: {error}")))?
+    };
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -19,43 +115,7 @@ pub async fn send_composed_request(
     input: SendComposedRequestInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ProxySessionDetail, String> {
-    let detail = match input.multipart_entries {
-        Some(entries) if !entries.is_empty() => {
-            // C3: Rust is the single multipart-encoding authority. The
-            // renderer supplies structured parts (text values + file paths);
-            // bytes are read and assembled here, and the content-type header
-            // is guaranteed to carry the generated boundary.
-            let boundary = format!(
-                "----AIProxyBoundary{}",
-                chrono::Utc::now().timestamp_millis()
-            );
-            // Attachment problems (expired token, unreadable/oversized file,
-            // invalid part Content-Type) are request-input failures, so they
-            // surface as INVALID_INPUT rather than a bare string (API_SPEC 4.2).
-            let body_bytes = build_multipart_body_bytes(&entries, &boundary)
-                .map_err(|error| app_error(ERR_INVALID_INPUT, error))?
-                .unwrap_or_default();
-            let mut headers = input.headers;
-            if !headers
-                .iter()
-                .any(|header| header.name.eq_ignore_ascii_case("content-type"))
-            {
-                headers.push(ProxyHeaderEntry {
-                    name: "Content-Type".to_string(),
-                    value: format!("multipart/form-data; boundary={boundary}"),
-                    is_pseudo: None,
-                });
-            }
-            send_direct_request_bytes(input.method, input.url, headers, Some(body_bytes))
-                .await
-                .map_err(|error| {
-                    app_error(ERR_INTERNAL, format!("send composed request: {error}"))
-                })?
-        }
-        _ => send_direct_request(input.method, input.url, input.headers, input.body)
-            .await
-            .map_err(|error| app_error(ERR_INTERNAL, format!("send composed request: {error}")))?,
-    };
+    let detail = execute_composed_request(input).await?;
     let session_id = detail.id.clone();
     state.upsert_session_async(detail.clone()).await;
 
@@ -73,6 +133,25 @@ pub async fn send_composed_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn test_input(
+        url: String,
+        headers: Vec<ProxyHeaderEntry>,
+        body: Option<String>,
+        body_base64: Option<String>,
+    ) -> SendComposedRequestInput {
+        SendComposedRequestInput {
+            workspace_id: "default".to_string(),
+            method: "POST".to_string(),
+            url,
+            headers,
+            body,
+            body_base64,
+            multipart_entries: None,
+        }
+    }
 
     /// Regression test: multipart build failures at the command boundary must
     /// be structured app_error payloads (API_SPEC 4.2), not bare strings.
@@ -101,5 +180,156 @@ mod tests {
             .as_str()
             .expect("message string")
             .contains(send_error));
+    }
+
+    #[test]
+    fn decode_body_base64_preserves_raw_bytes_and_rejects_invalid() {
+        let raw = vec![0x00, 0xff, 0x80, 0xc3, 0x28, 0x0a, 0x0d, 0x7f];
+        let encoded = BASE64_STANDARD.encode(&raw);
+        assert_eq!(decode_body_base64(&encoded).unwrap(), raw);
+        assert_eq!(decode_body_base64("").unwrap(), Vec::<u8>::new());
+
+        let error = decode_body_base64("!!!not-base64!!!")
+            .expect_err("invalid base64 must fail before any network send");
+        let parsed: serde_json::Value = serde_json::from_str(&error).expect("valid JSON");
+        assert_eq!(parsed["code"], "INVALID_INPUT");
+        assert!(parsed["message"]
+            .as_str()
+            .expect("message string")
+            .contains("invalid request bodyBase64"));
+    }
+
+    #[tokio::test]
+    async fn multipart_build_failure_through_blocking_pool_keeps_invalid_input_error() {
+        let input = SendComposedRequestInput {
+            workspace_id: "default".to_string(),
+            method: "POST".to_string(),
+            url: "http://127.0.0.1:1/upload".to_string(),
+            headers: vec![],
+            body: None,
+            body_base64: None,
+            multipart_entries: Some(vec![MultipartEntry::File {
+                name: "file".to_string(),
+                file_name: "a.bin".to_string(),
+                file_token: "unused".to_string(),
+                content_type: Some("text/plain\r\nX-Injected: 1".to_string()),
+            }]),
+        };
+        let error = execute_composed_request(input)
+            .await
+            .expect_err("invalid multipart part content type must fail");
+        let parsed: serde_json::Value = serde_json::from_str(&error).expect("valid JSON");
+
+        assert_eq!(parsed["code"], "INVALID_INPUT");
+        assert!(parsed["message"]
+            .as_str()
+            .expect("message string")
+            .contains("Content-Type"));
+    }
+
+    #[tokio::test]
+    async fn composed_request_body_base64_reaches_upstream_byte_for_byte() {
+        let boundary = "----AIProxySyntheticBoundary7MA4YWxkTrZu0gW";
+        let mut body_bytes = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        // Non-UTF-8 file payload plus bare CR/LF bytes: any text round-trip
+        // (UTF-8 decode/re-encode, JS Latin-1 atob) would corrupt these.
+        body_bytes.extend_from_slice(&[0x00, 0xff, 0xc3, 0x28, 0x80, 0x0a, 0x0d, 0x7f]);
+        body_bytes.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            let head_text = String::from_utf8(head).unwrap();
+            let content_length = head_text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .expect("upstream must receive a transport-computed Content-Length");
+            let mut received_body = vec![0u8; content_length];
+            stream.read_exact(&mut received_body).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            (head_text, received_body)
+        });
+
+        // Stale transport headers from a captured request must not leak to the
+        // upstream: the sender computes them from the actual byte body.
+        let headers = vec![
+            ProxyHeaderEntry {
+                name: "Content-Type".to_string(),
+                value: format!("multipart/form-data; boundary={boundary}"),
+                is_pseudo: None,
+            },
+            ProxyHeaderEntry {
+                name: "Content-Length".to_string(),
+                value: "1".to_string(),
+                is_pseudo: None,
+            },
+            ProxyHeaderEntry {
+                name: "Transfer-Encoding".to_string(),
+                value: "chunked".to_string(),
+                is_pseudo: None,
+            },
+        ];
+        let input = test_input(
+            format!("http://{addr}/upload"),
+            headers,
+            Some("stale text body".to_string()),
+            Some(BASE64_STANDARD.encode(&body_bytes)),
+        );
+        let detail = execute_composed_request(input)
+            .await
+            .expect("composed base64 request should succeed");
+        let (received_head, received_body) = upstream.await.unwrap();
+
+        assert_eq!(received_body, body_bytes);
+        assert!(
+            received_head
+                .to_ascii_lowercase()
+                .contains(&format!("content-length: {}\r\n", body_bytes.len())),
+            "upstream must see the actual byte length, not the stale header: {received_head}"
+        );
+        assert!(
+            !received_head
+                .to_ascii_lowercase()
+                .contains("transfer-encoding"),
+            "hop-by-hop transfer-encoding must be stripped: {received_head}"
+        );
+        assert!(
+            received_head.to_ascii_lowercase().contains(&format!(
+                "content-type: multipart/form-data; boundary={}",
+                boundary.to_ascii_lowercase()
+            )),
+            "original multipart Content-Type must be preserved: {received_head}"
+        );
+        assert_eq!(detail.summary.status_code, 200);
+        assert_eq!(detail.timing_source.as_deref(), Some("compose"));
+        assert_eq!(
+            detail
+                .request_body
+                .as_ref()
+                .expect("request body captured")
+                .read_bytes()
+                .unwrap(),
+            body_bytes
+        );
     }
 }

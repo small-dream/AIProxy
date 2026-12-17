@@ -183,6 +183,7 @@ export const enMessages = {
     certStage: {
       notInstalled: "Certificate: not installed",
       installedNotTrusted: "Certificate: not trusted",
+      trustCheckFailed: "Certificate: trust unverified",
       trustedProxyDown: "Trusted · start proxy",
       trustedEnableSsl: "Trusted · enable SSL decryption",
       trustedNoRouting: "Trusted · enable proxy routing",
@@ -1542,6 +1543,8 @@ export const enMessages = {
     },
     description:
       "Prepare HTTPS decryption and platform trust flows before capturing secure traffic.",
+    trustCheckFailedDetail:
+      "Could not verify certificate trust status: {{error}}. Retry the check; do not reinstall the certificate based on this failure alone.",
     guideTitle: "Installation Guide",
     mobile: {
       adbClearProxyAction: "Clear Proxy via ADB",
@@ -1808,6 +1811,8 @@ export const enMessages = {
       rootCertificate: "Root Certificate:",
       title: "Certificate Status",
       trusted: "Trusted:",
+      trustCheckFailed: "Unable to verify certificate trust",
+      trustUnverified: "Unverified",
       notGenerated: "Not Generated",
     },
     diagnostics: {
@@ -1841,6 +1846,7 @@ export const enMessages = {
         checking: "Checking...",
         ready: "Ready",
         pendingTrust: "Not trusted",
+        trustUnverified: "Trust unverified",
         notGenerated: "Not generated",
       },
       mobileCallout: {
@@ -2649,6 +2655,8 @@ export const enMessages = {
       "Try a different direction, opcode, or search term, or clear the filters.",
     clearFilters: "Clear Filters",
     binaryHexUnavailable: "Binary payload ({{size}}) — hex view requires base64 support",
+    hexViewLimited:
+      "Large frame: hex view shows the first {{size}} ({{shownLines}} of {{totalLines}} lines). Copy still copies the full hex payload.",
     connectionActive: "Active",
     connectionClosed: "Closed",
     connectionStatusTooltip: "Connection status: {{status}}",

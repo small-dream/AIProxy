@@ -6,11 +6,15 @@ import type {
 } from "@aiproxy/shared-types";
 
 import type { BodyType, RawLanguage } from "@/features/compose/types";
+import { stripStaleBinaryReplayHeaders, stripStaleDecodedBodyHeaders } from "@/lib/request-headers";
 import { parseFormEntries } from "@/features/sessions/components/session-inspector.helpers";
-import { getBodyText } from "@/features/sessions/session-export.helpers";
 
 export type ComposeLoadFromSessionInput = {
   body?: string;
+  bodyBase64?: string;
+  bodyReadOnly?: boolean;
+  bodySizeBytes?: number;
+  bodyMimeType?: string;
   bodyType?: BodyType;
   formDataEntries?: HeaderEntry[];
   headers: HeaderEntry[];
@@ -24,9 +28,49 @@ export function buildComposeLoadInput(
   session: SessionSummary,
   detail: SessionDetail | undefined,
 ): ComposeLoadFromSessionInput {
-  const headers = detail?.requestHeaders ?? [];
-  const bodyText = getBodyText(detail?.requestBody);
-  const bodyConfig = inferComposeBodyConfig(detail?.requestBody, headers, bodyText);
+  const requestBody = detail?.requestBody;
+  const capturedHeaders = detail?.requestHeaders ?? [];
+  // Captured bodies are stored decoded. Drop headers describing the original
+  // wire encoding/checksum before handing the request to Compose; Content-Type
+  // and other headers stay. Binary bodies also drop transport framing.
+  const headers = !requestBody
+    ? capturedHeaders
+    : requestBody.inlineText === undefined
+      ? stripStaleBinaryReplayHeaders(capturedHeaders)
+      : stripStaleDecodedBodyHeaders(capturedHeaders);
+  // Only inlineText is editable text. base64Text must never be passed through
+  // atob/Latin-1 and re-encoded as UTF-8: that corrupts non-UTF-8 bytes.
+  const bodyText = requestBody?.inlineText ?? "";
+
+  if (bodyText === "" && requestBody?.inlineText === undefined) {
+    if (requestBody?.base64Text !== undefined) {
+      const contentType = requestBody.mimeType || getContentType(requestBody, headers) || undefined;
+      return {
+        method: session.method,
+        url: session.url,
+        headers,
+        bodyType: "raw",
+        rawLanguage: inferRawLanguage(getContentType(requestBody, headers)),
+        body: "",
+        bodyReadOnly: true,
+        bodyBase64: requestBody.base64Text,
+        bodySizeBytes: requestBody.sizeBytes,
+        ...(contentType ? { bodyMimeType: contentType } : {}),
+      };
+    }
+
+    return {
+      method: session.method,
+      url: session.url,
+      headers,
+      bodyType: "none",
+      rawLanguage: "json",
+      formDataEntries: [],
+      urlEncodedEntries: [],
+    };
+  }
+
+  const bodyConfig = inferComposeBodyConfig(requestBody, headers, bodyText);
 
   return {
     method: session.method,

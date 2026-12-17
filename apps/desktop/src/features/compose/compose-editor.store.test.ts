@@ -20,6 +20,7 @@ describe("useComposeEditorStore", () => {
       expect(state.url).toBe("");
       expect(state.headers).toEqual([]);
       expect(state.body).toBe("");
+      expect(state.bodyReadOnly).toBe(false);
       expect(state.bodyType).toBe("none");
       expect(state.rawLanguage).toBe("json");
       expect(state.formDataEntries).toEqual([]);
@@ -227,6 +228,8 @@ describe("useComposeEditorStore", () => {
       expect(state.url).toBe("");
       expect(state.headers).toEqual([]);
       expect(state.body).toBe("");
+      expect(state.bodyReadOnly).toBe(false);
+      expect(state.bodyBase64).toBeUndefined();
       expect(state.bodyType).toBe("none");
       expect(state.rawLanguage).toBe("json");
       expect(state.formDataEntries).toEqual([]);
@@ -251,6 +254,74 @@ describe("useComposeEditorStore", () => {
     it("setBodyType", () => {
       useComposeEditorStore.getState().setBodyType("formdata");
       expect(useComposeEditorStore.getState().bodyType).toBe("formdata");
+    });
+  });
+
+  describe("base64-only read-only bodies", () => {
+    const rawBase64 = Buffer.from([0x00, 0xff, 0x80, 0x0a, 0x0d]).toString("base64");
+    const binaryLoad = {
+      method: "POST",
+      url: "https://api.example.com/upload",
+      headers: [{ name: "Content-Type", value: "multipart/form-data; boundary=xyz" }],
+      bodyReadOnly: true,
+      bodyBase64: rawBase64,
+      bodySizeBytes: 5,
+      bodyMimeType: "multipart/form-data; boundary=xyz",
+    };
+
+    it("keeps the raw base64 body without decoding it into editable text", () => {
+      useComposeEditorStore.getState().loadFromSession(binaryLoad);
+
+      const state = useComposeEditorStore.getState();
+      expect(state.body).toBe("");
+      expect(state.bodyType).toBe("raw");
+      expect(state.activeTab).toBe("body");
+      expect(state.bodyReadOnly).toBe(true);
+      expect(state.bodyBase64).toBe(rawBase64);
+      expect(state.bodySizeBytes).toBe(5);
+      expect(state.bodyMimeType).toBe("multipart/form-data; boundary=xyz");
+    });
+
+    it("reset clears the read-only binary state for the next request", () => {
+      useComposeEditorStore.getState().loadFromSession(binaryLoad);
+      useComposeEditorStore.getState().reset();
+
+      const state = useComposeEditorStore.getState();
+      expect(state.bodyReadOnly).toBe(false);
+      expect(state.bodyBase64).toBeUndefined();
+      expect(state.bodySizeBytes).toBeUndefined();
+      expect(state.bodyMimeType).toBeUndefined();
+      expect(state.bodyType).toBe("none");
+      expect(state.activeTab).toBe("headers");
+    });
+
+    it("loading a text request clears any previous read-only binary body", () => {
+      useComposeEditorStore.getState().loadFromSession(binaryLoad);
+      useComposeEditorStore.getState().loadFromSession({
+        method: "POST",
+        url: "https://api.example.com/json",
+        headers: [{ name: "Content-Type", value: "application/json" }],
+        body: '{"ok":true}',
+        bodyType: "raw",
+      });
+
+      const state = useComposeEditorStore.getState();
+      expect(state.bodyReadOnly).toBe(false);
+      expect(state.bodyBase64).toBeUndefined();
+      expect(state.body).toBe('{"ok":true}');
+      expect(state.bodyType).toBe("raw");
+    });
+
+    it("explicit body edits leave read-only binary mode", () => {
+      useComposeEditorStore.getState().loadFromSession(binaryLoad);
+      useComposeEditorStore.getState().setBody("edited text");
+
+      const state = useComposeEditorStore.getState();
+      expect(state.body).toBe("edited text");
+      expect(state.bodyReadOnly).toBe(false);
+      expect(state.bodyBase64).toBeUndefined();
+      expect(state.bodySizeBytes).toBeUndefined();
+      expect(state.bodyMimeType).toBeUndefined();
     });
   });
 });

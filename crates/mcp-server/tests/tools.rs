@@ -2622,6 +2622,718 @@ async fn v4_body_queries_require_session_access_even_with_body_access() {
     }
 }
 
+fn write_access_permissions(
+    context: &AppContext,
+    read_sessions: bool,
+    read_bodies: bool,
+    read_raw_bodies: bool,
+) {
+    let mut config = context.config().unwrap();
+    config.permissions.read_sessions = read_sessions;
+    config.permissions.read_bodies = read_bodies;
+    config.permissions.read_raw_bodies = read_raw_bodies;
+    // Keep the permission matrix test independent of a live desktop control
+    // channel: disabled capabilities must fail closed instead of prompting.
+    for policy in config.grant_request_policy.values_mut() {
+        *policy = AgentGrantRequestPolicy::Deny;
+    }
+    write_config(&context.paths.config_path, &config).unwrap();
+}
+
+fn write_limits(context: &AppContext, limits: AgentAccessLimits) {
+    let mut config = context.config().unwrap();
+    config.limits = limits;
+    write_config(&context.paths.config_path, &config).unwrap();
+}
+
+fn insert_ws_text_messages(directory: &Path, session_id: &str, messages: &[(String, String)]) {
+    let connection = aiproxy_db::rusqlite::Connection::open(directory.join("aiproxy.db")).unwrap();
+    for (index, (id, payload)) in messages.iter().enumerate() {
+        insert_ws_message(
+            &connection,
+            &WsMessageRow {
+                id: id.clone(),
+                session_id: session_id.to_string(),
+                direction: "serverToClient".to_string(),
+                timestamp: format!("2026-10-17T11:00:{:02}Z", index + 1),
+                opcode: "text".to_string(),
+                payload_text: Some(payload.clone()),
+                payload_size: payload.len(),
+                fin: true,
+                truncated: false,
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn body_and_fields_reads_share_readsessions_and_readbodies_matrix() {
+    let (directory, context) = create_fixture("body_permission_matrix");
+    let denied_bodies = [
+        json!({"sessionId": "left", "part": "response"}),
+        json!({"sessionId": "left", "part": "response", "redactionMode": "raw"}),
+        json!({"sessionId": "left", "part": "response", "redactionMode": "base64"}),
+        json!({"sessionId": "left", "part": "response", "redactionMode": "metadata"}),
+        json!({"sessionId": "left", "part": "response", "jsonPaths": ["$.ab.ab_test"]}),
+        json!({"sessionId": "left", "part": "response", "findKeys": ["ab_test"]}),
+        json!({
+            "sessionId": "left", "part": "both",
+            "requestJsonPaths": ["$.ab"], "responseJsonPaths": ["$.ab"]
+        }),
+    ];
+    let fields_request = |mode: BodyRedactionMode| GetSessionFieldsRequest {
+        session_ids: vec!["left".to_string()],
+        part: BodyPart::Response,
+        json_paths: vec!["$.token".to_string()],
+        redaction_mode: mode,
+    };
+
+    // Session access disabled: every body/field mode is denied even though
+    // body and raw-body capabilities are still enabled.
+    write_access_permissions(&context, false, true, true);
+    for value in &denied_bodies {
+        let request: GetSessionBodyRequest = serde_json::from_value(value.clone()).unwrap();
+        let error = get_session_body(&context, request).await.unwrap_err();
+        assert_eq!(
+            error.code, "PERMISSION_DENIED",
+            "readSessions=false: {value}"
+        );
+    }
+    // WebSocket message reads stay on their own `readWebSocket` capability and
+    // are intentionally not coupled to `readSessions`.
+    let (ws, _) = get_messages(
+        &context,
+        GetWebSocketMessagesRequest {
+            session_id: "left".to_string(),
+            direction: None,
+            keyword: None,
+            limit: Some(1),
+            cursor: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws["items"].as_array().unwrap().len(), 1);
+    for mode in [BodyRedactionMode::RedactedText, BodyRedactionMode::Raw] {
+        let error = get_session_fields(&context, fields_request(mode))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "PERMISSION_DENIED", "fields readSessions=false");
+    }
+
+    // Body access disabled: session access alone is not enough for any mode,
+    // including the default redacted-text response read and fields extraction.
+    write_access_permissions(&context, true, false, false);
+    for value in &denied_bodies {
+        let request: GetSessionBodyRequest = serde_json::from_value(value.clone()).unwrap();
+        let error = get_session_body(&context, request).await.unwrap_err();
+        assert_eq!(error.code, "PERMISSION_DENIED", "readBodies=false: {value}");
+    }
+    for mode in [BodyRedactionMode::RedactedText, BodyRedactionMode::Raw] {
+        let error = get_session_fields(&context, fields_request(mode))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "PERMISSION_DENIED", "fields readBodies=false");
+    }
+
+    // Redacted body reads work with readSessions+readBodies; raw/base64 and
+    // raw fields still require readRawBodies.
+    write_access_permissions(&context, true, true, false);
+    let (text, meta) = get_session_body(
+        &context,
+        serde_json::from_value(json!({"sessionId": "left", "part": "response"})).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(meta.redacted);
+    assert!(!text["text"].as_str().unwrap().contains("secret-left"));
+    assert!(text["text"].as_str().unwrap().contains("[REDACTED]"));
+
+    let (metadata, _) = get_session_body(
+        &context,
+        serde_json::from_value(
+            json!({"sessionId": "left", "part": "response", "redactionMode": "metadata"}),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(metadata["encoding"], "metadata");
+
+    let (json_paths, _) = get_session_body(
+        &context,
+        serde_json::from_value(
+            json!({"sessionId": "left", "part": "response", "jsonPaths": ["$.token"]}),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(json_paths["jsonPaths"][0]["value"], "[REDACTED]");
+
+    let (found_keys, _) = get_session_body(
+        &context,
+        serde_json::from_value(
+            json!({"sessionId": "left", "part": "response", "findKeys": ["ab_test"]}),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(found_keys["matches"][0]["value"], "A");
+
+    insert_both_body_session(
+        &directory,
+        "both-matrix",
+        Some(r#"{"token":"secret-request"}"#),
+        Some(r#"{"token":"secret-response"}"#),
+    );
+    let (both, _) = get_session_body(
+        &context,
+        serde_json::from_value(json!({
+            "sessionId": "both-matrix", "part": "both",
+            "requestJsonPaths": ["$.token"], "responseJsonPaths": ["$.token"]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(both["request"]["fields"][0]["value"], "[REDACTED]");
+    assert_eq!(both["response"]["fields"][0]["value"], "[REDACTED]");
+
+    let (fields, fields_meta) =
+        get_session_fields(&context, fields_request(BodyRedactionMode::RedactedText))
+            .await
+            .unwrap();
+    assert_eq!(fields["items"][0]["values"][0]["value"], "[REDACTED]");
+    assert!(fields_meta.redacted);
+
+    for value in [
+        json!({"sessionId": "left", "part": "response", "redactionMode": "raw"}),
+        json!({"sessionId": "left", "part": "response", "redactionMode": "base64"}),
+        json!({"sessionId": "left", "part": "response", "redactionMode": "raw", "jsonPaths": ["$.token"]}),
+    ] {
+        let request: GetSessionBodyRequest = serde_json::from_value(value.clone()).unwrap();
+        let error = get_session_body(&context, request).await.unwrap_err();
+        assert_eq!(
+            error.code, "PERMISSION_DENIED",
+            "readRawBodies=false: {value}"
+        );
+    }
+    let error = get_session_fields(&context, fields_request(BodyRedactionMode::Raw))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "PERMISSION_DENIED");
+
+    // readSessions+readBodies+readRawBodies: raw/base64 response reads and raw
+    // fields work, including part=response jsonPaths and raw mode.
+    write_access_permissions(&context, true, true, true);
+    let (raw_text, raw_meta) = get_session_body(
+        &context,
+        serde_json::from_value(
+            json!({"sessionId": "left", "part": "response", "redactionMode": "raw"}),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(!raw_meta.redacted);
+    assert!(raw_text["text"].as_str().unwrap().contains("secret-left"));
+
+    let (base64, _) = get_session_body(
+        &context,
+        serde_json::from_value(
+            json!({"sessionId": "left", "part": "response", "redactionMode": "base64"}),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(base64["encoding"], "base64");
+    assert!(base64["base64"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty()));
+
+    let (raw_paths, _) = get_session_body(
+        &context,
+        serde_json::from_value(json!({
+            "sessionId": "left", "part": "response",
+            "redactionMode": "raw", "jsonPaths": ["$.token"]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(raw_paths["jsonPaths"][0]["value"], "secret-left");
+
+    let (raw_fields, raw_fields_meta) =
+        get_session_fields(&context, fields_request(BodyRedactionMode::Raw))
+            .await
+            .unwrap();
+    assert_eq!(raw_fields["items"][0]["values"][0]["value"], "secret-left");
+    assert!(!raw_fields_meta.redacted);
+
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test]
+async fn websocket_large_payloads_are_budget_bounded_and_resume_with_cursor() {
+    let (directory, context) = create_fixture("ws_budget");
+    insert_inline_body_session(&directory, "ws-big", r#"{"ok":true}"#, "application/json");
+    let sizes = [
+        1024 * 1024,
+        2 * 1024 * 1024,
+        3 * 1024 * 1024,
+        4 * 1024 * 1024,
+        1024 * 1024,
+        2 * 1024 * 1024,
+    ];
+    let mut messages = Vec::new();
+    for (index, size) in sizes.iter().enumerate() {
+        let prefix =
+            format!("{{\"token\":\"secret-big-{index}\",\"marker\":\"msg-{index}\",\"pad\":\"");
+        let suffix = "\"}";
+        let mut payload = String::with_capacity(*size);
+        payload.push_str(&prefix);
+        while payload.len() + suffix.len() < *size {
+            payload.push('x');
+        }
+        payload.push_str(suffix);
+        messages.push((format!("big-{index}"), payload));
+    }
+    insert_ws_text_messages(&directory, "ws-big", &messages);
+
+    let max_response_bytes = 1024 * 1024;
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    for _ in 0..messages.len() {
+        let (data, meta) = get_messages(
+            &context,
+            GetWebSocketMessagesRequest {
+                session_id: "ws-big".to_string(),
+                direction: None,
+                keyword: None,
+                limit: Some(100),
+                cursor: cursor.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let data_bytes = serde_json::to_vec(&data).unwrap().len();
+        assert!(
+            data_bytes <= max_response_bytes,
+            "page serialized to {data_bytes} bytes, over {max_response_bytes}"
+        );
+        let items = data["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "one oversized frame fills a budgeted page");
+        let item = &items[0];
+        assert_eq!(item["payloadTruncated"], true);
+        assert_eq!(item["payloadTruncatedReason"], "responseBudget");
+        let payload_text = item["payloadText"].as_str().unwrap();
+        let returned_bytes = item["payloadReturnedBytes"].as_u64().unwrap() as usize;
+        assert_eq!(returned_bytes, payload_text.len());
+        assert!(returned_bytes <= max_response_bytes);
+        assert!(
+            item["payloadSize"].as_u64().unwrap() as usize >= 1024 * 1024,
+            "full frame size is still reported"
+        );
+        assert!(!payload_text.contains("secret-big-"));
+        assert!(meta.truncated);
+        assert_eq!(meta.truncated_reason.as_deref(), Some("responseBudget"));
+        seen.push(item["id"].as_str().unwrap().to_string());
+        cursor = meta.next_cursor.clone();
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        seen,
+        (0..messages.len())
+            .map(|index| format!("big-{index}"))
+            .collect::<Vec<_>>()
+    );
+    assert!(cursor.is_none());
+
+    // Small messages keep their previous shape, payloads, and pagination.
+    let (small, small_meta) = get_messages(
+        &context,
+        GetWebSocketMessagesRequest {
+            session_id: "left".to_string(),
+            direction: None,
+            keyword: None,
+            limit: Some(100),
+            cursor: None,
+        },
+    )
+    .await
+    .unwrap();
+    let small_items = small["items"].as_array().unwrap();
+    assert_eq!(small_items.len(), 2);
+    assert_eq!(small_items[0]["payloadText"], "hello socket");
+    assert_eq!(small_items[1]["payloadText"], "world socket");
+    for item in small_items {
+        assert!(item.get("payloadTruncated").is_none());
+        assert!(item.get("payloadReturnedBytes").is_none());
+    }
+    assert!(!small_meta.truncated);
+    assert!(small_meta.truncated_reason.is_none());
+    assert!(small_meta.next_cursor.is_none());
+
+    // When redaction expands the bounded prefix, the item is still trimmed to
+    // the response budget and marked as budget-truncated.
+    insert_inline_body_session(
+        &directory,
+        "ws-redact",
+        r#"{"ok":true}"#,
+        "application/json",
+    );
+    let expanding = "password=x;".repeat(5000);
+    insert_ws_text_messages(
+        &directory,
+        "ws-redact",
+        &[("redact-1".to_string(), expanding)],
+    );
+    write_limits(
+        &context,
+        AgentAccessLimits {
+            max_response_bytes: 4096,
+            ..AgentAccessLimits::default()
+        },
+    );
+    let (redacted, redacted_meta) = get_messages(
+        &context,
+        GetWebSocketMessagesRequest {
+            session_id: "ws-redact".to_string(),
+            direction: None,
+            keyword: None,
+            limit: Some(100),
+            cursor: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(serde_json::to_vec(&redacted).unwrap().len() <= 4096);
+    let redacted_item = &redacted["items"][0];
+    assert_eq!(redacted_item["payloadTruncated"], true);
+    assert!(!redacted_item["payloadText"]
+        .as_str()
+        .unwrap()
+        .contains("password=x"));
+    assert!(redacted_meta.truncated);
+    assert_eq!(
+        redacted_meta.truncated_reason.as_deref(),
+        Some("responseBudget")
+    );
+
+    // A response budget too small for even one metadata item keeps the existing
+    // top-level RESULT_TOO_LARGE error semantics.
+    write_limits(
+        &context,
+        AgentAccessLimits {
+            max_response_bytes: 64,
+            ..AgentAccessLimits::default()
+        },
+    );
+    let too_large = get_messages(
+        &context,
+        GetWebSocketMessagesRequest {
+            session_id: "left".to_string(),
+            direction: None,
+            keyword: None,
+            limit: Some(10),
+            cursor: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(too_large.code, "RESULT_TOO_LARGE");
+    let details = too_large.details.unwrap();
+    assert_eq!(details["reason"], "responseBudget");
+    assert_eq!(details["maxResponseBytes"], 64);
+
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test]
+async fn corrupt_body_references_return_structured_errors_without_dropping_batch_items() {
+    let (directory, context) = create_fixture("corrupt_body_refs");
+    insert_inline_body_session(
+        &directory,
+        "corrupt-body",
+        r#"{"ok":true}"#,
+        "application/json",
+    );
+    let connection = aiproxy_db::rusqlite::Connection::open(directory.join("aiproxy.db")).unwrap();
+    connection
+        .execute(
+            "UPDATE session_details SET response_body_ref=?1 WHERE session_summary_id='corrupt-body'",
+            [json!({
+                "file_path": null,
+                "inline_text": null,
+                "base64_text": "%%%not-valid-base64%%%",
+                "mime_type": "application/json",
+                "encoding": null,
+                "size_bytes": 10,
+                "truncated": false,
+            })
+            .to_string()],
+        )
+        .unwrap();
+    drop(connection);
+
+    let error = get_session_body(
+        &context,
+        serde_json::from_value(json!({"sessionId": "corrupt-body", "part": "response"})).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "BODY_NOT_FOUND");
+    assert_eq!(error.details.unwrap()["reason"], "corruptReference");
+
+    let error = get_session_body(
+        &context,
+        serde_json::from_value(json!({
+            "sessionId": "corrupt-body", "part": "response", "jsonPaths": ["$.ok"]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "BODY_NOT_FOUND");
+    assert_eq!(error.details.unwrap()["reason"], "corruptReference");
+
+    let (fields, _) = get_session_fields(
+        &context,
+        GetSessionFieldsRequest {
+            session_ids: vec!["corrupt-body".to_string(), "left".to_string()],
+            part: BodyPart::Response,
+            json_paths: vec!["$.ab.ab_test".to_string()],
+            redaction_mode: BodyRedactionMode::RedactedText,
+        },
+    )
+    .await
+    .unwrap();
+    let items = fields["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["error"]["code"], "BODY_NOT_FOUND");
+    assert_eq!(items[0]["error"]["details"]["reason"], "corruptReference");
+    assert_eq!(items[1]["values"][0]["value"], "A");
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test]
+async fn get_session_fields_stops_at_response_budget_and_reports_continuation() {
+    let (directory, context) = create_fixture("fields_budget");
+    let mut session_ids = Vec::new();
+    for index in 0..20 {
+        let id = format!("field-session-{index:02}");
+        let body = format!("{{\"payload\":\"{}\"}}", "a".repeat(60_000));
+        insert_inline_body_session(&directory, &id, &body, "application/json");
+        session_ids.push(id);
+    }
+    let max_response_bytes = 1024 * 1024;
+    let (first, meta) = get_session_fields(
+        &context,
+        GetSessionFieldsRequest {
+            session_ids: session_ids.clone(),
+            part: BodyPart::Response,
+            json_paths: vec!["$.payload".to_string()],
+            redaction_mode: BodyRedactionMode::RedactedText,
+        },
+    )
+    .await
+    .unwrap();
+    let first_bytes = serde_json::to_vec(&first).unwrap().len();
+    assert!(first_bytes <= max_response_bytes);
+    let first_items = first["items"].as_array().unwrap();
+    assert!(!first_items.is_empty());
+    assert!(first_items.len() < session_ids.len());
+    assert_eq!(first["hasMore"], true);
+    let next = first["nextSessionIndex"].as_u64().unwrap() as usize;
+    assert_eq!(next, first_items.len());
+    assert_eq!(
+        first_items[0]["values"][0]["value"].as_str().unwrap().len(),
+        60_000
+    );
+    assert!(meta.truncated);
+    assert_eq!(meta.truncated_reason.as_deref(), Some("responseBudget"));
+
+    let mut collected = first_items.len();
+    let mut remaining = session_ids[next..].to_vec();
+    while !remaining.is_empty() {
+        let (data, _) = get_session_fields(
+            &context,
+            GetSessionFieldsRequest {
+                session_ids: remaining.clone(),
+                part: BodyPart::Response,
+                json_paths: vec!["$.payload".to_string()],
+                redaction_mode: BodyRedactionMode::RedactedText,
+            },
+        )
+        .await
+        .unwrap();
+        let items = data["items"].as_array().unwrap();
+        assert!(!items.is_empty());
+        collected += items.len();
+        if data
+            .get("hasMore")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let skip = data["nextSessionIndex"].as_u64().unwrap() as usize;
+            assert_eq!(skip, items.len());
+            remaining = remaining[skip..].to_vec();
+        } else {
+            remaining.clear();
+        }
+    }
+    assert_eq!(collected, session_ids.len());
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test]
+async fn get_session_fields_bounds_large_multi_path_items_and_keeps_result_limits() {
+    let (directory, context) = create_fixture("fields_large_items");
+    let json_paths = (0..20)
+        .map(|index| format!("$.f{index:02}"))
+        .collect::<Vec<_>>();
+    for session in 0..2 {
+        let mut body = String::from("{");
+        for field in 0..20 {
+            if field > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!("\"f{field:02}\":\"{}\"", "b".repeat(64_000)));
+        }
+        body.push('}');
+        insert_inline_body_session(
+            &directory,
+            &format!("large-fields-{session}"),
+            &body,
+            "application/json",
+        );
+    }
+    let (data, meta) = get_session_fields(
+        &context,
+        GetSessionFieldsRequest {
+            session_ids: vec!["large-fields-0".to_string(), "large-fields-1".to_string()],
+            part: BodyPart::Response,
+            json_paths,
+            redaction_mode: BodyRedactionMode::RedactedText,
+        },
+    )
+    .await
+    .unwrap();
+    let data_bytes = serde_json::to_vec(&data).unwrap().len();
+    assert!(data_bytes <= 1024 * 1024, "data was {data_bytes} bytes");
+    let items = data["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let first_values = items[0]["values"].as_array().unwrap();
+    assert_eq!(first_values.len(), 20);
+    assert_eq!(first_values[0]["found"], true);
+    assert_eq!(first_values[0]["value"].as_str().unwrap().len(), 64_000);
+    assert!(
+        first_values
+            .iter()
+            .any(|value| value["omittedByResultLimit"] == true || value["truncated"] == true),
+        "large extraction must omit/limit later paths instead of growing the item"
+    );
+    assert_eq!(items[1]["values"].as_array().unwrap().len(), 20);
+    assert!(meta.truncated);
+    assert!(meta.truncated_reason.is_some());
+
+    write_limits(
+        &context,
+        AgentAccessLimits {
+            max_response_bytes: 64,
+            ..AgentAccessLimits::default()
+        },
+    );
+    let error = get_session_fields(
+        &context,
+        GetSessionFieldsRequest {
+            session_ids: vec!["left".to_string()],
+            part: BodyPart::Response,
+            json_paths: vec!["$.ab.ab_test".to_string()],
+            redaction_mode: BodyRedactionMode::RedactedText,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "RESULT_TOO_LARGE");
+    let details = error.details.unwrap();
+    assert_eq!(details["reason"], "responseBudget");
+    assert_eq!(details["maxResponseBytes"], 64);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test]
+async fn get_session_body_both_sides_share_one_response_budget() {
+    let (directory, context) = create_fixture("body_both_budget");
+    let build_body = || {
+        let mut body = String::from("{");
+        for field in 0..12 {
+            if field > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!("\"f{field:02}\":\"{}\"", "c".repeat(64_000)));
+        }
+        body.push('}');
+        body
+    };
+    let request_body = build_body();
+    let response_body = build_body();
+    insert_both_body_session(
+        &directory,
+        "both-budget",
+        Some(&request_body),
+        Some(&response_body),
+    );
+    let paths = (0..12)
+        .map(|index| format!("$.f{index:02}"))
+        .collect::<Vec<_>>();
+    let (data, meta) = get_session_body(
+        &context,
+        serde_json::from_value(json!({
+            "sessionId": "both-budget",
+            "part": "both",
+            "requestJsonPaths": paths,
+            "responseJsonPaths": paths,
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let data_bytes = serde_json::to_vec(&data).unwrap().len();
+    assert!(
+        data_bytes <= 1024 * 1024,
+        "both data was {data_bytes} bytes"
+    );
+    assert_eq!(
+        data["request"]["fields"][0]["value"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64_000
+    );
+    assert_eq!(
+        data["response"]["fields"][0]["value"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64_000
+    );
+    assert_eq!(data["response"]["truncated"], true);
+    assert!(data["response"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value["omittedByResultLimit"] == true || value["truncated"] == true));
+    assert!(meta.truncated);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
 fn epoch_ms(value: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(value)
         .unwrap()

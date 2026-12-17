@@ -376,8 +376,8 @@ pub(crate) fn build_session_detail(
                 &request.body,
                 request.headers.get(CONTENT_TYPE),
                 request.headers.get(CONTENT_ENCODING),
-                request.body.len(),
-                false,
+                request.body_size_bytes,
+                request.body_truncated,
             )
         },
         request_headers: request.request_headers.clone(),
@@ -430,8 +430,8 @@ pub(crate) fn build_pending_session_detail(
             &request.body,
             request.headers.get(CONTENT_TYPE),
             request.headers.get(CONTENT_ENCODING),
-            request.body.len(),
-            false,
+            request.body_size_bytes,
+            request.body_truncated,
         ),
         request_headers: request.request_headers.clone(),
         response_body: None,
@@ -542,7 +542,12 @@ pub(crate) fn build_body_reference(
     size_bytes: usize,
     truncated: bool,
 ) -> Option<ProxyBodyReference> {
-    if body.is_empty() {
+    // An empty captured payload is normally "no body". The one exception is a
+    // truncated capture with a known full size: an upstream may answer an
+    // oversized upload before any request-body byte is polled (P1-2), and the
+    // session must still expose `requestBody` with the declared `sizeBytes`
+    // and `truncated: true` instead of looking like a bodyless request.
+    if body.is_empty() && !(truncated && size_bytes > 0) {
         return None;
     }
 

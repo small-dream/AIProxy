@@ -128,4 +128,80 @@ describe("encodeComposedRequest", () => {
     );
     expect(result.url).toBe("https://api.example.com/items/42");
   });
+
+  it("forwards a read-only binary body as untouched base64 with clean framing headers", () => {
+    const raw = Buffer.from([0x00, 0xff, 0x80, 0xc3, 0x28, 0x0a, 0x0d, 0x7f]);
+    const base64 = raw.toString("base64");
+    const result = encodeComposedRequest(
+      input({
+        bodyType: "raw",
+        bodyReadOnly: true,
+        bodyBase64: base64,
+        body: "",
+        headers: [
+          { name: "Content-Type", value: "multipart/form-data; boundary=xyz" },
+          { name: "Content-Length", value: "1" },
+          { name: "transfer-encoding", value: "chunked" },
+          { name: "Content-Encoding", value: "gzip" },
+          { name: "Content-MD5", value: "stale-md5" },
+          { name: "Digest", value: "sha-256=stale" },
+          { name: "Content-Digest", value: "sha-256=:stale:" },
+          { name: "Repr-Digest", value: "sha-256=:stale:" },
+          { name: "ETag", value: '"stale"' },
+          { name: "X-Token", value: "{{token}}" },
+        ],
+      }),
+      new Map([["token", "secret"]]),
+    );
+
+    expect(result.bodyBase64).toBe(base64);
+    expect(result.textBody).toBeUndefined();
+    expect(result.multipartEntries).toBeUndefined();
+    expect(result.headers).toEqual([
+      { name: "Content-Type", value: "multipart/form-data; boundary=xyz" },
+      { name: "X-Token", value: "secret" },
+    ]);
+    expect(Buffer.from(result.bodyBase64!, "base64")).toEqual(raw);
+  });
+
+  it("does not append a text Content-Type for a read-only binary body", () => {
+    const result = encodeComposedRequest(
+      input({
+        bodyType: "none",
+        bodyReadOnly: true,
+        bodyBase64: "AAEC/w==",
+      }),
+    );
+
+    expect(result.bodyBase64).toBe("AAEC/w==");
+    expect(result.headers).toEqual([]);
+    expect(result.textBody).toBeUndefined();
+  });
+
+  it("preserves user-composed Content-Encoding and checksum headers for ordinary Compose", () => {
+    const result = encodeComposedRequest(
+      input({
+        bodyType: "raw",
+        rawLanguage: "text",
+        body: "user-supplied-body",
+        headers: [
+          { name: "Content-Type", value: "application/octet-stream" },
+          { name: "Content-Encoding", value: "gzip" },
+          { name: "Content-MD5", value: "user-md5" },
+          { name: "Digest", value: "sha-256=user-digest" },
+          { name: "Content-Length", value: "18" },
+        ],
+      }),
+    );
+
+    expect(result.textBody).toBe("user-supplied-body");
+    expect(result.bodyBase64).toBeUndefined();
+    expect(result.headers).toEqual([
+      { name: "Content-Type", value: "application/octet-stream" },
+      { name: "Content-Encoding", value: "gzip" },
+      { name: "Content-MD5", value: "user-md5" },
+      { name: "Digest", value: "sha-256=user-digest" },
+      { name: "Content-Length", value: "18" },
+    ]);
+  });
 });

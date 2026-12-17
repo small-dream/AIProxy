@@ -57,6 +57,8 @@ fn test_request(method: &str, url: &str) -> ParsedProxyRequest {
     let url = Url::parse(url).unwrap();
     ParsedProxyRequest {
         body: Vec::new(),
+        body_size_bytes: 0,
+        body_truncated: false,
         client_address: None,
         headers: HeaderMap::new(),
         host: url.host_str().unwrap().to_string(),

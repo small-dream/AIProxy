@@ -1,7 +1,27 @@
-import { coerceAppError, isNullableString, type AppError } from "./common";
+import {
+  coerceAppError,
+  createContractError,
+  isNullableString,
+  isRecord,
+  previewContractPayload,
+  type AppError,
+} from "./common";
 
 export type WsMessageDirection = "clientToServer" | "serverToClient";
 export type WsOpcode = "text" | "binary" | "close" | "ping" | "pong" | "continuation";
+
+const WS_DIRECTION_SET: ReadonlySet<string> = new Set<WsMessageDirection>([
+  "clientToServer",
+  "serverToClient",
+]);
+const WS_OPCODE_SET: ReadonlySet<string> = new Set<WsOpcode>([
+  "text",
+  "binary",
+  "close",
+  "ping",
+  "pong",
+  "continuation",
+]);
 
 export type WsMessage = {
   id: string;
@@ -17,19 +37,61 @@ export type WsMessage = {
 };
 
 export function isWsMessage(value: unknown): value is WsMessage {
-  if (typeof value !== "object" || value === null) return false;
-  const candidate = value as Partial<WsMessage>;
-  return (
-    typeof candidate.id === "string" &&
-    typeof candidate.sessionId === "string" &&
-    (candidate.direction === "clientToServer" || candidate.direction === "serverToClient") &&
-    typeof candidate.timestamp === "string" &&
-    typeof candidate.opcode === "string" &&
-    typeof candidate.payloadSize === "number" &&
-    typeof candidate.fin === "boolean" &&
-    typeof candidate.truncated === "boolean" &&
-    isNullableString(candidate.payloadText)
-  );
+  return wsMessageIssue(value) === null;
+}
+
+function wsMessageIssue(value: unknown): string | null {
+  if (!isRecord(value)) return "expected an object";
+  for (const key of ["id", "sessionId", "timestamp"] as const) {
+    if (typeof value[key] !== "string" || value[key].length === 0) {
+      return `${key} must be a non-empty string`;
+    }
+  }
+  if (typeof value.direction !== "string" || !WS_DIRECTION_SET.has(value.direction)) {
+    return 'direction must be "clientToServer" or "serverToClient"';
+  }
+  if (typeof value.opcode !== "string" || !WS_OPCODE_SET.has(value.opcode)) {
+    return "opcode is not a supported WebSocket opcode";
+  }
+  if (!isNullableString(value.payloadText)) {
+    return "payloadText must be a string, null, or omitted";
+  }
+  if (
+    typeof value.payloadSize !== "number" ||
+    !Number.isInteger(value.payloadSize) ||
+    value.payloadSize < 0
+  ) {
+    return "payloadSize must be a non-negative integer";
+  }
+  if (typeof value.fin !== "boolean") return "fin must be a boolean";
+  if (typeof value.truncated !== "boolean") return "truncated must be a boolean";
+  return null;
+}
+
+function normalizeValidatedWsMessage(value: unknown): WsMessage {
+  const record = value as Record<string, unknown>;
+  return {
+    id: record.id as string,
+    sessionId: record.sessionId as string,
+    direction: record.direction as WsMessageDirection,
+    timestamp: record.timestamp as string,
+    opcode: record.opcode as WsOpcode,
+    ...(typeof record.payloadText === "string" ? { payloadText: record.payloadText } : {}),
+    payloadSize: record.payloadSize as number,
+    fin: record.fin as boolean,
+    truncated: record.truncated as boolean,
+  };
+}
+
+/**
+ * Event-boundary parser: returns null for a malformed payload so listeners can
+ * skip it and log a warning without throwing inside the Tauri event callback.
+ */
+export function parseWsMessage(value: unknown): WsMessage | null {
+  if (wsMessageIssue(value) !== null || !isRecord(value)) {
+    return null;
+  }
+  return normalizeValidatedWsMessage(value);
 }
 
 // P2 4.3-1: a batch that fails validation used to throw coerceAppError(array),
@@ -56,7 +118,7 @@ export function parseWsMessages(value: unknown): WsMessage[] {
     throw coerceAppError(value);
   }
   if (value.every(isWsMessage)) {
-    return value;
+    return value.map((entry) => normalizeValidatedWsMessage(entry));
   }
 
   const invalidIndexes: number[] = [];
@@ -107,10 +169,44 @@ export type WsInjectInput = {
 };
 
 export function isWsConnectionStatusEvent(value: unknown): value is WsConnectionStatusEvent {
-  if (typeof value !== "object" || value === null) return false;
-  const candidate = value as Partial<WsConnectionStatusEvent>;
-  return (
-    typeof candidate.sessionId === "string" &&
-    (candidate.status === "active" || candidate.status === "closed")
+  return wsConnectionStatusEventIssue(value) === null;
+}
+
+function wsConnectionStatusEventIssue(value: unknown): string | null {
+  if (!isRecord(value)) return "expected an object";
+  if (typeof value.sessionId !== "string" || value.sessionId.length === 0) {
+    return "sessionId must be a non-empty string";
+  }
+  if (value.status !== "active" && value.status !== "closed") {
+    return 'status must be "active" or "closed"';
+  }
+  return null;
+}
+
+/** Event-boundary parser; returns null (skip + warn) instead of throwing. */
+export function parseWsConnectionStatusEvent(value: unknown): WsConnectionStatusEvent | null {
+  if (wsConnectionStatusEventIssue(value) !== null || !isRecord(value)) {
+    return null;
+  }
+  return {
+    sessionId: value.sessionId as string,
+    status: value.status as WsConnectionStatusValue,
+  };
+}
+
+/**
+ * Parser for the `get_ws_connection_status` command result
+ * (`{ status: "active" | "closed" }`). Unlike the event parser this does not
+ * carry a session id.
+ */
+export function parseWsConnectionStatusValue(value: unknown): WsConnectionStatusValue {
+  if (isRecord(value) && (value.status === "active" || value.status === "closed")) {
+    return value.status;
+  }
+
+  throw createContractError(
+    "INVALID_WS_CONNECTION_STATUS",
+    'WebSocket connection status payload failed validation: expected status "active" or "closed".',
+    { payloadPreview: previewContractPayload(value) },
   );
 }

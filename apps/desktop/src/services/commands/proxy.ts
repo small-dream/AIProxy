@@ -4,6 +4,7 @@ import {
   coerceAppError,
   createDefaultProxyStatus,
   normalizeStartProxyInput,
+  parseLocalIps,
   parseProxyStatus,
   type ProxyStatus,
   type StartProxyInput,
@@ -153,7 +154,8 @@ export async function getLocalIp(): Promise<string[]> {
 
   try {
     logDevInfo("ui.commands", "get_local_ip_requested");
-    const ips = await invoke<string[]>("get_local_ip");
+    const payload = await invoke<unknown>("get_local_ip");
+    const ips = parseLocalIps(payload);
 
     logDevInfo("ui.commands", "get_local_ip_succeeded", { ips });
 

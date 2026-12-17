@@ -1,0 +1,10 @@
+{
+  "changeId": "chg-2",
+  "status": "active",
+  "runtimeGeneration": 8,
+  "resourceIdsByRef": {
+    "rule-ref-1": "rule-agent-2"
+  },
+  "expiresAt": null,
+  "idempotent": false
+}

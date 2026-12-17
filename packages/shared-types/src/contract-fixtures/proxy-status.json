@@ -1,0 +1,11 @@
+{
+  "activeWorkspaceId": "default",
+  "port": 8888,
+  "running": true,
+  "sslEnabled": true,
+  "http2Enabled": true,
+  "systemProxyEnabled": false,
+  "startedAt": "2026-12-17T03:00:00Z",
+  "systemProxyRecoveryWarning": null,
+  "launchSource": "user"
+}

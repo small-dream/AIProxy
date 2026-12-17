@@ -1,0 +1,24 @@
+{
+  "ok": true,
+  "message": "Agent Access diagnostics passed.",
+  "sidecarPath": "/opt/aiproxy/aiproxy-mcp",
+  "sidecarVersion": "0.15.0",
+  "checks": [
+    {
+      "id": "dataDirectory",
+      "status": "ok",
+      "detail": null
+    },
+    {
+      "id": "controlPermissions",
+      "status": "warning",
+      "detail": "No control permissions are enabled; Agent tools remain read-only."
+    },
+    {
+      "id": "handshake",
+      "status": "ok",
+      "detail": null
+    }
+  ],
+  "details": null
+}

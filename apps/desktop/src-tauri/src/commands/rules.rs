@@ -223,6 +223,8 @@ pub async fn list_throttled_session_ids(
 pub fn list_breakpoint_rules(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<BreakpointRule>, String> {
+    // Kept synchronous (P1-3 allowlist): snapshots the in-memory
+    // BreakpointManager rule list only; no DB, file, or network access.
     Ok(state.read_breakpoint_manager().list_rules())
 }
 
@@ -274,6 +276,8 @@ pub fn resolve_breakpoint(
     resolution: BreakpointResolution,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    // Kept synchronous (P1-3 allowlist): resolves an in-memory pending oneshot
+    // channel; no I/O. The waiting proxy task is woken by the channel send.
     let session_id = resolution.session_id.clone();
     state
         .read_breakpoint_manager()
@@ -289,13 +293,34 @@ pub struct ListRewriteRulesInput {
 }
 
 #[tauri::command]
-pub fn list_rewrite_rules(
+pub async fn list_rewrite_rules(
     input: ListRewriteRulesInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    let state = Arc::clone(state.inner());
+    list_rewrite_rules_offloaded(state, input).await
+}
+
+/// P1-3: `automation_rule_annotations` reads automation resources, change sets
+/// and experiments from SQLite while holding the global connection mutex. The
+/// rule list can also be large JSON, so the whole query+build is offloaded.
+async fn list_rewrite_rules_offloaded(
+    state: Arc<AppState>,
+    input: ListRewriteRulesInput,
+) -> Result<Vec<serde_json::Value>, String> {
+    run_blocking_command("list_rewrite_rules", move || {
+        list_rewrite_rules_impl(state.as_ref(), &input)
+    })
+    .await
+}
+
+fn list_rewrite_rules_impl(
+    state: &AppState,
+    input: &ListRewriteRulesInput,
+) -> Result<Vec<serde_json::Value>, String> {
     let registry = state.read_agent_rule_registry();
     let snapshot = registry.snapshot();
-    let annotations = automation_rule_annotations(&state, "rewrite", &input.workspace_id)?;
+    let annotations = automation_rule_annotations(state, "rewrite", &input.workspace_id)?;
     Ok(state
         .read_rewrite_manager()
         .list_rules()
@@ -499,13 +524,33 @@ pub struct ThrottleSessionTraceOutput {
 }
 
 #[tauri::command]
-pub fn list_map_rules(
+pub async fn list_map_rules(
     input: ListMapRulesInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    let state = Arc::clone(state.inner());
+    list_map_rules_offloaded(state, input).await
+}
+
+/// P1-3: same SQLite automation-annotation read as `list_rewrite_rules`;
+/// offloaded to the blocking pool.
+async fn list_map_rules_offloaded(
+    state: Arc<AppState>,
+    input: ListMapRulesInput,
+) -> Result<Vec<serde_json::Value>, String> {
+    run_blocking_command("list_map_rules", move || {
+        list_map_rules_impl(state.as_ref(), &input)
+    })
+    .await
+}
+
+fn list_map_rules_impl(
+    state: &AppState,
+    input: &ListMapRulesInput,
+) -> Result<Vec<serde_json::Value>, String> {
     let registry = state.read_agent_rule_registry();
     let snapshot = registry.snapshot();
-    let annotations = automation_rule_annotations(&state, "map", &input.workspace_id)?;
+    let annotations = automation_rule_annotations(state, "map", &input.workspace_id)?;
     Ok(state
         .read_map_manager()
         .list_rules()
@@ -639,6 +684,8 @@ pub fn list_script_rules(
     input: ListScriptRulesInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<ScriptRule>, String> {
+    // Kept synchronous (P1-3 allowlist): filters the in-memory ScriptManager
+    // list; no DB/file/subprocess work and no automation annotation query.
     Ok(state
         .read_script_manager()
         .list_rules()
@@ -1334,6 +1381,8 @@ pub fn list_dns_mappings(
     input: ListDnsMappingsInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<DnsMappingRule>, String> {
+    // Kept synchronous (P1-3 allowlist): filters the in-memory DnsManager list
+    // only; no I/O.
     let rules = state.read_dns_manager().list_rules();
     Ok(rules
         .into_iter()
@@ -1580,5 +1629,154 @@ mod tests {
         let (code, message) = err_parts(&err_invalid());
         assert_eq!(code, ERR_INVALID_INPUT);
         assert_eq!(message, "Unsupported script file path.");
+    }
+
+    // ── P1-3 async rule-list commands ───────────────────────────────────
+
+    fn make_test_state() -> (AppState, tempfile::TempDir) {
+        use aiproxy_db::body_store::BodyStore;
+        use std::sync::Mutex;
+
+        let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+        aiproxy_db::schema::run_migrations(&conn).unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let body_store = Arc::new(BodyStore::new(dir.path().join("bodies")));
+        body_store.ensure_dir().unwrap();
+        (AppState::new(Arc::new(Mutex::new(conn)), body_store), dir)
+    }
+
+    // P1-3: migrated rule-list commands keep the same empty result for a fresh
+    // workspace and the same structured INTERNAL_ERROR when the automation
+    // annotation query fails.
+    #[test]
+    fn async_rule_list_command_bodies_keep_outputs_and_db_error_contracts() {
+        let (state, _dir) = make_test_state();
+        let state = Arc::new(state);
+
+        let rewrite_rules = tauri::async_runtime::block_on(list_rewrite_rules_offloaded(
+            Arc::clone(&state),
+            ListRewriteRulesInput {
+                workspace_id: "default".to_string(),
+            },
+        ))
+        .expect("fresh rewrite rule list");
+        assert!(rewrite_rules.is_empty());
+
+        let map_rules = tauri::async_runtime::block_on(list_map_rules_offloaded(
+            Arc::clone(&state),
+            ListMapRulesInput {
+                workspace_id: "default".to_string(),
+                mode: None,
+            },
+        ))
+        .expect("fresh map rule list");
+        assert!(map_rules.is_empty());
+
+        // Breaking the annotation table makes the DB read fail; the async
+        // command must surface the structured error instead of an empty list.
+        {
+            let conn = state.lock_db_for_ipc().expect("lock DB");
+            conn.execute_batch(
+                "ALTER TABLE automation_resources RENAME TO automation_resources_offline;",
+            )
+            .expect("rename automation_resources");
+        }
+
+        let rewrite_error = tauri::async_runtime::block_on(list_rewrite_rules_offloaded(
+            Arc::clone(&state),
+            ListRewriteRulesInput {
+                workspace_id: "default".to_string(),
+            },
+        ))
+        .expect_err("missing automation table must fail the rewrite list");
+        let (code, message) = err_parts(&rewrite_error);
+        assert_eq!(code, ERR_INTERNAL);
+        assert!(
+            message.contains("Load automation metadata"),
+            "unexpected message: {message}"
+        );
+
+        let map_error = tauri::async_runtime::block_on(list_map_rules_offloaded(
+            Arc::clone(&state),
+            ListMapRulesInput {
+                workspace_id: "default".to_string(),
+                mode: Some("local".to_string()),
+            },
+        ))
+        .expect_err("missing automation table must fail the map list");
+        assert_eq!(err_parts(&map_error).0, ERR_INTERNAL);
+    }
+
+    // P1-3 regression: a contended DB mutex must not park the async executor
+    // behind the rule-list query. The heartbeat can only observe the command
+    // as pending if the DB wait happens on the blocking pool.
+    #[test]
+    fn rule_list_offload_keeps_async_executor_responsive_during_db_lock_contention() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let (state, _dir) = make_test_state();
+        let state = Arc::new(state);
+
+        let db = Arc::clone(state.read_db_connection());
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = db.lock().expect("hold the DB connection");
+            let _ = locked_tx.send(());
+            // Released by the async heartbeat only after it observed the
+            // command pending. If the command ran inline, the heartbeat could
+            // not run and this holder would time out instead.
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("DB lock holder must acquire the connection first");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current-thread runtime");
+        let query_finished = Arc::new(AtomicBool::new(false));
+
+        let (query_result, heartbeat_saw_pending) = runtime.block_on(async {
+            let query_finished_for_task = Arc::clone(&query_finished);
+            let state_for_task = Arc::clone(&state);
+            let query = async move {
+                let result = list_rewrite_rules_offloaded(
+                    state_for_task,
+                    ListRewriteRulesInput {
+                        workspace_id: "default".to_string(),
+                    },
+                )
+                .await;
+                query_finished_for_task.store(true, Ordering::SeqCst);
+                result
+            };
+            let heartbeat = async {
+                let mut saw_pending = false;
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                    if !query_finished.load(Ordering::SeqCst) {
+                        saw_pending = true;
+                        // Let the DB holder finish; the command has already
+                        // been observed waiting on the blocking pool.
+                        let _ = release_tx.send(());
+                        break;
+                    }
+                }
+                saw_pending
+            };
+            let (query_result, heartbeat_saw_pending) = tokio::join!(query, heartbeat);
+            (query_result, heartbeat_saw_pending)
+        });
+
+        holder.join().expect("DB lock holder thread joins");
+        assert!(
+            heartbeat_saw_pending,
+            "the async executor must stay responsive while list_rewrite_rules waits on the DB lock"
+        );
+        assert!(query_result
+            .expect("rule list completes once the lock is released")
+            .is_empty());
     }
 }

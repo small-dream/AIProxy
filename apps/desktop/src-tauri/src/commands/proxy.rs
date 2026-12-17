@@ -37,6 +37,7 @@ pub struct TestUpstreamProxyInput {
 /// to appear behind the "restore recommended" button.
 #[tauri::command]
 pub fn default_ssl_proxying_exclusions() -> Vec<String> {
+    // Kept synchronous (P1-3 allowlist): copies a static in-memory host list.
     aiproxy_proxy_core::default_ssl_proxying_exclusions().to_vec()
 }
 

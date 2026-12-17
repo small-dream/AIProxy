@@ -1,0 +1,33 @@
+{
+  "platform": "linux",
+  "certPresent": true,
+  "certPath": "/tmp/aiproxy-data/ca.crt",
+  "certTrusted": false,
+  "trustCheckFailed": true,
+  "trustError": "read directory /etc/ssl/certs/: permission denied",
+  "adbAvailable": false,
+  "hdcAvailable": false,
+  "iosSimulatorTooling": false,
+  "checks": [
+    {
+      "key": "cert_present",
+      "ok": true,
+      "message": null
+    },
+    {
+      "key": "cert_trusted",
+      "ok": false,
+      "message": "Could not verify certificate trust on this platform: read directory /etc/ssl/certs/: permission denied. Retry diagnostics or check that the platform trust-check tool is available; do not reinstall the certificate based on this failure alone."
+    },
+    {
+      "key": "adb",
+      "ok": false,
+      "message": "adb was not found. Install Android Platform Tools to use Android quick actions."
+    },
+    {
+      "key": "hdc",
+      "ok": false,
+      "message": "hdc was not found. Install HarmonyOS SDK / DevEco Studio to use HarmonyOS quick actions."
+    }
+  ]
+}

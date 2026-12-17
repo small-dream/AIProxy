@@ -1,0 +1,14 @@
+{
+  "revokedCapabilities": ["controlSystemProxy", "manageThrottling"],
+  "retainedReadCapabilities": ["readSessions", "readBodies"],
+  "activeEffects": {
+    "captureRunning": false,
+    "systemProxyEnabled": false,
+    "workspaceId": null,
+    "certificateTrusted": true,
+    "agentRuleCount": 1,
+    "agentThrottleRuleCount": 0,
+    "agentAutomationResourceCount": 0
+  },
+  "grantsCleared": true
+}

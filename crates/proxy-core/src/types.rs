@@ -270,6 +270,12 @@ impl SessionFailure {
                 "upstream_timeout",
                 format!("The upstream did not respond within {timeout_secs}s."),
             ),
+            crate::ProxyError::RequestBodyTimeout { timeout_secs } => Self::client(
+                "request_body_timeout",
+                format!(
+                    "The client did not finish sending the request body within {timeout_secs}s."
+                ),
+            ),
             crate::ProxyError::TlsError(message) => Self::upstream("upstream_tls", message),
             crate::ProxyError::RuleError(message) => Self::proxy("rewrite_failed", message),
             crate::ProxyError::BreakpointCancelled
@@ -823,7 +829,18 @@ impl TlsManager {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedProxyRequest {
+    /// Captured request body bytes (the first `body_size_bytes` bytes, or the
+    /// first `MAX_CAPTURED_BODY_BYTES` bytes when `body_truncated` is set).
     pub(crate) body: Vec<u8>,
+    /// True total size of the request body in bytes. For a buffered request
+    /// this equals `body.len()`; for a streamed request whose body exceeded the
+    /// capture cap it is the full number of bytes read from the client, while
+    /// `body` only holds the captured prefix (P1-2).
+    pub(crate) body_size_bytes: usize,
+    /// Whether `body` is only a prefix of the request body (request body
+    /// exceeded the capture limit, or streaming ended before the client body
+    /// completed). Surfaces as `requestBody.truncated` in the session detail.
+    pub(crate) body_truncated: bool,
     pub(crate) client_address: Option<String>,
     pub(crate) headers: HeaderMap,
     pub(crate) host: String,

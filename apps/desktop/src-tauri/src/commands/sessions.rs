@@ -89,6 +89,8 @@ pub struct SessionDetailPayload {
     h2_stream_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     via_upstream_proxy: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<aiproxy_proxy_core::SessionFailure>,
 }
 
 #[derive(Debug, Serialize)]
@@ -171,32 +173,73 @@ pub async fn delete_sessions(
 
 #[tauri::command]
 pub fn set_focused_hosts(input: SetFocusedHostsInput, state: State<'_, Arc<AppState>>) {
+    // Kept synchronous: pure in-memory `HashSet<String>` swap behind a short
+    // mutex; no DB, file, or network work (P1-3 allowlist).
     state.set_focused_hosts(input.hosts);
 }
 
 #[tauri::command]
 pub fn get_bootstrap_status(state: State<'_, Arc<AppState>>) -> BootstrapStatus {
+    // Kept synchronous: clones a small in-memory status snapshot; no I/O.
     state.read_status()
 }
 
 #[tauri::command]
-pub fn list_sessions(state: State<'_, Arc<AppState>>) -> Result<Vec<ProxySessionSummary>, String> {
-    Ok(state.read_sessions())
+pub async fn list_sessions(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ProxySessionSummary>, String> {
+    let state = Arc::clone(state.inner());
+    list_sessions_offloaded(state).await
+}
+
+/// P1-3: reading sessions clones the whole in-memory summary cache (bounded at
+/// 15,000 entries) and the IPC layer then serializes that large JSON payload.
+/// Run the clone on the blocking pool so a busy capture does not park the IPC
+/// path. The cache read itself is lock-only; tests cover the async entry point.
+async fn list_sessions_offloaded(state: Arc<AppState>) -> Result<Vec<ProxySessionSummary>, String> {
+    run_blocking_command("list_sessions", move || Ok(state.read_sessions())).await
 }
 
 #[tauri::command]
-pub fn list_encrypted_tunnels(
+pub async fn list_encrypted_tunnels(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<aiproxy_proxy_core::EncryptedTunnelSummary>, String> {
-    Ok(state.read_encrypted_tunnels())
+    let state = Arc::clone(state.inner());
+    list_encrypted_tunnels_offloaded(state).await
+}
+
+/// P1-3: clones up to 5,000 encrypted-tunnel summaries into one large JSON
+/// response; offloaded for the same reason as `list_sessions`.
+async fn list_encrypted_tunnels_offloaded(
+    state: Arc<AppState>,
+) -> Result<Vec<aiproxy_proxy_core::EncryptedTunnelSummary>, String> {
+    run_blocking_command("list_encrypted_tunnels", move || {
+        Ok(state.read_encrypted_tunnels())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_session_detail(
+pub async fn get_session_detail(
     input: GetSessionDetailInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SessionDetailPayload, String> {
-    get_session_detail_impl(state.inner().as_ref(), &input)
+    let state = Arc::clone(state.inner());
+    get_session_detail_offloaded(state, input).await
+}
+
+/// P1-3: on a cold cache this reads the detail row from SQLite (waiting on the
+/// global DB mutex), decodes body references, and builds a JSON payload that
+/// can embed large inline bodies. Offload the entire operation to the blocking
+/// pool instead of running it inline on the IPC path.
+async fn get_session_detail_offloaded(
+    state: Arc<AppState>,
+    input: GetSessionDetailInput,
+) -> Result<SessionDetailPayload, String> {
+    run_blocking_command("get_session_detail", move || {
+        get_session_detail_impl(state.as_ref(), &input)
+    })
+    .await
 }
 
 fn get_session_detail_impl(
@@ -465,6 +508,65 @@ mod tests {
         assert!(
             json.get("viaUpstreamProxy").is_none(),
             "viaUpstreamProxy must be omitted when the routing decision is unknown"
+        );
+    }
+
+    // P1-8: the Rust detail payload must mirror `SessionDetail.failure` so a
+    // failing session's origin/kind/message reaches the inspector instead of
+    // silently disappearing at the IPC boundary.
+    #[test]
+    fn build_session_detail_payload_forwards_failure() {
+        let mut detail = make_session_detail(None);
+        let payload = build_session_detail_payload(&detail);
+        let json = serde_json::to_value(&payload).expect("serializable payload");
+        assert!(json.get("failure").is_none());
+
+        let failure = aiproxy_proxy_core::SessionFailure::upstream(
+            "connect_timeout",
+            "The upstream connection timed out.",
+        );
+        detail.set_failure(Some(failure));
+        let payload = build_session_detail_payload(&detail);
+        let json = serde_json::to_value(&payload).expect("serializable payload");
+        assert_eq!(json["failure"]["origin"], "upstream");
+        assert_eq!(json["failure"]["kind"], "connect_timeout");
+        assert_eq!(json["summary"]["failure"], json["failure"]);
+    }
+
+    // P1-8 / 1-D: the shared fixtures under packages/shared-types are fed to
+    // the TypeScript `SessionDetail` parser and compared against this Rust
+    // serializer, so a renamed/added/removed field or a lost `failure` on
+    // either side breaks a test suite (the original Rust/TS drift).
+    #[test]
+    fn build_session_detail_payload_matches_shared_contract_fixtures() {
+        let expected_no_failure: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../packages/shared-types/src/contract-fixtures/session-detail.json"
+        )))
+        .expect("session-detail fixture is valid JSON");
+        let actual_no_failure =
+            serde_json::to_value(build_session_detail_payload(&make_session_detail(None)))
+                .expect("serializable detail payload");
+        assert_eq!(
+            actual_no_failure, expected_no_failure,
+            "SessionDetailPayload without failure drifted from the shared TS contract fixture"
+        );
+
+        let expected_with_failure: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../packages/shared-types/src/contract-fixtures/session-detail-with-failure.json"
+        )))
+        .expect("session-detail-with-failure fixture is valid JSON");
+        let mut detail = make_session_detail(None);
+        detail.set_failure(Some(aiproxy_proxy_core::SessionFailure::upstream(
+            "connect_timeout",
+            "The upstream connection timed out.",
+        )));
+        let actual_with_failure = serde_json::to_value(build_session_detail_payload(&detail))
+            .expect("serializable detail payload");
+        assert_eq!(
+            actual_with_failure, expected_with_failure,
+            "SessionDetailPayload with failure drifted from the shared TS contract fixture"
         );
     }
 
@@ -834,6 +936,124 @@ mod tests {
             .expect_err("a corrupt JSON column must fail the content read");
         assert_eq!(error_payload(&error)["code"], "INTERNAL_ERROR");
     }
+
+    // P1-3: the migrated async command bodies keep the exact same outputs and
+    // structured error contracts while running through the blocking pool.
+    #[test]
+    fn async_list_and_detail_command_bodies_keep_outputs_and_error_contracts() {
+        let (state, _dir) = make_test_state();
+        // `list_sessions` returns the in-memory summary cache, so seed through
+        // the regular capture/upsert path (which fills both cache and DB).
+        tauri::async_runtime::block_on(
+            state.upsert_session_async(make_session_detail_for("session-1", None)),
+        );
+        let state = Arc::new(state);
+
+        let sessions = tauri::async_runtime::block_on(list_sessions_offloaded(Arc::clone(&state)))
+            .expect("list sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "session-1");
+
+        let tunnels =
+            tauri::async_runtime::block_on(list_encrypted_tunnels_offloaded(Arc::clone(&state)))
+                .expect("list encrypted tunnels");
+        assert!(tunnels.is_empty());
+
+        let detail = tauri::async_runtime::block_on(get_session_detail_offloaded(
+            Arc::clone(&state),
+            GetSessionDetailInput {
+                session_id: "session-1".to_string(),
+            },
+        ))
+        .expect("stored detail loads through the async path");
+        assert_eq!(detail.id, "session-1");
+        assert_eq!(detail.summary.id, "session-1");
+
+        let missing = tauri::async_runtime::block_on(get_session_detail_offloaded(
+            Arc::clone(&state),
+            GetSessionDetailInput {
+                session_id: "missing".to_string(),
+            },
+        ))
+        .expect_err("missing session must still fail");
+        assert_eq!(error_payload(&missing)["code"], "SESSION_NOT_FOUND");
+    }
+
+    // P1-3 regression: hold the global SQLite connection lock on another
+    // thread while a single-threaded async runtime runs `get_session_detail`.
+    // The command must wait on the blocking pool, leaving the async executor
+    // free to run other work (the heartbeat). If the DB read ever moves back
+    // inline, the heartbeat cannot run until the lock is released and the
+    // assertion fails.
+    #[test]
+    fn get_session_detail_offload_keeps_async_executor_responsive_during_db_lock_contention() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let (state, _dir) = make_test_state();
+        insert_summary_and_detail_rows(&state, "session-1", "200", None);
+        let state = Arc::new(state);
+
+        let db = Arc::clone(state.read_db_connection());
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = db.lock().expect("hold the DB connection");
+            let _ = locked_tx.send(());
+            // Released by the async heartbeat only after it observed the
+            // command pending. If the command ran inline, the heartbeat could
+            // not run and this holder would time out instead.
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("DB lock holder must acquire the connection first");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current-thread runtime");
+        let detail_finished = Arc::new(AtomicBool::new(false));
+
+        let (detail_result, heartbeat_saw_pending) = runtime.block_on(async {
+            let detail_finished_for_task = Arc::clone(&detail_finished);
+            let state_for_task = Arc::clone(&state);
+            let detail = async move {
+                let result = get_session_detail_offloaded(
+                    state_for_task,
+                    GetSessionDetailInput {
+                        session_id: "session-1".to_string(),
+                    },
+                )
+                .await;
+                detail_finished_for_task.store(true, Ordering::SeqCst);
+                result
+            };
+            let heartbeat = async {
+                let mut saw_pending = false;
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                    if !detail_finished.load(Ordering::SeqCst) {
+                        saw_pending = true;
+                        // Let the DB holder finish; the command has already
+                        // been observed waiting on the blocking pool.
+                        let _ = release_tx.send(());
+                        break;
+                    }
+                }
+                saw_pending
+            };
+            let (detail_result, heartbeat_saw_pending) = tokio::join!(detail, heartbeat);
+            (detail_result, heartbeat_saw_pending)
+        });
+
+        holder.join().expect("DB lock holder thread joins");
+        assert!(
+            heartbeat_saw_pending,
+            "the async executor must stay responsive while get_session_detail waits on the DB lock"
+        );
+        let detail = detail_result.expect("cold detail read completes once the lock is released");
+        assert_eq!(detail.id, "session-1");
+    }
 }
 
 fn log_session_detail_serialization_stats(
@@ -1021,6 +1241,7 @@ fn build_session_detail_payload(detail: &ProxySessionDetail) -> SessionDetailPay
         trailers: detail.trailers.clone(),
         h2_stream_id: detail.h2_stream_id,
         via_upstream_proxy: detail.via_upstream_proxy,
+        failure: detail.failure.clone(),
     }
 }
 

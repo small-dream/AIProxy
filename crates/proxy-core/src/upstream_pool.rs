@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -22,7 +21,7 @@ use crate::timing_connector::ConnectionTiming;
 #[cfg(test)]
 pub(crate) static TEST_DIAL_DELAY: Mutex<Option<(String, u16, Duration)>> = Mutex::new(None);
 
-pub(crate) type H1RequestBody = BoxBody<Bytes, Infallible>;
+pub(crate) type H1RequestBody = BoxBody<Bytes, String>;
 pub(crate) type H1Sender = hyper::client::conn::http1::SendRequest<H1RequestBody>;
 type H2RequestBody = BoxBody<Bytes, String>;
 type H2Sender = hyper::client::conn::http2::SendRequest<H2RequestBody>;

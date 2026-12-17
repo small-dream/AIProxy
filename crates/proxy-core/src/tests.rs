@@ -8,11 +8,11 @@ use super::{
     apply_request_resolution, apply_response_resolution, build_raw_http_head, build_request_path,
     build_upstream_headers_from_entries, find_header_end, infer_protocol_metadata,
     override_timeout_for_test, resolve_target_url, send_direct_request, start_proxy_server,
-    BreakpointActionKind, BreakpointResolution, MapManager, MapRule, ParsedProxyRequest,
-    ProxyBodyReference, ProxyConfig, ProxyHeaderEntry, ProxyManagers, ProxyRuntimeConfig,
-    ProxySessionDetail, ProxySessionSummary, ProxyTimingBreakdown, RewriteManager, RewriteRule,
-    RewriteRuleMatch, StartedProxyServer, ThrottleManager, ThrottleProfileData, TimeoutKind,
-    UpstreamResponse, MAX_CAPTURED_BODY_BYTES,
+    BreakpointActionKind, BreakpointManager, BreakpointResolution, BreakpointRule, BreakpointStage,
+    MapManager, MapRule, ParsedProxyRequest, ProxyBodyReference, ProxyConfig, ProxyHeaderEntry,
+    ProxyManagers, ProxyRuntimeConfig, ProxySessionDetail, ProxySessionSummary,
+    ProxyTimingBreakdown, RewriteManager, RewriteRule, RewriteRuleMatch, StartedProxyServer,
+    ThrottleManager, ThrottleProfileData, TimeoutKind, UpstreamResponse, MAX_CAPTURED_BODY_BYTES,
 };
 use http::header::{HeaderMap, HeaderValue};
 use http::{Method, StatusCode};
@@ -136,6 +136,8 @@ fn infers_protocol_metadata_from_legacy_protocol_and_url() {
 fn applies_breakpoint_request_query_edits_to_runtime_request() {
     let mut request = ParsedProxyRequest {
         body: Vec::new(),
+        body_size_bytes: 0,
+        body_truncated: false,
         client_address: None,
         headers: HeaderMap::new(),
         host: "example.com".to_string(),
@@ -3239,6 +3241,7 @@ async fn forwards_plain_http_requests_and_emits_a_session_detail() {
 
 #[tokio::test]
 async fn plain_http_upstream_timeout_emits_a_completed_gateway_timeout_session() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
     let _timeout_guard =
         override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_millis(100));
     let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -3316,6 +3319,7 @@ async fn plain_http_upstream_timeout_emits_a_completed_gateway_timeout_session()
 /// wrapper aborted such transfers with a 504 partway through the body.
 #[tokio::test]
 async fn slow_dripping_response_body_survives_a_short_upstream_request_timeout() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
     let _timeout_guard =
         override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_millis(200));
     let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -3509,6 +3513,7 @@ async fn silent_response_body_fails_within_the_body_idle_ceiling() {
 async fn h1_conn_driver_is_aborted_after_request_timeout() {
     use crate::upstream::h1_active_conn_drivers_for_test;
 
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
     let baseline = h1_active_conn_drivers_for_test();
     let _timeout_guard =
         override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_millis(100));
@@ -4097,6 +4102,7 @@ async fn ws_upgrade_upstream_connect_failure_emits_502_not_499() {
 // and surface as a 502 session, like the CONNECT blind-tunnel path.
 #[tokio::test]
 async fn ws_upgrade_hanging_upstream_times_out_and_emits_502() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
     let _timeout_guard =
         override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_millis(400));
 
@@ -4163,28 +4169,1069 @@ async fn ws_upgrade_hanging_upstream_times_out_and_emits_502() {
     upstream_task.abort();
 }
 
-// R6-2: a request body exceeding the 20 MiB capture limit must produce a 413
-// response AND a recorded session, instead of closing the connection silently
-// (which previously left the client with a reset and no session record).
-#[tokio::test]
-async fn request_body_over_limit_returns_413_and_records_session() {
-    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let upstream_port = upstream_listener.local_addr().unwrap().port();
-    // The upstream should never receive the request — the proxy rejects it at
-    // parse time. Accept but assert nothing is read.
-    let upstream_task = tokio::spawn(async move {
-        if let Ok((mut _stream, _)) = upstream_listener.accept().await {
-            // Give the proxy a moment, then drop — the upstream is irrelevant
-            // because the 413 is emitted before forwarding.
-            tokio::time::sleep(Duration::from_millis(200)).await;
+// ---------------------------------------------------------------------------
+// P1-2: streaming request bodies over the 20 MiB capture limit
+// ---------------------------------------------------------------------------
+
+/// 21 MiB upload: one MiB past the 20 MiB capture cap.
+const UPLOAD_TOTAL_OVER_LIMIT: usize = MAX_CAPTURED_BODY_BYTES + 1024 * 1024;
+const UPLOAD_WRITE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Deterministic, valid-UTF-8 payload pattern so the capture can be inspected
+/// as text and verified byte-for-byte without random data.
+fn upload_pattern_byte(index: usize) -> u8 {
+    b'a' + (index % 26) as u8
+}
+
+fn upload_chunk(offset: usize, len: usize) -> Vec<u8> {
+    (0..len).map(|i| upload_pattern_byte(offset + i)).collect()
+}
+
+fn upload_fnv1a(data: &[u8], mut hash: u64) -> u64 {
+    for &byte in data {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn expected_upload_hash(total: usize) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut offset = 0usize;
+    while offset < total {
+        let len = (total - offset).min(UPLOAD_WRITE_CHUNK_BYTES);
+        hash = upload_fnv1a(&upload_chunk(offset, len), hash);
+        offset += len;
+    }
+    hash
+}
+
+/// Verify a buffered upload byte-for-byte against the deterministic pattern
+/// while streaming it through, returning only the summary.
+fn verify_upload_chunk_into(
+    data: &[u8],
+    received: &mut usize,
+    mismatches: &mut usize,
+    fnv: &mut u64,
+) {
+    for &byte in data {
+        if byte != upload_pattern_byte(*received) {
+            *mismatches += 1;
         }
+        *fnv ^= byte as u64;
+        *fnv = fnv.wrapping_mul(0x100000001b3);
+        *received += 1;
+    }
+}
+
+#[derive(Debug)]
+struct MockUploadOutcome {
+    content_length: Option<usize>,
+    chunked: bool,
+    received: usize,
+    mismatches: usize,
+    fnv: u64,
+}
+
+/// Minimal mock upstream: reads one request (Content-Length or chunked),
+/// verifies its body against the upload pattern, and answers 200 with a fixed
+/// body. Returns framing + byte-verification evidence to the test.
+async fn read_and_verify_upload(stream: &mut TcpStream, response_body: &str) -> MockUploadOutcome {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line).await.unwrap();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "mock upstream saw EOF while reading request headers");
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let chunked = header("transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    let content_length = header("content-length").and_then(|value| value.parse::<usize>().ok());
+
+    let mut received = 0usize;
+    let mut mismatches = 0usize;
+    let mut fnv = 0xcbf29ce484222325u64;
+    if chunked {
+        loop {
+            let mut size_line = String::new();
+            reader.read_line(&mut size_line).await.unwrap();
+            let size_text = size_line.trim().split(';').next().unwrap_or("0").trim();
+            let size = usize::from_str_radix(size_text, 16)
+                .unwrap_or_else(|error| panic!("bad chunk size {size_text:?}: {error}"));
+            if size == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    let n = reader.read_line(&mut trailer).await.unwrap();
+                    if n == 0 || trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut remaining = size;
+            let mut buf = [0u8; 16 * 1024];
+            while remaining > 0 {
+                let n = remaining.min(buf.len());
+                reader.read_exact(&mut buf[..n]).await.unwrap();
+                verify_upload_chunk_into(&buf[..n], &mut received, &mut mismatches, &mut fnv);
+                remaining -= n;
+            }
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await.unwrap();
+            assert_eq!(&crlf, b"\r\n");
+        }
+    } else if let Some(length) = content_length {
+        let mut remaining = length;
+        let mut buf = [0u8; 16 * 1024];
+        while remaining > 0 {
+            let n = remaining.min(buf.len());
+            reader.read_exact(&mut buf[..n]).await.unwrap();
+            verify_upload_chunk_into(&buf[..n], &mut received, &mut mismatches, &mut fnv);
+            remaining -= n;
+        }
+    }
+
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        response_body.len(),
+        response_body
+    );
+    reader
+        .get_mut()
+        .write_all(response.as_bytes())
+        .await
+        .unwrap();
+    reader.get_mut().flush().await.unwrap();
+    MockUploadOutcome {
+        content_length,
+        chunked,
+        received,
+        mismatches,
+        fnv,
+    }
+}
+
+/// Send an upload through the proxy. Writes are tolerated to fail after an
+/// early rejection (a 413/408 may close the connection while the client is
+/// still writing); the response bytes received before EOF/reset are returned.
+async fn send_upload_request(
+    proxy_port: u16,
+    upstream_port: u16,
+    total: usize,
+    chunked: bool,
+    // `(every_n_chunks, delay)`: sleep after every Nth written chunk.
+    chunk_delay: Option<(usize, Duration)>,
+) -> String {
+    let target_url = format!("http://127.0.0.1:{upstream_port}/upload");
+    let host_header = format!("127.0.0.1:{upstream_port}");
+    send_upload_request_to(
+        proxy_port,
+        &target_url,
+        &host_header,
+        total,
+        chunked,
+        chunk_delay,
+    )
+    .await
+}
+
+/// Same as [`send_upload_request`] but with an explicit absolute-form target
+/// URL / Host header (used for the h2-over-TLS upstream test).
+async fn send_upload_request_to(
+    proxy_port: u16,
+    target_url: &str,
+    host_header: &str,
+    total: usize,
+    chunked: bool,
+    chunk_delay: Option<(usize, Duration)>,
+) -> String {
+    let client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    let (mut reader, mut writer) = client.into_split();
+    let target_url = target_url.to_string();
+    let host_header = host_header.to_string();
+    let head = if chunked {
+        format!(
+            "POST {target_url} HTTP/1.1\r\n\
+             Host: {host_header}\r\n\
+             Content-Type: text/plain\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\
+             \r\n"
+        )
+    } else {
+        format!(
+            "POST {target_url} HTTP/1.1\r\n\
+             Host: {host_header}\r\n\
+             Content-Type: text/plain\r\n\
+             Content-Length: {total}\r\n\
+             Connection: close\r\n\
+             \r\n"
+        )
+    };
+    // Write and read concurrently: an early 413/408 can close the connection
+    // while the client is still sending, and a full-duplex client must read the
+    // response that was already sent instead of losing it to a reset.
+    let write_task = tokio::spawn(async move {
+        if writer.write_all(head.as_bytes()).await.is_err() {
+            return writer;
+        }
+        let mut offset = 0usize;
+        while offset < total {
+            let len = (total - offset).min(UPLOAD_WRITE_CHUNK_BYTES);
+            let chunk = upload_chunk(offset, len);
+            let write_result = if chunked {
+                let size_header = format!("{len:x}\r\n");
+                async {
+                    writer.write_all(size_header.as_bytes()).await?;
+                    writer.write_all(&chunk).await?;
+                    writer.write_all(b"\r\n").await
+                }
+                .await
+            } else {
+                writer.write_all(&chunk).await
+            };
+            if write_result.is_err() {
+                // An early 413/408 can close the connection before the client
+                // finishes writing; the response is still readable.
+                break;
+            }
+            offset += len;
+            if let Some((every_n_chunks, delay)) = chunk_delay {
+                // Windows timer granularity is ~15.6 ms, so sleeping on every
+                // 64 KiB chunk would overshoot a seconds-scale test budget;
+                // throttle only every Nth chunk instead.
+                if (offset / UPLOAD_WRITE_CHUNK_BYTES).is_multiple_of(every_n_chunks) {
+                    sleep(delay).await;
+                }
+            }
+        }
+        if chunked && offset >= total {
+            let _ = writer.write_all(b"0\r\n\r\n").await;
+        }
+        let _ = writer.flush().await;
+        // Keep the write half alive until the response has been read: dropping
+        // it half-closes the TCP socket, which can make the server tear down
+        // the still-active request. The caller holds the returned half.
+        writer
     });
 
-    let proxy_port = allocate_unused_port();
-    let mut started_proxy = start_proxy_server(
+    let mut response_bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => response_bytes.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    let _write_half_guard = match write_task.await {
+        Ok(writer) => Some(writer),
+        Err(error) => {
+            eprintln!("upload test client write task failed: {error}");
+            None
+        }
+    };
+    String::from_utf8_lossy(&response_bytes).to_string()
+}
+
+/// Send a request whose body is only slightly over the capture cap and write
+/// the whole body before reading the response. This mirrors the legacy 413
+/// client shape: because the proxy rejects as soon as the cap is crossed,
+/// keeping the unread remainder tiny lets the client observe the 413 instead
+/// of a reset triggered by closing a socket with unread request bytes.
+async fn send_legacy_over_limit_upload(
+    proxy_port: u16,
+    upstream_port: u16,
+    total: usize,
+) -> String {
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    let head = format!(
+        "POST http://127.0.0.1:{upstream_port}/upload HTTP/1.1\r\n\
+         Host: 127.0.0.1:{upstream_port}\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {total}\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    let chunk = vec![b'a'; 1024 * 1024];
+    let mut sent = 0usize;
+    while sent < total {
+        let n = (total - sent).min(chunk.len());
+        client.write_all(&chunk[..n]).await.unwrap();
+        sent += n;
+    }
+    client.flush().await.unwrap();
+    let mut response_bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match client.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => response_bytes.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&response_bytes).to_string()
+}
+
+/// Start a TLS + HTTP/2 (ALPN `h2`) mock upstream that accepts one connection,
+/// never reads the request body and never answers. The 65 KiB h2 flow-control
+/// window is never replenished, so hyper's h2 client stops polling the request
+/// body — exactly the case where only the send-phase `ClientBodyRead` safety
+/// net can detect a stalled upload.
+///
+/// Returns the TLS port and the accept/serve task (abort it at test end).
+async fn spawn_h2_tls_unresponsive_upstream() -> (u16, tokio::task::JoinHandle<()>) {
+    let root_ca = aiproxy_tls_manager::RootCaPair::generate().unwrap();
+    let storage = Arc::new(aiproxy_tls_manager::CertStorage::new_in_temp_dir());
+    // Pre-generate and cache the "localhost" leaf certificate outside the
+    // proxy's tight timeout budget, so the test measures upload/timeout
+    // behaviour rather than cold cert signing.
+    let _warm_cert = storage
+        .get_or_create_host_certified_key(&root_ca, "127.0.0.1")
+        .expect("warm loopback leaf certificate");
+    let server_config = root_ca
+        .create_server_config_for_host(&storage, Some(vec![b"h2".to_vec()]), Some("127.0.0.1"))
+        .expect("h2 test server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let Ok((tcp, _peer)) = listener.accept().await else {
+            return;
+        };
+        let Ok(tls) = acceptor.accept(tcp).await else {
+            return;
+        };
+        let io = hyper_util::rt::TokioIo::new(tls);
+        let service =
+            hyper::service::service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                // Keep the request (and its unpolled body) alive: never read the
+                // body frames and never send a response, so the h2 flow-control
+                // window is never replenished.
+                let _req = req;
+                std::future::pending::<
+                    Result<
+                        hyper::Response<http_body_util::Full<bytes::Bytes>>,
+                        std::convert::Infallible,
+                    >,
+                >()
+                .await
+            });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(io, service)
+            .await;
+    });
+    (port, task)
+}
+
+/// Collect session details until a terminal record (status != 0) arrives,
+/// skipping the pending record emitted before forwarding.
+async fn wait_for_terminal_session(
+    proxy: &mut StartedProxyServer,
+    context: &str,
+) -> ProxySessionDetail {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let session = proxy.session_receiver.recv().await.unwrap_or_else(|| {
+                panic!("{context}: session channel closed before a terminal record")
+            });
+            if session.summary.status_code != 0 {
+                break session;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{context}: timed out waiting for a terminal session"))
+}
+
+fn upload_gate_request(method: &str, url: &str) -> ParsedProxyRequest {
+    ParsedProxyRequest {
+        body: Vec::new(),
+        body_size_bytes: 0,
+        body_truncated: false,
+        client_address: None,
+        headers: HeaderMap::new(),
+        host: "example.test".to_string(),
+        method: Method::from_bytes(method.as_bytes()).unwrap(),
+        path: "/".to_string(),
+        protocol: "http".to_string(),
+        query_params: Vec::new(),
+        raw_request: String::new(),
+        request_headers: Vec::new(),
+        request_id: "upload-gate".to_string(),
+        url: Url::parse(url).unwrap(),
+        tls_cipher_suite: None,
+        tls_protocol: None,
+    }
+}
+
+fn upload_gate_rewrite_rule(id: &str, stage: &str, url_pattern: &str) -> RewriteRule {
+    RewriteRule {
+        actions: None,
+        id: id.to_string(),
+        enabled: true,
+        name: id.to_string(),
+        note: None,
+        priority: 10,
+        r#match: RewriteRuleMatch {
+            methods: vec!["POST".to_string()],
+            stage: stage.to_string(),
+            url_pattern: url_pattern.to_string(),
+            match_type: None,
+        },
+        rewrite_type: "header".to_string(),
+        payload: json!({
+            "headerName": "x-upload-gate",
+            "operation": "set",
+            "target": "request",
+            "value": "1",
+        }),
+        workspace_id: "default".to_string(),
+    }
+}
+
+/// Build a compiled script rule for the upload-gate tests: request-stage,
+/// response-stage, or both entrypoints, matching `POST .../upload`.
+fn upload_gate_script_rule(
+    id: &str,
+    stage: &str,
+    on_request: bool,
+    on_response: bool,
+) -> crate::CompiledScriptRule {
+    let mut source = String::new();
+    if on_request {
+        source.push_str(
+            "export function onRequest(ctx: { request: { setHeader: (name: string, value: string) => void } }) { ctx.request.setHeader(\"x-script-request\", \"1\"); }\n",
+        );
+    }
+    if on_response {
+        source.push_str(
+            "export function onResponse(ctx: { response: { setHeader: (name: string, value: string) => void } }) { ctx.response.setHeader(\"x-script-response\", \"1\"); }\n",
+        );
+    }
+    crate::compile_script_rule(crate::ScriptRule {
+        id: id.to_string(),
+        workspace_id: "default".to_string(),
+        name: id.to_string(),
+        note: None,
+        enabled: true,
+        priority: 10,
+        r#match: crate::ScriptRuleMatch {
+            url_pattern: "upload".to_string(),
+            methods: vec!["POST".to_string()],
+            stage: stage.to_string(),
+            match_type: None,
+        },
+        language: crate::ScriptRuleLanguage::TypeScript,
+        source_type: crate::ScriptRuleSourceType::Inline,
+        source_code: source,
+        source_path: None,
+        entrypoints: crate::ScriptEntrypoints {
+            on_request,
+            on_response,
+        },
+    })
+    .expect("upload gate test script must compile")
+}
+
+#[test]
+fn request_body_mode_gate_blocks_matching_request_stage_rules() {
+    // Any enabled request-stage rewrite rule keeps the buffered path, even
+    // when the rule only touches headers (conservative, mirrors the response
+    // gate). A response-stage-only rule does not.
+    let rewrite = Arc::new(RewriteManager::new());
+    rewrite.save_rule(upload_gate_rewrite_rule(
+        "upload-request-rewrite",
+        "request",
+        "upload",
+    ));
+    let snapshot = super::capture_rule_snapshot(&Some(Arc::clone(&rewrite)), &None);
+    let request = upload_gate_request("POST", "http://example.test/upload");
+    let mode = crate::request_stream::request_body_mode_for_request(
+        &request, false, "default", &snapshot, &None, &None, &None,
+    );
+    assert!(!mode.allows_streaming());
+    assert!(
+        mode.reason().contains("rewrite"),
+        "reason: {}",
+        mode.reason()
+    );
+
+    let response_only = Arc::new(RewriteManager::new());
+    response_only.save_rule(upload_gate_rewrite_rule(
+        "upload-response-rewrite",
+        "response",
+        "upload",
+    ));
+    let response_snapshot = super::capture_rule_snapshot(&Some(response_only), &None);
+    let other_request = upload_gate_request("POST", "http://example.test/upload");
+    let mode = crate::request_stream::request_body_mode_for_request(
+        &other_request,
+        false,
+        "default",
+        &response_snapshot,
+        &None,
+        &None,
+        &None,
+    );
+    assert!(
+        mode.allows_streaming(),
+        "a response-stage rewrite must not force request-body buffering"
+    );
+}
+
+#[test]
+fn request_body_mode_gate_blocks_response_stage_script_to_protect_request_body() {
+    // A response-stage script's onResponse hook also receives the captured
+    // request body (e.g. for HMAC/signature checks). Streaming would hand it
+    // only a 20 MiB prefix, so any matching response-stage script rule must
+    // keep the full-body buffered path.
+    let script = Arc::new(crate::ScriptManager::new());
+    script.save_rule(upload_gate_script_rule(
+        "upload-response-script",
+        "response",
+        false,
+        true,
+    ));
+    let snapshot = super::capture_rule_snapshot(&None, &None);
+    let request = upload_gate_request("POST", "http://example.test/upload");
+    let mode = crate::request_stream::request_body_mode_for_request(
+        &request,
+        false,
+        "default",
+        &snapshot,
+        &Some(Arc::clone(&script)),
+        &None,
+        &None,
+    );
+    assert!(!mode.allows_streaming());
+    assert!(
+        mode.reason().contains("response script"),
+        "reason: {}",
+        mode.reason()
+    );
+
+    // A response-stage script rule matching a different URL must not block an
+    // otherwise eligible upload.
+    let other_request = upload_gate_request("POST", "http://example.test/other");
+    let mode = crate::request_stream::request_body_mode_for_request(
+        &other_request,
+        false,
+        "default",
+        &snapshot,
+        &Some(script),
+        &None,
+        &None,
+    );
+    assert!(
+        mode.allows_streaming(),
+        "a response script for another URL must not force request-body buffering"
+    );
+}
+
+#[test]
+fn request_body_mode_gate_blocks_map_script_breakpoint_and_request_throttle() {
+    // Map Local rule.
+    let map = Arc::new(MapManager::new());
+    map.save_rule(MapRule {
+        id: "upload-map".to_string(),
+        enabled: true,
+        mode: "local".to_string(),
+        name: "Map upload".to_string(),
+        note: None,
+        preserve_path: false,
+        preserve_query: false,
+        priority: 10,
+        source_pattern: "upload".to_string(),
+        target_value: "/tmp/aiproxy-upload-gate".to_string(),
+        match_type: None,
+        workspace_id: "default".to_string(),
+    });
+    let snapshot = super::capture_rule_snapshot(&None, &Some(Arc::clone(&map)));
+    let request = upload_gate_request("POST", "http://example.test/upload");
+    let mode = crate::request_stream::request_body_mode_for_request(
+        &request, false, "default", &snapshot, &None, &None, &None,
+    );
+    assert!(!mode.allows_streaming());
+    assert!(
+        mode.reason().contains("Map Local"),
+        "reason: {}",
+        mode.reason()
+    );
+
+    // Request-stage script rule.
+    let script = Arc::new(crate::ScriptManager::new());
+    let compiled = crate::compile_script_rule(crate::ScriptRule {
+        id: "upload-script".to_string(),
+        workspace_id: "default".to_string(),
+        name: "Upload script".to_string(),
+        note: None,
+        enabled: true,
+        priority: 10,
+        r#match: crate::ScriptRuleMatch {
+            url_pattern: "upload".to_string(),
+            methods: vec!["POST".to_string()],
+            stage: "request".to_string(),
+            match_type: None,
+        },
+        language: crate::ScriptRuleLanguage::TypeScript,
+        source_type: crate::ScriptRuleSourceType::Inline,
+        source_code: "export function onRequest(ctx: { request: { setHeader: (name: string, value: string) => void } }) { ctx.request.setHeader(\"x-script\", \"1\"); }".to_string(),
+        source_path: None,
+        entrypoints: crate::ScriptEntrypoints {
+            on_request: true,
+            on_response: false,
+        },
+    })
+    .expect("gate test script must compile");
+    script.save_rule(compiled);
+    let snapshot = super::capture_rule_snapshot(&None, &None);
+    let request = upload_gate_request("POST", "http://example.test/upload");
+    let mode = crate::request_stream::request_body_mode_for_request(
+        &request,
+        false,
+        "default",
+        &snapshot,
+        &Some(Arc::clone(&script)),
+        &None,
+        &None,
+    );
+    assert!(!mode.allows_streaming());
+    assert!(
+        mode.reason().contains("script"),
+        "reason: {}",
+        mode.reason()
+    );
+
+    // Request-stage breakpoint rule.
+    let breakpoints = Arc::new(BreakpointManager::new());
+    breakpoints.set_rules(vec![BreakpointRule {
+        id: "upload-breakpoint".to_string(),
+        enabled: true,
+        url_pattern: "upload".to_string(),
+        methods: vec!["POST".to_string()],
+        stage: BreakpointStage::Request,
+        match_type: None,
+    }]);
+    let request = upload_gate_request("POST", "http://example.test/upload");
+    let mode = crate::request_stream::request_body_mode_for_request(
+        &request,
+        false,
+        "default",
+        &snapshot,
+        &None,
+        &Some(Arc::clone(&breakpoints)),
+        &None,
+    );
+    assert!(!mode.allows_streaming());
+    assert!(
+        mode.reason().contains("breakpoint"),
+        "reason: {}",
+        mode.reason()
+    );
+
+    // Request-stage throttle selection, vs a response-only selection.
+    let throttle = Arc::new(ThrottleManager::new());
+    throttle.save_profile(ThrottleProfileData {
+        id: "upload-profile".to_string(),
+        download_kbps: 1024,
+        enabled: true,
+        latency_ms: 0,
+        name: "Upload profile".to_string(),
+        note: None,
+        packet_loss_ratio: 0.0,
+        preset: false,
+        upload_kbps: 1024,
+        workspace_id: "default".to_string(),
+    });
+    let request = upload_gate_request("POST", "http://example.test/upload");
+    throttle.save_rule(ThrottleRuleData {
+        id: "upload-throttle-response".to_string(),
+        enabled: true,
+        methods: vec!["POST".to_string()],
+        name: "Response-only throttle".to_string(),
+        note: None,
+        priority: 10,
+        profile_id: "upload-profile".to_string(),
+        stage: "response".to_string(),
+        url_pattern: "upload".to_string(),
+        workspace_id: "default".to_string(),
+        match_type: None,
+    });
+    let selection =
+        super::throttle_selection_for_request(&Some(Arc::clone(&throttle)), "default", &request);
+    let mode = crate::request_stream::request_body_mode_for_request(
+        &request, false, "default", &snapshot, &None, &None, &selection,
+    );
+    assert!(
+        mode.allows_streaming(),
+        "a response-only throttle must not force request-body buffering"
+    );
+
+    throttle.save_rule(ThrottleRuleData {
+        id: "upload-throttle-request".to_string(),
+        enabled: true,
+        methods: vec!["POST".to_string()],
+        name: "Request throttle".to_string(),
+        note: None,
+        priority: 20,
+        profile_id: "upload-profile".to_string(),
+        stage: "request".to_string(),
+        url_pattern: "upload".to_string(),
+        workspace_id: "default".to_string(),
+        match_type: None,
+    });
+    let selection =
+        super::throttle_selection_for_request(&Some(Arc::clone(&throttle)), "default", &request);
+    let request = upload_gate_request("POST", "http://example.test/upload");
+    let mode = crate::request_stream::request_body_mode_for_request(
+        &request, false, "default", &snapshot, &None, &None, &selection,
+    );
+    assert!(!mode.allows_streaming());
+    assert!(
+        mode.reason().contains("throttle"),
+        "reason: {}",
+        mode.reason()
+    );
+}
+
+#[tokio::test]
+async fn request_body_over_capture_limit_streams_to_upstream_and_truncates_capture() {
+    // Serialize with every test that arms process-global timeout overrides
+    // (ClientBodyRead / UpstreamRequest): this upload relies on the defaults.
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream_listener.accept().await.unwrap();
+        read_and_verify_upload(&mut stream, "upload-ok").await
+    });
+
+    let mut proxy = start_plain_proxy_for_pool_test().await;
+    let proxy_port = proxy.bound_port;
+    let total = UPLOAD_TOTAL_OVER_LIMIT;
+
+    let response = timeout(
+        Duration::from_secs(30),
+        send_upload_request(proxy_port, upstream_port, total, false, None),
+    )
+    .await
+    .expect("oversized upload through proxy timed out");
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "expected the upstream 200 through the proxy, got: {response:?}"
+    );
+    assert!(
+        response.ends_with("upload-ok"),
+        "unexpected response: {response:?}"
+    );
+
+    let outcome = timeout(Duration::from_secs(10), upstream_task)
+        .await
+        .expect("mock upstream did not finish")
+        .unwrap();
+    assert_eq!(
+        outcome.received, total,
+        "upstream must receive the complete 21 MiB request body"
+    );
+    assert_eq!(
+        outcome.mismatches, 0,
+        "upstream bytes must match the original upload byte-for-byte"
+    );
+    assert_eq!(outcome.fnv, expected_upload_hash(total));
+    assert_eq!(
+        outcome.content_length,
+        Some(total),
+        "the declared Content-Length must be preserved on the upstream request"
+    );
+    assert!(!outcome.chunked);
+
+    let session = wait_for_terminal_session(&mut proxy, "oversized Content-Length upload").await;
+    assert_eq!(session.summary.status_code, 200);
+    let request_body = session
+        .request_body
+        .as_ref()
+        .expect("terminal session must carry the captured request prefix");
+    assert!(
+        request_body.truncated,
+        "a request body over the capture cap must be marked truncated"
+    );
+    assert_eq!(
+        request_body.size_bytes, total,
+        "the request body's sizeBytes must be the full wire size, not the prefix length"
+    );
+    let captured = request_body
+        .read_bytes()
+        .expect("captured request prefix must be readable");
+    assert_eq!(captured.len(), MAX_CAPTURED_BODY_BYTES);
+    assert_eq!(
+        captured,
+        upload_chunk(0, MAX_CAPTURED_BODY_BYTES),
+        "captured request body must be exactly the first 20 MiB"
+    );
+    assert_eq!(
+        request_body.inline_text().map(|text| text.len()),
+        Some(MAX_CAPTURED_BODY_BYTES)
+    );
+
+    assert_no_duplicate_completed_sessions(&mut proxy, "oversized Content-Length upload").await;
+    proxy.server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn chunked_request_body_over_capture_limit_streams_and_truncates_capture() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream_listener.accept().await.unwrap();
+        read_and_verify_upload(&mut stream, "chunked-upload-ok").await
+    });
+
+    let mut proxy = start_plain_proxy_for_pool_test().await;
+    let proxy_port = proxy.bound_port;
+    let total = UPLOAD_TOTAL_OVER_LIMIT;
+
+    let response = timeout(
+        Duration::from_secs(30),
+        send_upload_request(proxy_port, upstream_port, total, true, None),
+    )
+    .await
+    .expect("oversized chunked upload through proxy timed out");
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "expected the upstream 200 through the proxy, got: {response:?}"
+    );
+    assert!(response.ends_with("chunked-upload-ok"));
+
+    let outcome = timeout(Duration::from_secs(10), upstream_task)
+        .await
+        .expect("mock upstream did not finish")
+        .unwrap();
+    assert_eq!(
+        outcome.received, total,
+        "upstream must receive the complete 21 MiB chunked request body"
+    );
+    assert_eq!(outcome.mismatches, 0, "chunked upload bytes must be intact");
+    assert_eq!(outcome.fnv, expected_upload_hash(total));
+    assert!(
+        outcome.chunked,
+        "an unknown-length upload must stay chunked upstream (no invented Content-Length)"
+    );
+    assert_eq!(outcome.content_length, None);
+
+    let session = wait_for_terminal_session(&mut proxy, "oversized chunked upload").await;
+    assert_eq!(session.summary.status_code, 200);
+    let request_body = session
+        .request_body
+        .as_ref()
+        .expect("terminal session must carry the captured request prefix");
+    assert!(request_body.truncated);
+    assert_eq!(request_body.size_bytes, total);
+    let captured = request_body.read_bytes().unwrap();
+    assert_eq!(captured.len(), MAX_CAPTURED_BODY_BYTES);
+    assert_eq!(captured, upload_chunk(0, MAX_CAPTURED_BODY_BYTES));
+
+    assert_no_duplicate_completed_sessions(&mut proxy, "oversized chunked upload").await;
+    proxy.server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn slow_client_upload_over_capture_limit_completes_within_body_budget() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    // The lazy ClientBodyRead deadline must cover a slow-but-alive upload
+    // without tripping early, even though forwarding overlaps the slow read.
+    let _guard = override_timeout_for_test(TimeoutKind::ClientBodyRead, Duration::from_secs(4));
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream_listener.accept().await.unwrap();
+        read_and_verify_upload(&mut stream, "slow-upload-ok").await
+    });
+
+    let mut proxy = start_plain_proxy_for_pool_test().await;
+    let proxy_port = proxy.bound_port;
+    let total = UPLOAD_TOTAL_OVER_LIMIT;
+
+    let started = tokio::time::Instant::now();
+    let response = timeout(
+        Duration::from_secs(30),
+        send_upload_request(
+            proxy_port,
+            upstream_port,
+            total,
+            false,
+            Some((4, Duration::from_millis(15))),
+        ),
+    )
+    .await
+    .expect("slow oversized upload through proxy timed out");
+    let elapsed = started.elapsed();
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "slow-but-alive upload must succeed, got: {response:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(800),
+        "expected the test client to drip the upload slowly, took only {elapsed:?}"
+    );
+
+    let outcome = timeout(Duration::from_secs(10), upstream_task)
+        .await
+        .expect("mock upstream did not finish")
+        .unwrap();
+    assert_eq!(outcome.received, total);
+    assert_eq!(outcome.mismatches, 0);
+
+    let session = wait_for_terminal_session(&mut proxy, "slow oversized upload").await;
+    assert_eq!(session.summary.status_code, 200);
+    let request_body = session
+        .request_body
+        .as_ref()
+        .expect("captured prefix present");
+    assert!(request_body.truncated);
+    assert_eq!(request_body.size_bytes, total);
+    assert_eq!(
+        request_body.read_bytes().unwrap(),
+        upload_chunk(0, MAX_CAPTURED_BODY_BYTES)
+    );
+
+    assert_no_duplicate_completed_sessions(&mut proxy, "slow oversized upload").await;
+    proxy.server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_request_matching_full_body_rule_is_still_rejected_with_413() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+
+    // A request-stage body rewrite requires the complete body before forwarding;
+    // the legacy capped read (and its 413) must be preserved for this path.
+    let rewrite_manager = Arc::new(RewriteManager::new());
+    rewrite_manager.save_rule(RewriteRule {
+        id: "upload-body-rewrite".to_string(),
+        enabled: true,
+        name: "Rewrite upload body".to_string(),
+        note: None,
+        priority: 10,
+        r#match: RewriteRuleMatch {
+            methods: vec!["POST".to_string()],
+            stage: "request".to_string(),
+            url_pattern: "upload".to_string(),
+            match_type: None,
+        },
+        rewrite_type: "body".to_string(),
+        actions: None,
+        workspace_id: "default".to_string(),
+        payload: json!({
+            "contentType": "text/plain",
+            "target": "request",
+            "text": "rewritten",
+        }),
+    });
+    let mut proxy = start_proxy_server(
         ProxyConfig {
             runtime: ProxyRuntimeConfig {
-                port: proxy_port,
+                port: allocate_unused_port(),
+                ssl_enabled: false,
+                http2_enabled: None,
+                verify_upstream_tls: false,
+                tls_verify_hosts: std::sync::Arc::from(Vec::<String>::new()),
+                ssl_blind_hosts: std::sync::Arc::from(Vec::<String>::new()),
+                upstream_proxy: None,
+                ssl_proxying: None,
+            },
+            workspace_id: None,
+            event_emitter: None,
+        },
+        ProxyManagers {
+            tls: None,
+            breakpoint: None,
+            rewrite: Some(rewrite_manager),
+            map: None,
+            script: None,
+            throttle: None,
+            dns: None,
+        },
+    )
+    .await
+    .unwrap();
+    let proxy_port = proxy.bound_port;
+    let total = MAX_CAPTURED_BODY_BYTES + 1024;
+
+    let response = timeout(
+        Duration::from_secs(20),
+        send_legacy_over_limit_upload(proxy_port, upstream_port, total),
+    )
+    .await
+    .expect("oversized rule-matched upload timed out");
+    assert!(
+        response.starts_with("HTTP/1.1 413"),
+        "a request-stage rule that needs the complete body must keep the 413, got: {response:?}"
+    );
+    assert!(
+        response.contains("matching request rewrite rule"),
+        "the 413 should explain that a request-stage rule required the full body, got: {response:?}"
+    );
+
+    // The full body was never accepted, so the upstream must not be contacted.
+    let accepted = timeout(Duration::from_millis(500), upstream_listener.accept()).await;
+    assert!(
+        accepted.is_err(),
+        "a 413 rejection for a full-body rule must not forward anything upstream"
+    );
+
+    let session = wait_for_terminal_session(&mut proxy, "413 rule-matched upload").await;
+    assert_eq!(session.summary.status_code, 413);
+    assert!(
+        session.request_body.is_none(),
+        "the rejected body must not be recorded as a captured request"
+    );
+    assert_no_duplicate_completed_sessions(&mut proxy, "413 rule-matched upload").await;
+    proxy.server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_request_matching_response_stage_script_is_still_rejected_with_413() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+
+    // Only a response-stage script matches this upload. Its onResponse hook
+    // also receives the captured request body (e.g. for HMAC/signature
+    // checks), so the request must stay on the full-body buffered path: an
+    // oversized body still gets 413 and is never streamed as a truncated prefix.
+    let script_manager = Arc::new(crate::ScriptManager::new());
+    script_manager.save_rule(upload_gate_script_rule(
+        "upload-response-script",
+        "response",
+        false,
+        true,
+    ));
+    let mut proxy = start_proxy_server(
+        ProxyConfig {
+            runtime: ProxyRuntimeConfig {
+                port: allocate_unused_port(),
                 ssl_enabled: false,
                 http2_enabled: None,
                 verify_upstream_tls: false,
@@ -4201,74 +5248,300 @@ async fn request_body_over_limit_returns_413_and_records_session() {
             breakpoint: None,
             rewrite: None,
             map: None,
-            script: None,
+            script: Some(script_manager),
             throttle: None,
             dns: None,
         },
     )
     .await
     .unwrap();
+    let proxy_port = proxy.bound_port;
+    let total = MAX_CAPTURED_BODY_BYTES + 1024;
 
-    let target_url = format!("http://127.0.0.1:{upstream_port}/upload");
-    let body_len = MAX_CAPTURED_BODY_BYTES + 1024;
-    let mut client_stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
-    let request_head = format!(
-        "POST {target_url} HTTP/1.1\r\n\
+    let response = timeout(
+        Duration::from_secs(20),
+        send_legacy_over_limit_upload(proxy_port, upstream_port, total),
+    )
+    .await
+    .expect("oversized response-script upload timed out");
+    assert!(
+        response.starts_with("HTTP/1.1 413"),
+        "a response-stage script that can see the request body must keep the 413 for oversized uploads, got: {response:?}"
+    );
+    assert!(
+        response.contains("matching response script rule"),
+        "the 413 should explain that the response-stage script required the full request body, got: {response:?}"
+    );
+
+    let accepted = timeout(Duration::from_millis(500), upstream_listener.accept()).await;
+    assert!(
+        accepted.is_err(),
+        "a 413 rejection for a response-stage script must not forward the upload upstream"
+    );
+    let session = wait_for_terminal_session(&mut proxy, "413 response-script upload").await;
+    assert_eq!(session.summary.status_code, 413);
+    assert!(
+        session.request_body.is_none(),
+        "the rejected body must not be recorded as a captured request"
+    );
+    assert_no_duplicate_completed_sessions(&mut proxy, "413 response-script upload").await;
+    proxy.server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn early_upstream_response_keeps_declared_request_size_and_truncation() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).await.unwrap();
+        assert!(
+            request_line.starts_with("POST /upload "),
+            "unexpected upstream request line: {request_line:?}"
+        );
+        loop {
+            let mut header = String::new();
+            let n = reader.read_line(&mut header).await.unwrap();
+            if n == 0 || header.trim_end_matches(['\r', '\n']).is_empty() {
+                break;
+            }
+        }
+        // Answer immediately without reading the declared 21 MiB request body.
+        reader
+            .get_mut()
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized",
+            )
+            .await
+            .unwrap();
+        reader.get_mut().flush().await.unwrap();
+        // Keep the socket around briefly so the proxy can read the response head
+        // before a close/reset can race it.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+
+    let mut proxy = start_plain_proxy_for_pool_test().await;
+    let proxy_port = proxy.bound_port;
+    let total = UPLOAD_TOTAL_OVER_LIMIT;
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    let head = format!(
+        "POST http://127.0.0.1:{upstream_port}/upload HTTP/1.1\r\n\
          Host: 127.0.0.1:{upstream_port}\r\n\
-         Content-Length: {body_len}\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {total}\r\n\
          Connection: close\r\n\
          \r\n"
     );
-    client_stream
-        .write_all(request_head.as_bytes())
-        .await
-        .unwrap();
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.flush().await.unwrap();
+    // Deliberately send no body bytes: the upstream rejects the declared 21 MiB
+    // upload from the headers alone, before the body is ever polled.
 
-    // Stream the oversized body in chunks so the proxy's Limited reader trips
-    // the 20 MiB ceiling. Sending it in 1 MiB chunks keeps memory bounded.
-    let chunk = vec![b'a'; 1024 * 1024];
-    let mut sent = 0usize;
-    while sent < body_len {
-        let n = std::cmp::min(chunk.len(), body_len - sent);
-        client_stream.write_all(&chunk[..n]).await.unwrap();
-        sent += n;
-    }
-    client_stream.flush().await.unwrap();
-
-    // Read the full response. Before the fix this would be a connection reset
-    // (EOF with no HTTP response); after the fix it is a real 413.
     let mut response_bytes = Vec::new();
-    client_stream
-        .read_to_end(&mut response_bytes)
-        .await
-        .unwrap();
-    let response_text = String::from_utf8_lossy(&response_bytes);
+    let mut buf = [0u8; 4096];
+    loop {
+        match timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("early upstream response was not relayed within the bound")
+        {
+            Ok(0) => break,
+            Ok(n) => response_bytes.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    let response = String::from_utf8_lossy(&response_bytes);
     assert!(
-        response_text.contains("413"),
-        "expected a 413 response, got: {response_text}"
+        response.starts_with("HTTP/1.1 401"),
+        "the early upstream 401 must reach the client, got: {response:?}"
     );
 
-    // A session with status 413 must be recorded (previously: no session at all).
-    let session: ProxySessionDetail = timeout(Duration::from_secs(5), async {
+    let session = wait_for_terminal_session(&mut proxy, "early upstream response").await;
+    assert_eq!(session.summary.status_code, 401);
+    let request_body = session.request_body.as_ref().expect(
+        "an oversized declared request body that was never captured must still be represented as a truncated body, not as a bodyless request",
+    );
+    assert!(
+        request_body.truncated,
+        "an early response before body completion must mark the request body truncated"
+    );
+    assert_eq!(
+        request_body.size_bytes, total,
+        "the declared request size must be preserved even when no body byte was forwarded"
+    );
+    assert_eq!(
+        request_body.read_bytes().unwrap().len(),
+        0,
+        "no request-body bytes were forwarded before the early 401"
+    );
+    assert_no_duplicate_completed_sessions(&mut proxy, "early upstream response").await;
+
+    // Keep the write half alive until after the response was read: dropping it
+    // earlier would half-close the client connection.
+    drop(client);
+    proxy.server_handle.shutdown().await;
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn h2_streaming_upload_uses_client_body_timeout_safety_net() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let _body_guard =
+        override_timeout_for_test(TimeoutKind::ClientBodyRead, Duration::from_millis(600));
+    let _upstream_guard =
+        override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_millis(1100));
+
+    // h2 upstream that accepts the request head, never reads the request body
+    // (so the h2 flow-control window fills and hyper stops polling the tee
+    // body) and never answers.
+    let (tls_port, upstream_task) = spawn_h2_tls_unresponsive_upstream().await;
+    let mut proxy = start_plain_proxy_for_pool_test().await;
+    let proxy_port = proxy.bound_port;
+    let total = UPLOAD_TOTAL_OVER_LIMIT;
+
+    let started = tokio::time::Instant::now();
+    let response = timeout(
+        Duration::from_secs(20),
+        send_upload_request_to(
+            proxy_port,
+            &format!("https://127.0.0.1:{tls_port}/upload"),
+            &format!("127.0.0.1:{tls_port}"),
+            total,
+            false,
+            None,
+        ),
+    )
+    .await
+    .expect("h2 streaming upload timed out");
+    let elapsed = started.elapsed();
+    assert!(
+        response.starts_with("HTTP/1.1 408"),
+        "a stalled h2 streaming upload must use the ClientBodyRead safety net and answer 408, got: {response:?}"
+    );
+    // Fixed: outer safety net = ClientBodyRead (600ms) + UpstreamRequest
+    // (1100ms) from send start. The pre-fix h2 path lost its send meta after
+    // the body was taken, so bound_send_phase fell back to bound_head_phase
+    // and reported a 504 UpstreamTimeout after only ~1100ms.
+    assert!(
+        elapsed >= Duration::from_millis(1500),
+        "h2 body safety net fired too early (missing send meta?): {elapsed:?}"
+    );
+
+    let session = wait_for_terminal_session(&mut proxy, "h2 stalled upload").await;
+    assert_eq!(session.summary.status_code, 408);
+    let request_body = session
+        .request_body
+        .as_ref()
+        .expect("a partially read h2 upload must keep its captured prefix in the 408 session");
+    assert!(
+        request_body.truncated,
+        "an incomplete h2 streaming capture must be marked truncated"
+    );
+    assert_no_duplicate_completed_sessions(&mut proxy, "h2 stalled upload").await;
+
+    proxy.server_handle.shutdown().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn stalled_streaming_upload_returns_408_and_closes_pending() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let _guard = override_timeout_for_test(TimeoutKind::ClientBodyRead, Duration::from_millis(400));
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let (first_chunk_tx, first_chunk_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let upstream_task = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
         loop {
-            let session = started_proxy.session_receiver.recv().await.unwrap();
-            if session.summary.status_code != 0 {
-                break session;
+            let mut header = String::new();
+            let n = reader.read_line(&mut header).await.unwrap();
+            if n == 0 || header.trim_end_matches(['\r', '\n']).is_empty() {
+                break;
             }
         }
-    })
-    .await
-    .expect("timed out waiting for the 413 session detail");
-    assert_eq!(
-        session.summary.status_code, 413,
-        "expected 413 session, got {}",
-        session.summary.status_code
+        let mut first = [0u8; 100];
+        reader.read_exact(&mut first).await.unwrap();
+        let _ = first_chunk_tx.send(first.to_vec());
+        // Keep reading until the proxy aborts the stalled upload.
+        let mut rest = [0u8; 256];
+        loop {
+            match reader.read(&mut rest).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let mut proxy = start_plain_proxy_for_pool_test().await;
+    let proxy_port = proxy.bound_port;
+    let total = UPLOAD_TOTAL_OVER_LIMIT;
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    let head = format!(
+        "POST http://127.0.0.1:{upstream_port}/upload HTTP/1.1\r\n\
+         Host: 127.0.0.1:{upstream_port}\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {total}\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    let first_bytes = vec![b'z'; 100];
+    client.write_all(&first_bytes).await.unwrap();
+    client.flush().await.unwrap();
+
+    let received_first = timeout(Duration::from_secs(5), first_chunk_rx)
+        .await
+        .expect("proxy never forwarded the initial body bytes")
+        .expect("mock upstream dropped before receiving the first chunk");
+    assert_eq!(received_first, first_bytes);
+
+    // The client now stalls without finishing its declared 21 MiB body.
+    let mut response_bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("stalled streamed upload was not reaped within the bound")
+        {
+            Ok(0) => break,
+            Ok(n) => response_bytes.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    let response = String::from_utf8_lossy(&response_bytes);
+    assert!(
+        response.starts_with("HTTP/1.1 408"),
+        "stalled streamed upload must be answered with 408, got: {response:?}"
     );
 
-    assert_no_duplicate_completed_sessions(&mut started_proxy, "request_body_too_large").await;
+    let session = wait_for_terminal_session(&mut proxy, "stalled streamed upload").await;
+    assert_eq!(session.summary.status_code, 408);
+    let request_body = session
+        .request_body
+        .as_ref()
+        .expect("the prefix forwarded before the stall must be kept in the 408 session");
+    assert!(
+        request_body.truncated,
+        "an incomplete streamed capture must be marked truncated"
+    );
+    assert_eq!(
+        request_body.size_bytes,
+        first_bytes.len(),
+        "an incomplete stream keeps the existing sizeBytes = bytes actually read semantics"
+    );
+    assert_eq!(request_body.read_bytes().unwrap(), first_bytes);
+    assert_no_duplicate_completed_sessions(&mut proxy, "stalled streamed upload").await;
 
-    started_proxy.server_handle.shutdown().await;
-    upstream_task.abort();
+    proxy.server_handle.shutdown().await;
+    let _ = upstream_task.await;
 }
 
 #[tokio::test]
@@ -5249,6 +6522,8 @@ fn build_test_request(url: &str) -> ParsedProxyRequest {
 
     ParsedProxyRequest {
         body: Vec::new(),
+        body_size_bytes: 0,
+        body_truncated: false,
         client_address: Some("127.0.0.1:54321".to_string()),
         headers: build_upstream_headers_from_entries(&request_headers)
             .unwrap_or_else(|_| HeaderMap::new()),
@@ -5411,6 +6686,7 @@ async fn blind_tunnel_returns_200_when_upstream_accepts() {
 
 #[tokio::test]
 async fn direct_request_times_out_on_hanging_upstream() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
     let _timeout_guard =
         override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_millis(200));
 

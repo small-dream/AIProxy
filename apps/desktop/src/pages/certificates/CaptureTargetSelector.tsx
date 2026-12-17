@@ -29,6 +29,7 @@ type Props = {
     loading: boolean;
     hasCert: boolean;
     trusted: boolean;
+    trustCheckFailed: boolean;
   };
 };
 
@@ -118,6 +119,9 @@ function resolveDesktopBadge(
 ): StatusBadge {
   if (certificate.loading) {
     return { label: t("certificatesPage.targetPicker.status.checking"), color: "default" };
+  }
+  if (certificate.trustCheckFailed) {
+    return { label: t("certificatesPage.targetPicker.status.trustUnverified"), color: "warning" };
   }
   if (certificate.trusted) {
     return { label: t("certificatesPage.targetPicker.status.ready"), color: "success" };

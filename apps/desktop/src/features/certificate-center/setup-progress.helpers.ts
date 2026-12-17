@@ -4,6 +4,17 @@ import {
   type ProxyStatus,
 } from "@aiproxy/shared-types";
 
+import { certificateTrustError, resolveCertificateTrustState } from "@/lib/certificate-trust";
+
+// Trust is tri-state (O-2): a failed platform probe is "unknown", not an
+// explicit "not trusted". The pure helpers live in the shared lib layer so
+// setup-wizard can use them without a new cross-feature dependency.
+export {
+  certificateTrustError,
+  resolveCertificateTrustState,
+  type CertificateTrustState,
+} from "@/lib/certificate-trust";
+
 // Ordered setup checklist. The first incomplete step becomes `nextAction`.
 export type SetupStepKey =
   | "certGenerated"
@@ -24,6 +35,10 @@ export type ManualProxyAck = {
 export type SetupProgress = {
   certGenerated: boolean;
   certTrusted: boolean;
+  /** True when the platform trust probe failed (O-2); `certTrusted` is then false conservatively. */
+  trustCheckFailed: boolean;
+  /** Reason reported by the failed trust probe, when present. */
+  trustError: string | undefined;
   httpsReady: boolean;
   proxyRunning: boolean;
   sslEnabled: boolean;
@@ -53,7 +68,10 @@ export function computeSetupProgress(
   manualProxyAcknowledgedFor: ManualProxyAck | undefined,
 ): SetupProgress {
   const certGenerated = !!certStatus?.certPath;
-  const certTrusted = !!certStatus?.trusted;
+  const trustState = resolveCertificateTrustState(certStatus);
+  const trustCheckFailed = trustState === "unknown";
+  const certTrusted = trustState === "trusted";
+  const trustError = certificateTrustError(certStatus);
   const httpsReady = certGenerated && certTrusted;
 
   const proxyRunning = !!proxyStatus?.running;
@@ -74,11 +92,17 @@ export function computeSetupProgress(
     systemProxyOrManual: systemProxyOn || manualProxyStillValid,
   };
 
-  const nextAction = STEP_ORDER.find((step) => !steps[step]) ?? null;
+  // When trust cannot be verified we must not steer the user into the
+  // install/trust step (O-2). Leave `nextAction` empty so the checklist
+  // surfaces the retryable trust-check failure instead of an install prompt.
+  const nextAction =
+    trustCheckFailed && certGenerated ? null : (STEP_ORDER.find((step) => !steps[step]) ?? null);
 
   return {
     certGenerated,
     certTrusted,
+    trustCheckFailed,
+    trustError,
     httpsReady,
     proxyRunning,
     sslEnabled,

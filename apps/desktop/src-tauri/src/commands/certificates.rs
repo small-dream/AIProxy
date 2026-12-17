@@ -123,7 +123,7 @@ pub struct InstallHarmonyCertificateViaHdcInput {
 pub async fn get_certificate_status(
     state: State<'_, Arc<AppState>>,
 ) -> Result<CertificateStateSnapshot, String> {
-    // M15: is_cert_trusted_on_platform spawns subprocesses (security/certutil);
+    // M15: the platform trust probe spawns subprocesses (powershell/security);
     // offload so the IPC worker is not parked.
     let state = Arc::clone(state.inner());
     run_blocking_command("get_certificate_status", move || {
@@ -240,6 +240,56 @@ pub async fn install_harmony_certificate_via_hdc(
     .await
 }
 
+/// Build the certificate status snapshot from an optional tri-state trust
+/// probe. `None` means there is no certificate to probe (definitively not
+/// trusted, no check failure). An `Unknown` probe keeps `trusted=false` as a
+/// conservative default but sets `trustCheckFailed` + `trustError` so the UI
+/// does not present it as an explicit "not trusted" state (O-2).
+fn build_certificate_state_snapshot(
+    cert_path: Option<String>,
+    fingerprint: Option<String>,
+    platform: aiproxy_tls_manager::Platform,
+    trust: Option<&aiproxy_tls_manager::TrustStatus>,
+) -> CertificateStateSnapshot {
+    let (trusted, trust_check_failed, trust_error) = match trust {
+        Some(status) => {
+            let diagnostic = status.diagnostic();
+            (
+                diagnostic.trusted,
+                diagnostic.trust_check_failed,
+                diagnostic.trust_error,
+            )
+        }
+        None => (false, false, None),
+    };
+    CertificateStateSnapshot {
+        cert_path,
+        fingerprint,
+        trusted,
+        platform: platform.to_string(),
+        trust_check_failed,
+        trust_error,
+    }
+}
+
+/// Log a failed platform trust probe with its structured reason. The probe
+/// itself already logs; this adds the desktop-command context for diagnosis.
+fn log_certificate_trust_probe_failure(
+    cert_path: &std::path::Path,
+    trust: &aiproxy_tls_manager::TrustStatus,
+) {
+    if let Some(error) = trust.error() {
+        tracing::warn!(
+            component = "desktop.commands",
+            event = "certificate_trust_probe_failed",
+            path = %cert_path.to_string_lossy(),
+            kind = %error.kind,
+            error = %error.message,
+            "certificate_trust_probe_failed"
+        );
+    }
+}
+
 pub(crate) fn get_certificate_status_impl(
     state: Arc<AppState>,
 ) -> Result<CertificateStateSnapshot, String> {
@@ -249,12 +299,7 @@ pub(crate) fn get_certificate_status_impl(
         .map_err(|e| app_error(ERR_INTERNAL, format!("failed to resolve cert storage: {e}")))?;
 
     if !storage.root_cert_exists() {
-        let status = CertificateStateSnapshot {
-            cert_path: None,
-            fingerprint: None,
-            trusted: false,
-            platform: platform.to_string(),
-        };
+        let status = build_certificate_state_snapshot(None, None, platform, None);
         state.update_cert_status(status.clone());
         return Ok(status);
     }
@@ -277,15 +322,17 @@ pub(crate) fn get_certificate_status_impl(
         )
     })?;
 
-    let trusted = is_cert_trusted_on_platform(storage.root_cert_path(), platform);
+    let trust =
+        aiproxy_tls_manager::probe_cert_trust_on_platform(storage.root_cert_path(), platform);
+    log_certificate_trust_probe_failure(storage.root_cert_path(), &trust);
     let cert_path = certificate_display_path(&storage, platform);
 
-    let status = CertificateStateSnapshot {
-        cert_path: Some(cert_path),
-        fingerprint: Some(root_ca.fingerprint().to_string()),
-        trusted,
-        platform: platform.to_string(),
-    };
+    let status = build_certificate_state_snapshot(
+        Some(cert_path),
+        Some(root_ca.fingerprint().to_string()),
+        platform,
+        Some(&trust),
+    );
 
     state.update_cert_status(status.clone());
 
@@ -313,10 +360,43 @@ pub struct SetupDiagnostic {
     pub cert_present: bool,
     pub cert_path: Option<String>,
     pub cert_trusted: bool,
+    /// True when the platform trust probe failed (O-2); `cert_trusted` is then
+    /// `false` only as a conservative default and the UI must not tell the
+    /// user to re-install/trust the certificate based on this result alone.
+    pub trust_check_failed: bool,
+    /// Reason for the failed trust probe (set only when `trust_check_failed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_error: Option<String>,
     pub adb_available: bool,
     pub hdc_available: bool,
     pub ios_simulator_tooling: bool,
     pub checks: Vec<DiagnosticCheck>,
+}
+
+/// Message for the `cert_trusted` diagnostic check. A failed probe surfaces
+/// `trustCheckFailed` and its reason instead of claiming the certificate is
+/// untrusted or telling the user to redo the trust step (O-2).
+fn cert_trusted_check_message(
+    cert_present: bool,
+    cert_trusted: bool,
+    trust_check_failed: bool,
+    trust_error: Option<&str>,
+) -> Option<String> {
+    if cert_trusted {
+        None
+    } else if trust_check_failed {
+        Some(format!(
+            "Could not verify certificate trust on this platform: {}. Retry diagnostics or check that the platform trust-check tool is available; do not reinstall the certificate based on this failure alone.",
+            trust_error.unwrap_or("unknown probe failure")
+        ))
+    } else if cert_present {
+        Some(
+            "Certificate exists but is not trusted on this platform. Complete the platform trust step."
+                .into(),
+        )
+    } else {
+        None
+    }
 }
 
 #[tauri::command]
@@ -342,10 +422,18 @@ fn diagnose_certificate_setup_impl() -> Result<SetupDiagnostic, String> {
     } else {
         None
     };
-    let cert_trusted = if cert_present {
-        is_cert_trusted_on_platform(storage.root_cert_path(), platform)
+    let (cert_trusted, trust_check_failed, trust_error) = if cert_present {
+        let trust =
+            aiproxy_tls_manager::probe_cert_trust_on_platform(storage.root_cert_path(), platform);
+        log_certificate_trust_probe_failure(storage.root_cert_path(), &trust);
+        let diagnostic = trust.diagnostic();
+        (
+            diagnostic.trusted,
+            diagnostic.trust_check_failed,
+            diagnostic.trust_error,
+        )
     } else {
-        false
+        (false, false, None)
     };
     let adb_available = resolve_adb_path().is_ok();
     let hdc_available = resolve_hdc_path().is_ok();
@@ -364,13 +452,12 @@ fn diagnose_certificate_setup_impl() -> Result<SetupDiagnostic, String> {
     checks.push(DiagnosticCheck {
         key: "cert_trusted".into(),
         ok: cert_trusted,
-        message: if cert_trusted {
-            None
-        } else if cert_present {
-            Some("Certificate exists but is not trusted on this platform. Complete the platform trust step.".into())
-        } else {
-            None
-        },
+        message: cert_trusted_check_message(
+            cert_present,
+            cert_trusted,
+            trust_check_failed,
+            trust_error.as_deref(),
+        ),
     });
     checks.push(DiagnosticCheck {
         key: "adb".into(),
@@ -412,6 +499,8 @@ fn diagnose_certificate_setup_impl() -> Result<SetupDiagnostic, String> {
         cert_present,
         cert_path,
         cert_trusted,
+        trust_check_failed,
+        trust_error,
         adb_available,
         hdc_available,
         ios_simulator_tooling,
@@ -2406,5 +2495,104 @@ mod tests {
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].serial, "127.0.0.1:5555");
         assert_eq!(devices[0].state, "Connected");
+    }
+
+    // O-2: the desktop certificate status must surface a failed platform trust
+    // probe as `trustCheckFailed` + reason, never as an explicit "not trusted".
+    #[test]
+    fn certificate_snapshot_unknown_trust_probe_sets_check_failed_and_reason() {
+        let unknown = aiproxy_tls_manager::TrustStatus::Unknown(
+            aiproxy_tls_manager::TrustProbeError::command_failed(
+                "powershell trust check",
+                "exit code Some(5): access denied",
+            ),
+        );
+        let snapshot = build_certificate_state_snapshot(
+            Some("cert.pem".into()),
+            Some("AA:BB".into()),
+            aiproxy_tls_manager::Platform::Windows,
+            Some(&unknown),
+        );
+        assert!(!snapshot.trusted);
+        assert!(snapshot.trust_check_failed);
+        assert_eq!(
+            snapshot.trust_error.as_deref(),
+            Some("powershell trust check: exit code Some(5): access denied")
+        );
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["trusted"], false);
+        assert_eq!(json["trustCheckFailed"], true);
+        assert_eq!(
+            json["trustError"],
+            "powershell trust check: exit code Some(5): access denied"
+        );
+    }
+
+    #[test]
+    fn certificate_snapshot_definitive_states_serialize_without_failure_fields() {
+        let trusted = build_certificate_state_snapshot(
+            Some("cert.pem".into()),
+            Some("AA:BB".into()),
+            aiproxy_tls_manager::Platform::Linux,
+            Some(&aiproxy_tls_manager::TrustStatus::Trusted),
+        );
+        assert!(trusted.trusted && !trusted.trust_check_failed);
+        assert!(trusted.trust_error.is_none());
+
+        let not_trusted = build_certificate_state_snapshot(
+            Some("cert.pem".into()),
+            Some("AA:BB".into()),
+            aiproxy_tls_manager::Platform::Linux,
+            Some(&aiproxy_tls_manager::TrustStatus::NotTrusted),
+        );
+        assert!(!not_trusted.trusted && !not_trusted.trust_check_failed);
+        assert!(not_trusted.trust_error.is_none());
+        let json = serde_json::to_value(&not_trusted).unwrap();
+        assert_eq!(json["trusted"], false);
+        assert_eq!(json["trustCheckFailed"], false);
+        assert!(json.get("trustError").is_none());
+
+        // No certificate at all: definitively not present, no probe failure.
+        let missing = build_certificate_state_snapshot(
+            None,
+            None,
+            aiproxy_tls_manager::Platform::Linux,
+            None,
+        );
+        assert!(!missing.trusted && !missing.trust_check_failed);
+        assert!(missing.trust_error.is_none());
+    }
+
+    #[test]
+    fn cert_trusted_check_message_for_unknown_does_not_claim_untrusted() {
+        let unknown_message = cert_trusted_check_message(
+            true,
+            false,
+            true,
+            Some("powershell trust check: exit code Some(5): access denied"),
+        )
+        .expect("unknown probe must produce a diagnostic message");
+        assert!(
+            unknown_message.contains("Could not verify certificate trust"),
+            "got: {unknown_message}"
+        );
+        assert!(unknown_message.contains("access denied"));
+        assert!(
+            !unknown_message.contains("is not trusted"),
+            "unknown must not be described as definitely untrusted: {unknown_message}"
+        );
+        assert!(!unknown_message.contains("Complete the platform trust step"));
+        assert!(
+            unknown_message.contains("do not reinstall"),
+            "message should warn against unnecessary re-install: {unknown_message}"
+        );
+
+        let untrusted_message = cert_trusted_check_message(true, false, false, None)
+            .expect("definitive untrusted must keep the trust-step guidance");
+        assert!(untrusted_message.contains("is not trusted"));
+        assert!(untrusted_message.contains("Complete the platform trust step"));
+
+        assert!(cert_trusted_check_message(true, true, false, None).is_none());
+        assert!(cert_trusted_check_message(false, false, false, None).is_none());
     }
 }

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   coerceAppError,
+  parseWsConnectionStatusValue,
   parseWsMessages,
   type WsConnectionStatusValue,
   type WsInjectInput,
@@ -45,10 +46,10 @@ export async function getWsConnectionStatus(sessionId: string): Promise<WsConnec
   }
 
   try {
-    const result = await invoke<{ status: string }>("get_ws_connection_status", {
+    const result = await invoke<unknown>("get_ws_connection_status", {
       input: { sessionId },
     });
-    return result.status === "active" ? "active" : "closed";
+    return parseWsConnectionStatusValue(result);
   } catch (error) {
     reportCommandFailure("get_ws_connection_status", error, { sessionId });
     // The command failing (backend down, session gone) is not the same as the

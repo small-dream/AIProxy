@@ -108,6 +108,10 @@ export function ComposePage() {
   const url = useComposeEditorStore((s) => s.url);
   const headers = useComposeEditorStore((s) => s.headers);
   const body = useComposeEditorStore((s) => s.body);
+  const bodyReadOnly = useComposeEditorStore((s) => s.bodyReadOnly);
+  const bodyBase64 = useComposeEditorStore((s) => s.bodyBase64);
+  const bodySizeBytes = useComposeEditorStore((s) => s.bodySizeBytes);
+  const bodyMimeType = useComposeEditorStore((s) => s.bodyMimeType);
   const bodyType = useComposeEditorStore((s) => s.bodyType);
   const rawLanguage = useComposeEditorStore((s) => s.rawLanguage);
   const urlEncodedEntries = useComposeEditorStore((s) => s.urlEncodedEntries);
@@ -164,6 +168,8 @@ export function ComposePage() {
       {
         headers,
         body,
+        bodyReadOnly,
+        ...(bodyBase64 !== undefined ? { bodyBase64 } : {}),
         bodyType,
         rawLanguage,
         url,
@@ -176,6 +182,8 @@ export function ComposePage() {
   }, [
     headers,
     body,
+    bodyReadOnly,
+    bodyBase64,
     bodyType,
     rawLanguage,
     url,
@@ -189,6 +197,7 @@ export function ComposePage() {
     const {
       multipartEntries,
       textBody: encodedBody,
+      bodyBase64: encodedBodyBase64,
       headers: finalHeaders,
       url: finalUrl,
     } = encodeBody();
@@ -201,7 +210,10 @@ export function ComposePage() {
       method,
       url: finalUrl,
       headers: finalHeaders,
-      ...(encodedBody !== undefined ? { body: encodedBody } : {}),
+      ...(encodedBodyBase64 !== undefined ? { bodyBase64: encodedBodyBase64 } : {}),
+      ...(encodedBody !== undefined && encodedBodyBase64 === undefined
+        ? { body: encodedBody }
+        : {}),
       ...(multipartEntries && multipartEntries.length > 0 ? { multipartEntries } : {}),
     });
   }, [sendMutation, method, encodeBody, proxyStatus]);
@@ -435,7 +447,7 @@ export function ComposePage() {
             <Tooltip title={t("collectionsPage.saveToCollection")}>
               <span style={{ display: "flex" }}>
                 <IconButton
-                  disabled={!url.trim()}
+                  disabled={!url.trim() || bodyReadOnly}
                   onClick={() => setSaveDialogOpen(true)}
                   size="small"
                   sx={composeToolbarActionSx}
@@ -449,7 +461,7 @@ export function ComposePage() {
               <span style={{ display: "flex" }}>
                 <IconButton
                   aria-label={t("composePage.copyAsCurl")}
-                  disabled={!url.trim()}
+                  disabled={!url.trim() || bodyReadOnly}
                   onClick={() => void handleExportCurl()}
                   size="small"
                   sx={composeToolbarActionSx}
@@ -514,6 +526,9 @@ export function ComposePage() {
         <ComposeRequestSection
           activeTab={activeTab}
           body={body}
+          bodyMimeType={bodyMimeType}
+          bodyReadOnly={bodyReadOnly}
+          bodySizeBytes={bodySizeBytes}
           bodyType={bodyType}
           formDataEntries={formDataEntries}
           formFiles={formFiles}

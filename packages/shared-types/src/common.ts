@@ -22,6 +22,36 @@ export function isNullableBoolean(value: unknown): value is boolean | null | und
   return value === undefined || value === null || typeof value === "boolean";
 }
 
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Failure-safe bounded preview for diagnostics about untrusted payloads.
+ * Never throws (including for cycles or BigInt) and never returns the full
+ * payload, which could contain captured credentials or large bodies.
+ */
+export function previewContractPayload(value: unknown, maxLength = 120): string {
+  let serialized: string;
+
+  try {
+    serialized = JSON.stringify(value) ?? String(value);
+  } catch {
+    serialized = String(value);
+  }
+
+  const limit = Math.max(3, maxLength);
+  return serialized.length > limit ? `${serialized.slice(0, limit - 3)}...` : serialized;
+}
+
+export function createContractError(
+  code: string,
+  message: string,
+  details?: Record<string, unknown>,
+): AppError {
+  return details ? { code, message, details } : { code, message };
+}
+
 export function coerceAppError(error: unknown): AppError {
   if (isAppError(error)) {
     return error;

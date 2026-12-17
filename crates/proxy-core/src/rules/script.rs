@@ -627,6 +627,8 @@ mod tests {
     fn script_request_edit_strips_content_encoding_headers() {
         let mut request = ParsedProxyRequest {
             body: b"\x1f\x8bcompressed".to_vec(),
+            body_size_bytes: b"\x1f\x8bcompressed".len(),
+            body_truncated: false,
             client_address: None,
             headers: HeaderMap::new(),
             host: "example.com".to_string(),
@@ -852,6 +854,8 @@ mod tests {
 
         let mut request = ParsedProxyRequest {
             body: wire.clone(),
+            body_size_bytes: wire.len(),
+            body_truncated: false,
             client_address: None,
             headers: HeaderMap::new(),
             host: "example.com".to_string(),

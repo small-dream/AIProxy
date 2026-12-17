@@ -45,7 +45,7 @@
 {"sessionId":"a1b2c3d4","part":"both","requestJsonPaths":["$.cart.id"],"responseJsonPaths":["$.error.code"]}
 ```
 
-`part="both"` 只用于指定路径提取，`requestJsonPaths` 和 `responseJsonPaths` 均需非空、各最多 20 条。结果在 `data.request`、`data.response` 中分别返回字段及完整性，或该侧的结构化错误。单侧为空、非 JSON 或超限时仍返回另一侧结果；权限失败拒绝整次读取。每侧最多扫描 64 MiB，根路径 `$` 沿用 8 MiB 限制，两侧共享单次响应预算。两种新用法互斥。`findKeys` 与 `jsonPaths` 互斥；`part="both"` 只接受两侧路径参数。新用法混入 `raw`、`base64`、`metadata`、分页、表单或文本搜索参数时返回 `INVALID_ARGUMENT`。`get_session_fields` 的批量契约保持原样。
+`part="both"` 只用于指定路径提取，`requestJsonPaths` 和 `responseJsonPaths` 均需非空、各最多 20 条。结果在 `data.request`、`data.response` 中分别返回字段及完整性，或该侧的结构化错误。单侧为空、非 JSON 或超限时仍返回另一侧结果；权限失败拒绝整次读取。每侧最多扫描 64 MiB，根路径 `$` 沿用 8 MiB 限制，两侧共享单次响应预算。两种新用法互斥。`findKeys` 与 `jsonPaths` 互斥；`part="both"` 只接受两侧路径参数。新用法混入 `raw`、`base64`、`metadata`、分页、表单或文本搜索参数时返回 `INVALID_ARGUMENT`。`get_session_fields` 既有字段保持兼容，预算停止时 additive 返回 `data.hasMore=true` 与 `data.nextSessionIndex` 供续查；`get_websocket_messages` 预算截断 item 增加 `payloadTruncated*`/`payloadReturnedBytes`。
 
 ### 2.3 从抓包创建并验证多字段改写
 

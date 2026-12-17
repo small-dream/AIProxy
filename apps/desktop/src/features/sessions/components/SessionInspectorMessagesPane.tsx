@@ -45,7 +45,13 @@ import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { copyText } from "@/lib/clipboard";
 import { getWsConnectionStatus, injectWsMessage, listWsMessages } from "@/services/commands/ws";
 import { onWsConnectionStatus, onWsMessage } from "@/services/events";
-import { SearchableCodeBlock } from "./SessionInspectorShared";
+import { SearchableCodeBlock, useVirtualWindow } from "./SessionInspectorShared";
+import {
+  buildHexDumpView,
+  formatHexDump,
+  formatJsonPayload,
+  WS_HEX_DISPLAY_LINE_BUDGET,
+} from "./session-ws-payload.helpers";
 
 type DirectionFilter = "all" | "clientToServer" | "serverToClient";
 type OpcodeFilter = "all" | "text" | "binary" | "control";
@@ -151,27 +157,6 @@ function isJsonString(text: string | undefined): boolean {
     return true;
   } catch {
     return false;
-  }
-}
-
-function toHexString(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  const lines: string[] = [];
-  for (let i = 0; i < bytes.length; i += 16) {
-    const chunk = Array.from(bytes.slice(i, i + 16));
-    const hex = chunk.map((b) => b.toString(16).padStart(2, "0")).join(" ");
-    const ascii = chunk.map((b) => (b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : ".")).join("");
-    const offset = i.toString(16).padStart(8, "0");
-    lines.push(`${offset}  ${hex.padEnd(48, " ")}  |${ascii}|`);
-  }
-  return lines.join("\n");
-}
-
-function formatJson(text: string): string {
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
   }
 }
 
@@ -632,7 +617,11 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
 
           <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
             {selected ? (
-              <MessageDetail message={selected} onCopy={handleCopy} />
+              // Key by frame id: local format state is initialised from the
+              // frame's opcode/JSON-ness, so remounting avoids one stale-format
+              // render (which would format the new payload in the previous
+              // frame's format before the reset effect ran).
+              <MessageDetail key={selected.id} message={selected} onCopy={handleCopy} />
             ) : (
               <Typography
                 variant="body2"
@@ -964,7 +953,7 @@ function MessageDetail({
 }) {
   const { t } = useI18n();
   const isSent = message.direction === "clientToServer";
-  const canJson = isJsonString(message.payloadText);
+  const canJson = useMemo(() => isJsonString(message.payloadText), [message.payloadText]);
   const defaultFormat: PayloadFormat =
     message.opcode === "binary" ? "hex" : canJson ? "json" : "text";
   const [format, setFormat] = useState<PayloadFormat>(defaultFormat);
@@ -974,21 +963,29 @@ function MessageDetail({
     setFormat(message.opcode === "binary" ? "hex" : canJson ? "json" : "text");
   }, [message.id, message.opcode, canJson]);
 
-  const formattedPayload = useMemo(() => {
-    if (format === "json" && message.payloadText) {
-      return formatJson(message.payloadText);
-    }
-    if (format === "hex" && message.payloadText) {
-      return toHexString(message.payloadText);
-    }
-    return message.payloadText ?? "";
-  }, [format, message.payloadText]);
+  const payloadText = message.payloadText ?? "";
 
-  const copyTarget = useMemo(() => {
-    if (format === "json" && message.payloadText) return formatJson(message.payloadText);
-    if (format === "hex" && message.payloadText) return toHexString(message.payloadText);
-    return message.payloadText ?? "";
-  }, [format, message.payloadText]);
+  // P1-6: JSON/text formatting is memoised once per (format, payload) and Copy
+  // reuses it. Hex is never formatted here: HexCodeBlock formats only the
+  // bounded 512 KiB display prefix, and the complete hex dump is generated on
+  // demand inside the Copy click handler (never stored in display state).
+  const formattedTextPayload = useMemo(() => {
+    if (format === "json" && payloadText) {
+      return formatJsonPayload(payloadText);
+    }
+    if (format === "hex") {
+      return "";
+    }
+    return payloadText;
+  }, [format, payloadText]);
+
+  const handleCopyPayload = useCallback(() => {
+    if (!payloadText) {
+      return;
+    }
+    const value = format === "hex" ? formatHexDump(payloadText) : formattedTextPayload;
+    onCopy(value);
+  }, [format, formattedTextPayload, onCopy, payloadText]);
 
   const isBinaryWithoutText = message.opcode === "binary" && !message.payloadText;
 
@@ -1189,8 +1186,8 @@ function MessageDetail({
           <span>
             <IconButton
               aria-label={t("websocket.copyPayload")}
-              disabled={!copyTarget}
-              onClick={() => onCopy(copyTarget)}
+              disabled={!payloadText}
+              onClick={handleCopyPayload}
               size="small"
               sx={{ p: 0.75 }}
             >
@@ -1221,51 +1218,167 @@ function MessageDetail({
             {t("websocket.binaryHexUnavailable", { size: formatBytes(message.payloadSize) })}
           </Typography>
         ) : format === "json" && canJson ? (
-          <SearchableCodeBlock code={formattedPayload} language="json" searchQuery="" />
+          <SearchableCodeBlock code={formattedTextPayload} language="json" searchQuery="" />
         ) : format === "hex" ? (
-          <HexCodeBlock hex={formattedPayload} />
+          <HexCodeBlock
+            text={payloadText}
+            totalByteLengthHint={message.opcode === "text" ? message.payloadSize : undefined}
+          />
         ) : (
-          <SearchableCodeBlock code={formattedPayload} language="plain" searchQuery="" />
+          <SearchableCodeBlock code={formattedTextPayload} language="plain" searchQuery="" />
         )}
       </Box>
     </Stack>
   );
 }
 
-function HexCodeBlock({ hex }: { hex: string }) {
+const HEX_LINE_HEIGHT = 20;
+const HEX_VIRTUALIZE_LINE_THRESHOLD = 320;
+const HEX_VIEWPORT_HEIGHT = 420;
+
+/**
+ * P1-6: Hex view for WebSocket frames.
+ *
+ * The former implementation split the complete hex dump into lines and mapped
+ * every one of them to several spans — a 1 MiB frame produced ~65k rows and
+ * ~260k DOM nodes. The view now builds only the documented display prefix
+ * (`WS_HEX_DISPLAY_LINE_BUDGET` = 512 KiB / 32,768 lines) without constructing
+ * the full-frame hex string, and only mounts the lines inside the viewport
+ * window. Larger frames show an explicit notice; the Copy button (owned by
+ * `MessageDetail`) generates the complete hex dump on demand.
+ */
+export function HexCodeBlock({
+  text,
+  maxDisplayLines = WS_HEX_DISPLAY_LINE_BUDGET,
+  totalByteLengthHint,
+}: {
+  text: string;
+  /** Test seam: defaults to the production 32,768-line display budget. */
+  maxDisplayLines?: number;
+  /**
+   * Frame metadata byte length (for text frames `message.payloadSize`). When
+   * it exceeds the display budget, the view formats only the prefix and
+   * derives the total line count without scanning the full payload text.
+   */
+  totalByteLengthHint?: number | undefined;
+}) {
+  const { t } = useI18n();
   const theme = useTheme();
-  return (
+  const view = useMemo(
+    () => buildHexDumpView(text, maxDisplayLines, totalByteLengthHint),
+    [text, maxDisplayLines, totalByteLengthHint],
+  );
+  const virtualize = view.displayedLineCount > HEX_VIRTUALIZE_LINE_THRESHOLD;
+  const { containerRef, endIndex, offsetTop, startIndex, totalHeight } = useVirtualWindow(
+    view.displayedLineCount,
+    HEX_LINE_HEIGHT,
+  );
+
+  // Selecting another frame (or narrowing the budget) keeps the same component
+  // instance: reset the scroll offset so a stale window cannot point past the
+  // end of the new dump and render an empty viewport.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    container.scrollTop = 0;
+    container.dispatchEvent(new Event("scroll"));
+  }, [containerRef, text, maxDisplayLines, totalByteLengthHint]);
+
+  const visibleRows = virtualize
+    ? view.lines
+        .slice(startIndex, endIndex)
+        .map((line, offset) => ({ index: startIndex + offset, line }))
+    : view.lines.map((line, index) => ({ index, line }));
+
+  const renderRow = ({ index, line }: { index: number; line: string }) => (
     <Box
-      component="pre"
+      component="div"
+      data-hex-line-index={index}
+      key={index}
       sx={{
-        bgcolor: "background.paper",
-        color: "text.primary",
-        fontFamily:
-          "'SF Mono', Monaco, 'Cascadia Code', 'Roboto Mono', Consolas, 'Courier New', monospace",
-        fontSize: 12.5,
-        lineHeight: 1.6,
-        m: 0,
-        minHeight: 0,
-        overflow: "auto",
-        px: 1,
-        py: 0.75,
+        display: "block",
+        height: HEX_LINE_HEIGHT,
+        lineHeight: `${HEX_LINE_HEIGHT}px`,
         whiteSpace: "pre",
-        wordBreak: "keep-all",
       }}
     >
-      {hex.split("\n").map((line, i) => (
-        <Box key={i} component="span" sx={{ display: "block" }}>
-          <Box component="span" sx={{ color: theme.palette.text.secondary, userSelect: "none" }}>
-            {line.slice(0, 10)}
-          </Box>
-          <Box component="span" sx={{ color: "text.primary" }}>
-            {line.slice(10, 58)}
-          </Box>
-          <Box component="span" sx={{ color: theme.palette.text.secondary, userSelect: "none" }}>
-            {line.slice(58)}
-          </Box>
-        </Box>
-      ))}
+      <Box component="span" sx={{ color: theme.palette.text.secondary, userSelect: "none" }}>
+        {line.slice(0, 10)}
+      </Box>
+      <Box component="span" sx={{ color: "text.primary" }}>
+        {line.slice(10, 58)}
+      </Box>
+      <Box component="span" sx={{ color: theme.palette.text.secondary, userSelect: "none" }}>
+        {line.slice(58)}
+      </Box>
     </Box>
+  );
+
+  const monospaceSx = {
+    bgcolor: "background.paper",
+    color: "text.primary",
+    fontFamily:
+      "'SF Mono', Monaco, 'Cascadia Code', 'Roboto Mono', Consolas, 'Courier New', monospace",
+    fontSize: 12.5,
+    lineHeight: 1.6,
+    m: 0,
+    minHeight: 0,
+    overflow: "auto",
+    px: 1,
+    py: 0.75,
+    whiteSpace: "pre",
+    wordBreak: "keep-all",
+  } as const;
+
+  return (
+    <Stack spacing={1}>
+      {view.truncated ? (
+        <Alert severity="info" variant="outlined" icon={false} sx={{ py: 0.5 }}>
+          {t("websocket.hexViewLimited", {
+            size: formatBytes(view.displayedByteCount),
+            shownLines: view.displayedLineCount,
+            totalLines: view.totalLineCount,
+          })}
+        </Alert>
+      ) : null}
+      {/* The scroll container stays mounted across the plain/virtual switch so
+          the shared virtual-window listeners keep observing the same node. */}
+      <Box
+        ref={containerRef}
+        data-testid="ws-hex-viewport"
+        sx={
+          virtualize
+            ? {
+                ...monospaceSx,
+                height: HEX_VIEWPORT_HEIGHT,
+                maxHeight: "60vh",
+                overflow: "auto",
+                borderRadius: 1,
+              }
+            : monospaceSx
+        }
+      >
+        {virtualize ? (
+          <Box
+            component="pre"
+            sx={{
+              m: 0,
+              minWidth: "100%",
+              position: "relative",
+              width: "max-content",
+              height: totalHeight,
+            }}
+          >
+            <Box sx={{ left: 0, position: "absolute", right: 0, top: offsetTop }}>
+              {visibleRows.map(renderRow)}
+            </Box>
+          </Box>
+        ) : (
+          <Box component="pre" sx={{ m: 0 }}>
+            {visibleRows.map(renderRow)}
+          </Box>
+        )}
+      </Box>
+    </Stack>
   );
 }

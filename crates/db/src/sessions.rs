@@ -1,6 +1,6 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::DbError;
@@ -446,6 +446,45 @@ pub struct WsMessagePage {
     pub truncated: bool,
 }
 
+/// Metadata for one WebSocket message row, without loading the payload text.
+///
+/// The MCP sidecar uses this together with [`read_ws_payload_prefix`] to apply a
+/// byte budget before any large `payload_text` value is materialized in memory.
+#[derive(Debug, Clone)]
+pub struct WsMessageCandidate {
+    pub id: String,
+    pub session_id: String,
+    pub direction: String,
+    pub timestamp: String,
+    pub opcode: String,
+    pub has_payload_text: bool,
+    /// Byte length of the stored UTF-8 `payload_text` column (0 when NULL).
+    pub payload_bytes: usize,
+    pub payload_size: usize,
+    pub fin: bool,
+    pub truncated: bool,
+    /// Cursor pointing immediately after this row (stable `timestamp, id` order).
+    pub cursor_after: String,
+}
+
+/// One bounded metadata page of WebSocket rows.
+#[derive(Debug, Clone)]
+pub struct WsMessageCandidatePage {
+    pub items: Vec<WsMessageCandidate>,
+    /// True when the table has at least one matching row after `items.last()`.
+    pub has_more: bool,
+}
+
+/// A UTF-8-safe prefix of one stored WebSocket text payload.
+#[derive(Debug, Clone)]
+pub struct WsPayloadPrefix {
+    pub text: String,
+    /// Number of raw UTF-8 bytes returned in `text`.
+    pub returned_bytes: usize,
+    /// True when the stored payload has more bytes than `returned_bytes`.
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WsCursorPayload {
@@ -637,6 +676,168 @@ pub fn search_ws_messages_page(
         next_cursor,
         truncated,
     })
+}
+
+/// List WebSocket message metadata in the same deterministic cursor order as
+/// [`search_ws_messages_page`], without reading `payload_text` bodies.
+///
+/// `limit` is clamped to 1..=100. At most `limit` rows are returned; `has_more`
+/// reports whether another matching row exists after the last returned row.
+/// If no rows match, the page is empty and `has_more` is false.
+pub fn list_ws_message_candidates(
+    conn: &Connection,
+    session_id: &str,
+    direction: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<WsMessageCandidatePage, DbError> {
+    let limit = limit.clamp(1, 100);
+    let cursor = cursor.map(decode_ws_cursor).transpose()?;
+    let mut conditions = vec!["session_id = ?1".to_string()];
+    let mut values = vec![rusqlite::types::Value::Text(session_id.to_string())];
+    let mut index = 2usize;
+
+    if let Some(direction) = direction.map(str::trim).filter(|value| !value.is_empty()) {
+        conditions.push(format!("direction = ?{index}"));
+        values.push(rusqlite::types::Value::Text(direction.to_string()));
+        index += 1;
+    }
+
+    if let Some(query) = query.map(str::trim).filter(|value| !value.is_empty()) {
+        conditions.push(format!("LOWER(payload_text) LIKE ?{index} ESCAPE '\\'"));
+        values.push(rusqlite::types::Value::Text(format!(
+            "%{}%",
+            escape_like_pattern(&query.to_lowercase())
+        )));
+        index += 1;
+    }
+
+    if let Some(cursor) = cursor {
+        conditions.push(format!(
+            "(timestamp > ?{index} OR (timestamp = ?{index} AND id > ?{next}))",
+            next = index + 1
+        ));
+        values.push(rusqlite::types::Value::Text(cursor.timestamp));
+        values.push(rusqlite::types::Value::Text(cursor.id));
+        index += 2;
+    }
+
+    let sql = format!(
+        "SELECT id, session_id, direction, timestamp, opcode,
+                payload_text IS NOT NULL AS has_payload,
+                COALESCE(LENGTH(CAST(payload_text AS BLOB)), 0) AS payload_bytes,
+                payload_size, fin, truncated
+         FROM ws_messages
+         WHERE {}
+         ORDER BY timestamp ASC, id ASC
+         LIMIT ?{index}",
+        conditions.join(" AND ")
+    );
+    values.push(rusqlite::types::Value::Integer((limit + 1) as i64));
+
+    let mut statement = conn
+        .prepare(&sql)
+        .map_err(|error| DbError::query("prepare ws message candidates", error))?;
+    let rows: Result<Vec<WsMessageCandidate>, DbError> = statement
+        .query_map(rusqlite::params_from_iter(values), |row| {
+            let id: String = row.get("id")?;
+            let timestamp: String = row.get("timestamp")?;
+            let raw_payload_bytes: i64 = row.get("payload_bytes")?;
+            Ok(WsMessageCandidate {
+                cursor_after: String::new(),
+                id,
+                session_id: row.get("session_id")?,
+                direction: row.get("direction")?,
+                timestamp,
+                opcode: row.get("opcode")?,
+                has_payload_text: row.get::<_, i32>("has_payload")? != 0,
+                payload_bytes: usize::try_from(raw_payload_bytes.max(0)).unwrap_or(usize::MAX),
+                payload_size: usize::try_from(row.get::<_, i64>("payload_size")?.max(0))
+                    .unwrap_or(usize::MAX),
+                fin: row.get::<_, i32>("fin")? != 0,
+                truncated: row.get::<_, i32>("truncated")? != 0,
+            })
+        })
+        .map_err(|error| DbError::query("query ws message candidates", error))?
+        .map(|row| row.map_err(|error| DbError::query("decode ws message candidate", error)))
+        .collect();
+    let mut rows = rows?;
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.truncate(limit);
+    }
+    for row in &mut rows {
+        row.cursor_after = encode_ws_cursor(&row.timestamp, &row.id)?;
+    }
+    Ok(WsMessageCandidatePage {
+        items: rows,
+        has_more,
+    })
+}
+
+/// Read at most `max_bytes` bytes from the start of one stored `payload_text`.
+///
+/// Only the requested prefix is selected from SQLite; large payloads are never
+/// fully materialized. A prefix that ends inside a multi-byte UTF-8 sequence is
+/// trimmed to the last complete code point, so `text` is always valid UTF-8.
+/// Returns `Ok(None)` when the message row does not exist or `payload_text` is
+/// NULL.
+pub fn read_ws_payload_prefix(
+    conn: &Connection,
+    message_id: &str,
+    max_bytes: usize,
+) -> Result<Option<WsPayloadPrefix>, DbError> {
+    let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+    let row = conn
+        .query_row(
+            "SELECT payload_text IS NOT NULL AS has_payload,
+                    COALESCE(LENGTH(CAST(payload_text AS BLOB)), 0) AS payload_bytes,
+                    substr(CAST(payload_text AS BLOB), 1, ?2) AS payload_prefix
+             FROM ws_messages WHERE id = ?1",
+            params![message_id, max_bytes],
+            |row| {
+                Ok((
+                    row.get::<_, i32>("has_payload")? != 0,
+                    row.get::<_, i64>("payload_bytes")?.max(0) as u64,
+                    row.get::<_, Option<Vec<u8>>>("payload_prefix")?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| DbError::query("read ws payload prefix", error))?;
+    let Some((has_payload, total_bytes, prefix)) = row else {
+        return Ok(None);
+    };
+    if !has_payload {
+        return Ok(None);
+    }
+    let prefix = prefix.unwrap_or_default();
+    let total_bytes = usize::try_from(total_bytes).unwrap_or(usize::MAX);
+    if prefix.len() >= total_bytes {
+        let text = String::from_utf8(prefix).map_err(|_| {
+            DbError::Validation("stored WebSocket payload is not valid UTF-8".to_string())
+        })?;
+        let returned_bytes = text.len();
+        return Ok(Some(WsPayloadPrefix {
+            text,
+            returned_bytes,
+            truncated: false,
+        }));
+    }
+    let valid_len = match std::str::from_utf8(&prefix) {
+        Ok(_) => prefix.len(),
+        Err(error) => error.valid_up_to(),
+    };
+    let text = std::str::from_utf8(&prefix[..valid_len])
+        .map(str::to_string)
+        .unwrap_or_default();
+    let returned_bytes = text.len();
+    Ok(Some(WsPayloadPrefix {
+        text,
+        returned_bytes,
+        truncated: true,
+    }))
 }
 
 fn encode_ws_cursor(timestamp: &str, id: &str) -> Result<String, DbError> {
@@ -1246,6 +1447,134 @@ mod tests {
             .map(|row| row.id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(all_ids, vec!["wm-a", "wm-b", "wm-c"]);
+    }
+
+    #[test]
+    fn ws_candidates_paginate_with_cursors_and_prefix_reads_stay_bounded() {
+        let conn = test_conn();
+        upsert_session(
+            &conn,
+            &test_summary("ws-budget", "ws.example.com"),
+            &test_detail("ws-budget"),
+        )
+        .unwrap();
+        let large = "x".repeat(2 * 1024 * 1024);
+        for (id, payload) in [
+            ("wm-1", large.clone()),
+            ("wm-2", "small".to_string()),
+            ("wm-3", large.clone()),
+        ] {
+            insert_ws_message(
+                &conn,
+                &WsMessageRow {
+                    id: id.into(),
+                    session_id: "ws-budget".into(),
+                    direction: "clientToServer".into(),
+                    timestamp: "2026-04-19T00:00:01Z".into(),
+                    opcode: "text".into(),
+                    payload_size: payload.len(),
+                    payload_text: Some(payload),
+                    fin: true,
+                    truncated: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let first = list_ws_message_candidates(&conn, "ws-budget", None, None, 2, None).unwrap();
+        assert_eq!(first.items.len(), 2);
+        assert!(first.has_more);
+        assert_eq!(first.items[0].id, "wm-1");
+        assert!(first.items[0].has_payload_text);
+        assert_eq!(first.items[0].payload_bytes, large.len());
+        assert_eq!(first.items[1].payload_bytes, 5);
+        let cursor = first.items.last().unwrap().cursor_after.clone();
+
+        let second =
+            list_ws_message_candidates(&conn, "ws-budget", None, None, 2, Some(&cursor)).unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert!(!second.has_more);
+        assert_eq!(second.items[0].id, "wm-3");
+
+        let prefix = read_ws_payload_prefix(&conn, "wm-1", 4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prefix.text.len(), 4096);
+        assert_eq!(prefix.returned_bytes, 4096);
+        assert!(prefix.truncated);
+
+        let full = read_ws_payload_prefix(&conn, "wm-2", 4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.text, "small");
+        assert_eq!(full.returned_bytes, 5);
+        assert!(!full.truncated);
+
+        // The legacy full-payload page API is unchanged.
+        let legacy = search_ws_messages_page(&conn, "ws-budget", None, None, 100, None).unwrap();
+        assert_eq!(legacy.items.len(), 3);
+        assert_eq!(
+            legacy.items[0].payload_text.as_deref().unwrap().len(),
+            large.len()
+        );
+        assert!(!legacy.truncated);
+    }
+
+    #[test]
+    fn ws_payload_prefix_trims_partial_utf8_and_handles_null_payloads() {
+        let conn = test_conn();
+        upsert_session(
+            &conn,
+            &test_summary("ws-utf8", "ws.example.com"),
+            &test_detail("ws-utf8"),
+        )
+        .unwrap();
+        let text = "a\u{4f60}b"; // 1 + 3 + 1 bytes
+        for (id, payload) in [("wm-text", Some(text.to_string())), ("wm-binary", None)] {
+            insert_ws_message(
+                &conn,
+                &WsMessageRow {
+                    id: id.into(),
+                    session_id: "ws-utf8".into(),
+                    direction: "serverToClient".into(),
+                    timestamp: "2026-04-19T00:00:01Z".into(),
+                    opcode: if payload.is_some() { "text" } else { "binary" }.into(),
+                    payload_size: payload.as_ref().map_or(0, String::len),
+                    payload_text: payload,
+                    fin: true,
+                    truncated: false,
+                },
+            )
+            .unwrap();
+        }
+
+        // Cutting inside the multi-byte character must back off to "a".
+        let cut = read_ws_payload_prefix(&conn, "wm-text", 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cut.text, "a");
+        assert_eq!(cut.returned_bytes, 1);
+        assert!(cut.truncated);
+
+        let exact_codepoint = read_ws_payload_prefix(&conn, "wm-text", 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact_codepoint.text, "a\u{4f60}");
+        assert_eq!(exact_codepoint.returned_bytes, 4);
+        assert!(exact_codepoint.truncated);
+
+        let complete = read_ws_payload_prefix(&conn, "wm-text", 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(complete.text, text);
+        assert!(!complete.truncated);
+
+        assert!(read_ws_payload_prefix(&conn, "wm-binary", 4096)
+            .unwrap()
+            .is_none());
+        assert!(read_ws_payload_prefix(&conn, "missing", 4096)
+            .unwrap()
+            .is_none());
     }
 
     // A corrupt/out-of-range value in the DB must be clamped to a non-negative

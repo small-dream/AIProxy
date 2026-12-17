@@ -182,6 +182,7 @@ export const zhCNMessages: Messages = {
     certStage: {
       notInstalled: "证书:未安装",
       installedNotTrusted: "证书:未信任",
+      trustCheckFailed: "证书:信任状态无法验证",
       trustedProxyDown: "已信任·启动代理",
       trustedEnableSsl: "已信任·开启 SSL 解密",
       trustedNoRouting: "已信任·开启代理路由",
@@ -1480,6 +1481,8 @@ export const zhCNMessages: Messages = {
       successTitle: "已移除证书",
     },
     description: "在抓取 HTTPS 流量之前，先完成解密准备和平台信任配置。",
+    trustCheckFailedDetail:
+      "无法验证证书信任状态：{{error}}。请重试检查；不要仅凭此次失败重新安装证书。",
     guideTitle: "安装指南",
     mobile: {
       adbClearProxyAction: "通过 ADB 清除代理",
@@ -1733,6 +1736,8 @@ export const zhCNMessages: Messages = {
       rootCertificate: "根证书：",
       title: "证书状态",
       trusted: "是否信任：",
+      trustCheckFailed: "无法验证证书信任状态",
+      trustUnverified: "无法验证",
       notGenerated: "未生成",
     },
     diagnostics: {
@@ -1765,6 +1770,7 @@ export const zhCNMessages: Messages = {
         checking: "检查中...",
         ready: "已就绪",
         pendingTrust: "待信任",
+        trustUnverified: "信任状态未知",
         notGenerated: "未生成",
       },
       mobileCallout: {
@@ -2541,6 +2547,8 @@ export const zhCNMessages: Messages = {
     filteredEmptyDescription: "尝试其他方向、类型或搜索关键词，或清除筛选条件。",
     clearFilters: "清除筛选",
     binaryHexUnavailable: "二进制负载 ({{size}}) — 十六进制视图需要 base64 支持",
+    hexViewLimited:
+      "大帧：十六进制视图仅显示前 {{size}}（{{shownLines}} / {{totalLines}} 行）；复制按钮仍会复制完整十六进制内容。",
     connectionActive: "活跃",
     connectionClosed: "已关闭",
     connectionStatusTooltip: "连接状态：{{status}}",

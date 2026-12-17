@@ -1,0 +1,6 @@
+{
+  "success": false,
+  "elapsedMs": 37,
+  "error": "connection refused",
+  "probeTarget": "www.apple.com:443"
+}

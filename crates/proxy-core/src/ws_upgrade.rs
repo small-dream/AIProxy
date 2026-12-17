@@ -1726,6 +1726,8 @@ mod tests {
         );
         ParsedProxyRequest {
             body: Vec::new(),
+            body_size_bytes: 0,
+            body_truncated: false,
             client_address: None,
             headers,
             host: "echo.example.com".to_string(),

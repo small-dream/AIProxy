@@ -22,6 +22,7 @@ import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
 import { Divider, ListItemIcon, ListItemText, Menu, MenuItem } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
 
+import { useSessionRepeatPendingSessionIds } from "@/features/sessions/use-session-repeat";
 import { useI18n } from "@/i18n";
 import {
   buildContextMenuSlotProps,
@@ -90,11 +91,13 @@ export function SessionContextMenu({
 }: SessionContextMenuProps) {
   const { t } = useI18n();
   const theme = useTheme();
+  const repeatPendingSessionIds = useSessionRepeatPendingSessionIds();
 
   if (!session) {
     return null;
   }
 
+  const isRepeatPending = repeatPendingSessionIds.has(session.id);
   const menuItemSx = getContextMenuItemSx(theme);
   const iconSx = getContextMenuIconSx(theme);
   const dividerSx = getContextMenuDividerSx(theme);
@@ -180,7 +183,7 @@ export function SessionContextMenu({
         <ListItemText {...contextMenuItemTextProps}>{t("contextMenu.compose")}</ListItemText>
       </MenuItem>
 
-      <MenuItem onClick={handleClick(onRepeat)} sx={menuItemSx}>
+      <MenuItem disabled={isRepeatPending} onClick={handleClick(onRepeat)} sx={menuItemSx}>
         <ListItemIcon sx={iconSx}>
           <ReplayRoundedIcon fontSize="small" />
         </ListItemIcon>

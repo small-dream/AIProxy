@@ -179,8 +179,12 @@ mod tests {
         assert!(kinds.into_iter().all(|kind| timeout(kind) > Duration::ZERO));
     }
 
-    #[test]
-    fn test_override_is_scoped_to_one_kind() {
+    #[tokio::test]
+    async fn test_override_is_scoped_to_one_kind() {
+        // Serialize with every other test that arms a process-global timeout
+        // override slot (notably the streaming upload tests), otherwise an
+        // unrelated override of `UpstreamRequest` can race this read/reset.
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
         let before = timeout(TimeoutKind::UpstreamRequest);
         let _guard =
             override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_millis(17));

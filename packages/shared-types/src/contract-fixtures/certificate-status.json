@@ -1,0 +1,8 @@
+{
+  "certPath": "/tmp/aiproxy-data/ca.crt",
+  "fingerprint": "AA:BB:CC:DD",
+  "trusted": false,
+  "platform": "linux",
+  "trustCheckFailed": true,
+  "trustError": "read directory /etc/ssl/certs/: permission denied"
+}

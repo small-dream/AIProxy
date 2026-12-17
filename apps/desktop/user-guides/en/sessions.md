@@ -112,7 +112,7 @@ For a failed request, the General group in Overview adds two rows: **Failure** s
 
 ### Body size limit
 
-A single body is captured up to **20 MB** and truncated past that (both the list and the inspector warn you). When a JSON payload is too large for the tree view, switch to **JSON Text** or **Raw**.
+A single captured body (request or response) keeps the first **20 MB** and is marked truncated past that (both the list and the inspector warn you). Uploads larger than 20 MB are still forwarded to upstream in full unless a matching request-stage rule (or a response-stage Script) needs the complete request body; in that buffered case an over-limit upload is rejected with 413 and an explanatory message. See [Large uploads](./streaming-and-workspace-scope.md#uploads-larger-than-20-mib) for the exact gate. When a JSON payload is too large for the tree view, switch to **JSON Text** or **Raw**.
 
 Large bodies and raw messages load on demand when you switch to their tab. If that load fails, the inspector shows a notice with a **Retry** action instead of retrying in the background forever; the state resets when you switch sessions.
 
@@ -135,6 +135,8 @@ Right-clicking a session offers actions grouped roughly as:
 
 Copy actions show **Copied** only after the system/browser clipboard actually accepts the write. If the clipboard API is unavailable or permission is denied, AIProxy shows **Copy failed** instead.
 
+**Repeat** sends one request per source session at a time: while a Repeat is in flight, the Repeat button and context-menu item are disabled, so a double-click cannot send a non-idempotent request twice. A request captured with a truncated body (over 20 MB) cannot be repeated. Text bodies repeat as text; binary/non-text bodies are resent from the original captured bytes with `Content-Encoding` and stale length headers removed. Loading such a binary body into Compose opens it read-only and sends the same bytes unchanged.
+
 Right-clicking a host group also lets you **Copy Host URL** (the protocol + host + explicit port, without the path or query string), **Export Host**, or Focus / Ignore that host. Path folder nodes offer **Save All Files…** (see [Import & export](#import--export)).
 
 Right-clicking an Encrypted entry offers **Add to Include list**, **Copy Host** (without the port), and **Ignore Host / Stop Ignoring Host**. Adding to Include saves the workspace and restarts the proxy; if the host matches an enabled Exclude rule, the change is refused with a prompt to remove it from Exclude first.
@@ -145,6 +147,8 @@ AIProxy supports the **HAR** format:
 
 - **Export**: choose a scope — All Sessions / Filtered Sessions / Selected Domain / Selected Session — and export a `.har` file
 - **Import**: load a HAR file into the current workspace to keep viewing, filtering, and re-exporting
+
+HAR export loads details batch by batch without filling the query cache, using only one text or base64 representation per body, and writes compact JSON. Each exported body has a **20 MB** budget: bodies past that (or already capture-truncated) are cut on a safe text/base64 boundary and marked with a HAR `comment`; a captured binary body is exported from its base64 representation, not from a lossy text conversion.
 
 At most **100 imported sessions** are kept in memory for the AIProxy process (shared across workspaces, not counted per workspace). When a new import pushes the total past that cap, the oldest imported sessions are evicted from the list, selection, detail cache, and Insights. Importing also invalidates an in-flight list refresh so a pre-import snapshot cannot overwrite the newly imported rows.
 

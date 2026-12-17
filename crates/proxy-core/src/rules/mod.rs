@@ -194,6 +194,73 @@ fn active_map_rule_for_snapshot(
     rules.into_iter().next()
 }
 
+// ---------------------------------------------------------------------------
+// Request-body passthrough gate helpers (P1-2)
+//
+// `request_stream::request_body_mode_for_request` must decide, before the
+// request body is consumed, whether the request-stage pipeline could observe
+// or mutate the complete body. These helpers mirror the exact matching
+// filters used by the real pipeline so the gate can only be more
+// conservative, never less.
+// ---------------------------------------------------------------------------
+
+/// Whether any enabled request-stage rewrite rule matches `request`.
+pub(crate) fn request_rewrite_rules_match(
+    snapshot: &RuntimeRuleSnapshot,
+    workspace_id: &str,
+    request: &ParsedProxyRequest,
+) -> bool {
+    !active_rewrite_rules_for_snapshot(snapshot, workspace_id, "request", request).is_empty()
+}
+
+/// Whether an enabled Map Local rule matches `request`.
+pub(crate) fn request_map_rule_matches(
+    snapshot: &RuntimeRuleSnapshot,
+    workspace_id: &str,
+    request: &ParsedProxyRequest,
+) -> bool {
+    active_map_rule_for_snapshot(snapshot, workspace_id, request).is_some()
+}
+
+/// Whether any enabled request-stage script rule matches `request`.
+pub(crate) fn request_script_rules_match(
+    script_manager: &Option<Arc<ScriptManager>>,
+    workspace_id: &str,
+    request: &ParsedProxyRequest,
+) -> bool {
+    !active_script_rules_for_stage(script_manager, workspace_id, "request", request).is_empty()
+}
+
+/// Whether any enabled response-stage script rule matches `request`.
+///
+/// Response-stage script hooks receive the captured request body via
+/// `build_script_request` and may use it for HMAC/signature/derived-response
+/// logic. A streamed request whose body is only a 20 MiB prefix would make such
+/// scripts compute the wrong result, so matching response-stage script rules
+/// must keep the full-body buffered path too (P1-2).
+pub(crate) fn response_script_rules_match(
+    script_manager: &Option<Arc<ScriptManager>>,
+    workspace_id: &str,
+    request: &ParsedProxyRequest,
+) -> bool {
+    !active_script_rules_for_stage(script_manager, workspace_id, "response", request).is_empty()
+}
+
+/// Resolve the throttle selection the request pipeline would use for
+/// `request`: a targeted Agent endpoint rule first, then a workspace throttle
+/// rule / active profile. Mirrors the inline logic in
+/// [`apply_request_runtime_rules_with_snapshot`] so the streaming gate and the
+/// real execution cannot disagree about whether request-stage throttling
+/// applies.
+pub(crate) fn throttle_selection_for_request(
+    throttle_manager: &Option<Arc<ThrottleManager>>,
+    workspace_id: &str,
+    request: &ParsedProxyRequest,
+) -> Option<ThrottleRuntimeSelection> {
+    agent_throttle_selection(throttle_manager, workspace_id, request)
+        .or_else(|| active_throttle_selection_for_request(throttle_manager, workspace_id, request))
+}
+
 fn host_lock_matches(host_lock: Option<&str>, request_host: &str) -> bool {
     host_lock.is_none_or(|locked| locked.eq_ignore_ascii_case(request_host))
 }
@@ -365,12 +432,11 @@ pub(crate) fn apply_request_runtime_rules(
     request: &mut ParsedProxyRequest,
     is_http2: bool,
 ) -> Result<RequestRuntimeOutcome, String> {
-    let agent_throttle = agent_throttle_selection(throttle_manager, workspace_id, request);
     let rewrite_traces =
         apply_request_rewrite_rules(rewrite_manager, workspace_id, request, is_http2)?;
     let (local_response, map_traces) = apply_map_rules(map_manager, workspace_id, request)?;
-    let throttle_selection = agent_throttle
-        .or_else(|| active_throttle_selection_for_request(throttle_manager, workspace_id, request));
+    let throttle_selection =
+        throttle_selection_for_request(throttle_manager, workspace_id, request);
 
     Ok(RequestRuntimeOutcome {
         local_response,
@@ -423,7 +489,6 @@ pub(crate) fn apply_request_runtime_rules_with_snapshot(
     request: &mut ParsedProxyRequest,
     is_http2: bool,
 ) -> Result<RequestRuntimeOutcome, String> {
-    let agent_throttle = agent_throttle_selection(throttle_manager, workspace_id, request);
     let rewrite_traces = rewrite::apply_request_rewrite_rules_with_snapshot(
         snapshot,
         workspace_id,
@@ -432,8 +497,8 @@ pub(crate) fn apply_request_runtime_rules_with_snapshot(
     )?;
     let (local_response, map_traces) =
         map::apply_map_rules_with_snapshot(snapshot, workspace_id, request)?;
-    let throttle_selection = agent_throttle
-        .or_else(|| active_throttle_selection_for_request(throttle_manager, workspace_id, request));
+    let throttle_selection =
+        throttle_selection_for_request(throttle_manager, workspace_id, request);
     Ok(RequestRuntimeOutcome {
         local_response,
         map_traces,

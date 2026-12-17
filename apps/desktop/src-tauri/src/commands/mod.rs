@@ -15,6 +15,8 @@ mod port_manager;
 mod proxy;
 mod rules;
 mod sessions;
+#[cfg(test)]
+mod sync_command_audit_tests;
 pub(crate) mod test_timelines;
 pub(crate) mod throttling;
 mod workspaces;

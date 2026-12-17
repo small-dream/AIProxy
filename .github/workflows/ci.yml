@@ -102,6 +102,9 @@ jobs:
       - name: Check API contract (docs vs code)
         run: pnpm check:api-contract
 
+      - name: Audit synchronous Tauri commands
+        run: node scripts/check-sync-commands.mjs
+
       - name: Audit production dependencies (npm advisories)
         # Production surface only: dev-tooling advisories are not shipped.
         run: pnpm audit --prod --audit-level high

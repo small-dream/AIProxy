@@ -13,6 +13,8 @@ pub fn list_throttle_profiles(
     input: ListThrottleProfilesInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<ThrottleProfileData>, String> {
+    // Kept synchronous (P1-3 allowlist): merges the in-memory throttle profile
+    // list with three built-in presets; no DB or file access.
     if state
         .read_workspace_manager()
         .load(&input.workspace_id)
@@ -130,6 +132,8 @@ pub fn list_throttle_rules(
     input: ListThrottleRulesInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<ThrottleRuleData>, String> {
+    // Kept synchronous (P1-3 allowlist): filters the in-memory throttle rule
+    // list; no I/O.
     Ok(state
         .read_throttle_manager()
         .list_rules()
@@ -143,11 +147,14 @@ pub fn list_agent_throttle_endpoints(
     input: ListThrottleRulesInput,
     state: State<'_, Arc<AppState>>,
 ) -> Vec<AgentThrottleEndpointInfo> {
+    // Kept synchronous (P1-3 allowlist): maps the in-memory agent endpoint
+    // throttle rules; no I/O.
     agent_throttling::list_endpoints(&state, &input.workspace_id)
 }
 
 #[tauri::command]
 pub fn count_agent_throttle_endpoints(state: State<'_, Arc<AppState>>) -> usize {
+    // Kept synchronous (P1-3 allowlist): counts in-memory agent endpoints.
     state.read_throttle_manager().count_agent_endpoints()
 }
 
@@ -174,6 +181,8 @@ pub fn stop_agent_throttle_endpoints(
     input: StopAgentThrottleEndpointsInput,
     state: State<'_, Arc<AppState>>,
 ) -> usize {
+    // Kept synchronous (P1-3 allowlist): removes/expires in-memory agent
+    // endpoint throttle rules; no I/O.
     let (workspace_id, rule_id) = match &input {
         StopAgentThrottleEndpointsInput::Endpoint {
             workspace_id,
@@ -347,5 +356,6 @@ pub(crate) async fn set_active_throttle_profile_impl(
 
 #[tauri::command]
 pub fn get_throttle_runtime_stats(state: State<'_, Arc<AppState>>) -> ThrottleRuntimeStats {
+    // Kept synchronous (P1-3 allowlist): reads in-memory runtime counters.
     state.read_throttle_manager().runtime_stats()
 }

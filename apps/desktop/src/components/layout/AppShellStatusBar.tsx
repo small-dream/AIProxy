@@ -171,15 +171,17 @@ export function AppShellStatusBar({
   );
   const certStageLabel = !setupProgress.certGenerated
     ? t("appShell.certStage.notInstalled")
-    : !setupProgress.certTrusted
-      ? t("appShell.certStage.installedNotTrusted")
-      : !setupProgress.proxyRunning
-        ? t("appShell.certStage.trustedProxyDown")
-        : !setupProgress.sslEnabled
-          ? t("appShell.certStage.trustedEnableSsl")
-          : !setupProgress.proxySatisfied
-            ? t("appShell.certStage.trustedNoRouting")
-            : t("appShell.certStage.ready");
+    : setupProgress.trustCheckFailed
+      ? t("appShell.certStage.trustCheckFailed")
+      : !setupProgress.certTrusted
+        ? t("appShell.certStage.installedNotTrusted")
+        : !setupProgress.proxyRunning
+          ? t("appShell.certStage.trustedProxyDown")
+          : !setupProgress.sslEnabled
+            ? t("appShell.certStage.trustedEnableSsl")
+            : !setupProgress.proxySatisfied
+              ? t("appShell.certStage.trustedNoRouting")
+              : t("appShell.certStage.ready");
   const captureReady = setupProgress.captureReady;
   // Recording with the system proxy off captures only traffic explicitly
   // routed to the proxy port — surface that gap as a warning so "Recording"
@@ -255,9 +257,16 @@ export function AppShellStatusBar({
         <StatusItem
           active={captureReady}
           icon={<LockRoundedIcon />}
+          iconColor={setupProgress.trustCheckFailed ? "warning.main" : undefined}
           label={certStageLabel}
           onClick={onCertificatesClick}
-          title={t("appShell.openCertificatesPage")}
+          title={
+            setupProgress.trustCheckFailed
+              ? t("certificatesPage.trustCheckFailedDetail", {
+                  error: setupProgress.trustError ?? t("common.states.unknown"),
+                })
+              : t("appShell.openCertificatesPage")
+          }
         />
 
         {/* Failed system-proxy recovery leaves the OS pointed at a dead port —

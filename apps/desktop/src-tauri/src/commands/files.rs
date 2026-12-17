@@ -217,25 +217,45 @@ fn validate_export_basename(name: &str) -> Result<&str, String> {
 }
 
 #[tauri::command]
-pub fn save_text_file(input: SaveTextFileInput, app: tauri::AppHandle) -> Result<String, String> {
-    let safe_name = validate_export_basename(&input.file_name)?;
-    let downloads_dir = dirs::download_dir()
-        .ok_or_else(|| "Unable to locate the Downloads directory.".to_string())?;
-    let target_path = next_available_export_path(&downloads_dir, safe_name);
+pub async fn save_text_file(
+    input: SaveTextFileInput,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    // P1-3: exports (HAR dumps, session JSON, media text) can be large and the
+    // opener call spawns OS shell work (`explorer`/`open`/zbus on Linux). Keep
+    // both on the blocking pool so the IPC path never performs file I/O.
+    run_blocking_command("save_text_file", move || {
+        let safe_name = validate_export_basename(&input.file_name)?;
+        let downloads_dir = dirs::download_dir()
+            .ok_or_else(|| "Unable to locate the Downloads directory.".to_string())?;
+        let target_path =
+            write_export_text_file(&downloads_dir, safe_name, input.content.as_bytes())?;
 
-    // No-follow write, same as `save_media_file`: `next_available_export_path`
-    // treats a dangling symlink as a free name (`exists()` follows links), so a
-    // plain `fs::write` here could land the bytes on whatever the planted link
-    // points at instead of creating a regular file in Downloads.
-    overwrite_regular_file(&target_path, input.content.as_bytes())?;
+        if input.reveal_in_folder.unwrap_or(false) {
+            app.opener()
+                .reveal_item_in_dir(&target_path)
+                .map_err(|error| format!("reveal exported file: {error}"))?;
+        }
 
-    if input.reveal_in_folder.unwrap_or(false) {
-        app.opener()
-            .reveal_item_in_dir(&target_path)
-            .map_err(|error| format!("reveal exported file: {error}"))?;
-    }
+        Ok(target_path.display().to_string())
+    })
+    .await
+}
 
-    Ok(target_path.display().to_string())
+/// Write `content` to a fresh, collision-free file in `downloads_dir`.
+///
+/// No-follow write, same as `save_media_file`: `next_available_export_path`
+/// treats a dangling symlink as a free name (`exists()` follows links), so a
+/// plain `fs::write` here could land the bytes on whatever the planted link
+/// points at instead of creating a regular file in Downloads.
+fn write_export_text_file(
+    downloads_dir: &Path,
+    safe_name: &str,
+    content: &[u8],
+) -> Result<PathBuf, String> {
+    let target_path = next_available_export_path(downloads_dir, safe_name);
+    overwrite_regular_file(&target_path, content)?;
+    Ok(target_path)
 }
 
 /// Upper bound on a HAR import. HAR archives can be large, but capping
@@ -582,7 +602,13 @@ fn overwrite_regular_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn save_media_file(input: SaveMediaFileInput) -> Result<String, String> {
+pub async fn save_media_file(input: SaveMediaFileInput) -> Result<String, String> {
+    // P1-3: base64 decoding is proportional to the media size and the write
+    // hits the user's disk; both belong on the blocking pool.
+    run_blocking_command("save_media_file", move || save_media_file_blocking(input)).await
+}
+
+fn save_media_file_blocking(input: SaveMediaFileInput) -> Result<String, String> {
     let bytes = decode_base64(&input.base64_content)?;
     let path = Path::new(&input.path);
     reject_unsafe_write_path(path)?;
@@ -2010,17 +2036,17 @@ mod tests {
         };
         let path = dir.join("media.bin");
 
-        save_media_file(SaveMediaFileInput {
+        tauri::async_runtime::block_on(save_media_file(SaveMediaFileInput {
             base64_content: "AQID".to_string(), // 01 02 03
             path: path.display().to_string(),
-        })
+        }))
         .expect("first save creates the file");
         assert_eq!(std::fs::read(&path).expect("read"), vec![1, 2, 3]);
 
-        save_media_file(SaveMediaFileInput {
+        tauri::async_runtime::block_on(save_media_file(SaveMediaFileInput {
             base64_content: "WA==".to_string(), // X
             path: path.display().to_string(),
-        })
+        }))
         .expect("second save replaces the file");
         assert_eq!(
             std::fs::read(&path).expect("read"),
@@ -2035,10 +2061,10 @@ mod tests {
     fn save_media_file_still_rejects_paths_outside_allowed_roots() {
         let outside =
             std::env::temp_dir().join(format!("aiproxy-media-out-{}.bin", std::process::id()));
-        let err = save_media_file(SaveMediaFileInput {
+        let err = tauri::async_runtime::block_on(save_media_file(SaveMediaFileInput {
             base64_content: "WA==".to_string(),
             path: outside.display().to_string(),
-        })
+        }))
         .unwrap_err();
 
         assert!(err.contains("must be inside Downloads"), "got: {err}");
@@ -2064,10 +2090,10 @@ mod tests {
         let link = dir.join("victim.txt");
         symlink(&outside, &link).expect("symlink");
 
-        let err = save_media_file(SaveMediaFileInput {
+        let err = tauri::async_runtime::block_on(save_media_file(SaveMediaFileInput {
             base64_content: "WA==".to_string(),
             path: link.display().to_string(),
-        })
+        }))
         .unwrap_err();
 
         assert!(
@@ -2103,5 +2129,56 @@ mod tests {
             !dangling_target.exists(),
             "nothing may be created through the dangling link"
         );
+    }
+
+    // ── save_text_file (P1-3 async export path) ─────────────────────────
+
+    #[test]
+    fn write_export_text_file_creates_a_fresh_file_and_keeps_existing_exports() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let first = write_export_text_file(dir.path(), "export.json", b"{\"first\":true}")
+            .expect("first export");
+        assert_eq!(first, dir.path().join("export.json"));
+        assert_eq!(
+            std::fs::read(&first).expect("read first export"),
+            b"{\"first\":true}"
+        );
+
+        // Repeated exports never overwrite a previous save: the next free
+        // numeric suffix is chosen just like the pre-async implementation.
+        let second = write_export_text_file(dir.path(), "export.json", b"{\"second\":true}")
+            .expect("second export");
+        assert_ne!(first, second);
+        assert_eq!(
+            std::fs::read(&first).expect("read first export"),
+            b"{\"first\":true}"
+        );
+        assert_eq!(
+            std::fs::read(&second).expect("read second export"),
+            b"{\"second\":true}"
+        );
+    }
+
+    #[test]
+    fn save_media_file_invalid_base64_error_is_unchanged_and_writes_nothing() {
+        let Some(dir) = scratch_dir_under_allowed_root("invalid-base64") else {
+            return; // no resolvable media root in this environment
+        };
+        let path = dir.join("never-written.bin");
+
+        let err = tauri::async_runtime::block_on(save_media_file(SaveMediaFileInput {
+            base64_content: "not base64!".to_string(),
+            path: path.display().to_string(),
+        }))
+        .expect_err("malformed base64 must fail before touching the filesystem");
+
+        assert!(
+            err.contains("decode base64 content"),
+            "unexpected error: {err}"
+        );
+        assert!(!path.exists(), "no file may be created when decoding fails");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -75,6 +75,8 @@ pub struct WsConnectionStatusOutput {
 
 #[tauri::command]
 pub fn get_ws_connection_status(input: GetWsConnectionStatusInput) -> WsConnectionStatusOutput {
+    // Kept synchronous (P1-3 allowlist): reads one entry from the in-memory WS
+    // connection registry; no I/O.
     let registry = global_ws_registry();
     let status = registry.get_status(&input.session_id);
     WsConnectionStatusOutput {
@@ -97,6 +99,8 @@ pub struct InjectWsMessageInput {
 
 #[tauri::command]
 pub fn inject_ws_message(input: InjectWsMessageInput) -> Result<(), String> {
+    // Kept synchronous (P1-3 allowlist): the registry uses non-blocking
+    // `try_send` on a bounded in-memory channel (M5); no network wait or DB.
     let direction = match input.direction.as_str() {
         "clientToServer" => WsDirection::ClientToServer,
         "serverToClient" => WsDirection::ServerToClient,

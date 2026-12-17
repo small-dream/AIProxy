@@ -8,7 +8,9 @@ import {
 } from "@aiproxy/shared-types";
 
 import {
+  certificateTrustError,
   computeSetupProgress,
+  resolveCertificateTrustState,
   shouldShowSetupWizard,
   type ManualProxyAck,
 } from "./setup-progress.helpers";
@@ -38,6 +40,8 @@ describe("computeSetupProgress", () => {
     expect(progress).toMatchObject({
       certGenerated: false,
       certTrusted: false,
+      trustCheckFailed: false,
+      trustError: undefined,
       httpsReady: false,
       proxyRunning: false,
       systemProxyOn: false,
@@ -201,6 +205,102 @@ describe("computeSetupProgress", () => {
     expect(progress.sslEnabled).toBe(false);
     expect(progress.captureReady).toBe(false);
     expect(progress.nextAction).toBe("sslDecryption");
+  });
+
+  it("treats a failed trust probe as unknown instead of not trusted (O-2)", () => {
+    const trustError = "powershell trust check: exit code Some(5): access denied";
+    const progress = computeSetupProgress(
+      certStatus({
+        certPath: "/path/to/ca.pem",
+        trusted: false,
+        trustCheckFailed: true,
+        trustError,
+      }),
+      proxyStatus({ running: true, sslEnabled: true, systemProxyEnabled: true }),
+      undefined,
+    );
+
+    expect(progress.certGenerated).toBe(true);
+    expect(progress.certTrusted).toBe(false);
+    expect(progress.trustCheckFailed).toBe(true);
+    expect(progress.trustError).toBe(trustError);
+    expect(progress.httpsReady).toBe(false);
+    expect(progress.captureReady).toBe(false);
+    expect(progress.steps.certTrusted).toBe(false);
+    // Unknown must not steer the user into the install/trust step.
+    expect(progress.nextAction).toBeNull();
+  });
+
+  it("keeps the install/trust step as next action for a definitive not-trusted probe", () => {
+    const progress = computeSetupProgress(
+      certStatus({ certPath: "/path/to/ca.pem", trusted: false }),
+      undefined,
+      undefined,
+    );
+
+    expect(progress.certTrusted).toBe(false);
+    expect(progress.trustCheckFailed).toBe(false);
+    expect(progress.trustError).toBeUndefined();
+    expect(progress.nextAction).toBe("certTrusted");
+  });
+
+  it("treats trustCheckFailed as unknown even when trusted is also true", () => {
+    const progress = computeSetupProgress(
+      certStatus({
+        certPath: "/path/to/ca.pem",
+        trusted: true,
+        trustCheckFailed: true,
+        trustError: "probe crashed",
+      }),
+      proxyStatus({ running: true, systemProxyEnabled: true }),
+      undefined,
+    );
+
+    expect(progress.certTrusted).toBe(false);
+    expect(progress.trustCheckFailed).toBe(true);
+    expect(progress.captureReady).toBe(false);
+    expect(progress.nextAction).toBeNull();
+  });
+
+  it("still asks to generate a certificate when no cert exists even with a stale probe error", () => {
+    const progress = computeSetupProgress(
+      certStatus({ trusted: false, trustCheckFailed: true, trustError: "stale failure" }),
+      undefined,
+      undefined,
+    );
+
+    expect(progress.trustCheckFailed).toBe(true);
+    expect(progress.certGenerated).toBe(false);
+    expect(progress.nextAction).toBe("certGenerated");
+  });
+});
+
+describe("certificate trust helpers (O-2)", () => {
+  it("resolves trusted, notTrusted and unknown from the tri-state status", () => {
+    expect(resolveCertificateTrustState(undefined)).toBe("notTrusted");
+    expect(resolveCertificateTrustState(certStatus({ trusted: false }))).toBe("notTrusted");
+    expect(resolveCertificateTrustState(certStatus({ trusted: true }))).toBe("trusted");
+    expect(
+      resolveCertificateTrustState(certStatus({ trusted: false, trustCheckFailed: true })),
+    ).toBe("unknown");
+    expect(
+      resolveCertificateTrustState(certStatus({ trusted: true, trustCheckFailed: true })),
+    ).toBe("unknown");
+  });
+
+  it("exposes trustError only for a failed probe", () => {
+    expect(certificateTrustError(undefined)).toBeUndefined();
+    expect(
+      certificateTrustError(certStatus({ trusted: false, trustError: "ignored" })),
+    ).toBeUndefined();
+    expect(certificateTrustError(certStatus({ trustCheckFailed: true, trustError: null }))).toBe(
+      undefined,
+    );
+    expect(
+      certificateTrustError(
+        certStatus({ trustCheckFailed: true, trustError: "security: exit code 2" }),
+      ),
+    ).toBe("security: exit code 2");
   });
 });
 

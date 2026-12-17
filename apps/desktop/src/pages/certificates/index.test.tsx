@@ -12,7 +12,15 @@ const mockState = vi.hoisted(() => ({
     certPath: "/tmp/aiproxy-root-ca.pem",
     trusted: false,
     platform: "linux",
-  } as { certPath?: string; trusted: boolean; platform: string } | undefined,
+  } as
+    | {
+        certPath?: string;
+        trusted: boolean;
+        platform: string;
+        trustCheckFailed?: boolean;
+        trustError?: string | null;
+      }
+    | undefined,
 }));
 
 vi.mock("@/features/certificate-center/use-certificate-status", () => ({
@@ -139,5 +147,20 @@ describe("CertificatesPage capture target selector", () => {
 
     expect(screen.getByTestId("mobile-panel")).toBeInTheDocument();
     expect(screen.getByTestId("location")).toHaveTextContent("/certificates?tab=mobile");
+  });
+
+  it("shows a trust-unverified badge instead of 'not trusted' when the probe failed", () => {
+    mockState.status = {
+      certPath: "/tmp/aiproxy-root-ca.pem",
+      trusted: false,
+      trustCheckFailed: true,
+      trustError: "powershell trust check: exit code Some(5): access denied",
+      platform: "linux",
+    };
+    renderAt("/certificates");
+
+    expect(screen.getByText("信任状态未知")).toBeInTheDocument();
+    expect(screen.queryByText("待信任")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /配置手机抓包/ })).not.toBeInTheDocument();
   });
 });

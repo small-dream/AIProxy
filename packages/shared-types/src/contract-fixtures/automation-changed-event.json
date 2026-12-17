@@ -1,0 +1,20 @@
+{
+  "reason": "apply_automation_plan",
+  "changeId": "chg-2",
+  "changeIds": ["chg-2"],
+  "runtimeGeneration": 8,
+  "scope": "workspace",
+  "workspaceId": "default",
+  "lifecycle": "ephemeral",
+  "status": "active",
+  "affectedResources": [
+    {
+      "kind": "rewrite",
+      "id": "rule-agent-2",
+      "operation": "create"
+    }
+  ],
+  "experimentId": "exp-2",
+  "cleanupState": "not_started",
+  "timestamp": "2026-12-17T03:10:00Z"
+}

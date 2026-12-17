@@ -96,10 +96,15 @@ struct ExtractionState {
     redacted_fields: BTreeSet<String>,
     result_bytes: usize,
     result_limited: bool,
+    /// Serialized field payload budget for this extraction. Callers that share
+    /// one tool response (for example `get_session_fields`) lower this below
+    /// [`MAX_EXTRACTED_RESULT_BYTES`] so the assembled page stays in budget
+    /// without building an over-limit result first.
+    result_budget_bytes: usize,
 }
 
 impl ExtractionState {
-    fn new(path_count: usize, raw: bool, redactor: Redactor) -> Self {
+    fn new(path_count: usize, raw: bool, redactor: Redactor, result_budget_bytes: usize) -> Self {
         Self {
             raw,
             redactor,
@@ -109,6 +114,7 @@ impl ExtractionState {
             redacted_fields: BTreeSet::new(),
             result_bytes: 0,
             result_limited: false,
+            result_budget_bytes: result_budget_bytes.min(MAX_EXTRACTED_RESULT_BYTES),
         }
     }
 
@@ -172,7 +178,7 @@ impl ExtractionState {
                 .result_bytes
                 .saturating_sub(previous_bytes)
                 .saturating_add(captured_bytes);
-            if next_bytes > MAX_EXTRACTED_RESULT_BYTES {
+            if next_bytes > self.result_budget_bytes {
                 self.result_limited = true;
                 self.path_limited[path_index] = true;
                 self.omitted_paths.insert(path_index);
@@ -188,7 +194,7 @@ impl ExtractionState {
             self.path_limited[path_index] = true;
             return;
         }
-        if self.result_bytes.saturating_add(captured_bytes) > MAX_EXTRACTED_RESULT_BYTES {
+        if self.result_bytes.saturating_add(captured_bytes) > self.result_budget_bytes {
             self.result_limited = true;
             self.path_limited[path_index] = true;
             self.omitted_paths.insert(path_index);
@@ -915,6 +921,7 @@ fn child_nodes_for_index<'a>(nodes: &[&'a PathNode], index: usize) -> Vec<&'a Pa
     children
 }
 
+#[cfg(test)]
 pub(crate) fn extract_json_paths(
     store: &BodyStore,
     reference: &StoredBodyReference,
@@ -922,6 +929,31 @@ pub(crate) fn extract_json_paths(
     segments: &[Vec<JsonPathSegment>],
     raw: bool,
     redactor: &Redactor,
+) -> Result<JsonPathExtraction, ToolError> {
+    extract_json_paths_with_budget(
+        store,
+        reference,
+        decoded_size_bytes,
+        segments,
+        raw,
+        redactor,
+        MAX_EXTRACTED_RESULT_BYTES,
+    )
+}
+
+/// Same streaming extraction as [`extract_json_paths`], with an explicit upper
+/// bound for the serialized field payload. The bound is clamped to
+/// [`MAX_EXTRACTED_RESULT_BYTES`]; paths that no longer fit are emitted with
+/// `omittedByResultLimit=true` instead of growing the result.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_json_paths_with_budget(
+    store: &BodyStore,
+    reference: &StoredBodyReference,
+    decoded_size_bytes: u64,
+    segments: &[Vec<JsonPathSegment>],
+    raw: bool,
+    redactor: &Redactor,
+    result_budget_bytes: usize,
 ) -> Result<JsonPathExtraction, ToolError> {
     if decoded_size_bytes > MAX_JSON_PATH_SCAN_BYTES as u64 {
         return Err(scan_limit_error(decoded_size_bytes));
@@ -952,6 +984,7 @@ pub(crate) fn extract_json_paths(
         segments.len(),
         raw,
         redactor.clone(),
+        result_budget_bytes,
     )));
 
     match inline_bytes {
@@ -1202,6 +1235,14 @@ fn build_results(
             })
         })
         .collect()
+}
+
+/// Build the placeholder result entries (all paths missing) used to measure the
+/// fixed overhead of a `jsonPaths` response before extraction starts.
+pub(crate) fn empty_json_path_results(segments: &[Vec<JsonPathSegment>]) -> Vec<Value> {
+    let slots = (0..segments.len()).map(|_| Vec::new()).collect::<Vec<_>>();
+    let path_limited = vec![false; segments.len()];
+    build_results(segments, &slots, &path_limited, &BTreeSet::new())
 }
 
 fn json_type_name(value: &Value) -> &'static str {

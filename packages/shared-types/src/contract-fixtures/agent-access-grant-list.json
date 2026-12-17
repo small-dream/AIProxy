@@ -1,0 +1,39 @@
+{
+  "grants": [
+    {
+      "id": "grant-4f7c2a",
+      "requestId": "req-91be03",
+      "capability": "manageRules",
+      "clientName": "codex",
+      "clientVersion": "0.48.0",
+      "agentInstanceId": "agent-instance-7",
+      "actionFingerprint": "b5c8f5a0d4a1f9f18f0f4b1a5f3d2c1e9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+      "actionSummary": "Create temporary Agent rewrite rule for api.example.com",
+      "scope": {
+        "host": "api.example.com",
+        "pathPrefix": "/v1/",
+        "methods": ["GET", "POST"],
+        "workspaceId": "default",
+        "automationRoots": ["/workspace/fixtures"],
+        "origins": ["https://api.example.com"]
+      },
+      "reason": "Verify the rewrite rule against the local proxy before sending a real request.",
+      "createdAt": "2026-12-17T04:01:00Z",
+      "approvedAt": "2026-12-17T04:01:05Z",
+      "expiresAt": "2026-12-17T04:16:05Z",
+      "maxUses": 50,
+      "remainingUses": 49,
+      "resourcePolicy": {
+        "lifecycle": "ephemeral",
+        "ttlSeconds": 900,
+        "cleanup": "agentOwnedOnly"
+      },
+      "status": "approved",
+      "approvalOption": "fifteenMinutes",
+      "nonIdempotent": false,
+      "approvalOptions": ["once", "fifteenMinutes"]
+    }
+  ],
+  "pendingCount": 0,
+  "storePath": "/tmp/aiproxy-data/agent-grants.json"
+}

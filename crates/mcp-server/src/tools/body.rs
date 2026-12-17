@@ -10,12 +10,15 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use url::form_urlencoded;
 
+use crate::config::AgentAccessConfig;
 use crate::context::AppContext;
 use crate::control_client::ControlCaller;
 use crate::protocol::{ToolError, ToolMeta};
 use crate::redaction::Redactor;
 
-use super::body_stream::{extract_json_paths, MAX_JSON_PATH_SCAN_BYTES};
+use super::body_stream::{
+    empty_json_path_results, extract_json_paths_with_budget, MAX_JSON_PATH_SCAN_BYTES,
+};
 use super::field_search_stream::{scan_json, FieldCondition, FieldTarget};
 use super::sessions::{lookup_session_id, require_session_id, SessionIdLookup};
 use super::text_search::{search_text, text_query_scan_limit_error, MAX_TEXT_QUERY_SCAN_BYTES};
@@ -32,6 +35,16 @@ const MAX_FORM_PARAM_NAME_CHARS: usize = 256;
 const MAX_FORM_VALUE_BYTES: usize = 64 * 1024;
 const MAX_FORM_TOTAL_BYTES: usize = 512 * 1024;
 const MAX_JSON_PATH_VALUE_BYTES: usize = 64 * 1024;
+/// Serialized size of `{"items":[]}`.
+const ITEMS_WRAPPER_BYTES: usize = 12;
+/// Room kept for the `hasMore` / `nextSessionIndex` fields when a fields page
+/// stops at the response budget.
+const TRUNCATION_METADATA_RESERVE_BYTES: usize = 128;
+/// Minimum room needed beyond the fixed path placeholders before scanning a
+/// body is worth it.
+const MIN_EXTRACTION_HEADROOM_BYTES: usize = 64;
+/// Fixed metadata around one side of a `part=both` response.
+const SIDE_WRAPPER_RESERVE_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -140,7 +153,7 @@ pub struct GetSessionFieldsRequest {
     pub part: BodyPart,
     /// At most 20 JSONPath expressions beginning with $.
     pub json_paths: Vec<String>,
-    /// Output representation. Defaults to redactedText; raw or base64 requires readRawBodies.
+    /// Output representation. Defaults to redactedText; raw requires readRawBodies.
     #[serde(default)]
     pub redaction_mode: BodyRedactionMode,
 }
@@ -181,29 +194,66 @@ struct BodySizes {
     capture_truncated: bool,
 }
 
+/// Every body/field read tool requires session access. `readSessions` is a
+/// hard boolean (never temporarily grantable), so check it up front for all
+/// body modes instead of only for `findKeys` / `part=both`.
+fn ensure_session_read_permission(config: &AgentAccessConfig) -> Result<(), ToolError> {
+    if !config.permissions.read_sessions {
+        return Err(ToolError::permission_denied(
+            "Session reading is disabled. Enable readSessions in AIProxy Settings > Agent Access.",
+        ));
+    }
+    Ok(())
+}
+
+/// Return the live config after confirming that session and body access still
+/// hold. `initial` is the pre-grant snapshot: when `readBodies` (or
+/// `readRawBodies`) was disabled there, a successful `ensure_capability` call
+/// represents a consumed temporary grant, so the live flag may legitimately
+/// remain false under the `Ask` policy. Revocation after that returns
+/// `PERMISSION_DENIED` for every body mode.
+fn confirm_body_read_config(
+    state: &AppContext,
+    initial: &AgentAccessConfig,
+    raw_required: bool,
+) -> Result<AgentAccessConfig, ToolError> {
+    let live = state.config()?;
+    ensure_session_read_permission(&live)
+        .map_err(|_| ToolError::permission_denied("Session or body access was revoked."))?;
+    let body_authorized = live.permissions.read_bodies
+        || (!initial.permissions.read_bodies
+            && live
+                .grant_request_policy
+                .get(&aiproxy_agent_control::AgentCapability::ReadBodies)
+                == Some(&aiproxy_agent_control::AgentGrantRequestPolicy::Ask));
+    if !body_authorized {
+        return Err(ToolError::permission_denied(
+            "Session or body access was revoked.",
+        ));
+    }
+    if raw_required {
+        let raw_authorized = live.permissions.read_raw_bodies
+            || (!initial.permissions.read_raw_bodies
+                && live
+                    .grant_request_policy
+                    .get(&aiproxy_agent_control::AgentCapability::ReadRawBodies)
+                    == Some(&aiproxy_agent_control::AgentGrantRequestPolicy::Ask));
+        if !raw_authorized {
+            return Err(ToolError::permission_denied("Raw body access was revoked."));
+        }
+    }
+    Ok(live)
+}
+
 pub async fn get_session_body(
     state: &AppContext,
     request: GetSessionBodyRequest,
     caller: ControlCaller<'_>,
 ) -> Result<(Value, ToolMeta), ToolError> {
     let mode = parse_body_read_mode(&request)?;
-    let fields_only = matches!(
-        mode,
-        BodyReadMode::Both { .. } | BodyReadMode::FindKeys { .. }
-    );
-    if fields_only && !state.config()?.permissions.read_sessions {
-        return Err(ToolError::permission_denied("Session reading is disabled."));
-    }
     require_session_details(state)?;
-    let resolved_id = if fields_only {
-        Some(require_session_id(state, &request.session_id).await?)
-    } else {
-        None
-    };
-    let scope = aiproxy_agent_control::AgentGrantScope {
-        session_ids: vec![resolved_id.as_ref().unwrap_or(&request.session_id).clone()],
-        ..Default::default()
-    };
+    let initial = state.config()?;
+    ensure_session_read_permission(&initial)?;
     let (part_label_text, raw) = match &mode {
         BodyReadMode::Single { part, .. } => (
             part.label().to_string(),
@@ -215,7 +265,12 @@ pub async fn get_session_body(
         BodyReadMode::FindKeys { part, .. } => (part.label().to_string(), false),
         BodyReadMode::Both { .. } => ("request and response".to_string(), false),
     };
-    let config = state
+    let session_id = require_session_id(state, &request.session_id).await?;
+    let scope = aiproxy_agent_control::AgentGrantScope {
+        session_ids: vec![session_id.clone()],
+        ..Default::default()
+    };
+    state
         .ensure_capability(
             aiproxy_agent_control::AgentCapability::ReadBodies,
             format!(
@@ -241,28 +296,11 @@ pub async fn get_session_body(
             )
             .await?;
     }
-    let (session_id, config) = match resolved_id {
-        Some(id) => {
-            let live = state.config()?;
-            let temporarily_approved = !config.permissions.read_bodies
-                && live
-                    .grant_request_policy
-                    .get(&aiproxy_agent_control::AgentCapability::ReadBodies)
-                    == Some(&aiproxy_agent_control::AgentGrantRequestPolicy::Ask);
-            if !live.permissions.read_sessions
-                || !(live.permissions.read_bodies || temporarily_approved)
-            {
-                return Err(ToolError::permission_denied(
-                    "Session or body access was revoked.",
-                ));
-            }
-            (id, live)
-        }
-        None => (
-            require_session_id(state, &request.session_id).await?,
-            config,
-        ),
-    };
+    // Re-read the live configuration after the possible temporary grants so a
+    // revocation that lands while the grant is being approved cannot leave a
+    // body read running. This applies to every body mode and to `get_session_fields`.
+    let config = confirm_body_read_config(state, &initial, raw)?;
+    let max_response_bytes = config.limits.max_response_bytes;
     let redactor = Redactor::from_config(&config, &state.paths.data_dir)
         .map_err(|message| ToolError::new("INVALID_REDACTION_CONFIG", message))?;
 
@@ -271,8 +309,15 @@ pub async fn get_session_body(
             request_paths,
             response_paths,
         } => {
-            return read_both_sides(state, &session_id, request_paths, response_paths, &redactor)
-                .await;
+            return read_both_sides(
+                state,
+                &session_id,
+                request_paths,
+                response_paths,
+                &redactor,
+                max_response_bytes,
+            )
+            .await;
         }
         BodyReadMode::FindKeys { part, keys } => {
             let reference = load_required_body_reference(state, &session_id, part).await?;
@@ -397,6 +442,7 @@ pub async fn get_session_body(
                 &task_paths,
                 task_query.as_deref(),
                 &task_redactor,
+                max_response_bytes,
             )
         })
         .await;
@@ -679,6 +725,7 @@ async fn read_both_sides(
     request_paths: Vec<Vec<JsonPathSegment>>,
     response_paths: Vec<Vec<JsonPathSegment>>,
     redactor: &Redactor,
+    max_response_bytes: usize,
 ) -> Result<(Value, ToolMeta), ToolError> {
     let query_id = session_id.to_string();
     let (request_reference, response_reference) = state
@@ -692,37 +739,63 @@ async fn read_both_sides(
     let store = state.body_store.clone();
     let task_id = session_id.to_string();
     let task_redactor = redactor.clone();
+    // Share one response budget across both sides: the request side is
+    // extracted first, and the response side only receives what remains.
+    let wrapper_bytes = serialized_len(&json!({
+        "sessionId": session_id,
+        "part": "both",
+        "request": {},
+        "response": {},
+    }));
+    let sides_budget = max_response_bytes
+        .saturating_sub(wrapper_bytes)
+        .saturating_sub(16);
     let (request_side, response_side) = run_blocking(move || {
-        Ok((
-            side_fields(
-                &store,
-                &task_id,
-                BodyPart::Request,
-                request_reference.as_ref(),
-                &request_paths,
-                &task_redactor,
-            ),
-            side_fields(
-                &store,
-                &task_id,
-                BodyPart::Response,
-                response_reference.as_ref(),
-                &response_paths,
-                &task_redactor,
-            ),
-        ))
+        let request_side = side_fields(
+            &store,
+            &task_id,
+            BodyPart::Request,
+            request_reference.as_ref(),
+            &request_paths,
+            &task_redactor,
+            sides_budget.saturating_sub(SIDE_WRAPPER_RESERVE_BYTES),
+        );
+        let request_bytes = serialized_len(&request_side);
+        let response_result_budget = sides_budget
+            .saturating_sub(request_bytes)
+            .saturating_sub(16)
+            .saturating_sub(SIDE_WRAPPER_RESERVE_BYTES);
+        let response_side = side_fields(
+            &store,
+            &task_id,
+            BodyPart::Response,
+            response_reference.as_ref(),
+            &response_paths,
+            &task_redactor,
+            response_result_budget,
+        );
+        Ok((request_side, response_side))
     })
     .await?;
     let truncated = side_is_truncated(&request_side) || side_is_truncated(&response_side);
-    Ok((
-        json!({
-            "sessionId": session_id,
-            "part": "both",
-            "request": request_side,
-            "response": response_side,
-        }),
-        ToolMeta::new(truncated, true, None),
-    ))
+    let data = json!({
+        "sessionId": session_id,
+        "part": "both",
+        "request": request_side,
+        "response": response_side,
+    });
+    if serialized_len(&data) > max_response_bytes {
+        return Err(ToolError::new(
+            "RESULT_TOO_LARGE",
+            "The tool result exceeds the configured Agent Access response limit. Narrow the query or request fewer fields.",
+        )
+        .with_details(json!({
+            "resultBytes": serialized_len(&data),
+            "maxResponseBytes": max_response_bytes,
+            "reason": "responseBudget",
+        })));
+    }
+    Ok((data, ToolMeta::new(truncated, true, None)))
 }
 
 fn side_fields(
@@ -732,6 +805,7 @@ fn side_fields(
     reference: Option<&StoredBodyReference>,
     paths: &[Vec<JsonPathSegment>],
     redactor: &Redactor,
+    result_budget_bytes: usize,
 ) -> Value {
     let Some(reference) = reference else {
         return side_error(
@@ -753,13 +827,14 @@ fn side_fields(
             json!({ "reason": "empty" }),
         );
     }
-    match extract_json_paths(
+    match extract_json_paths_with_budget(
         store,
         reference,
         sizes.decoded_size_bytes,
         paths,
         false,
         redactor,
+        result_budget_bytes,
     ) {
         Ok(extraction) => {
             let mut reasons = Vec::new();
@@ -813,42 +888,35 @@ fn side_tool_error(part: BodyPart, error: &ToolError) -> Value {
     value
 }
 
+fn serialized_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
+}
+
+/// Append one fields item if it fits the remaining per-item response budget.
+fn try_push_fields_item(
+    items: &mut Vec<Value>,
+    used_bytes: &mut usize,
+    remaining_for_item: usize,
+    item: Value,
+) -> bool {
+    let item_bytes = serialized_len(&item);
+    if item_bytes > remaining_for_item {
+        return false;
+    }
+    let comma = usize::from(!items.is_empty());
+    *used_bytes = used_bytes.saturating_add(comma).saturating_add(item_bytes);
+    items.push(item);
+    true
+}
+
 pub async fn get_session_fields(
     state: &AppContext,
     request: GetSessionFieldsRequest,
     caller: ControlCaller<'_>,
 ) -> Result<(Value, ToolMeta), ToolError> {
     require_session_details(state)?;
-    let scope = aiproxy_agent_control::AgentGrantScope {
-        session_ids: request.session_ids.clone(),
-        ..aiproxy_agent_control::AgentGrantScope::default()
-    };
-    let config = state
-        .ensure_capability(
-            aiproxy_agent_control::AgentCapability::ReadBodies,
-            format!(
-                "Extract fields from {} session bodies",
-                request.session_ids.len()
-            ),
-            scope.clone(),
-            "Field extraction reads persisted request or response bodies.".to_string(),
-            caller,
-        )
-        .await?;
-    if request.redaction_mode == BodyRedactionMode::Raw {
-        state
-            .ensure_capability(
-                aiproxy_agent_control::AgentCapability::ReadRawBodies,
-                format!(
-                    "Extract unredacted fields from {} session bodies",
-                    request.session_ids.len()
-                ),
-                scope,
-                "Raw field extraction can expose credentials and personal data.".to_string(),
-                caller,
-            )
-            .await?;
-    }
+    let initial = state.config()?;
+    ensure_session_read_permission(&initial)?;
     if !matches!(
         request.redaction_mode,
         BodyRedactionMode::RedactedText | BodyRedactionMode::Raw
@@ -869,6 +937,39 @@ pub async fn get_session_fields(
     if json_paths.is_empty() {
         return Err(ToolError::invalid("jsonPaths must not be empty."));
     }
+    let raw = request.redaction_mode == BodyRedactionMode::Raw;
+    let scope = aiproxy_agent_control::AgentGrantScope {
+        session_ids: request.session_ids.clone(),
+        ..aiproxy_agent_control::AgentGrantScope::default()
+    };
+    state
+        .ensure_capability(
+            aiproxy_agent_control::AgentCapability::ReadBodies,
+            format!(
+                "Extract fields from {} session bodies",
+                request.session_ids.len()
+            ),
+            scope.clone(),
+            "Field extraction reads persisted request or response bodies.".to_string(),
+            caller,
+        )
+        .await?;
+    if raw {
+        state
+            .ensure_capability(
+                aiproxy_agent_control::AgentCapability::ReadRawBodies,
+                format!(
+                    "Extract unredacted fields from {} session bodies",
+                    request.session_ids.len()
+                ),
+                scope,
+                "Raw field extraction can expose credentials and personal data.".to_string(),
+                caller,
+            )
+            .await?;
+    }
+    let config = confirm_body_read_config(state, &initial, raw)?;
+    let max_response_bytes = config.limits.max_response_bytes;
     let redactor = Redactor::from_config(&config, &state.paths.data_dir)
         .map_err(|message| ToolError::new("INVALID_REDACTION_CONFIG", message))?;
     let requested_ids = request.session_ids.clone();
@@ -883,71 +984,124 @@ pub async fn get_session_fields(
                 .collect::<Result<Vec<_>, _>>()
         })
         .await?;
-
-    let exact_ids = lookups
-        .iter()
-        .filter_map(|(_, lookup)| match lookup {
-            SessionIdLookup::Found(id) => Some(id.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let ids_for_query = exact_ids.clone();
     let part = request.part;
-    let references = state
-        .with_db(move |connection| {
-            ids_for_query
-                .iter()
-                .map(|id| load_body_reference(connection, id, part))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .await?;
-    let reference_by_id = exact_ids
-        .into_iter()
-        .zip(references)
-        .collect::<std::collections::BTreeMap<_, _>>();
-
-    let mut items = Vec::with_capacity(lookups.len());
+    let items_budget = max_response_bytes
+        .saturating_sub(ITEMS_WRAPPER_BYTES)
+        .saturating_sub(TRUNCATION_METADATA_RESERVE_BYTES);
+    let placeholder_values = empty_json_path_results(&json_paths);
+    let mut items: Vec<Value> = Vec::with_capacity(lookups.len());
     let mut any_truncated = false;
-    let raw = request.redaction_mode == BodyRedactionMode::Raw;
     let mut batch_scanned_bytes = 0u64;
-    for (requested, lookup) in lookups {
+    let mut used_bytes = 0usize;
+    let mut next_session_index: Option<usize> = None;
+    let mut required_bytes_hint = 0usize;
+
+    for (index, (requested, lookup)) in lookups.into_iter().enumerate() {
+        let comma = usize::from(!items.is_empty());
+        let Some(remaining_for_item) = items_budget
+            .checked_sub(used_bytes)
+            .and_then(|remaining| remaining.checked_sub(comma))
+        else {
+            next_session_index = Some(index);
+            required_bytes_hint = ITEMS_WRAPPER_BYTES
+                .saturating_add(used_bytes)
+                .saturating_add(comma)
+                .saturating_add(1);
+            break;
+        };
         match lookup {
-            SessionIdLookup::NotFound => items.push(field_item_error(
-                &requested,
-                None,
-                "SESSION_NOT_FOUND",
-                "Session not found.",
-                None,
-            )),
-            SessionIdLookup::Ambiguous(candidates) => items.push(json!({
-                "requestedSessionId": requested,
-                "error": {
-                    "code": "SESSION_ID_AMBIGUOUS",
-                    "message": "The sessionId prefix matches more than one session.",
-                    "details": { "candidates": candidates },
+            SessionIdLookup::NotFound => {
+                let item = field_item_error(
+                    &requested,
+                    None,
+                    "SESSION_NOT_FOUND",
+                    "Session not found.",
+                    None,
+                );
+                let item_bytes = serialized_len(&item);
+                if !try_push_fields_item(&mut items, &mut used_bytes, remaining_for_item, item) {
+                    required_bytes_hint = ITEMS_WRAPPER_BYTES
+                        .saturating_add(used_bytes)
+                        .saturating_add(comma)
+                        .saturating_add(item_bytes)
+                        .saturating_add(TRUNCATION_METADATA_RESERVE_BYTES);
+                    next_session_index = Some(index);
+                    break;
                 }
-            })),
+            }
+            SessionIdLookup::Ambiguous(candidates) => {
+                let item = json!({
+                    "requestedSessionId": requested,
+                    "error": {
+                        "code": "SESSION_ID_AMBIGUOUS",
+                        "message": "The sessionId prefix matches more than one session.",
+                        "details": { "candidates": candidates },
+                    }
+                });
+                let item_bytes = serialized_len(&item);
+                if !try_push_fields_item(&mut items, &mut used_bytes, remaining_for_item, item) {
+                    required_bytes_hint = ITEMS_WRAPPER_BYTES
+                        .saturating_add(used_bytes)
+                        .saturating_add(comma)
+                        .saturating_add(item_bytes)
+                        .saturating_add(TRUNCATION_METADATA_RESERVE_BYTES);
+                    next_session_index = Some(index);
+                    break;
+                }
+            }
             SessionIdLookup::Found(id) => {
-                let Some(Some(reference)) = reference_by_id.get(&id) else {
-                    items.push(field_item_error(
+                // Load only the current body reference; never keep all inline
+                // payloads of the batch resident at the same time.
+                let id_for_query = id.clone();
+                let reference = state
+                    .with_db(move |connection| load_body_reference(connection, &id_for_query, part))
+                    .await?;
+                let Some(reference) = reference else {
+                    let item = field_item_error(
                         &requested,
                         Some(&id),
                         "BODY_NOT_FOUND",
                         "The requested body is not captured.",
                         None,
-                    ));
+                    );
+                    let item_bytes = serialized_len(&item);
+                    if !try_push_fields_item(&mut items, &mut used_bytes, remaining_for_item, item)
+                    {
+                        required_bytes_hint = ITEMS_WRAPPER_BYTES
+                            .saturating_add(used_bytes)
+                            .saturating_add(comma)
+                            .saturating_add(item_bytes)
+                            .saturating_add(TRUNCATION_METADATA_RESERVE_BYTES);
+                        next_session_index = Some(index);
+                        break;
+                    }
                     continue;
                 };
-                let sizes = match body_sizes(&state.body_store, reference) {
+                let sizes = match body_sizes(&state.body_store, &reference) {
                     Ok(sizes) => sizes,
                     Err(error) => {
-                        items.push(field_item_error(
+                        let item = field_item_error(
                             &requested,
                             Some(&id),
                             &error.code,
                             &error.message,
                             error.details,
-                        ));
+                        );
+                        let item_bytes = serialized_len(&item);
+                        if !try_push_fields_item(
+                            &mut items,
+                            &mut used_bytes,
+                            remaining_for_item,
+                            item,
+                        ) {
+                            required_bytes_hint = ITEMS_WRAPPER_BYTES
+                                .saturating_add(used_bytes)
+                                .saturating_add(comma)
+                                .saturating_add(item_bytes)
+                                .saturating_add(TRUNCATION_METADATA_RESERVE_BYTES);
+                            next_session_index = Some(index);
+                            break;
+                        }
                         continue;
                     }
                 };
@@ -955,24 +1109,65 @@ pub async fn get_session_fields(
                     match charge_batch_scan_budget(batch_scanned_bytes, sizes.decoded_size_bytes) {
                         Ok(next_scanned) => next_scanned,
                         Err(error) => {
-                            items.push(field_item_error(
+                            let item = field_item_error(
                                 &requested,
                                 Some(&id),
                                 &error.code,
                                 &error.message,
                                 error.details,
-                            ));
+                            );
+                            let item_bytes = serialized_len(&item);
+                            if !try_push_fields_item(
+                                &mut items,
+                                &mut used_bytes,
+                                remaining_for_item,
+                                item,
+                            ) {
+                                required_bytes_hint = ITEMS_WRAPPER_BYTES
+                                    .saturating_add(used_bytes)
+                                    .saturating_add(comma)
+                                    .saturating_add(item_bytes)
+                                    .saturating_add(TRUNCATION_METADATA_RESERVE_BYTES);
+                                next_session_index = Some(index);
+                                break;
+                            }
                             continue;
                         }
                     };
 
+                // Measure the fixed item overhead (all paths missing) before
+                // extracting. The remaining room becomes the extraction budget,
+                // so a later path is omitted instead of assembling an oversized
+                // item and only then failing the whole call.
+                let placeholder_item = json!({
+                    "requestedSessionId": requested.clone(),
+                    "sessionId": id.clone(),
+                    "part": part_label(part),
+                    "values": placeholder_values.clone(),
+                });
+                let placeholder_bytes = serialized_len(&placeholder_item);
+                if remaining_for_item
+                    < placeholder_bytes.saturating_add(MIN_EXTRACTION_HEADROOM_BYTES)
+                {
+                    required_bytes_hint = ITEMS_WRAPPER_BYTES
+                        .saturating_add(used_bytes)
+                        .saturating_add(comma)
+                        .saturating_add(placeholder_bytes)
+                        .saturating_add(MIN_EXTRACTION_HEADROOM_BYTES)
+                        .saturating_add(TRUNCATION_METADATA_RESERVE_BYTES);
+                    next_session_index = Some(index);
+                    break;
+                }
+                // `match_storage_bytes` already includes a per-match margin, so
+                // pass the remaining room minus only the fixed placeholders.
+                let extraction_budget = remaining_for_item.saturating_sub(placeholder_bytes);
                 let store = state.body_store.clone();
                 let task_session_id = id.clone();
                 let task_reference = reference.clone();
                 let task_paths = json_paths.clone();
                 let task_redactor = redactor.clone();
                 let decoded_size_bytes = sizes.decoded_size_bytes;
-                match run_blocking(move || {
+                let extracted = run_blocking(move || {
                     extract_fields_from_reference(
                         &store,
                         &task_session_id,
@@ -981,35 +1176,105 @@ pub async fn get_session_fields(
                         &task_paths,
                         raw,
                         &task_redactor,
+                        extraction_budget,
                     )
                 })
-                .await
-                {
-                    Ok((values, truncated)) => {
-                        any_truncated |= truncated;
-                        items.push(json!({
+                .await;
+                // When every requested path was omitted because the remaining
+                // response budget could not hold even one value, do not emit a
+                // hollow item: stop the page here so the caller can resume with
+                // the remaining session ids and a fresh budget.
+                if let Ok((values, _)) = &extracted {
+                    if !values.is_empty()
+                        && values.iter().all(|value| {
+                            value.get("omittedByResultLimit").and_then(Value::as_bool) == Some(true)
+                        })
+                    {
+                        required_bytes_hint = ITEMS_WRAPPER_BYTES
+                            .saturating_add(used_bytes)
+                            .saturating_add(comma)
+                            .saturating_add(placeholder_bytes)
+                            .saturating_add(MIN_EXTRACTION_HEADROOM_BYTES)
+                            .saturating_add(TRUNCATION_METADATA_RESERVE_BYTES);
+                        next_session_index = Some(index);
+                        break;
+                    }
+                }
+                let (item, truncated) = match extracted {
+                    Ok((values, truncated)) => (
+                        json!({
                             "requestedSessionId": requested,
                             "sessionId": id,
                             "part": part_label(part),
                             "values": values,
-                        }));
-                    }
-                    Err(error) => items.push(field_item_error(
-                        &requested,
-                        Some(&id),
-                        &error.code,
-                        &error.message,
-                        error.details,
-                    )),
+                        }),
+                        truncated,
+                    ),
+                    Err(error) => (
+                        field_item_error(
+                            &requested,
+                            Some(&id),
+                            &error.code,
+                            &error.message,
+                            error.details,
+                        ),
+                        false,
+                    ),
+                };
+                let item_bytes = serialized_len(&item);
+                if !try_push_fields_item(&mut items, &mut used_bytes, remaining_for_item, item) {
+                    required_bytes_hint = ITEMS_WRAPPER_BYTES
+                        .saturating_add(used_bytes)
+                        .saturating_add(comma)
+                        .saturating_add(item_bytes)
+                        .saturating_add(TRUNCATION_METADATA_RESERVE_BYTES);
+                    next_session_index = Some(index);
+                    break;
                 }
+                any_truncated |= truncated;
             }
         }
     }
 
-    Ok((
-        json!({ "items": items }),
-        ToolMeta::new(any_truncated, !raw, None),
-    ))
+    let truncated_by_budget = next_session_index.is_some();
+    if truncated_by_budget && items.is_empty() {
+        return Err(ToolError::new(
+            "RESULT_TOO_LARGE",
+            "The tool result exceeds the configured Agent Access response limit. Narrow the query or request fewer fields.",
+        )
+        .with_details(json!({
+            "resultBytes": required_bytes_hint.max(max_response_bytes.saturating_add(1)),
+            "maxResponseBytes": max_response_bytes,
+            "reason": "responseBudget",
+        })));
+    }
+    let mut meta = ToolMeta::new(any_truncated || truncated_by_budget, !raw, None);
+    if truncated_by_budget {
+        meta = meta.with_truncated_reason("responseBudget");
+    } else if any_truncated {
+        meta = meta.with_truncated_reason("resultLimit");
+    }
+    let data = if let Some(next_session_index) = next_session_index {
+        json!({
+            "items": items,
+            "hasMore": true,
+            "nextSessionIndex": next_session_index,
+        })
+    } else {
+        json!({ "items": items })
+    };
+    if serialized_len(&data) > max_response_bytes {
+        return Err(ToolError::new(
+            "RESULT_TOO_LARGE",
+            "The tool result exceeds the configured Agent Access response limit. Narrow the query or request fewer fields.",
+        )
+        .with_details(json!({
+            "resultBytes": serialized_len(&data),
+            "maxResponseBytes": max_response_bytes,
+            "reason": "responseBudget",
+        })));
+    }
+    Ok((data, meta))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1189,6 +1454,7 @@ fn extract_body(
     json_paths: &[Vec<JsonPathSegment>],
     text_query: Option<&str>,
     redactor: &Redactor,
+    max_response_bytes: usize,
 ) -> Result<(Value, ToolMeta), ToolError> {
     let raw = request.redaction_mode == BodyRedactionMode::Raw;
     if text_query.is_some() && sizes.decoded_size_bytes > MAX_TEXT_QUERY_SCAN_BYTES as u64 {
@@ -1202,13 +1468,14 @@ fn extract_body(
         None
     } else {
         Some(
-            extract_json_paths(
+            extract_json_paths_with_budget(
                 store,
                 reference,
                 sizes.decoded_size_bytes,
                 json_paths,
                 raw,
                 redactor,
+                max_response_bytes.saturating_sub(SIDE_WRAPPER_RESERVE_BYTES),
             )
             .map_err(|error| add_body_error_context(error, part))?,
         )
@@ -1829,6 +2096,7 @@ fn truncate_form_value(value: &str) -> (String, bool) {
     (format!("{}…[truncated]", &value[..end]), true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_fields_from_reference(
     store: &BodyStore,
     session_id: &str,
@@ -1837,15 +2105,17 @@ fn extract_fields_from_reference(
     json_paths: &[Vec<JsonPathSegment>],
     raw: bool,
     redactor: &Redactor,
+    result_budget_bytes: usize,
 ) -> Result<(Vec<Value>, bool), ToolError> {
     let _ = session_id;
-    let extraction = extract_json_paths(
+    let extraction = extract_json_paths_with_budget(
         store,
         reference,
         decoded_size_bytes,
         json_paths,
         raw,
         redactor,
+        result_budget_bytes,
     )?;
     Ok((extraction.values, extraction.truncated))
 }

@@ -1,8 +1,10 @@
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import ErrorOutlineRoundedIcon from "@mui/icons-material/ErrorOutlineRounded";
+import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
 import { useState } from "react";
 import {
   Alert,
+  AlertTitle,
   Button,
   Chip,
   CircularProgress,
@@ -13,6 +15,10 @@ import {
   Typography,
 } from "@mui/material";
 import { coerceAppError, type CertificateStatus } from "@aiproxy/shared-types";
+import {
+  certificateTrustError,
+  resolveCertificateTrustState,
+} from "@/features/certificate-center/setup-progress.helpers";
 import { useDiagnoseCertificateSetup } from "@/features/certificate-center/use-certificate-status";
 import { SectionCard } from "@/components/shared/SectionCard";
 import { useI18n, type TranslationKey } from "@/i18n";
@@ -43,12 +49,17 @@ export function DesktopCertificateTab({
 }: Props) {
   const { t } = useI18n();
   const hasCert = !!status?.certPath;
-  const isTrusted = status?.trusted ?? false;
+  const trustState = resolveCertificateTrustState(status);
+  const trustCheckFailed = trustState === "unknown";
+  const trustError = certificateTrustError(status);
+  const isTrusted = trustState === "trusted";
   const supportsInstaller =
     status?.platform === "windows" || status?.platform === "macos" || status?.platform === "linux";
-  const showInstallButton = supportsInstaller && hasCert && !isTrusted;
+  // Unknown trust is not "not trusted": never lead with an install/trust CTA
+  // until the probe returns a definitive state (O-2).
+  const showInstallButton = supportsInstaller && hasCert && !isTrusted && !trustCheckFailed;
 
-  const activeStep = isTrusted ? 2 : hasCert ? 1 : 0;
+  const activeStep = trustCheckFailed ? -1 : isTrusted ? 2 : hasCert ? 1 : 0;
 
   return (
     <Stack spacing={2}>
@@ -118,8 +129,13 @@ export function DesktopCertificateTab({
               </StepLabel>
             </Step>
             <Step completed={isTrusted}>
-              <StepLabel sx={{ "& .MuiStepLabel-label": { fontSize: 12 } }}>
-                {t("certificatesPage.workflow.trust")}
+              <StepLabel
+                error={trustCheckFailed}
+                sx={{ "& .MuiStepLabel-label": { fontSize: 12 } }}
+              >
+                {trustCheckFailed
+                  ? t("certificatesPage.status.trustUnverified")
+                  : t("certificatesPage.workflow.trust")}
               </StepLabel>
             </Step>
             <Step completed={hasCert && isTrusted}>
@@ -128,6 +144,29 @@ export function DesktopCertificateTab({
               </StepLabel>
             </Step>
           </Stepper>
+
+          {trustCheckFailed && (
+            <Alert
+              severity="warning"
+              action={
+                <Button
+                  size="small"
+                  color="inherit"
+                  onClick={onRefresh}
+                  disabled={loading || generating || installing}
+                >
+                  {t("common.actions.retry")}
+                </Button>
+              }
+            >
+              <AlertTitle>{t("certificatesPage.status.trustCheckFailed")}</AlertTitle>
+              <Typography variant="body2">
+                {t("certificatesPage.trustCheckFailedDetail", {
+                  error: trustError ?? t("common.states.unknown"),
+                })}
+              </Typography>
+            </Alert>
+          )}
 
           {/* Status rows */}
           <Stack
@@ -165,6 +204,12 @@ export function DesktopCertificateTab({
             </Typography>
             {loading ? (
               <Chip label={t("common.states.checking")} size="small" />
+            ) : trustCheckFailed ? (
+              <Chip
+                label={t("certificatesPage.status.trustUnverified")}
+                color="warning"
+                size="small"
+              />
             ) : isTrusted ? (
               <Chip label={t("common.states.trusted")} color="success" size="small" />
             ) : (
@@ -261,6 +306,8 @@ function DiagnosticsCard() {
   const checks = data?.checks ?? [];
   const passed = checks.filter((check) => check.ok).length;
   const diagnosticError = isError && error ? coerceAppError(error).message : undefined;
+  const trustCheckFailed = data?.trustCheckFailed === true;
+  const trustError = trustCheckFailed ? (data?.trustError ?? undefined) : undefined;
 
   return (
     <SectionCard
@@ -282,6 +329,16 @@ function DiagnosticsCard() {
       }
     >
       {diagnosticError ? <Alert severity="error">{diagnosticError}</Alert> : null}
+      {trustCheckFailed ? (
+        <Alert severity="warning">
+          <AlertTitle>{t("certificatesPage.status.trustCheckFailed")}</AlertTitle>
+          <Typography variant="body2">
+            {t("certificatesPage.trustCheckFailedDetail", {
+              error: trustError ?? t("common.states.unknown"),
+            })}
+          </Typography>
+        </Alert>
+      ) : null}
       {data ? (
         <Stack spacing={1}>
           <Typography
@@ -293,8 +350,18 @@ function DiagnosticsCard() {
             {t("certificatesPage.diagnostics.summary", { passed, total: checks.length })}
           </Typography>
           {checks.map((check) => {
-            const Icon = check.ok ? CheckCircleRoundedIcon : ErrorOutlineRoundedIcon;
+            const trustUnknownCheck = check.key === "cert_trusted" && trustCheckFailed;
+            const Icon = check.ok
+              ? CheckCircleRoundedIcon
+              : trustUnknownCheck
+                ? WarningAmberRoundedIcon
+                : ErrorOutlineRoundedIcon;
             const labelKey = DIAGNOSTIC_CHECK_KEYS[check.key];
+            const label = trustUnknownCheck
+              ? t("certificatesPage.status.trustCheckFailed")
+              : labelKey
+                ? t(labelKey)
+                : check.key;
             return (
               <Stack
                 key={check.key}
@@ -305,10 +372,18 @@ function DiagnosticsCard() {
                 }}
               >
                 <Icon
-                  sx={{ fontSize: 18, mt: 0.25, color: check.ok ? "success.main" : "error.main" }}
+                  sx={{
+                    fontSize: 18,
+                    mt: 0.25,
+                    color: check.ok
+                      ? "success.main"
+                      : trustUnknownCheck
+                        ? "warning.main"
+                        : "error.main",
+                  }}
                 />
                 <Stack spacing={0.25}>
-                  <Typography variant="body2">{labelKey ? t(labelKey) : check.key}</Typography>
+                  <Typography variant="body2">{label}</Typography>
                   {check.message && !check.ok && (
                     <Typography
                       variant="caption"

@@ -46,7 +46,7 @@ AIProxy 是跨平台桌面工具（Windows / macOS / Linux），所有代码必�
 | 领域 | Windows | macOS | Linux |
 | --- | --- | --- | --- |
 | 系统代理 | 注册表 + WinINet | networksetup | gsettings / kwriteconfig6 |
-| 证书信任检测 | PowerShell + Cert store | security verify-cert | 系统 CA 目录扫描 |
+| 证书信任检测 | PowerShell + Cert store（三态：Trusted/NotTrusted/Unknown） | security verify-cert（三态） | 系统 CA 目录扫描（三态） |
 | 证书安装器 | rundll32 | Keychain Access | xdg-open |
 | 网络接口枚举 | PowerShell Get-NetIPAddress | libc getifaddrs | libc getifaddrs |
 

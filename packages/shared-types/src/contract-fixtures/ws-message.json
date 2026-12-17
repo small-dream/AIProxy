@@ -1,0 +1,11 @@
+{
+  "id": "ws-msg-1",
+  "sessionId": "session-1",
+  "direction": "serverToClient",
+  "timestamp": "2026-12-17T03:20:00Z",
+  "opcode": "text",
+  "payloadText": "{\"type\":\"tick\"}",
+  "payloadSize": 15,
+  "fin": true,
+  "truncated": false
+}

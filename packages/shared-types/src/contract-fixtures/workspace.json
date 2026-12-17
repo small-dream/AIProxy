@@ -1,0 +1,39 @@
+{
+  "id": "default",
+  "name": "Default",
+  "proxyPort": 8888,
+  "sslEnabled": true,
+  "http2Enabled": true,
+  "systemProxyEnabled": false,
+  "verifyUpstreamTls": true,
+  "tlsVerifyHosts": ["pinned.example.com"],
+  "sslBlindHosts": ["pinned.example.com"],
+  "upstreamProxy": {
+    "enabled": true,
+    "protocol": "socks5",
+    "host": "127.0.0.1",
+    "port": 7891,
+    "username": "alice",
+    "password": "s3cret",
+    "bypass": ["localhost", "*.internal"]
+  },
+  "sslProxying": {
+    "includeEnabled": true,
+    "excludeEnabled": true,
+    "include": [
+      {
+        "pattern": "api.example.com",
+        "enabled": true
+      }
+    ],
+    "exclude": [
+      {
+        "pattern": "*.tiktokv.com",
+        "enabled": true
+      }
+    ]
+  },
+  "storagePath": "/tmp/aiproxy-data",
+  "createdAt": "2026-12-17T03:00:00Z",
+  "updatedAt": "2026-12-17T04:00:00Z"
+}

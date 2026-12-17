@@ -77,6 +77,10 @@ With a message selected, the right detail panel shows:
   - **Hex**: hex dump view
 - **Copy button**: copy the current format's content to the clipboard; a **Copied** message appears only after the clipboard write succeeds, while a missing or denied clipboard shows **Copy failed**
 
+### Large frames in Hex view
+
+For large frames the Hex view is display-budgeted: it formats and renders only the first **512 KiB** (32,768 lines) inside a virtual window and shows a notice with the displayed/total line counts. The **Copy** button still copies the complete hex payload of the frame on demand; JSON and Text views are not truncated by the Hex display budget.
+
 ## Connection status
 
 The top-right of the message panel shows the current connection status:

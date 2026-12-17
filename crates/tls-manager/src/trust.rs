@@ -30,13 +30,182 @@ pub fn detect_platform() -> Platform {
     }
 }
 
-/// Check whether a certificate is trusted on the current platform.
-pub fn is_cert_trusted_on_platform(cert_path: &Path, platform: Platform) -> bool {
-    match platform {
-        Platform::Windows => is_trusted_windows(cert_path),
-        Platform::Macos => is_trusted_macos(cert_path),
-        Platform::Linux => is_trusted_linux(cert_path),
+/// Tri-state outcome of probing whether the root CA is trusted by the
+/// platform trust store.
+///
+/// A failed probe must be distinguishable from a definitive rejection:
+/// command spawn failures, non-zero exits, permission errors, unreadable
+/// trust directories and unexpected output are [`TrustStatus::Unknown`],
+/// never [`TrustStatus::NotTrusted`]. Callers must not render an explicit
+/// "not trusted" state or steer the user into re-installing the certificate
+/// for `Unknown`; they should surface `trustCheckFailed` with the reason
+/// instead (see [`TrustStatus::diagnostic`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustStatus {
+    /// The platform trust store contains the certificate.
+    Trusted,
+    /// The probe completed successfully and the certificate is not trusted.
+    NotTrusted,
+    /// Trust could not be determined; see the structured error for the reason.
+    Unknown(TrustProbeError),
+}
+
+impl TrustStatus {
+    /// Conservative boolean view: `true` only for a definitive `Trusted` result.
+    pub fn is_trusted(&self) -> bool {
+        matches!(self, TrustStatus::Trusted)
     }
+
+    /// `true` only for a definitive, successfully completed "not found" probe.
+    pub fn is_not_trusted(&self) -> bool {
+        matches!(self, TrustStatus::NotTrusted)
+    }
+
+    /// `true` when the probe failed and trust is unknown.
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, TrustStatus::Unknown(_))
+    }
+
+    /// Structured reason when the probe could not determine trust.
+    pub fn error(&self) -> Option<&TrustProbeError> {
+        match self {
+            TrustStatus::Unknown(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// Whether the certificate needs a (re)install/trust step. Only a
+    /// definitive `NotTrusted` result qualifies: an `Unknown` probe must be
+    /// retried or diagnosed instead of prompting the user to re-install a
+    /// certificate that may already be trusted.
+    pub fn requires_trust_flow(&self) -> bool {
+        self.is_not_trusted()
+    }
+
+    /// Flatten into the diagnostic shape consumed by certificate status and
+    /// diagnostic payloads (`trusted`, `trustCheckFailed`, `trustError`).
+    pub fn diagnostic(&self) -> TrustDiagnostic {
+        match self {
+            TrustStatus::Trusted => TrustDiagnostic {
+                trusted: true,
+                trust_check_failed: false,
+                trust_error: None,
+            },
+            TrustStatus::NotTrusted => TrustDiagnostic {
+                trusted: false,
+                trust_check_failed: false,
+                trust_error: None,
+            },
+            TrustStatus::Unknown(error) => TrustDiagnostic {
+                trusted: false,
+                trust_check_failed: true,
+                trust_error: Some(error.to_string()),
+            },
+        }
+    }
+
+    fn unknown(error: TrustProbeError) -> Self {
+        TrustStatus::Unknown(error)
+    }
+}
+
+/// Structured reason why a trust probe could not determine the state.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustProbeError {
+    /// Stable machine-readable category: `certificateReadFailed`,
+    /// `certificateInvalid`, `commandSpawnFailed`, `commandFailed`,
+    /// `unexpectedOutput`, `trustStoreReadFailed`, `platformUnavailable`.
+    pub kind: String,
+    /// Human-readable detail (command, exit status, stderr/stdout, path).
+    pub message: String,
+}
+
+impl TrustProbeError {
+    pub fn new(kind: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn certificate_read_failed(message: impl Into<String>) -> Self {
+        Self::new("certificateReadFailed", message)
+    }
+
+    pub fn certificate_invalid(message: impl Into<String>) -> Self {
+        Self::new("certificateInvalid", message)
+    }
+
+    pub fn command_spawn_failed(command: &str, message: impl Into<String>) -> Self {
+        Self::new(
+            "commandSpawnFailed",
+            format!("{command}: {}", message.into()),
+        )
+    }
+
+    pub fn command_failed(command: &str, message: impl Into<String>) -> Self {
+        Self::new("commandFailed", format!("{command}: {}", message.into()))
+    }
+
+    pub fn unexpected_output(command: &str, message: impl Into<String>) -> Self {
+        Self::new("unexpectedOutput", format!("{command}: {}", message.into()))
+    }
+
+    pub fn trust_store_read_failed(message: impl Into<String>) -> Self {
+        Self::new("trustStoreReadFailed", message)
+    }
+
+    pub fn platform_unavailable(platform: Platform) -> Self {
+        Self::new(
+            "platformUnavailable",
+            format!("{platform} trust probe is not available in this build"),
+        )
+    }
+}
+
+impl std::fmt::Display for TrustProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Flat, serializable trust diagnostic shape. Fields serialize to `trusted`,
+/// `trustCheckFailed` and `trustError` (camelCase) — the contract certificate
+/// status and diagnostics should expose so the UI can distinguish a definitive
+/// "not trusted" from "could not verify trust".
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustDiagnostic {
+    pub trusted: bool,
+    pub trust_check_failed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_error: Option<String>,
+}
+
+/// Probe the platform trust store and return the tri-state result.
+///
+/// New call sites that render a diagnosis or drive an install prompt must use
+/// this (or [`TrustStatus::diagnostic`]) instead of the legacy boolean shim
+/// [`is_cert_trusted_on_platform`], which necessarily folds `Unknown` into
+/// `false`.
+pub fn probe_cert_trust_on_platform(cert_path: &Path, platform: Platform) -> TrustStatus {
+    match platform {
+        Platform::Windows => probe_cert_trust_windows(cert_path),
+        Platform::Macos => probe_cert_trust_macos(cert_path),
+        Platform::Linux => probe_cert_trust_linux(cert_path),
+    }
+}
+
+/// Legacy boolean view of [`probe_cert_trust_on_platform`].
+///
+/// `false` here conflates [`TrustStatus::NotTrusted`] with
+/// [`TrustStatus::Unknown`] (the probe failed). It is kept only so existing
+/// callers keep compiling; any caller that shows trust guidance or drives an
+/// install prompt should migrate to the tri-state probe so a failed probe is
+/// reported as `trustCheckFailed` with a reason instead of "not trusted".
+pub fn is_cert_trusted_on_platform(cert_path: &Path, platform: Platform) -> bool {
+    probe_cert_trust_on_platform(cert_path, platform).is_trusted()
 }
 
 /// Stable identifiers for the trust stores a removal attempt touches. The
@@ -132,48 +301,51 @@ param([string]$Thumbprint)
 if ([string]::IsNullOrWhiteSpace($Thumbprint)) { throw 'Thumbprint is required' }
 $ErrorActionPreference = 'Stop'
 $normalized = ($Thumbprint -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
+if ($normalized.Length -ne 40) { throw 'Thumbprint must be 40 hex characters' }
+$failures = @()
 
-foreach ($location in @('CurrentUser', 'LocalMachine')) {
-  try {
-    $certPath = "Cert:\$location\Root\$normalized"
-    if (Test-Path -LiteralPath $certPath) {
-      'True'
-      exit 0
-    }
-  } catch {}
-}
-
-$storeName = [System.Security.Cryptography.X509Certificates.StoreName]::Root
-foreach ($locationName in @('CurrentUser', 'LocalMachine')) {
+$locations = @(
+  [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser,
+  [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine
+)
+foreach ($storeLocation in $locations) {
+  $locationName = $storeLocation.ToString()
   $store = $null
   try {
-    $storeLocation = [System.Enum]::Parse(
-      [System.Security.Cryptography.X509Certificates.StoreLocation],
-      $locationName
-    )
     $store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
-      $storeName,
+      [System.Security.Cryptography.X509Certificates.StoreName]::Root,
       $storeLocation
     )
     $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
-    $matches = $store.Certificates.Find(
+    $found = $store.Certificates.Find(
       [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,
       $normalized,
       $false
     )
-    if ($matches.Count -gt 0) {
-      'True'
+    if ($found.Count -gt 0) {
+      'Trusted'
       exit 0
     }
   } catch {
+    $failures += ('{0}: {1}' -f $locationName, $_.Exception.Message)
   } finally {
     if ($null -ne $store) {
-      $store.Close()
+      try {
+        $store.Close()
+      } catch {
+        $failures += ('{0} close: {1}' -f $locationName, $_.Exception.Message)
+      }
     }
   }
 }
 
-'False'
+if ($failures.Count -gt 0) {
+  [Console]::Error.WriteLine(($failures -join '; '))
+  'Unknown'
+  exit 2
+}
+'NotTrusted'
+exit 0
 "#;
     windows_ps_script_block_command(script, &[thumbprint])
 }
@@ -221,61 +393,197 @@ try {
     windows_ps_script_block_command(script, &[thumbprint, location])
 }
 
-#[cfg(target_os = "windows")]
-fn is_trusted_windows(cert_path: &Path) -> bool {
-    use aiproxy_sys_util::CommandExt;
-    use std::process::Command;
+/// Output of a trust-probe subprocess normalized for classification. Kept
+/// free of OS process types so the classifiers and failure-injection tests can
+/// run on every platform (`#[cfg(test)]` included).
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrustCommandOutput {
+    status_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
 
+/// Injectable command runner used by the trust probes. It returns an error
+/// only when spawning the command itself failed; a spawned command that exited
+/// non-zero is a successful call with `status_code != Some(0)`.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+type TrustCommandRunner<'a> =
+    dyn FnMut(&str, &[std::ffi::OsString]) -> Result<TrustCommandOutput, String> + 'a;
+
+/// Render a concise, user/log-friendly description of a failed subprocess:
+/// exit code plus the most relevant captured stream (stderr preferred, stdout
+/// as a fallback), bounded so diagnostics stay readable.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn describe_command_failure(status_code: Option<i32>, stdout: &str, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    let stdout = stdout.trim();
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        "no output captured"
+    };
+    let bounded: String = detail.chars().take(512).collect();
+    format!("exit code {status_code:?}: {bounded}")
+}
+
+/// The Windows trust-check invocation: the PowerShell block and its bound
+/// thumbprint argument.
+#[cfg(any(target_os = "windows", test))]
+fn windows_trust_check_invocation(thumbprint: &str) -> (&'static str, Vec<std::ffi::OsString>) {
+    (
+        "powershell",
+        vec![
+            std::ffi::OsString::from("-NoProfile"),
+            std::ffi::OsString::from("-NonInteractive"),
+            std::ffi::OsString::from("-Command"),
+            std::ffi::OsString::from(windows_trust_check_command(thumbprint)),
+        ],
+    )
+}
+
+/// Classify the result of the Windows trust-check script. The script prints
+/// exactly one token: `Trusted` (found in either Root store), `NotTrusted`
+/// (both stores were read successfully and the thumbprint is absent), or
+/// `Unknown` with exit code 2 when a store could not be read. Any spawn/exit/
+/// output anomaly is `Unknown`, never `NotTrusted` (O-2).
+#[cfg(any(target_os = "windows", test))]
+fn classify_windows_trust_check(
+    status_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> TrustStatus {
+    let tokens: Vec<&str> = stdout
+        .lines()
+        // Tolerate CRLF and a UTF-8 BOM that Windows PowerShell may prepend
+        // when stdout is redirected.
+        .map(|line| line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
+        .filter(|line| !line.is_empty())
+        .collect();
+    if status_code == Some(0) {
+        if tokens
+            .iter()
+            .any(|line| line.eq_ignore_ascii_case("Trusted"))
+        {
+            return TrustStatus::Trusted;
+        }
+        if tokens
+            .iter()
+            .any(|line| line.eq_ignore_ascii_case("NotTrusted"))
+        {
+            return TrustStatus::NotTrusted;
+        }
+        return TrustStatus::unknown(TrustProbeError::unexpected_output(
+            "powershell trust check",
+            format!(
+                "expected 'Trusted' or 'NotTrusted' but got {:?} (stderr: {:?})",
+                stdout.trim(),
+                stderr.trim()
+            ),
+        ));
+    }
+    TrustStatus::unknown(TrustProbeError::command_failed(
+        "powershell trust check",
+        describe_command_failure(status_code, stdout, stderr),
+    ))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn log_windows_trust_probe_result(
+    status: &TrustStatus,
+    thumbprint: &str,
+    output: &TrustCommandOutput,
+) {
+    match status {
+        TrustStatus::Trusted => tracing::debug!(
+            event = "windows_cert_trust_check_result",
+            outcome = "trusted",
+            thumbprint,
+            "windows_cert_trust_check_result"
+        ),
+        TrustStatus::NotTrusted => tracing::debug!(
+            event = "windows_cert_trust_check_result",
+            outcome = "not_trusted",
+            thumbprint,
+            "windows_cert_trust_check_result"
+        ),
+        TrustStatus::Unknown(error) => tracing::warn!(
+            event = "windows_cert_trust_check_failed",
+            thumbprint,
+            kind = %error.kind,
+            error = %error.message,
+            status = ?output.status_code,
+            stderr = %output.stderr.trim(),
+            "windows_cert_trust_check_failed"
+        ),
+    }
+}
+
+/// Probe via an injectable command runner. Tests use this on every platform to
+/// inject spawn failures, non-zero exits and unexpected output without
+/// touching the real certificate store.
+#[cfg(any(target_os = "windows", test))]
+fn probe_windows_trust_with_runner(
+    cert_path: &Path,
+    runner: &mut TrustCommandRunner<'_>,
+) -> TrustStatus {
     let thumbprint = match certificate_sha1_thumbprint(cert_path) {
         Ok(thumbprint) => thumbprint,
         Err(error) => {
             tracing::warn!(
                 event = "windows_cert_trust_thumbprint_failed",
                 path = %cert_path.to_string_lossy(),
-                error,
+                error = %error,
                 "windows_cert_trust_thumbprint_failed"
             );
-            return false;
+            return TrustStatus::unknown(TrustProbeError::certificate_read_failed(error));
         }
     };
 
-    let command = windows_trust_check_command(&thumbprint);
-
-    let output = match Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
-        .no_window()
-        .output()
-    {
-        Ok(o) => o,
+    let (program, args) = windows_trust_check_invocation(&thumbprint);
+    match runner(program, &args) {
+        Ok(output) => {
+            let status =
+                classify_windows_trust_check(output.status_code, &output.stdout, &output.stderr);
+            log_windows_trust_probe_result(&status, &thumbprint, &output);
+            status
+        }
         Err(error) => {
             tracing::warn!(
                 event = "windows_cert_trust_check_spawn_failed",
                 error = %error,
                 "windows_cert_trust_check_spawn_failed"
             );
-            return false;
+            TrustStatus::unknown(TrustProbeError::command_spawn_failed("powershell", error))
         }
-    };
-
-    if !output.status.success() {
-        tracing::warn!(
-            event = "windows_cert_trust_check_failed",
-            thumbprint,
-            status = ?output.status.code(),
-            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
-            "windows_cert_trust_check_failed"
-        );
-        return false;
     }
+}
 
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| line.trim().eq_ignore_ascii_case("True"))
+#[cfg(target_os = "windows")]
+fn probe_cert_trust_windows(cert_path: &Path) -> TrustStatus {
+    use aiproxy_sys_util::CommandExt;
+    use std::process::Command;
+
+    let mut runner = |program: &str, args: &[std::ffi::OsString]| {
+        let output = Command::new(program)
+            .args(args)
+            .no_window()
+            .output()
+            .map_err(|error| format!("failed to spawn {program}: {error}"))?;
+        Ok(TrustCommandOutput {
+            status_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    };
+    probe_windows_trust_with_runner(cert_path, &mut runner)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn is_trusted_windows(_cert_path: &Path) -> bool {
-    false
+fn probe_cert_trust_windows(_cert_path: &Path) -> TrustStatus {
+    TrustStatus::unknown(TrustProbeError::platform_unavailable(Platform::Windows))
 }
 
 /// Remove the certificate from the two Windows Root stores via PowerShell.
@@ -358,50 +666,117 @@ fn remove_cert_trust_windows(_cert_path: &Path) -> TrustRemovalReport {
     TrustRemovalReport::default()
 }
 
-#[cfg(target_os = "macos")]
-fn is_trusted_macos(cert_path: &Path) -> bool {
-    use std::process::Command;
+/// Classify a `/usr/bin/security verify-cert` result.
+///
+/// `verify-cert` exits zero for a trusted certificate. A trust-evaluation
+/// rejection (for example `Cert Verify Result: CSSMERR_TP_NOT_TRUSTED`,
+/// expired or revoked chain errors) is a definitive `NotTrusted`. Any other
+/// non-zero exit (usage error, unreadable keychain, malformed arguments,
+/// unknown failure) is `Unknown` — it must not be reported as an explicit
+/// "not trusted" (O-2). Spawn failures are handled by the caller.
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_verify_cert(status_code: Option<i32>, stdout: &str, stderr: &str) -> TrustStatus {
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+    let rejected = is_macos_trust_rejection(&lower);
+    if status_code == Some(0) {
+        if rejected {
+            // `security` signalled success but the output names a rejection:
+            // trust the explicit rejection text over the exit code.
+            tracing::warn!(
+                event = "macos_cert_trust_check_unexpected_rejection",
+                stdout = %stdout.trim(),
+                stderr = %stderr.trim(),
+                "macos_cert_trust_check_unexpected_rejection"
+            );
+            return TrustStatus::NotTrusted;
+        }
+        return TrustStatus::Trusted;
+    }
+    if rejected {
+        tracing::debug!(
+            event = "macos_cert_trust_check_result",
+            outcome = "not_trusted",
+            status = ?status_code,
+            stderr = %stderr.trim(),
+            "macos_cert_trust_check_result"
+        );
+        return TrustStatus::NotTrusted;
+    }
+    tracing::warn!(
+        event = "macos_cert_trust_check_failed",
+        status = ?status_code,
+        stdout = %stdout.trim(),
+        stderr = %stderr.trim(),
+        "macos_cert_trust_check_failed"
+    );
+    TrustStatus::unknown(TrustProbeError::command_failed(
+        "security verify-cert",
+        describe_command_failure(status_code, stdout, stderr),
+    ))
+}
 
-    let output = match Command::new("/usr/bin/security")
-        .args(["verify-cert", "-c"])
-        .arg(cert_path)
-        .output()
-    {
-        Ok(output) => output,
+/// Whether the combined output of `security verify-cert` names an explicit
+/// certificate trust rejection rather than a tool/permission failure.
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_trust_rejection(lower_combined: &str) -> bool {
+    lower_combined.contains("cssmerr_tp_")
+        || lower_combined.contains("certificate verification failed")
+        || lower_combined.contains("certificate verification unsuccessful")
+        || lower_combined.contains("not trusted")
+}
+
+/// Probe via an injectable command runner; see the Windows equivalent.
+#[cfg(any(target_os = "macos", test))]
+fn probe_macos_trust_with_runner(
+    cert_path: &Path,
+    runner: &mut TrustCommandRunner<'_>,
+) -> TrustStatus {
+    let args = vec![
+        std::ffi::OsString::from("verify-cert"),
+        std::ffi::OsString::from("-c"),
+        cert_path.as_os_str().to_os_string(),
+    ];
+    match runner("/usr/bin/security", &args) {
+        Ok(output) => {
+            classify_macos_verify_cert(output.status_code, &output.stdout, &output.stderr)
+        }
         Err(error) => {
             // Mirror the Windows check: a failed spawn (Gatekeeper/EDR
             // blocking /usr/bin/security, missing binary) must leave a log
-            // trail — otherwise the UI just says "not trusted" with no
-            // diagnostic when the user believes the cert is installed
-            // (review M-4).
+            // trail and surface as Unknown instead of "not trusted" (M-4/O-2).
             tracing::warn!(
                 event = "macos_cert_trust_check_spawn_failed",
                 error = %error,
                 "macos_cert_trust_check_spawn_failed"
             );
-            return false;
+            TrustStatus::unknown(TrustProbeError::command_spawn_failed(
+                "/usr/bin/security",
+                error,
+            ))
         }
-    };
-
-    if !output.status.success() {
-        // verify-cert's stderr names the rejection reason (untrusted root,
-        // expired, policy mismatch). Aligned with the Windows check, which
-        // logs the equivalent outcome at warn.
-        tracing::warn!(
-            event = "macos_cert_trust_check_failed",
-            status = ?output.status.code(),
-            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
-            "macos_cert_trust_check_failed"
-        );
-        return false;
     }
+}
 
-    true
+#[cfg(target_os = "macos")]
+fn probe_cert_trust_macos(cert_path: &Path) -> TrustStatus {
+    let mut runner = |program: &str, args: &[std::ffi::OsString]| {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|error| format!("failed to spawn {program}: {error}"))?;
+        Ok(TrustCommandOutput {
+            status_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    };
+    probe_macos_trust_with_runner(cert_path, &mut runner)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn is_trusted_macos(_cert_path: &Path) -> bool {
-    false
+fn probe_cert_trust_macos(_cert_path: &Path) -> TrustStatus {
+    TrustStatus::unknown(TrustProbeError::platform_unavailable(Platform::Macos))
 }
 
 /// Run `security <args>` and classify the outcome for the removal report.
@@ -500,14 +875,140 @@ fn remove_cert_trust_macos(_cert_path: &Path) -> TrustRemovalReport {
     TrustRemovalReport::default()
 }
 
-#[cfg(target_os = "linux")]
-fn is_trusted_linux(cert_path: &Path) -> bool {
-    let cert_pem = match std::fs::read_to_string(cert_path) {
+/// Source anchor directories: certificates pending `update-ca-certificates` /
+/// `update-ca-trust` (Debian/Ubuntu and RHEL/Fedora respectively).
+#[cfg(any(target_os = "linux", test))]
+const LINUX_TRUST_ANCHOR_DIRS: &[&str] = &[
+    "/usr/local/share/ca-certificates/",
+    "/etc/pki/ca-trust/source/anchors/",
+];
+
+/// The live trust store directory: after `update-ca-certificates`, certs are
+/// installed here as subject-hash-named files (e.g. `a1b2c3d4.0`) with no
+/// friendly extension. Checking only the source dirs missed certs that were
+/// already installed (source .crt may be removed/renamed post-update), so the
+/// UI reported "not trusted" even after a successful install (M5).
+#[cfg(any(target_os = "linux", test))]
+const LINUX_TRUST_LIVE_DIR: &str = "/etc/ssl/certs/";
+
+/// Filesystem seam for the Linux trust-store scan. The production
+/// implementation reads the real system directories; tests inject synthetic
+/// certs and permission/I/O failures so the decision logic is exercised on
+/// platforms without those directories too.
+#[cfg(any(target_os = "linux", test))]
+trait LinuxTrustFs {
+    fn read_cert_file(&self, path: &Path) -> std::io::Result<String>;
+    fn read_dir_entries(&self, dir: &Path) -> std::io::Result<Vec<std::path::PathBuf>>;
+    fn is_dir(&self, path: &Path) -> bool;
+    fn read_store_file(&self, path: &Path) -> std::io::Result<String>;
+}
+
+/// Errors that mean "this entry is simply not a readable PEM anchor" rather
+/// than "the trust store could not be inspected": vanished/dangling entries
+/// (`NotFound`) and non-UTF-8 or binary files (`InvalidData`) are skipped, as
+/// the previous implementation effectively did. Permission and other I/O
+/// errors are reported as probe failures instead of being folded into
+/// "not trusted".
+#[cfg(any(target_os = "linux", test))]
+fn is_skippable_linux_store_read_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+    )
+}
+
+/// Scan one trust-store directory. Returns `true` on a fingerprint match;
+/// otherwise records any read failure in `read_errors` (which the caller turns
+/// into `Unknown` when no directory matched) and returns `false`. A missing
+/// directory is normal (distros ship only a subset of anchors) and is not an
+/// error.
+#[cfg(any(target_os = "linux", test))]
+fn linux_trust_dir_contains_target(
+    fs: &dyn LinuxTrustFs,
+    dir: &str,
+    require_cert_ext: bool,
+    target_fingerprints: &[String],
+    read_errors: &mut Vec<String>,
+) -> bool {
+    let entries = match fs.read_dir_entries(Path::new(dir)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(
+                event = "linux_cert_trust_dir_missing",
+                dir,
+                "linux_cert_trust_dir_missing"
+            );
+            return false;
+        }
+        Err(error) => {
+            // A readable-in-principle trust directory that cannot be listed
+            // (permissions, I/O error) must not silently report "not trusted"
+            // (review M-4/O-2).
+            tracing::warn!(
+                event = "linux_cert_trust_dir_read_failed",
+                dir,
+                error = %error,
+                "linux_cert_trust_dir_read_failed"
+            );
+            read_errors.push(format!("read directory {dir}: {error}"));
+            return false;
+        }
+    };
+
+    for path in entries {
+        if require_cert_ext {
+            if let Some(ext) = path.extension() {
+                let ext_lower = ext.to_string_lossy().to_ascii_lowercase();
+                if ext_lower != "crt" && ext_lower != "pem" && ext_lower != "cer" {
+                    continue;
+                }
+            }
+        }
+        // `/etc/ssl/certs` may contain directory symlinks (e.g. `java`); they
+        // are not certificate anchors and reading them would fail with EISDIR.
+        if fs.is_dir(&path) {
+            continue;
+        }
+        match fs.read_store_file(&path) {
+            Ok(other_pem) => {
+                // Other files may also be bundles; compare every cert in the
+                // store file against every target fingerprint.
+                let other_fingerprints = pem_sha1_fingerprints(&other_pem);
+                if other_fingerprints
+                    .iter()
+                    .any(|fingerprint| target_fingerprints.contains(fingerprint))
+                {
+                    return true;
+                }
+            }
+            Err(error) if is_skippable_linux_store_read_error(&error) => {}
+            Err(error) => {
+                tracing::warn!(
+                    event = "linux_cert_trust_store_entry_read_failed",
+                    path = %path.to_string_lossy(),
+                    error = %error,
+                    "linux_cert_trust_store_entry_read_failed"
+                );
+                read_errors.push(format!(
+                    "read trust store entry {}: {error}",
+                    path.to_string_lossy()
+                ));
+            }
+        }
+    }
+    false
+}
+
+/// Probe the Linux system CA directories via the injectable filesystem seam.
+#[cfg(any(target_os = "linux", test))]
+fn probe_linux_trust_with(cert_path: &Path, fs: &dyn LinuxTrustFs) -> TrustStatus {
+    let cert_pem = match fs.read_cert_file(cert_path) {
         Ok(pem) => pem,
         Err(error) => {
             // A missing cert file is the normal pre-generation state; other
             // failures (permissions, a file locked by AV) deserve a trail so
-            // "not trusted" is diagnosable (review M-4).
+            // "not trusted" is diagnosable (review M-4). Either way the probe
+            // cannot compare fingerprints, so the state is Unknown.
             if error.kind() == std::io::ErrorKind::NotFound {
                 tracing::debug!(
                     event = "linux_cert_trust_read_missing",
@@ -522,7 +1023,10 @@ fn is_trusted_linux(cert_path: &Path) -> bool {
                     "linux_cert_trust_read_failed"
                 );
             }
-            return false;
+            return TrustStatus::unknown(TrustProbeError::certificate_read_failed(format!(
+                "failed to read certificate {}: {error}",
+                cert_path.to_string_lossy()
+            )));
         }
     };
 
@@ -535,82 +1039,88 @@ fn is_trusted_linux(cert_path: &Path) -> bool {
     // any certificate in any trust-store directory.
     let target_fingerprints = pem_sha1_fingerprints(&cert_pem);
     if target_fingerprints.is_empty() {
-        return false;
+        tracing::warn!(
+            event = "linux_cert_trust_certificate_invalid",
+            path = %cert_path.to_string_lossy(),
+            "linux_cert_trust_certificate_invalid"
+        );
+        return TrustStatus::unknown(TrustProbeError::certificate_invalid(
+            "failed to decode certificate PEM: no CERTIFICATE block found",
+        ));
     }
 
-    // Source anchor directories: certificates pending `update-ca-certificates` /
-    // `update-ca-trust` (Debian/Ubuntu and RHEL/Fedora respectively).
-    let source_dirs: &[&str] = &[
-        "/usr/local/share/ca-certificates/",
-        "/etc/pki/ca-trust/source/anchors/",
-    ];
-    // The live trust store directory: after `update-ca-certificates`, certs are
-    // installed here as subject-hash-named files (e.g. `a1b2c3d4.0`) with no
-    // friendly extension. Checking only the source dirs missed certs that were
-    // already installed (source .crt may be removed/renamed post-update), so the
-    // UI reported "not trusted" even after a successful install (M5).
-    let live_dir: &str = "/etc/ssl/certs/";
-
-    let check_dir = |dir: &str, require_cert_ext: bool| -> bool {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            // Distros ship only a subset of these directories (Debian lacks
-            // the RHEL anchor dir and vice versa); absence is normal, not a
-            // trust-check failure.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                tracing::debug!(
-                    event = "linux_cert_trust_dir_missing",
-                    dir,
-                    "linux_cert_trust_dir_missing"
-                );
-                return false;
-            }
-            Err(error) => {
-                // A readable-in-principle trust directory that cannot be
-                // listed (permissions, I/O error) previously made the whole
-                // check silently report "not trusted" (review M-4).
-                tracing::warn!(
-                    event = "linux_cert_trust_dir_read_failed",
-                    dir,
-                    error = %error,
-                    "linux_cert_trust_dir_read_failed"
-                );
-                return false;
-            }
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if require_cert_ext {
-                if let Some(ext) = path.extension() {
-                    let ext_lower = ext.to_string_lossy().to_ascii_lowercase();
-                    if ext_lower != "crt" && ext_lower != "pem" && ext_lower != "cer" {
-                        continue;
-                    }
-                }
-            }
-            if let Ok(other_pem) = std::fs::read_to_string(&path) {
-                // Other files may also be bundles; compare every cert in the
-                // store file against every target fingerprint.
-                let other_fingerprints = pem_sha1_fingerprints(&other_pem);
-                if other_fingerprints
-                    .iter()
-                    .any(|fp| target_fingerprints.contains(fp))
-                {
-                    return true;
-                }
-            }
+    let mut read_errors: Vec<String> = Vec::new();
+    let mut dirs: Vec<(&str, bool)> = LINUX_TRUST_ANCHOR_DIRS
+        .iter()
+        .map(|dir| (*dir, true))
+        .collect();
+    dirs.push((LINUX_TRUST_LIVE_DIR, false));
+    for (dir, require_cert_ext) in dirs {
+        if linux_trust_dir_contains_target(
+            fs,
+            dir,
+            require_cert_ext,
+            &target_fingerprints,
+            &mut read_errors,
+        ) {
+            tracing::debug!(
+                event = "linux_cert_trust_check_result",
+                outcome = "trusted",
+                dir,
+                "linux_cert_trust_check_result"
+            );
+            return TrustStatus::Trusted;
         }
-        false
-    };
-
-    if source_dirs.iter().any(|dir| check_dir(dir, true)) {
-        return true;
-    }
-    if check_dir(live_dir, false) {
-        return true;
     }
 
-    false
+    if read_errors.is_empty() {
+        tracing::debug!(
+            event = "linux_cert_trust_check_result",
+            outcome = "not_trusted",
+            "linux_cert_trust_check_result"
+        );
+        TrustStatus::NotTrusted
+    } else {
+        tracing::warn!(
+            event = "linux_cert_trust_check_failed",
+            errors = %read_errors.join("; "),
+            "linux_cert_trust_check_failed"
+        );
+        TrustStatus::unknown(TrustProbeError::trust_store_read_failed(
+            read_errors.join("; "),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SystemLinuxTrustFs;
+
+#[cfg(target_os = "linux")]
+impl LinuxTrustFs for SystemLinuxTrustFs {
+    fn read_cert_file(&self, path: &Path) -> std::io::Result<String> {
+        std::fs::read_to_string(path)
+    }
+
+    fn read_dir_entries(&self, dir: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            entries.push(entry?.path());
+        }
+        Ok(entries)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn read_store_file(&self, path: &Path) -> std::io::Result<String> {
+        std::fs::read_to_string(path)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_cert_trust_linux(cert_path: &Path) -> TrustStatus {
+    probe_linux_trust_with(cert_path, &SystemLinuxTrustFs)
 }
 
 /// Split a PEM blob into individual `BEGIN/END CERTIFICATE` blocks and return
@@ -683,8 +1193,8 @@ fn pem_sha1_fingerprints(pem: &str) -> Vec<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn is_trusted_linux(_cert_path: &Path) -> bool {
-    false
+fn probe_cert_trust_linux(_cert_path: &Path) -> TrustStatus {
+    TrustStatus::unknown(TrustProbeError::platform_unavailable(Platform::Linux))
 }
 
 /// Arguments for the CA store refresh tool on the REMOVAL path. Debian/Ubuntu's
@@ -1085,5 +1595,554 @@ mod tests {
         assert_eq!(single_b.len(), 1);
         assert!(bundle_fps.contains(&single_a[0]));
         assert!(bundle_fps.contains(&single_b[0]));
+    }
+
+    // ---------------------------------------------------------------------
+    // O-2: tri-state trust probe. A failed / non-zero / permission-denied /
+    // unexpected-output probe is Unknown with a structured reason and is
+    // never folded into a definitive NotTrusted.
+    // ---------------------------------------------------------------------
+
+    fn temp_cert_path(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "aiproxy-trust-{label}-{}-{nanos}.pem",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn trust_status_requires_trust_flow_only_for_definitive_not_trusted() {
+        assert!(!TrustStatus::Trusted.requires_trust_flow());
+        assert!(TrustStatus::NotTrusted.requires_trust_flow());
+        let unknown = TrustStatus::Unknown(TrustProbeError::command_failed(
+            "powershell trust check",
+            "exit code Some(5): access denied",
+        ));
+        assert!(
+            !unknown.requires_trust_flow(),
+            "an Unknown probe must not steer the user into re-installing the certificate"
+        );
+        assert!(unknown.is_unknown());
+        assert!(!unknown.is_not_trusted());
+        assert!(!unknown.is_trusted());
+    }
+
+    #[test]
+    fn trust_diagnostic_serializes_trust_check_failed_and_reason() {
+        let unknown = TrustStatus::Unknown(TrustProbeError::command_spawn_failed(
+            "powershell",
+            "spawn blocked by EDR",
+        ));
+        let json = serde_json::to_value(unknown.diagnostic()).unwrap();
+        assert_eq!(json["trusted"], false);
+        assert_eq!(json["trustCheckFailed"], true);
+        assert_eq!(
+            json["trustError"],
+            "powershell: spawn blocked by EDR".to_string()
+        );
+
+        let not_trusted = TrustStatus::NotTrusted.diagnostic();
+        assert!(!not_trusted.trusted);
+        assert!(!not_trusted.trust_check_failed);
+        assert!(not_trusted.trust_error.is_none());
+        assert!(TrustStatus::NotTrusted.requires_trust_flow());
+
+        let trusted = TrustStatus::Trusted.diagnostic();
+        assert!(trusted.trusted);
+        assert!(!trusted.trust_check_failed);
+        assert!(trusted.trust_error.is_none());
+    }
+
+    #[test]
+    fn windows_trust_script_has_no_empty_catch_and_emits_tri_state_tokens() {
+        let command = windows_trust_check_command("ABCDEF0123456789");
+        assert!(command.contains("'Trusted'"), "got: {command}");
+        assert!(command.contains("'NotTrusted'"), "got: {command}");
+        assert!(command.contains("'Unknown'"), "got: {command}");
+        assert!(
+            command.contains("[Console]::Error.WriteLine"),
+            "got: {command}"
+        );
+        // PowerShell strips embedded double quotes from `-Command` text on
+        // Windows, so the script must stick to single-quoted literals.
+        assert!(
+            !command.contains('"'),
+            "trust-check script must not rely on double-quoted literals: {command}"
+        );
+        assert!(
+            !command.contains("catch {}") && !command.contains("catch {\n}"),
+            "platform script must not swallow errors with an empty catch: {command}"
+        );
+        // Every `catch` block must record the failure; the closest catch is
+        // followed by an append to `$failures`.
+        let mut rest = command.as_str();
+        while let Some(index) = rest.find("catch {") {
+            let after = &rest[index + "catch {".len()..];
+            let block: String = after.chars().take(160).collect();
+            assert!(
+                block.contains("$failures +="),
+                "catch block must record the failure: {block}"
+            );
+            rest = after;
+        }
+    }
+
+    #[test]
+    fn windows_classifier_maps_success_tokens_and_failures() {
+        assert!(classify_windows_trust_check(Some(0), "Trusted\n", "").is_trusted());
+        assert!(classify_windows_trust_check(Some(0), "\u{feff}Trusted\r\n", "").is_trusted());
+        assert!(classify_windows_trust_check(Some(0), "NotTrusted\n", "").is_not_trusted());
+
+        let non_zero =
+            classify_windows_trust_check(Some(2), "Unknown\n", "LocalMachine: Access is denied");
+        assert!(non_zero.is_unknown(), "got {non_zero:?}");
+        let error = non_zero.error().unwrap();
+        assert_eq!(error.kind, "commandFailed");
+        assert!(error.message.contains("Access is denied"), "got {error}");
+        assert!(error.message.contains("Some(2)"), "got {error}");
+
+        let killed = classify_windows_trust_check(None, "", "terminated");
+        assert!(killed.is_unknown());
+        assert_eq!(killed.error().unwrap().kind, "commandFailed");
+
+        let garbage = classify_windows_trust_check(Some(0), "yes\n", "");
+        assert!(garbage.is_unknown(), "got {garbage:?}");
+        assert_eq!(garbage.error().unwrap().kind, "unexpectedOutput");
+        assert!(
+            garbage.error().unwrap().message.contains("yes"),
+            "unexpected-output reason should include captured stdout: {:?}",
+            garbage.error().unwrap()
+        );
+
+        // The old script printed True/False; that legacy output must not be
+        // mistaken for either definitive state after the switch.
+        let legacy = classify_windows_trust_check(Some(0), "False\n", "");
+        assert!(legacy.is_unknown(), "got {legacy:?}");
+        assert_eq!(legacy.error().unwrap().kind, "unexpectedOutput");
+    }
+
+    #[test]
+    fn windows_probe_runner_failure_injection_is_unknown() {
+        let cert = crate::RootCaPair::generate().unwrap();
+        let path = temp_cert_path("windows-spawn-fail");
+        std::fs::write(&path, cert.cert_pem()).unwrap();
+
+        // Spawn failure (PowerShell blocked / missing) is Unknown.
+        let mut spawn_fail =
+            |_program: &str, _args: &[std::ffi::OsString]| Err("spawn blocked by EDR".to_string());
+        let status = probe_windows_trust_with_runner(&path, &mut spawn_fail);
+        assert!(status.is_unknown(), "got {status:?}");
+        assert_eq!(status.error().unwrap().kind, "commandSpawnFailed");
+        assert!(status
+            .error()
+            .unwrap()
+            .message
+            .contains("spawn blocked by EDR"));
+
+        // Non-zero exit (store open failure, execution policy, ...) is Unknown.
+        let mut exit_fail = |_program: &str, _args: &[std::ffi::OsString]| {
+            Ok(TrustCommandOutput {
+                status_code: Some(1),
+                stdout: String::new(),
+                stderr: "Access is denied".to_string(),
+            })
+        };
+        let status = probe_windows_trust_with_runner(&path, &mut exit_fail);
+        assert!(status.is_unknown(), "got {status:?}");
+        assert_eq!(status.error().unwrap().kind, "commandFailed");
+        assert!(status.error().unwrap().message.contains("Access is denied"));
+
+        // Unexpected stdout on a zero exit is Unknown.
+        let mut unexpected = |_program: &str, _args: &[std::ffi::OsString]| {
+            Ok(TrustCommandOutput {
+                status_code: Some(0),
+                stdout: "False\n".to_string(),
+                stderr: String::new(),
+            })
+        };
+        let status = probe_windows_trust_with_runner(&path, &mut unexpected);
+        assert!(status.is_unknown(), "got {status:?}");
+        assert_eq!(status.error().unwrap().kind, "unexpectedOutput");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn windows_probe_passes_script_block_and_maps_definitive_results() {
+        let cert = crate::RootCaPair::generate().unwrap();
+        let path = temp_cert_path("windows-result");
+        std::fs::write(&path, cert.cert_pem()).unwrap();
+        let thumbprint = certificate_sha1_thumbprint(&path).unwrap();
+
+        let mut seen: Option<(String, Vec<String>)> = None;
+        let mut trusted = |program: &str, args: &[std::ffi::OsString]| {
+            seen = Some((
+                program.to_string(),
+                args.iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            ));
+            Ok(TrustCommandOutput {
+                status_code: Some(0),
+                stdout: "Trusted\n".to_string(),
+                stderr: String::new(),
+            })
+        };
+        let status = probe_windows_trust_with_runner(&path, &mut trusted);
+        assert!(status.is_trusted(), "got {status:?}");
+        let (program, args) = seen.expect("runner must be called");
+        assert_eq!(program, "powershell");
+        assert_eq!(&args[..3], &["-NoProfile", "-NonInteractive", "-Command"]);
+        assert!(args[3].starts_with("& {"), "got: {}", args[3]);
+        assert!(
+            args[3].trim_end().ends_with(&format!("}} '{thumbprint}'")),
+            "thumbprint must be bound as a script-block argument: {}",
+            args[3]
+        );
+
+        let mut not_trusted = |_program: &str, _args: &[std::ffi::OsString]| {
+            Ok(TrustCommandOutput {
+                status_code: Some(0),
+                stdout: "NotTrusted\n".to_string(),
+                stderr: String::new(),
+            })
+        };
+        let status = probe_windows_trust_with_runner(&path, &mut not_trusted);
+        assert!(status.is_not_trusted(), "got {status:?}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn windows_probe_unreadable_cert_is_unknown_and_skips_command() {
+        let missing = temp_cert_path("windows-missing");
+        let mut runner =
+            |_program: &str, _args: &[std::ffi::OsString]| -> Result<TrustCommandOutput, String> {
+                panic!("the command must not run when the certificate cannot be read")
+            };
+        let status = probe_windows_trust_with_runner(&missing, &mut runner);
+        assert!(status.is_unknown(), "got {status:?}");
+        let error = status.error().unwrap();
+        assert_eq!(error.kind, "certificateReadFailed");
+        assert!(
+            error.message.contains("aiproxy-trust-windows-missing"),
+            "reason should carry the unreadable path: {error}"
+        );
+    }
+
+    // End-to-end check of the rewritten PowerShell probe on Windows: a
+    // freshly generated random root cannot be present in either Root store, so
+    // a working probe must return a definitive NotTrusted (not Unknown). This
+    // catches script syntax/runtime regressions that the pure classifier tests
+    // cannot see.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_probe_of_fresh_generated_cert_is_definitively_not_trusted() {
+        let cert = crate::RootCaPair::generate().unwrap();
+        let path = temp_cert_path("windows-real");
+        std::fs::write(&path, cert.cert_pem()).unwrap();
+        let status = probe_cert_trust_on_platform(&path, Platform::Windows);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            status.is_not_trusted(),
+            "fresh random CA must probe as NotTrusted; got {status:?}"
+        );
+    }
+
+    #[test]
+    fn macos_classifier_distinguishes_trust_rejection_from_tool_failure() {
+        assert!(
+            classify_macos_verify_cert(Some(0), "certificate verification successful\n", "")
+                .is_trusted()
+        );
+        assert!(classify_macos_verify_cert(
+            Some(1),
+            "Cert Verify Result: CSSMERR_TP_NOT_TRUSTED\n",
+            ""
+        )
+        .is_not_trusted());
+        assert!(
+            classify_macos_verify_cert(Some(1), "", "CSSMERR_TP_CERT_EXPIRED").is_not_trusted()
+        );
+        assert!(
+            classify_macos_verify_cert(Some(1), "certificate verification failed", "")
+                .is_not_trusted()
+        );
+        // A success exit whose output still names a rejection must not be
+        // reported as trusted.
+        assert!(classify_macos_verify_cert(Some(0), "", "CSSMERR_TP_NOT_TRUSTED").is_not_trusted());
+
+        let tool_failure = classify_macos_verify_cert(
+            Some(1),
+            "",
+            "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.",
+        );
+        assert!(tool_failure.is_unknown(), "got {tool_failure:?}");
+        let error = tool_failure.error().unwrap();
+        assert_eq!(error.kind, "commandFailed");
+        assert!(error.message.contains("SecKeychainSearchCopyNext"));
+
+        let empty_failure = classify_macos_verify_cert(Some(1), "", "");
+        assert!(empty_failure.is_unknown(), "got {empty_failure:?}");
+
+        let terminated = classify_macos_verify_cert(None, "", "");
+        assert!(terminated.is_unknown(), "got {terminated:?}");
+    }
+
+    #[test]
+    fn macos_probe_runner_failure_injection_is_unknown() {
+        let mut spawn_fail = |_program: &str, _args: &[std::ffi::OsString]| {
+            Err("No such file or directory".to_string())
+        };
+        let status = probe_macos_trust_with_runner(Path::new("/tmp/root.pem"), &mut spawn_fail);
+        assert!(status.is_unknown(), "got {status:?}");
+        assert_eq!(status.error().unwrap().kind, "commandSpawnFailed");
+
+        let mut args_seen: Option<(String, Vec<String>)> = None;
+        let mut rejected = |program: &str, args: &[std::ffi::OsString]| {
+            args_seen = Some((
+                program.to_string(),
+                args.iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            ));
+            Ok(TrustCommandOutput {
+                status_code: Some(1),
+                stdout: "Cert Verify Result: CSSMERR_TP_NOT_TRUSTED\n".to_string(),
+                stderr: String::new(),
+            })
+        };
+        let status = probe_macos_trust_with_runner(Path::new("/tmp/root.pem"), &mut rejected);
+        assert!(status.is_not_trusted(), "got {status:?}");
+        let (program, args) = args_seen.expect("runner must be called");
+        assert_eq!(program, "/usr/bin/security");
+        assert_eq!(&args, &["verify-cert", "-c", "/tmp/root.pem"]);
+
+        let mut generic_failure = |_program: &str, _args: &[std::ffi::OsString]| {
+            Ok(TrustCommandOutput {
+                status_code: Some(1),
+                stdout: String::new(),
+                stderr: "security: The user name or passphrase you entered is not correct."
+                    .to_string(),
+            })
+        };
+        let status =
+            probe_macos_trust_with_runner(Path::new("/tmp/root.pem"), &mut generic_failure);
+        assert!(status.is_unknown(), "got {status:?}");
+        assert_eq!(status.error().unwrap().kind, "commandFailed");
+    }
+
+    #[derive(Default)]
+    struct FakeLinuxTrustFs {
+        cert: Option<Result<String, std::io::ErrorKind>>,
+        dirs:
+            std::collections::HashMap<String, Result<Vec<std::path::PathBuf>, std::io::ErrorKind>>,
+        store_files:
+            std::collections::HashMap<std::path::PathBuf, Result<String, std::io::ErrorKind>>,
+        dir_paths: std::collections::HashSet<std::path::PathBuf>,
+    }
+
+    fn injected_io_error(kind: std::io::ErrorKind) -> std::io::Error {
+        std::io::Error::new(kind, "injected test failure")
+    }
+
+    impl FakeLinuxTrustFs {
+        fn with_cert(pem: &str) -> Self {
+            Self {
+                cert: Some(Ok(pem.to_string())),
+                ..Default::default()
+            }
+        }
+
+        fn dir_entries(mut self, dir: &str, entries: Vec<String>) -> Self {
+            self.dirs.insert(
+                dir.to_string(),
+                Ok(entries.into_iter().map(std::path::PathBuf::from).collect()),
+            );
+            self
+        }
+
+        fn dir_error(mut self, dir: &str, kind: std::io::ErrorKind) -> Self {
+            self.dirs.insert(dir.to_string(), Err(kind));
+            self
+        }
+
+        fn file(mut self, path: &str, content: &str) -> Self {
+            self.store_files
+                .insert(std::path::PathBuf::from(path), Ok(content.to_string()));
+            self
+        }
+
+        fn file_error(mut self, path: &str, kind: std::io::ErrorKind) -> Self {
+            self.store_files
+                .insert(std::path::PathBuf::from(path), Err(kind));
+            self
+        }
+
+        fn directory_path(mut self, path: &str) -> Self {
+            self.dir_paths.insert(std::path::PathBuf::from(path));
+            self
+        }
+    }
+
+    impl LinuxTrustFs for FakeLinuxTrustFs {
+        fn read_cert_file(&self, _path: &Path) -> std::io::Result<String> {
+            match &self.cert {
+                Some(Ok(pem)) => Ok(pem.clone()),
+                Some(Err(kind)) => Err(injected_io_error(*kind)),
+                None => Err(injected_io_error(std::io::ErrorKind::NotFound)),
+            }
+        }
+
+        fn read_dir_entries(&self, dir: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+            match self.dirs.get(&dir.to_string_lossy().into_owned()) {
+                Some(Ok(entries)) => Ok(entries.clone()),
+                Some(Err(kind)) => Err(injected_io_error(*kind)),
+                None => Err(injected_io_error(std::io::ErrorKind::NotFound)),
+            }
+        }
+
+        fn is_dir(&self, path: &Path) -> bool {
+            self.dir_paths.contains(path)
+        }
+
+        fn read_store_file(&self, path: &Path) -> std::io::Result<String> {
+            match self.store_files.get(path) {
+                Some(Ok(content)) => Ok(content.clone()),
+                Some(Err(kind)) => Err(injected_io_error(*kind)),
+                None => Err(injected_io_error(std::io::ErrorKind::NotFound)),
+            }
+        }
+    }
+
+    #[test]
+    fn linux_probe_matches_source_anchor_and_live_bundle() {
+        let cert = crate::RootCaPair::generate().unwrap();
+        let other = crate::RootCaPair::generate().unwrap();
+        let source_dir = LINUX_TRUST_ANCHOR_DIRS[0];
+        let anchor = format!("{source_dir}aiproxy.crt");
+        let other_anchor = format!("{source_dir}other.crt");
+        let fs = FakeLinuxTrustFs::with_cert(cert.cert_pem())
+            .dir_entries(source_dir, vec![other_anchor.clone(), anchor.clone()])
+            .file(&other_anchor, other.cert_pem())
+            .file(&anchor, cert.cert_pem())
+            .dir_entries(LINUX_TRUST_LIVE_DIR, vec![]);
+        assert!(probe_linux_trust_with(Path::new("/tmp/root.pem"), &fs).is_trusted());
+
+        let live_bundle = format!("{}ca-certificates.crt", LINUX_TRUST_LIVE_DIR);
+        let bundle = format!("{}{}", other.cert_pem(), cert.cert_pem());
+        let fs = FakeLinuxTrustFs::with_cert(cert.cert_pem())
+            .dir_entries(source_dir, vec![])
+            .dir_entries(LINUX_TRUST_LIVE_DIR, vec![live_bundle.clone()])
+            .file(&live_bundle, &bundle);
+        assert!(probe_linux_trust_with(Path::new("/tmp/root.pem"), &fs).is_trusted());
+    }
+
+    #[test]
+    fn linux_probe_not_trusted_only_when_all_dirs_readable_and_no_match() {
+        let cert = crate::RootCaPair::generate().unwrap();
+        let other = crate::RootCaPair::generate().unwrap();
+        let live_entry = format!("{}other.pem", LINUX_TRUST_LIVE_DIR);
+        let fs = FakeLinuxTrustFs::with_cert(cert.cert_pem())
+            .dir_entries(LINUX_TRUST_ANCHOR_DIRS[0], vec![])
+            .dir_entries(LINUX_TRUST_ANCHOR_DIRS[1], vec![])
+            .dir_entries(LINUX_TRUST_LIVE_DIR, vec![live_entry.clone()])
+            .file(&live_entry, other.cert_pem());
+        let status = probe_linux_trust_with(Path::new("/tmp/root.pem"), &fs);
+        assert!(status.is_not_trusted(), "got {status:?}");
+        assert!(status.requires_trust_flow());
+    }
+
+    #[test]
+    fn linux_probe_unknown_when_certificate_missing_unreadable_or_invalid() {
+        // Missing cert file: cannot compare fingerprints -> Unknown, not a
+        // definitive "not trusted".
+        let missing = FakeLinuxTrustFs::default();
+        let status = probe_linux_trust_with(Path::new("/tmp/root.pem"), &missing);
+        assert!(status.is_unknown(), "got {status:?}");
+        assert_eq!(status.error().unwrap().kind, "certificateReadFailed");
+
+        let unreadable = FakeLinuxTrustFs {
+            cert: Some(Err(std::io::ErrorKind::PermissionDenied)),
+            ..Default::default()
+        };
+        let status = probe_linux_trust_with(Path::new("/tmp/root.pem"), &unreadable);
+        assert!(status.is_unknown(), "got {status:?}");
+        let error = status.error().unwrap();
+        assert_eq!(error.kind, "certificateReadFailed");
+        assert!(error.message.contains("injected test failure"));
+
+        let invalid = FakeLinuxTrustFs::with_cert("not a pem certificate");
+        let status = probe_linux_trust_with(Path::new("/tmp/root.pem"), &invalid);
+        assert!(status.is_unknown(), "got {status:?}");
+        assert_eq!(status.error().unwrap().kind, "certificateInvalid");
+    }
+
+    #[test]
+    fn linux_probe_unknown_when_trust_directory_is_unreadable() {
+        let cert = crate::RootCaPair::generate().unwrap();
+        let fs = FakeLinuxTrustFs::with_cert(cert.cert_pem())
+            .dir_entries(LINUX_TRUST_ANCHOR_DIRS[0], vec![])
+            .dir_entries(LINUX_TRUST_ANCHOR_DIRS[1], vec![])
+            .dir_error(LINUX_TRUST_LIVE_DIR, std::io::ErrorKind::PermissionDenied);
+        let status = probe_linux_trust_with(Path::new("/tmp/root.pem"), &fs);
+        assert!(status.is_unknown(), "got {status:?}");
+        let error = status.error().unwrap();
+        assert_eq!(error.kind, "trustStoreReadFailed");
+        assert!(error.message.contains(LINUX_TRUST_LIVE_DIR), "got {error}");
+        assert!(error.message.contains("injected test failure"));
+    }
+
+    #[test]
+    fn linux_probe_trusted_wins_even_if_another_directory_is_unreadable() {
+        let cert = crate::RootCaPair::generate().unwrap();
+        let source_dir = LINUX_TRUST_ANCHOR_DIRS[0];
+        let anchor = format!("{source_dir}aiproxy.crt");
+        let fs = FakeLinuxTrustFs::with_cert(cert.cert_pem())
+            .dir_entries(source_dir, vec![anchor.clone()])
+            .file(&anchor, cert.cert_pem())
+            .dir_error(LINUX_TRUST_LIVE_DIR, std::io::ErrorKind::PermissionDenied);
+        let status = probe_linux_trust_with(Path::new("/tmp/root.pem"), &fs);
+        assert!(status.is_trusted(), "got {status:?}");
+    }
+
+    #[test]
+    fn linux_probe_unknown_when_store_entry_is_unreadable() {
+        let cert = crate::RootCaPair::generate().unwrap();
+        let entry = format!("{}secret.pem", LINUX_TRUST_LIVE_DIR);
+        let fs = FakeLinuxTrustFs::with_cert(cert.cert_pem())
+            .dir_entries(LINUX_TRUST_ANCHOR_DIRS[0], vec![])
+            .dir_entries(LINUX_TRUST_LIVE_DIR, vec![entry.clone()])
+            .file_error(&entry, std::io::ErrorKind::PermissionDenied);
+        let status = probe_linux_trust_with(Path::new("/tmp/root.pem"), &fs);
+        assert!(status.is_unknown(), "got {status:?}");
+        let error = status.error().unwrap();
+        assert_eq!(error.kind, "trustStoreReadFailed");
+        assert!(error.message.contains(&entry), "got {error}");
+    }
+
+    #[test]
+    fn linux_probe_skips_vanished_non_pem_and_directory_entries() {
+        let cert = crate::RootCaPair::generate().unwrap();
+        let vanished = format!("{}vanished.pem", LINUX_TRUST_LIVE_DIR);
+        let binary = format!("{}binary.der", LINUX_TRUST_LIVE_DIR);
+        let directory = format!("{}java", LINUX_TRUST_LIVE_DIR);
+        let fs = FakeLinuxTrustFs::with_cert(cert.cert_pem())
+            .dir_entries(LINUX_TRUST_ANCHOR_DIRS[0], vec![])
+            .dir_entries(
+                LINUX_TRUST_LIVE_DIR,
+                vec![vanished.clone(), binary.clone(), directory.clone()],
+            )
+            .file_error(&binary, std::io::ErrorKind::InvalidData)
+            .directory_path(&directory);
+        let status = probe_linux_trust_with(Path::new("/tmp/root.pem"), &fs);
+        assert!(
+            status.is_not_trusted(),
+            "vanished/non-PEM/directory entries are normal trust-store contents: {status:?}"
+        );
     }
 }

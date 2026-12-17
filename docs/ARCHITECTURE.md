@@ -229,7 +229,7 @@ CSP 策略：
 - `upstream_pool.rs`：协议感知的上游连接池，按 `(scheme, host, port)` 键复用连接。HTTP/2 连接通过可克隆 sender 多路复用；HTTP/1.1 在每个 key 下维护有界连接集合，每条连接通过独占 lease 保证请求字节不交错；忙连接会扩容拨号，达到上限后通过 `Notify` 排队并受独立等待超时约束。通过 `watch::Receiver` 通道实现雷鸣群体（thundering herd）防护；扩容拨号使用取消安全的 RAII 配额 guard，避免 future 取消后永久占用容量。池内建空闲连接驱逐定时器、driver 关闭驱逐和失败驱逐；h1 连接在超时/错误/显式关闭时会同步标记关闭并 abort driver。ALPN 协商结果直接决定 h2 或 h1 连接类型，避免 h1 fallback 后重复拨号。
 - `timeouts.rs`：代理生命周期超时矩阵的唯一定义点。所有客户端读取、上游请求、隧道、断点等待、WebSocket 和响应体空闲超时都通过 `TimeoutKind` 集中声明；测试 override 也收敛到同一模块，避免生产常量散落和字符串化配置漂移。
 - `forward_request()` 使用 `hyper` 替代 `reqwest`，通过自定义 `TimingConnector` 采集全部 7 个 timing 阶段（dns / connect / tls / request_send / waiting / response_read / total） — `已实现`
-- `send_direct_request()`（Compose）继续使用 `reqwest`，仅提供部分 timing 阶段（totalMs / waitingMs / responseReadMs）
+- `send_direct_request()` / `send_direct_request_bytes()`（Compose）使用 hyper 直连发送，仅提供部分 timing 阶段（totalMs / waitingMs / responseReadMs）
 
 网络接口枚举实现机制：
 
@@ -244,7 +244,7 @@ DNS 覆盖实现机制：
 
 - `DnsManager` 管理运行时 DNS 映射规则列表，按 workspace 隔离
 - `resolve_dns_override()` 在连接上游前查询匹配的已启用规则，按优先级降序取第一个命中规则
-- HTTP/HTTPS 转发路径（reqwest）：将 URL 中的 host 替换为覆盖 IP，保留原始 Host header
+- HTTP/HTTPS 转发路径（hyper `TimingConnector`）：连接时使用覆盖 IP，保留原始 Host header 与 TLS SNI hostname
 - TCP 直连路径（blind tunnel、WebSocket）：将 `TcpStream::connect` 目标替换为覆盖 IP
 - TLS SNI 始终使用原始 hostname，不受 DNS 覆盖影响
 - `send_direct_request`（Compose）不应用 DNS 覆盖，保持直接请求语义
@@ -272,7 +272,7 @@ Rewrite 规则实现机制：
 
 QuickJS 沙箱资源限制：
 
-- 每次脚本执行 heap 上限 16MB、GC 阈值 8MB、执行超时 50ms
+- 每次脚本执行 heap 上限 16MB、GC 阈值 8MB、执行超时 500ms
 - `rquickjs` 不启用 `allocator` feature，使用 QuickJS 默认分配器以确保内存追踪可靠
 - 超限行为与脚本异常一致：fail-open，仅记录 trace 不中断代理链
 
@@ -289,7 +289,7 @@ QuickJS 沙箱资源限制：
 WebSocket 注入（重放）实现机制：
 
 - `WsConnectionRegistry` 使用全局 `OnceLock<Mutex<HashMap<String, WsConnectionEntry>>>` 追踪所有活跃 WebSocket 连接，以 `session_id` 为键
-- 每个 WS 升级建立中继时，创建 `mpsc::unbounded_channel`，将发送端注册到 Registry，接收端传入 `relay_websocket_frames()`
+- 每个 WS 升级建立中继时，创建容量 64 的有界 `mpsc::channel`（`WS_INJECT_CHANNEL_CAPACITY`），将发送端注册到 Registry，接收端传入 `relay_websocket_frames()`；队列满时返回明确错误而非无限排队
 - 中继循环使用三路 `tokio::select!`：客户端帧、上游帧、注入通道帧
 - 前端通过 `inject_ws_message` 命令将帧发送到 Registry，Registry 通过 channel 转交中继任务
 - 注入帧遵循 RFC 6455 掩码规则：发往上游使用掩码（proxy as client），发往客户端不使用掩码（proxy as server）
@@ -1087,7 +1087,7 @@ erDiagram
 
 - `proxy-core` 负责采集请求头、响应头、请求体、响应体和完整 timing
 - 代理捕获会话通过 `TimingConnector`（hyper）采集全部 7 个 timing 阶段，`timing_source` 标记为 `"proxy"`
-- Compose 发送的请求通过 `reqwest` 采集部分 timing（totalMs / waitingMs / responseReadMs），`timing_source` 标记为 `"compose"`
+- Compose 发送的请求通过 hyper 直连采集部分 timing（totalMs / waitingMs / responseReadMs），`timing_source` 标记为 `"compose"`
 - `desktop.commands` 通过 `get_session_detail` 暴露单条会话详情（含 `timingSource` 字段）
 - 前端 `Session Inspector Workspace` 按需查询详情，`WaterfallChart` 组件根据 `timingSource` 展示对应粒度的 timing 瀑布图
 
@@ -1135,3 +1135,10 @@ erDiagram
 - **会话派生缓存一致性（0-D）**：clear/delete/import 必须推进 `["sessions"]` 列表 generation（同步取消在途列表请求，旧响应返回空快照/旧代标记），并在完成后清理 `["insights"]`；`sessions-removed`/`sessions-restored` 同样推进/标记 generation。缓存上限淘汰发出的 `session-remove` 只能清 insights 与移除该行，**不得递增列表 generation 或取消在途列表请求**；已淘汰 id 通过 session tombstone 从延迟列表响应与页面 seed 中过滤。`["sessions"]` 禁用 structural sharing 以保留 generation 标记，并用最新接受快照内容兜底；页面 stale 重试按 generation 记录并允许再次变化/失败后重试。无 active session 时 Insights 强制空结果，不沿用 `keepPreviousData` 旧数据；HAR 导入最多保留 100 条导入会话，超出时淘汰 id 必须同时从 query cache、detail cache、容器 store、选中状态和页面树移除。共享 helper 位于 `src/lib/session-cache.ts`，避免新增 feature 间依赖。
 - **键盘与可访问性（0-E）**：会话树使用单一 `Tab` 入口 + `role="tree"`/`treeitem` + `aria-activedescendant`；`↑/↓/Home/End` 遍历全部可见行（host、branch、Encrypted 分组、会话叶与加密隧道），`Enter/Space` 切换展开或选择，`←/→` 折叠/展开或移到父/首子行，并用 `virtualizer.scrollToIndex` 滚动目标行，禁止依赖 rAF 查询 DOM。loading/空态/Alert 不得作为 `role="tree"` 的子节点。WS Messages 的选中项只从 filtered 列表解析；筛选隐藏选中项时清空选择并显示筛选空态/清除筛选；WS 行可键盘激活；虚拟窗口卸载选中行时必须仍有可 Tab 进入的已挂载 option。所有可见复制操作走统一 `copyText` helper，只有剪贴板写入成功才提示成功，缺失 API/拒绝必须提示失败并记录日志。
 - **IPC 会话读取错误语义（O-4）**：`load_session_detail_for_ipc` / `load_session_summary_for_ipc` 只在真正无行时返回 `Ok(None)`；DB 查询、IO 或行内 JSON 字段（headers/cookies/query、body ref、timing、trailers）解码失败必须返回 `Err`（`INTERNAL_ERROR`，锁 poison 仍 `DB_POISONED`）。`get_session_detail` / `get_session_detail_content` 只有 `Ok(None)` 才返回 `SESSION_NOT_FOUND`；损坏行与 DB 失败不得伪装成不存在，导出/批量读取按 `Err` 计入 failed 而非 missing/skipped。
+- **大上传流式透传（P1-2）**：请求体读取前按规则快照 gate（`request_body_mode_for_request`）：任一匹配的请求阶段 rewrite / Map Local / request script / request breakpoint / request throttle、**任意 response 阶段 script**（`onResponse` 可读取请求体）或 WS upgrade 必须走完整缓冲（`Limited(20 MiB)`，超限 413 并带原因）；其余走 `StreamTee`，`Content-Length > 20 MiB` 时首字节即流式转发，chunked/未知长度先预取至 20 MiB 后流式交接。捕获只保留前 20 MiB，`truncated=true`；完整流式上传的 `sizeBytes` 为客户端总大小，部分/未完成上传保留实际已读字节，仅“body 完全未 poll 上游即提前响应”时以声明的 `Content-Length` 回退 `sizeBytes`，且 `truncated` 在未完成或声明长度大于已捕获时置真；零字节前缀但 truncated 且 size>0 仍产出空内容的 `requestBody` 供 UI/Repeat 识别。内存上界约 20 MiB 前缀 + 单帧（chunked handoff 瞬时约 2×前缀）。h1/h2 共用入口 send-meta 快照与两阶段超时：body 阶段为 `ClientBodyRead` 停滞（408 + 已转发前缀）＋ `ClientBodyRead+UpstreamRequest` 组合安全网；body 干净完成后重新获得完整 `UpstreamRequest` 预算等待响应头（不得与 body 超时叠加放大）；h2 流式 body 不重试。上游早响应按上述元数据口径收尾，不得当作完整/无 body；捕获 pending/terminal 仍走既有预算与终止态规则。
+- **命令异步边界（P1-3）**：所有做 DB/文件/子进程/网络/大 JSON/CPU 重活的 Tauri 命令必须是 `async fn` 并经 `run_blocking_command` 下放；仅纯内存/极短 getter 可保留同步并进入 `scripts/sync-command-allowlist.json`。`apps/desktop/src-tauri/src/commands/sync_command_audit_tests.rs` 与 `scripts/check-sync-commands.mjs`（CI verify 步骤）共同执行 allowlist 与阻塞 token 门禁；新增同步命令或 allowlist 陈旧会使门禁失败。命令名、输入/输出/错误 JSON、事件顺序与系统代理锁序不得因迁移改变；`compose` 的 multipart 文件构建/base64 解码同样在 blocking 线程执行。
+- **MCP 读取字节预算与权限（P1-6/O-1）**：`get_websocket_messages`、`get_session_fields` 与 `get_session_body(part="both")` 必须在查询/组装阶段按 `maxResponseBytes` 预算早停：WS 先取元数据与 payload 字节长度，仅在剩余预算内按 UTF-8 安全前缀读取/脱敏，截断用 `payloadTruncated/payloadTruncatedReason/payloadReturnedBytes` 与 `meta.truncatedReason="responseBudget"`，`nextCursor` 指向最后返回项之后；fields 预算停止返回 `data.hasMore=true` + `data.nextSessionIndex`（本次 `sessionIds` 续查下标），抽取限额用 `omittedByResultLimit`/`resultLimit`；最小项都放不下才顶层 `RESULT_TOO_LARGE`。所有正文/字段读取模式统一要求 `readSessions` + `readBodies`，raw/base64 另需 `readRawBodies`（保留临时授权流程）；`get_websocket_messages` 仍只要求 `readWebSocket`。
+- **WS 大帧与导出预算（P1-6）**：WS 消息面板格式化结果必须单次计算并复用；Hex 视图只对显示预算（当前 32,768 行/512 KiB）生成前缀与计数，不构造完整 hex 字符串常驻，DOM 继续使用虚拟窗口；复制时再按需生成完整 hex，保证复制内容完整并显示截断提示。HAR 导出不得把整批大 Body 预先全部写入 QueryCache：按批惰性加载，每个方向只取 text 或 base64 一种表示（非文本回退 base64，不请求 raw/不写缓存），序列化后释放引用；每 Body 20 MiB 导出预算按 UTF-8/base64 安全截断并在 HAR `comment` 标明截断/捕获截断；输出紧凑 JSON（合法 HAR 1.2）。`getBodyText` 只返回 `inlineText`，不得将 base64 经 Latin-1 转字符串作为文本；二进制保存/复制需要原始字节路径。
+- **Repeat 防重入与二进制正文（P1-7）**：Repeat 按源 `session.id` 维护进程内在途锁（并纳入首击生成的 pending session 别名），进行中禁用 Repeat 按钮/菜单；请求结束、失败、取消或 truncated 拒绝时释放锁。捕获正文 `truncated=true` 时拒绝 Repeat。`ComposedRequestInput.bodyBase64` 经 Rust 解码后走原始字节 `send_direct_request_bytes`，不得经 UTF-8/Latin-1 往返；由捕获的已解码正文重放/载入 Compose 时剥离 `Content-Length`、`Transfer-Encoding` 与过期的 `Content-Encoding`（及失真校验头），保留 `Content-Type`，长度由发送层按真实字节重算。base64-only/非文本请求在 Compose 中只读并原样发送，不显示可编辑文本。
+- **运行时契约（P1-8/O-7）**：Agent Access、Automation、Workspace/Proxy Status、WS 消息/连接状态、Agent grant/control 事件与证书状态/诊断的 IPC 边界必须有运行时 parser/guard；禁止裸 `invoke<T>`/`as T` 将未知载荷送入 UI。坏/缺字段/旧枚举按命令返回结构化错误或按事件跳过并记录有界告警（不回显全量敏感载荷）；可选字段按显式缺省/合法/非法处理。共享 fixture 位于 `packages/shared-types/src/contract-fixtures/`，关键 DTO 的 TS parser 测试需与 Rust 序列化形状对齐；`SessionDetailPayload.failure` 等 Rust→TS 漂移需契约测试捕获。
+- **TLS 信任三态与 CA 私钥 ACL（O-2/O-3）**：平台信任探测必须返回 `TrustStatus::{Trusted, NotTrusted, Unknown(TrustProbeError)}`（命令/权限/读取失败为 Unknown，不折叠为明确未信任）；只有明确 NotTrusted 才驱动安装/信任流程，Unknown 在证书页/诊断/SetupWizard/状态栏显示“无法验证+原因+重试”，不提示重装。Rust `CertificateStatus`/`SetupDiagnostic`/`CertificateStateSnapshot` 透传 `trustCheckFailed`/`trustError`，代理验证 Unknown 用 `CERTIFICATE_TRUST_CHECK_FAILED`。Windows CA 私钥与目录写入/加固必须显式收紧为当前用户 owner-only（先清旧显式 ACE，再禁继承仅授权 owner），任何 ACL 失败 fail-closed、清理本次产物并结构化报错；Unix 保持 0600/0700。

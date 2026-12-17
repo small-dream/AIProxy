@@ -262,7 +262,7 @@ type TimingBreakdown = {
 // Timing 来源标识：
 // - "proxy": 代理捕获的会话，通过 TimingConnector（hyper）采集连接、等待与响应阶段；
 //   新建连接时有 dnsMs/connectMs/tlsMs，复用连接时 connectionReused=true，requestSendMs 始终缺省
-// - "compose": Compose 发送的请求，通过 reqwest 采集（仅 totalMs/waitingMs/responseReadMs）
+// - "compose": Compose 发送的请求，通过 hyper 直连采集（仅可观测的 totalMs/waitingMs/responseReadMs 等）
 // - "har-import": 从 HAR 文件导入的会话，字段取决于 HAR 原始数据
 
 type SessionDetail = {
@@ -1091,6 +1091,7 @@ type GetSessionDetailOutput = SessionDetail;
 - 仅当会话确实不存在（缓存未命中且数据库无对应行）时返回 `SESSION_NOT_FOUND`；DB 查询/IO 错误、锁 poison 或行内 JSON 字段解码失败必须返回结构化错误（`INTERNAL_ERROR` 或 `DB_POISONED`），不得伪装为 `SESSION_NOT_FOUND`。IPC loader 只在真正无行时返回 `Ok(None)`。
 - `requestHeaders` 与 `responseHeaders` 返回真实抓包头信息
 - `requestBody` 与 `responseBody` 对小体积内容优先返回 `inlineText`，非 UTF-8 内容回退到 `base64Text`
+- **大上传截断（P1-2）**：请求体超过 20 MiB 时不再一律返回 413。无需完整请求体的请求走流式透传，上游收到完整字节；`requestBody` 只保存前 20 MiB 前缀，`truncated=true`。完整发送时 `sizeBytes` 为客户端请求体总大小；流式上传未完成（客户端超时/断开、上游提前响应）时 `sizeBytes` 保留实际已读字节（仅当 `body` 完全未被 poll 且上游提前响应时回退为声明的 `Content-Length`），并以 `truncated=true` 表达不完整；零字节前缀但 `truncated=true && sizeBytes>0` 仍返回 `requestBody`（内容为空）以便 UI/Repeat 识别不完整正文。请求阶段 rewrite/Map Local/script/breakpoint/request throttle **或任意匹配的 response 阶段 script**（`onResponse` 可观察请求体）命中时保持完整缓冲，超限返回 413 且错误文本带原因；WS upgrade 同样缓冲。流式请求体阶段停滞超过 `ClientBodyRead` 返回 408；body 完成后等待响应头使用独立的完整 `UpstreamRequest` 预算。超过 20 MiB 的 *响应* `truncated` 语义保持不变
 - 大体积 raw/body 内容可返回 `rawRequestDeferred`、`rawResponseDeferred`、`textDeferred`、`base64Deferred`，由 `get_session_detail_content` 按需加载
 - 当 `BodyReference.truncated` 为 `true` 时，UI 在请求和响应 Inspector 面板中显示 Alert 警告提示用户 body 已被截断
 - 代理捕获会话的 `timing` 由 `TimingConnector`（hyper）采集，其中 **新建上游连接** 时 `dnsMs`、`connectMs`、`tlsMs` 为实测值，并置 `connectionReused: false`；**复用连接池中的连接** 时置 `connectionReused: true`，`dnsMs`/`connectMs` 为 0、`tlsMs` 缺省，UI 据此显示「复用连接」而不是 0 ms / 缺数据。`waitingMs`、`responseReadMs`、`totalMs` 始终有值
@@ -1098,7 +1099,7 @@ type GetSessionDetailOutput = SessionDetail;
 - `requestSendMs`（以及由它推导的请求结束时间、请求速度）对代理捕获会话**始终缺省**：hyper 的 `send_request` 只在拿到响应头之后才 resolve，「请求写完」这一边界在当前架构下不可观测。仅 `"har-import"` 的会话会填充该字段
 - mock / Map Local / script 合成响应没有出网，`connectionReused` 缺省，UI 对连接类阶段显示 `N/A`
 - `timingSource` 标识 timing 数据来源：`"proxy"`（代理捕获，全阶段）、`"compose"`（Compose 发送，仅部分阶段）、`"har-import"`（HAR 导入，取决于原始数据）
-- Compose 发送的请求仍通过 `reqwest`，仅提供 `totalMs`、`waitingMs`、`responseReadMs`
+- Compose 发送的请求通过 hyper 直连，仅提供实际可观测的 `totalMs`、`waitingMs`、`responseReadMs` 等阶段
 
 ### `get_session_detail_content`
 
@@ -1239,6 +1240,9 @@ type SendComposedRequestInput = {
   url: string;
   headers: HeaderEntry[];
   body?: string;
+  // P1-7：原始请求正文的 base64 表示（与 body 互斥语义；存在时优先，仅非 multipart 路径生效）。
+  // 捕获的二进制/非文本正文经原始字节发送，避免 Latin-1/UTF-8 往返损坏。
+  bodyBase64?: string;
   // C3（2026-08）：结构化 multipart 部分；提供时 Rust 生成 boundary、
   // 读取文件字节并保证 Content-Type，body 字段不再参与编码。
   multipartEntries?: MultipartEntry[];
@@ -1273,12 +1277,14 @@ type SendComposedRequestOutput = ProxySessionDetail;
 ```
 
 实现说明：
-- Rust 端使用 `proxy-core::send_direct_request()` 发送请求，复用 `reqwest::Client`
+- Rust 端使用 proxy-core 的直连发送路径（hyper），`bodyBase64` 解码后的原始字节经 `send_direct_request_bytes` 发送，不经过 UTF-8 字符串往返；multipart 构建与 base64 解码在 blocking 线程池执行，非法 base64 返回 `INVALID_INPUT`
+- 请求头 `Content-Length`/`Transfer-Encoding` 由发送层按真实字节重算；从捕获的已解码正文重放时（Repeat/Compose 载入）会移除过期的 `Content-Encoding`（以及失真的 `Content-MD5`/`Digest` 类校验头），保留 `Content-Type` 等其余头
 - 返回的 `ProxySessionDetail` 与代理捕获的会话结构完全一致，前端 Inspector 组件可零修改复用
 - 组合请求会自动出现在 Sessions 页面的会话列表中
-- Timing 仅包含 `totalMs`、`waitingMs`、`responseReadMs`，其余字段为 `None`（reqwest 不暴露 DNS/Connect/TLS 粒度）
+- Timing 以直连发送实际可观测的阶段为准（`totalMs`、`waitingMs`、`responseReadMs` 等），未观测阶段保持缺省
 - `timingSource` 为 `"compose"`，前端 Inspector 可据此区分 timing 数据来源并调整 WaterfallChart 展示
 - 前端使用 Zustand store（`compose-editor.store.ts`）管理编辑器状态，支持从 Sessions 页面的 "Repeat" 按钮预填数据
+- Repeat 按源 `session.id` 维护进程内在途锁（并把首个请求生成的 pending session 别名纳入同一锁），进行中时 Repeat 按钮/菜单禁用，防止双击发出两次非幂等请求；请求结束（成功/失败/取消/截断拒绝）后释放。捕获正文 `truncated=true` 时拒绝 Repeat，避免重发截断前缀。base64-only/非文本正文加载到 Compose 为只读二进制态并原样发送；Compose 不再把 base64 经 Latin-1 转成可编辑文本
 
 ### `repeat_session` — `暂未实现，使用前端 Repeat 按钮替代`
 
@@ -1392,7 +1398,7 @@ type WsInjectInput = {
 - 注入通道异常：返回错误信息
 
 实现说明：
-- 注入帧通过 `mpsc::unbounded_channel` 传入中继循环
+- 注入帧通过容量 64 的有界 `mpsc::channel`（`WS_INJECT_CHANNEL_CAPACITY`）传入中继循环；队列满返回明确错误而非无限排队
 - `clientToServer` 方向的帧使用掩码发送（RFC 6455 §5.1）
 - `serverToClient` 方向的帧不使用掩码
 - 注入的帧同时作为 `WsMessageData` 发送到会话层，确保 UI 实时更新
@@ -1939,6 +1945,9 @@ type GetCertificateStatusOutput = {
   certPath?: string;
   fingerprint?: string;
   trusted: boolean;
+  // O-2：平台信任探测无法完成时为 true；此时 trusted 保守为 false，但不得据此引导安装/信任。
+  trustCheckFailed?: boolean;
+  trustError?: string;
   platform: "windows" | "macos" | "linux";
 };
 ```
@@ -2024,6 +2033,8 @@ type DiagnoseCertificateSetupOutput = {
   certPresent: boolean;
   certPath?: string;
   certTrusted: boolean;
+  trustCheckFailed?: boolean;
+  trustError?: string;
   adbAvailable: boolean;
   hdcAvailable: boolean; // hdc(HarmonyOS Device Connector)是否可用,跨平台检查
   iosSimulatorTooling: boolean; // 仅 macOS 可能为 true
@@ -2031,7 +2042,7 @@ type DiagnoseCertificateSetupOutput = {
 };
 ```
 
-说明:`ios_simulator` 检查仅在 macOS 下出现;`adb` 与 `hdc` 检查跨平台都会出现;跨平台信任探测复用 `tls-manager::trust`。
+说明:`ios_simulator` 检查仅在 macOS 下出现;`adb` 与 `hdc` 检查跨平台都会出现;跨平台信任探测复用 `tls-manager::trust`，为三态（Trusted / NotTrusted / Unknown）。`trustCheckFailed=true` 时 `cert_trusted` 检查以 warning 文案给出原因与重试建议，不提示“未信任/重新安装”；`trusted=true && trustCheckFailed=true` 仍按 Unknown 处理。
 
 ### `open_certificate_install_guide`
 
@@ -3041,6 +3052,7 @@ type AgentAuditLog = {
 - `search_sessions`：支持 `sortBy=startedAt|durationMs|sizeBytes|statusCode` 与 `sortOrder=asc|desc`；同值按 `started_at`、`id` 确定性排序。cursor v2 绑定排序字段、方向和当前排序值，不匹配时返回 `CURSOR_INVALID`。
 - `search_session_fields` 使用独立游标，契约见下文「按 JSON 字段搜索会话」。
 - `get_websocket_messages`：`direction` 大小写不敏感，接受 `clientToServer` / `serverToClient` 及 `client` / `server` / `c2s` / `s2c` 别名（统一规范化后查询）；`timestamp ASC, id ASC`，不透明 cursor。
+- `get_websocket_messages` 的分页受 `maxResponseBytes` 约束：先按元数据分页（含 payload 字节长度），再在剩余预算内按 UTF-8 安全前缀读取/脱敏 payload，不把整页大 payload 先全部载入再判预算。预算截断时对应 item 增加 `payloadTruncated=true`、`payloadTruncatedReason="responseBudget"`、`payloadReturnedBytes`；`meta.truncated=true`、`truncatedReason="responseBudget"`，`nextCursor` 指向最后返回消息之后；连最小元数据都放不下时仍返回顶层 `RESULT_TOO_LARGE`。`truncated` 仍专指抓包重组截断，不用来表示响应预算截断。
 - `wait_for_sessions` 按持久化完成顺序轮询匹配会话，最长 30 秒，每 300 毫秒轮询一次。`minCount` 默认为 1，`limit` 默认为 `minCount`。两者范围均为 1–100，受 `maxSessions` 约束，有效 `limit` 须大于等于 `minCount`。
 - 省略 `afterWatermark` 时从调用开始时的完成水位等待。成功和超时都返回 `items`、`satisfied`、`timedOut`、`watermark`、`notes`。超时可返回部分结果。水位只推进到最后一条交付结果，空结果保留起始水位。`data.watermark` 与 `meta.watermark` 一致。同一范围内续查时原样使用返回的水位。
 - `search_sessions` 在同一读快照返回历史页和完成水位，历史分页仍使用原有 `nextCursor`。完成水位使用不透明的 `w2:<databaseId>:<completionSeq>`。传入旧 `w1:<rowid>` 时补查当前数据库保留的匹配记录，返回 `cursorCompatibility=legacyReplay` 及 `w2`。过渡时按 `sessionId` 去重。来自其他数据库或超前于本库完成序号的 `w2` 返回 `CURSOR_INVALID`。
@@ -3154,6 +3166,7 @@ type DiagnoseAiProxyIssueOutput = {
 
 Body 与字段提取：
 
+- **权限矩阵（O-1）**：所有正文/字段读取模式（`get_session_body` 的 `metadata`/`redacted-text`/`base64`/`raw`/`findKeys`/`jsonPaths`/`textQuery`/表单、`part="both"`，以及 `get_session_fields`）统一要求 `readSessions` + `readBodies`；读取 raw/base64 另要求 `readRawBodies`（并保留既有临时授权 Ask 流程）。`get_websocket_messages` 仍只要求 `readWebSocket`，不额外要求 `readSessions`/`readBodies`。
 - `get_session_fields` 必须提供单侧 `part`（`request` | `response`）；`get_session_body` 额外接受 `part="both"`。缺少 `part` 时 MCP 客户端会收到参数反序列化错误。
 - `get_session_body` 支持 `metadata`、`redacted-text`、`base64`、`raw`；`jsonPaths` 支持 `$`、点号 key、方括号 key、数组索引和 `*` 通配符，不支持过滤表达式、递归下降或脚本。
 - `get_session_body` 的 `findKeys`（1-5 个大小写精确键名）在单侧 JSON 中定位所有可见同名字段，返回 `data.matches[]`（`jsonPath`、`valueType`，必要时 `value`），最多 20 项，超出置 `resultLimit=true`；敏感字段与敏感子树不参与发现，规则与 `search_session_fields` 一致。单 Body 扫描上限 `64 MiB`。
@@ -3172,6 +3185,8 @@ Body 与字段提取：
 - 表单结果：`encoding="form"`、`formFormat=urlencoded|multipart`、`formParamCount`（Body 中的参数总数）、`formParams`、`formParamsTruncated`。每项包含 `name`、`found`、`value`、`valueType=text|file|binary|missing`、`sizeBytes`、`truncated`；文件项只返回 `fileName`、`contentType`、`sizeBytes`，`value=null`；请求的 `formParamNames` 不存在时 `found=false`。
 - 表单预算：最多 200 个参数、单值 64 KiB、单次表单负载 512 KiB；超限置 `formParamsTruncated=true` 且 `truncatedReasons` 含 `resultLimit`。值按参数名与格式脱敏，`redactedFields` 汇总命中规则；`raw` 模式需 `readRawBodies`。
 - `get_session_fields` 接受最多 20 个 `sessionIds` 和 20 个 `jsonPaths`，逐项返回成功或错误。每项 Body 仍受 `64 MiB` 单 Body 上限；整个批次累计 JSON 扫描预算为 `256 MiB`，超出预算的单项返回 `BODY_TOO_LARGE` 且 `details.reason="batchScanLimit"`，不影响已完成项或后续更小批次。
+- `get_session_fields` 的响应组装同样受 `maxResponseBytes` 预算约束：逐 session 懒加载 Body，按剩余预算抽取字段，预算到达时早停并返回 `data.hasMore=true`、`data.nextSessionIndex`（本次 `sessionIds` 的续查下标，重试剩余 id 即可续查）、`meta.truncated=true`、`truncatedReason="responseBudget"`；仅由单次字段抽取限额造成的裁剪为 `omittedByResultLimit=true`/`truncatedReasons` 含 `resultLimit`。首个 item 都放不下时返回顶层 `RESULT_TOO_LARGE`。
+- `get_session_body` 的 `part="both"` 让 request/response 两侧共享单次响应预算（先 request 后 response）；单侧 `jsonPaths` 抽取预算以 `maxResponseBytes - 512` 为上限且不超过 `960 KiB`；预算不足时以 `omittedByResultLimit`/截断标记早停，不为完整结果忽略 `maxResponseBytes`。
 - JSON 解析、脱敏、摘要构建和 hash 在阻塞工作线程执行，不占用 tokio 异步运行时线程。单 Body 超过 `64 MiB` 返回 `BODY_TOO_LARGE` 且 `details.reason="scanLimit"`。
 - Body 大小字段固定为 `wireSizeBytes`（网络传输/压缩后）、`decodedSizeBytes`（解码后完整）、`viewSizeBytes`（脱敏/解析视图）。完整性使用 `hasMore`、`captureTruncated`、`scanTruncated`、`truncatedReasons`，不得根据 `returnedBytes` 推断。
 - `offsetUnit=decodedViewBytes` 表示 `redacted-text` offset 基于脱敏视图；`decodedBodyBytes` 表示 `raw` / `base64`；`metadata` 无 offset。
@@ -3432,7 +3447,7 @@ type ApplyAutomationPlanRequest = { planId: string }; // 只有这一个字段
   - `PATH_NOT_APPROVED`：Map Local 路径不在批准根目录、文件不存在、目标不是普通文件或存在符号链接逃逸。
   - `ORIGIN_NOT_ALLOWED`：代理验证目标 origin 不在 `proxiedVerificationOrigins` 白名单。
   - `RULE_PREFLIGHT_FAILED`：代理验证发送前无法用统一离线规则管线完成评估；请求不会发出，调用方应检查规则内容或改用离线验证定位。
-  - `PROXY_VERIFICATION_UNAVAILABLE`：代理未运行、HTTPS 未开启拦截、根证书不可信任或验证请求无法通过当前监听端口完成。
+  - `PROXY_VERIFICATION_UNAVAILABLE`：代理未运行、HTTPS 未开启拦截、根证书不可信任或验证请求无法通过当前监听端口完成。根证书信任探测无法得出明确结论时 reason 为 `CERTIFICATE_TRUST_CHECK_FAILED`（不按明确未信任处理，不引导重装）；明确未信任为 `CERTIFICATE_UNTRUSTED`。
   - `INSUFFICIENT_EVIDENCE`：外部验证缺少可用会话、会话早于 change 激活时间，或使用了 `agentReplay` 会话。
   - `ROLLBACK_CONFLICT`：回滚目标或依赖版本与原 change 不一致；无关资源变化不应触发该错误。
   - `CLEANUP_INCOMPLETE`：数据库或运行时仍能发现本次应清理的 Agent 资源；返回 `remainingResources`，调用方不得报告清理成功。

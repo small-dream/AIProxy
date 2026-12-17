@@ -1,0 +1,113 @@
+{
+  "version": 5,
+  "enabled": true,
+  "transport": "stdio",
+  "permissions": {
+    "readSessions": true,
+    "readBodies": true,
+    "readRawBodies": false,
+    "readWebSocket": false,
+    "exportSnapshots": false,
+    "controlCapture": true,
+    "controlSystemProxy": false,
+    "manageThrottling": true,
+    "manageCertificates": false,
+    "deleteSessions": false,
+    "sendRequests": false,
+    "composeRequests": false,
+    "manageRules": true,
+    "manageAutomation": true,
+    "manageUserAutomation": false,
+    "manageScripts": false,
+    "manageCrossHostMappings": false,
+    "manageProxiedVerification": false,
+    "manageGlobalAutomation": false
+  },
+  "limits": {
+    "maxSessions": 100,
+    "maxBodyBytes": 262144,
+    "maxResponseBytes": 1048576
+  },
+  "redaction": {
+    "detectSensitiveValues": true,
+    "hashIdentifiers": true,
+    "customSensitiveKeys": ["x-api-key"],
+    "customPatterns": [
+      {
+        "name": "bearer",
+        "pattern": "Bearer\\s+[A-Za-z0-9._-]+",
+        "action": "redact"
+      }
+    ]
+  },
+  "automationApprovedRoots": ["/workspace/fixtures"],
+  "proxiedVerificationOrigins": ["https://api.example.com"],
+  "automationCrossHostOrigins": ["https://api.example.com"],
+  "grantRequestPolicy": {
+    "readSessions": "deny",
+    "readBodies": "ask",
+    "readRawBodies": "deny",
+    "readWebSocket": "ask",
+    "exportSnapshots": "ask",
+    "controlCapture": "ask",
+    "controlSystemProxy": "deny",
+    "manageThrottling": "ask",
+    "manageCertificates": "deny",
+    "deleteSessions": "deny",
+    "sendRequests": "ask",
+    "composeRequests": "ask",
+    "manageRules": "ask",
+    "manageAutomation": "ask",
+    "manageUserAutomation": "deny",
+    "manageScripts": "deny",
+    "manageCrossHostMappings": "deny",
+    "manageProxiedVerification": "ask",
+    "manageGlobalAutomation": "deny"
+  },
+  "automationApprovedRootStatuses": [
+    {
+      "path": "/workspace/fixtures",
+      "exists": true,
+      "isDirectory": true
+    }
+  ],
+  "updatedAt": "2026-12-17T04:00:00Z",
+  "dataDir": "/tmp/aiproxy-data",
+  "databasePath": "/tmp/aiproxy-data/aiproxy.db",
+  "configPath": "/tmp/aiproxy-data/agent-access.json",
+  "auditPath": "/tmp/aiproxy-data/agent-audit.jsonl",
+  "configExists": true,
+  "configError": null,
+  "sidecarPath": "/opt/aiproxy/aiproxy-mcp",
+  "sidecarAvailable": true,
+  "sidecarVersion": "0.15.0",
+  "captureCliPath": "/opt/aiproxy/aiproxy-capture",
+  "clients": [
+    {
+      "client": "codex",
+      "configPath": "/home/dev/.codex/config.toml",
+      "configExists": true,
+      "configInstalled": true,
+      "skillPath": "/home/dev/.codex/skills/aiproxy/SKILL.md",
+      "skillInstalled": true,
+      "skillManaged": true,
+      "skillVersion": "4.3",
+      "bundledSkillVersion": "4.3",
+      "configFormat": "toml",
+      "configSnippet": "[mcp_servers.aiproxy]\ncommand = \"/opt/aiproxy/aiproxy-mcp\"\nargs = [\"--data-dir\", \"/tmp/aiproxy-data\"]\n"
+    },
+    {
+      "client": "deepseekHarness",
+      "configPath": "/home/dev/.dsh/cordis.patch.yml",
+      "configExists": false,
+      "configInstalled": false,
+      "skillPath": "/home/dev/.dsh/skills/aiproxy/SKILL.md",
+      "skillInstalled": false,
+      "skillManaged": false,
+      "skillVersion": null,
+      "bundledSkillVersion": "4.3",
+      "configFormat": "yaml",
+      "configSnippet": "# >>> AIProxy managed MCP server: aiproxy\n- insert:\n    - id: mcp-aiproxy\n      name: '@deepseek-ai/dsh-mcp-client'\n"
+    }
+  ]
+}

@@ -177,6 +177,18 @@ impl CertStorage {
 
     /// Save root certificate and key PEM files to disk.
     pub fn save_root_cert(&self, cert_pem: &str, key_pem: &str) -> Result<(), TlsManagerError> {
+        self.save_root_cert_with(cert_pem, key_pem, &PlatformPermissionGuard)
+    }
+
+    /// Save with an injectable permission guard. Production uses
+    /// [`PlatformPermissionGuard`]; tests inject failures to verify the
+    /// fail-closed cleanup paths on every platform.
+    fn save_root_cert_with(
+        &self,
+        cert_pem: &str,
+        key_pem: &str,
+        guard: &dyn CertPermissionGuard,
+    ) -> Result<(), TlsManagerError> {
         tracing::info!(
             event = "root_cert_save_started",
             path = %self.root_cert_path.to_string_lossy(),
@@ -200,20 +212,49 @@ impl CertStorage {
             })?;
         }
 
+        // O-3: harden the directory BEFORE any secret is written. On Windows
+        // the temp file that becomes the key then only ever inherits
+        // owner-only access; on Unix this is a no-op and the existing chmod
+        // pass after the writes remains authoritative. If this fails nothing
+        // was written yet, so an existing CA/install is left untouched.
+        guard.harden_directory(&self.cert_dir)?;
+
         // M13: write all three files atomically (temp + rename) so a crash or
         // power loss mid-save never leaves a truncated/partial cert or key.
         // Write the key first, then the certs, so "root_cert_exists ⇒ key is
         // valid" holds as closely as possible. The key is written as a secret
-        // (0600 on unix, H2); the cert files use default permissions.
-        write_file_atomic(&self.root_key_path, key_pem, true)?;
-        write_file_atomic(&self.root_cert_path, cert_pem, false)?;
-        write_file_atomic(&self.root_cert_install_path, cert_pem, false)?;
+        // (0600 on unix, H2); on Windows the hardened directory gives it an
+        // owner-only inherited ACL until the explicit key pass below.
+        if let Err(error) = write_file_atomic(&self.root_key_path, key_pem, true) {
+            tracing::error!(
+                event = "root_cert_save_failed",
+                path = %self.root_key_path.to_string_lossy(),
+                error = %error,
+                "root_cert_save_failed"
+            );
+            return Err(error);
+        }
 
-        // Restrict the private key (0600) and cert dir (0700) to the current
-        // user. `ensure_secure_permissions` is unconditional, so it also
-        // tightens a pre-existing cert dir that `DirBuilder::create` leaves
-        // untouched.
-        self.ensure_secure_permissions()?;
+        // Explicit key hardening. Windows: removes inheritance from the temp
+        // file's inherited ACL and grants only the owner. Unix: no-op here
+        // (harden_all applies 0600/0700 after the writes, as before).
+        if let Err(error) = guard.harden_root_key(&self.root_key_path) {
+            return Err(self.abort_failed_save(error, guard));
+        }
+
+        if let Err(error) = write_file_atomic(&self.root_cert_path, cert_pem, false)
+            .and_then(|_| write_file_atomic(&self.root_cert_install_path, cert_pem, false))
+        {
+            return Err(self.abort_failed_save(error, guard));
+        }
+
+        // Final idempotent pass over key + dir. On Unix this is the existing
+        // 0600/0700 chmod baseline (including pre-existing loose dirs); on
+        // Windows it re-asserts the explicit owner-only ACLs. A failure here
+        // removes the freshly written material (fail-closed).
+        if let Err(error) = guard.harden_all(&self.root_key_path, &self.cert_dir) {
+            return Err(self.abort_failed_save(error, guard));
+        }
 
         tracing::info!(
             event = "root_cert_save_succeeded",
@@ -222,8 +263,50 @@ impl CertStorage {
         Ok(())
     }
 
+    /// Fail-closed handling for a save that already wrote new material: on
+    /// Windows the key, cert and installable copy written by this attempt are
+    /// removed so the private key is never left behind without the required
+    /// owner-only ACL (and a new key is never paired with a stale cert).
+    /// Unix keeps its historical chmod-error behavior (the error propagates,
+    /// files stay) so behavior there is unchanged. Cleanup failures are logged
+    /// as structured errors; the original error is returned.
+    fn abort_failed_save(
+        &self,
+        error: TlsManagerError,
+        guard: &dyn CertPermissionGuard,
+    ) -> TlsManagerError {
+        tracing::error!(
+            event = "root_cert_save_failed",
+            path = %self.root_cert_path.to_string_lossy(),
+            error = %error,
+            "root_cert_save_failed"
+        );
+        if !guard.removes_material_on_hardening_failure() {
+            return error;
+        }
+        for (target, path) in [
+            ("root_key", &self.root_key_path),
+            ("root_cert", &self.root_cert_path),
+            ("root_cert_install", &self.root_cert_install_path),
+        ] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(remove_error) => tracing::error!(
+                    event = "root_cert_save_rollback_failed",
+                    target,
+                    path = %path.to_string_lossy(),
+                    error = %remove_error,
+                    "root_cert_save_rollback_failed"
+                ),
+            }
+        }
+        error
+    }
+
     /// Idempotently tighten permissions on the root key file and cert dir to
-    /// the current security baseline (key 0600, dir 0700 on unix).
+    /// the current security baseline (key 0600, dir 0700 on unix; explicit
+    /// owner-only `icacls` ACL on Windows, O-3).
     ///
     /// Called both after `save_root_cert` (new/refreshed certs) and on load
     /// (`try_load_tls_manager`) to migrate pre-existing installs whose key was
@@ -231,28 +314,20 @@ impl CertStorage {
     /// it is unconditional, it also fixes a cert dir that already existed with
     /// wider perms (`DirBuilder::create` only sets mode on newly-created dirs).
     ///
-    /// On non-unix platforms this is a no-op: Windows relies on the inherited
-    /// ACL of the per-user app-data dir. A future hardening pass may set an
-    /// explicit owner-only ACL here.
+    /// On Windows the ACL is explicit and fail-closed: a missing owner
+    /// principal or a failed/non-zero `icacls` call returns
+    /// [`TlsManagerError::PermissionHardeningFailed`] with the target, path and
+    /// reason (and logs `windows_ca_acl_hardening_failed`). Callers must not
+    /// ignore the error when handling key material.
     pub fn ensure_secure_permissions(&self) -> Result<(), TlsManagerError> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.root_key_path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| {
-                TlsManagerError::StorageError(format!("failed to restrict root key perms: {e}"))
-            })?;
-            std::fs::set_permissions(&self.cert_dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| {
-                    TlsManagerError::StorageError(format!("failed to restrict cert dir perms: {e}"))
-                })?;
-        }
-        #[cfg(not(unix))]
-        {
-            // No-op on non-unix; see method doc.
-            let _ = (&self.root_key_path, &self.cert_dir);
-        }
-        Ok(())
+        self.ensure_secure_permissions_with(&PlatformPermissionGuard)
+    }
+
+    fn ensure_secure_permissions_with(
+        &self,
+        guard: &dyn CertPermissionGuard,
+    ) -> Result<(), TlsManagerError> {
+        guard.harden_all(&self.root_key_path, &self.cert_dir)
     }
 
     pub fn ensure_root_cert_install_copy(&self) -> Result<(), TlsManagerError> {
@@ -363,6 +438,224 @@ impl CertStorage {
     }
 }
 
+/// Access-control hardening for the CA directory and private key.
+///
+/// Unix keeps the existing `chmod` baseline (key 0600, dir 0700). Windows
+/// applies an explicit owner-only ACL via `icacls` (O-3) because inherited
+/// AppData ACLs can include other local users and headless `--data-dir` may
+/// point at a shared directory. Injectable so failure handling is testable on
+/// every platform.
+trait CertPermissionGuard {
+    /// Harden the cert directory before the private key is created.
+    fn harden_directory(&self, dir: &Path) -> Result<(), TlsManagerError>;
+    /// Harden the freshly written private key file.
+    fn harden_root_key(&self, key: &Path) -> Result<(), TlsManagerError>;
+    /// Idempotent pass over both key and directory (save tail / load migration).
+    fn harden_all(&self, key: &Path, dir: &Path) -> Result<(), TlsManagerError>;
+    /// Whether a hardening failure after the key was written must remove the
+    /// freshly written material (fail-closed). Windows requires this for its
+    /// explicit owner-only ACL baseline; Unix keeps the historical chmod-error
+    /// behavior (the error still propagates and is logged).
+    fn removes_material_on_hardening_failure(&self) -> bool {
+        cfg!(windows)
+    }
+}
+
+struct PlatformPermissionGuard;
+
+impl CertPermissionGuard for PlatformPermissionGuard {
+    fn harden_directory(&self, dir: &Path) -> Result<(), TlsManagerError> {
+        #[cfg(windows)]
+        {
+            restrict_windows_ca_acl(dir, WindowsAclTarget::Directory)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dir;
+            Ok(())
+        }
+    }
+
+    fn harden_root_key(&self, key: &Path) -> Result<(), TlsManagerError> {
+        #[cfg(windows)]
+        {
+            restrict_windows_ca_acl(key, WindowsAclTarget::File)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = key;
+            Ok(())
+        }
+    }
+
+    fn harden_all(&self, key: &Path, dir: &Path) -> Result<(), TlsManagerError> {
+        #[cfg(windows)]
+        {
+            // Directory first: restricting it propagates owner-only inherited
+            // ACEs to an existing key, then the key gets its explicit ACE.
+            restrict_windows_ca_acl(dir, WindowsAclTarget::Directory)?;
+            restrict_windows_ca_acl(key, WindowsAclTarget::File)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+                TlsManagerError::StorageError(format!("failed to restrict root key perms: {e}"))
+            })?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+                TlsManagerError::StorageError(format!("failed to restrict cert dir perms: {e}"))
+            })?;
+            Ok(())
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (key, dir);
+            Ok(())
+        }
+    }
+}
+
+/// Which CA object an explicit owner-only ACL is applied to.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsAclTarget {
+    File,
+    Directory,
+}
+
+/// Build the `icacls` argument vectors for an explicit owner-only ACL.
+///
+/// Two invocations are required to make the ACL truly owner-only:
+/// 1. `/reset` clears pre-existing explicit ACEs (a stray `Everyone` grant
+///    would otherwise survive `/grant:r`, which only replaces the owner's
+///    explicit ACE).
+/// 2. `/inheritance:r` removes every inherited ACE and `/grant:r` adds the
+///    single full-control entry for the current owner. For directories the
+///    grant is marked `(OI)(CI)` so children created later inherit owner-only
+///    access.
+///
+/// Arguments are kept as separate `OsString`s (never a shell command line) so
+/// paths with spaces or shell metacharacters are passed literally.
+#[cfg(any(target_os = "windows", test))]
+fn windows_owner_only_acl_commands(
+    path: &Path,
+    principal: &str,
+    target: WindowsAclTarget,
+) -> Vec<Vec<std::ffi::OsString>> {
+    let path_arg = path.as_os_str().to_os_string();
+    let permission = match target {
+        WindowsAclTarget::File => "F",
+        WindowsAclTarget::Directory => "(OI)(CI)F",
+    };
+    vec![
+        vec![
+            path_arg.clone(),
+            std::ffi::OsString::from("/reset"),
+            std::ffi::OsString::from("/Q"),
+        ],
+        vec![
+            path_arg,
+            std::ffi::OsString::from("/inheritance:r"),
+            std::ffi::OsString::from("/grant:r"),
+            std::ffi::OsString::from(format!("{principal}:{permission}")),
+        ],
+    ]
+}
+
+/// Build the `DOMAIN\user` (or bare `user` without a domain) principal used
+/// for the owner-only ACL. Mirrors the Agent token/grant store precedent and
+/// is pure so the resolution rules run in tests on every platform.
+#[cfg(any(target_os = "windows", test))]
+fn windows_owner_principal(user: &str, domain: &str) -> Result<String, String> {
+    if user.trim().is_empty() {
+        return Err("could not restrict Windows CA ACL: USERNAME is unavailable".to_string());
+    }
+    if domain.trim().is_empty() {
+        Ok(user.to_string())
+    } else {
+        Ok(format!("{domain}\\{user}"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn current_windows_owner_principal() -> Result<String, String> {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    windows_owner_principal(&user, &domain)
+}
+
+#[cfg(target_os = "windows")]
+fn ca_acl_error(target: &str, path: &Path, reason: String) -> TlsManagerError {
+    tracing::error!(
+        event = "windows_ca_acl_hardening_failed",
+        target,
+        path = %path.to_string_lossy(),
+        reason = %reason,
+        "windows_ca_acl_hardening_failed"
+    );
+    TlsManagerError::PermissionHardeningFailed {
+        target: target.to_string(),
+        path: path.to_string_lossy().into_owned(),
+        reason,
+    }
+}
+
+/// Apply an explicit owner-only ACL to one CA path (Windows only). Every step
+/// is fail-closed: a missing principal, spawn failure or non-zero `icacls`
+/// exit returns a structured [`TlsManagerError::PermissionHardeningFailed`]
+/// error and logs the target, path and reason. Nothing silently falls back to
+/// inherited ACLs.
+#[cfg(target_os = "windows")]
+fn restrict_windows_ca_acl(path: &Path, target: WindowsAclTarget) -> Result<(), TlsManagerError> {
+    use aiproxy_sys_util::CommandExt;
+    use std::process::Command;
+
+    let target_name = match target {
+        WindowsAclTarget::File => "root_key",
+        WindowsAclTarget::Directory => "cert_dir",
+    };
+    let principal = current_windows_owner_principal()
+        .map_err(|reason| ca_acl_error(target_name, path, reason))?;
+
+    for args in windows_owner_only_acl_commands(path, &principal, target) {
+        let step = args
+            .get(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let output = Command::new("icacls")
+            .args(&args)
+            .no_window()
+            .output()
+            .map_err(|error| {
+                ca_acl_error(
+                    target_name,
+                    path,
+                    format!("failed to spawn icacls ({step}): {error}"),
+                )
+            })?;
+        if output.status.success() {
+            continue;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return Err(ca_acl_error(
+            target_name,
+            path,
+            format!(
+                "icacls {step} exited with {:?}: {}",
+                output.status.code(),
+                if detail.is_empty() {
+                    "no output captured"
+                } else {
+                    &detail
+                }
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Delete `path` if it exists; a NotFound entry is treated as success so
 /// removal flows are idempotent. Any other IO error is surfaced to the caller.
 fn remove_file_if_present(path: &Path) -> Result<(), TlsManagerError> {
@@ -379,8 +672,11 @@ fn remove_file_if_present(path: &Path) -> Result<(), TlsManagerError> {
 /// Write a file atomically via temp-file + rename, so a crash mid-write never
 /// leaves a truncated/partial file (M13). When `secret` is true the temp file
 /// is created with mode 0600 on unix (H2), eliminating the umask exposure
-/// window. The temp file is created in the same directory as `path` so the
-/// rename is atomic on the same filesystem (POSIX `rename`, Windows
+/// window. On Windows the caller (`save_root_cert`) hardens the cert directory
+/// before writing the key, so the temp file only inherits owner-only access
+/// and `harden_root_key` then replaces that inherited ACL with an explicit
+/// owner ACE (O-3). The temp file is created in the same directory as `path`
+/// so the rename is atomic on the same filesystem (POSIX `rename`, Windows
 /// `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`).
 fn write_file_atomic(path: &Path, contents: &str, secret: bool) -> Result<(), TlsManagerError> {
     let dir = path.parent().ok_or_else(|| {
@@ -420,7 +716,9 @@ fn write_file_atomic(path: &Path, contents: &str, secret: bool) -> Result<(), Tl
     }
     #[cfg(not(unix))]
     {
-        let _ = secret; // non-unix relies on inherited ACLs
+        // Windows: the directory was hardened before this write and the private
+        // key gets an explicit owner-only ACL right after creation (O-3).
+        let _ = secret;
         std::fs::write(&tmp, contents).map_err(|e| {
             TlsManagerError::StorageError(format!("failed to write temp file: {e}"))
         })?;
@@ -1053,5 +1351,444 @@ mod tests {
             0,
             "legacy root key must be tightened to 0o600 on load (mode={after:o})"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // O-3: explicit owner-only ACL for the Windows CA private key / cert dir.
+    // ---------------------------------------------------------------------
+
+    /// Test double that records the hardening steps and injects failures at a
+    /// chosen step, so fail-closed cleanup is exercised on every platform.
+    struct FakePermissionGuard {
+        fail_directory: bool,
+        fail_key: bool,
+        fail_all: bool,
+        calls: std::cell::RefCell<Vec<&'static str>>,
+    }
+
+    impl FakePermissionGuard {
+        fn new() -> Self {
+            Self {
+                fail_directory: false,
+                fail_key: false,
+                fail_all: false,
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn failing_at(mut self, step: &'static str) -> Self {
+            match step {
+                "directory" => self.fail_directory = true,
+                "key" => self.fail_key = true,
+                "all" => self.fail_all = true,
+                other => panic!("unknown fake guard step: {other}"),
+            }
+            self
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.borrow().clone()
+        }
+
+        fn failure(target: &str, path: &Path) -> TlsManagerError {
+            TlsManagerError::PermissionHardeningFailed {
+                target: target.to_string(),
+                path: path.to_string_lossy().into_owned(),
+                reason: "injected ACL failure".to_string(),
+            }
+        }
+    }
+
+    impl CertPermissionGuard for FakePermissionGuard {
+        fn harden_directory(&self, dir: &Path) -> Result<(), TlsManagerError> {
+            self.calls.borrow_mut().push("directory");
+            if self.fail_directory {
+                Err(Self::failure("cert_dir", dir))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn harden_root_key(&self, key: &Path) -> Result<(), TlsManagerError> {
+            self.calls.borrow_mut().push("root_key");
+            if self.fail_key {
+                Err(Self::failure("root_key", key))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn harden_all(&self, _key: &Path, dir: &Path) -> Result<(), TlsManagerError> {
+            self.calls.borrow_mut().push("all");
+            if self.fail_all {
+                Err(Self::failure("cert_dir", dir))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn removes_material_on_hardening_failure(&self) -> bool {
+            // Exercise the fail-closed cleanup path on every platform's tests;
+            // production Unix keeps its historical chmod-error behavior.
+            true
+        }
+    }
+
+    fn lossy_args(args: &[std::ffi::OsString]) -> Vec<String> {
+        args.iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn windows_acl_commands_grant_only_the_owner_and_keep_args_separate() {
+        let path =
+            Path::new(r"C:\Users\Jane Doe\AppData\Roaming\aiproxy\certs\aiproxy-root-ca-key.pem");
+        let file_commands =
+            windows_owner_only_acl_commands(path, r"DOMAIN\Jane Doe", WindowsAclTarget::File);
+        assert_eq!(file_commands.len(), 2, "reset + inheritance/grant pass");
+        assert_eq!(
+            lossy_args(&file_commands[0]),
+            vec![
+                path.to_string_lossy().into_owned(),
+                "/reset".into(),
+                "/Q".into()
+            ]
+        );
+        assert_eq!(
+            lossy_args(&file_commands[1]),
+            vec![
+                path.to_string_lossy().into_owned(),
+                "/inheritance:r".into(),
+                "/grant:r".into(),
+                r"DOMAIN\Jane Doe:F".into(),
+            ]
+        );
+        // The path stays one literal argument (spaces are not split and no
+        // shell quoting/mangling is introduced).
+        assert_eq!(
+            file_commands[1][0],
+            path.as_os_str().to_os_string(),
+            "path must be passed verbatim as a single argv entry"
+        );
+        assert!(!lossy_args(&file_commands[1])
+            .iter()
+            .any(|arg| arg.contains(" / ")));
+
+        let dir_path = Path::new(r"C:\Users\Jane Doe\AppData\Roaming\aiproxy\certs");
+        let dir_commands = windows_owner_only_acl_commands(
+            dir_path,
+            r"DOMAIN\Jane Doe",
+            WindowsAclTarget::Directory,
+        );
+        assert_eq!(
+            lossy_args(&dir_commands[1]),
+            vec![
+                dir_path.to_string_lossy().into_owned(),
+                "/inheritance:r".into(),
+                "/grant:r".into(),
+                r"DOMAIN\Jane Doe:(OI)(CI)F".into(),
+            ],
+            "directory grants must be inheritable so future CA files stay owner-only"
+        );
+        // No invocation asks for a shell; `/grant:r` must be the only grant.
+        for args in file_commands.iter().chain(dir_commands.iter()) {
+            let lossy = lossy_args(args);
+            assert!(
+                !lossy.iter().any(|arg| arg == "/T" || arg == "/grant"),
+                "must not broaden the ACL or recurse into unrelated files: {lossy:?}"
+            );
+        }
+        for args in file_commands
+            .iter()
+            .skip(1)
+            .chain(dir_commands.iter().skip(1))
+        {
+            assert!(lossy_args(args).iter().any(|arg| arg == "/inheritance:r"));
+        }
+    }
+
+    #[test]
+    fn windows_acl_principal_resolution_rules() {
+        assert_eq!(
+            windows_owner_principal("jane", "DOMAIN").unwrap(),
+            r"DOMAIN\jane"
+        );
+        assert_eq!(
+            windows_owner_principal("Jane Doe", "DOMAIN").unwrap(),
+            r"DOMAIN\Jane Doe"
+        );
+        assert_eq!(
+            windows_owner_principal("jane", "   ").unwrap(),
+            "jane",
+            "a missing domain falls back to the bare user name"
+        );
+        for (user, domain) in [("", "DOMAIN"), ("   ", "DOMAIN"), ("", "")] {
+            let error = windows_owner_principal(user, domain).unwrap_err();
+            assert!(
+                error.contains("USERNAME is unavailable"),
+                "missing USERNAME must fail closed with a reason, got: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn acl_save_success_calls_hardening_steps_in_order() {
+        let storage = CertStorage::new_in_temp_dir();
+        let root_ca = RootCaPair::generate().unwrap();
+        let guard = FakePermissionGuard::new();
+        storage
+            .save_root_cert_with(root_ca.cert_pem(), root_ca.key_pem(), &guard)
+            .unwrap();
+        assert_eq!(guard.calls(), vec!["directory", "root_key", "all"]);
+        assert!(storage.root_cert_exists());
+        assert!(storage.root_key_path().exists());
+        assert!(storage.root_cert_path().exists());
+        assert!(storage.root_cert_install_path().exists());
+    }
+
+    // The directory must be hardened before the key temp file is created so
+    // Windows' inherited ACL on the new key can only ever be owner-only.
+    #[test]
+    fn acl_save_hardens_directory_before_writing_the_key() {
+        struct DirectoryFirstGuard {
+            key_path: PathBuf,
+            dir_path: PathBuf,
+        }
+        impl CertPermissionGuard for DirectoryFirstGuard {
+            fn harden_directory(&self, dir: &Path) -> Result<(), TlsManagerError> {
+                assert_eq!(dir, self.dir_path.as_path());
+                assert!(
+                    !self.key_path.exists(),
+                    "the private key must not exist before the directory is hardened"
+                );
+                Ok(())
+            }
+            fn harden_root_key(&self, key: &Path) -> Result<(), TlsManagerError> {
+                assert!(
+                    key.exists(),
+                    "key must exist when the explicit key pass runs"
+                );
+                Ok(())
+            }
+            fn harden_all(&self, _key: &Path, _dir: &Path) -> Result<(), TlsManagerError> {
+                Ok(())
+            }
+        }
+
+        let storage = CertStorage::new_in_temp_dir();
+        let root_ca = RootCaPair::generate().unwrap();
+        let guard = DirectoryFirstGuard {
+            key_path: storage.root_key_path().to_path_buf(),
+            dir_path: storage.cert_dir().to_path_buf(),
+        };
+        storage
+            .save_root_cert_with(root_ca.cert_pem(), root_ca.key_pem(), &guard)
+            .unwrap();
+    }
+
+    #[test]
+    fn acl_directory_failure_leaves_existing_ca_untouched() {
+        let storage = CertStorage::new_in_temp_dir();
+        std::fs::create_dir_all(storage.cert_dir()).unwrap();
+        std::fs::write(storage.root_cert_path(), "old-cert").unwrap();
+        std::fs::write(storage.root_key_path(), "old-key").unwrap();
+        std::fs::write(storage.root_cert_install_path(), "old-install").unwrap();
+
+        let root_ca = RootCaPair::generate().unwrap();
+        let guard = FakePermissionGuard::new().failing_at("directory");
+        let error = storage
+            .save_root_cert_with(root_ca.cert_pem(), root_ca.key_pem(), &guard)
+            .unwrap_err();
+        match &error {
+            TlsManagerError::PermissionHardeningFailed { target, reason, .. } => {
+                assert_eq!(target, "cert_dir");
+                assert_eq!(reason, "injected ACL failure");
+            }
+            other => panic!("expected PermissionHardeningFailed, got {other:?}"),
+        }
+        // Nothing was written, so the working install is preserved.
+        assert_eq!(
+            std::fs::read_to_string(storage.root_key_path()).unwrap(),
+            "old-key"
+        );
+        assert_eq!(
+            std::fs::read_to_string(storage.root_cert_path()).unwrap(),
+            "old-cert"
+        );
+        assert_eq!(
+            std::fs::read_to_string(storage.root_cert_install_path()).unwrap(),
+            "old-install"
+        );
+        assert!(
+            !storage.root_cert_exists(),
+            "old material was intentionally not a valid pair; still untouched"
+        );
+        assert_eq!(guard.calls(), vec!["directory"]);
+    }
+
+    #[test]
+    fn acl_key_failure_removes_freshly_written_material() {
+        let storage = CertStorage::new_in_temp_dir();
+        let root_ca = RootCaPair::generate().unwrap();
+        let guard = FakePermissionGuard::new().failing_at("key");
+        let error = storage
+            .save_root_cert_with(root_ca.cert_pem(), root_ca.key_pem(), &guard)
+            .unwrap_err();
+        match &error {
+            TlsManagerError::PermissionHardeningFailed {
+                target,
+                path,
+                reason,
+            } => {
+                assert_eq!(target, "root_key");
+                assert_eq!(path, &storage.root_key_path().to_string_lossy());
+                assert_eq!(reason, "injected ACL failure");
+            }
+            other => panic!("expected PermissionHardeningFailed, got {other:?}"),
+        }
+        assert!(
+            !storage.root_key_path().exists(),
+            "key must be removed fail-closed"
+        );
+        assert!(!storage.root_cert_path().exists());
+        assert!(!storage.root_cert_install_path().exists());
+        assert!(!storage.root_cert_exists());
+        assert_eq!(guard.calls(), vec!["directory", "root_key"]);
+    }
+
+    #[test]
+    fn acl_final_pass_failure_removes_freshly_written_material() {
+        let storage = CertStorage::new_in_temp_dir();
+        let root_ca = RootCaPair::generate().unwrap();
+        let guard = FakePermissionGuard::new().failing_at("all");
+        let error = storage
+            .save_root_cert_with(root_ca.cert_pem(), root_ca.key_pem(), &guard)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            TlsManagerError::PermissionHardeningFailed { .. }
+        ));
+        assert!(!storage.root_key_path().exists());
+        assert!(!storage.root_cert_path().exists());
+        assert!(!storage.root_cert_install_path().exists());
+        assert_eq!(guard.calls(), vec!["directory", "root_key", "all"]);
+    }
+
+    #[test]
+    fn ensure_secure_permissions_propagates_acl_failure() {
+        let storage = CertStorage::new_in_temp_dir();
+        let guard = FakePermissionGuard::new().failing_at("all");
+        let error = storage.ensure_secure_permissions_with(&guard).unwrap_err();
+        assert!(matches!(
+            error,
+            TlsManagerError::PermissionHardeningFailed { .. }
+        ));
+        assert_eq!(guard.calls(), vec!["all"]);
+    }
+
+    // Real Windows ACL check: after a real save the key and cert dir expose a
+    // single explicit owner ACE and no inherited entries. Only runs on
+    // Windows, where `icacls` exists.
+    #[cfg(windows)]
+    #[test]
+    fn windows_save_applies_owner_only_acl_to_key_and_cert_dir() {
+        let storage = CertStorage::new_in_temp_dir();
+        let root_ca = RootCaPair::generate().unwrap();
+        storage
+            .save_root_cert(root_ca.cert_pem(), root_ca.key_pem())
+            .unwrap();
+        let principal = current_windows_owner_principal().unwrap();
+
+        for (label, path) in [
+            ("root_key", storage.root_key_path()),
+            ("cert_dir", storage.cert_dir()),
+        ] {
+            let output = std::process::Command::new("icacls")
+                .arg(path)
+                .output()
+                .expect("icacls must be runnable on Windows");
+            assert!(
+                output.status.success(),
+                "icacls {label} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(&format!("{principal}:")),
+                "{label} ACL must explicitly grant the owner {principal}: {stdout}"
+            );
+            assert!(
+                !stdout.contains("(I)"),
+                "{label} ACL must not contain inherited entries: {stdout}"
+            );
+            assert!(
+                !stdout.contains("Everyone"),
+                "{label} ACL must not grant Everyone: {stdout}"
+            );
+        }
+    }
+
+    // Migration of a legacy install: a pre-existing loose cert dir / key with
+    // an explicit Everyone ACE must be reset to owner-only by
+    // ensure_secure_permissions (not just masked by inherited entries).
+    #[cfg(windows)]
+    #[test]
+    fn windows_existing_explicit_grants_are_reset_to_owner_only() {
+        let storage = CertStorage::new_in_temp_dir();
+        let root_ca = RootCaPair::generate().unwrap();
+        std::fs::create_dir_all(storage.cert_dir()).unwrap();
+        std::fs::write(storage.root_key_path(), root_ca.key_pem()).unwrap();
+        for (path, grant) in [
+            (storage.cert_dir(), "*S-1-1-0:(OI)(CI)(R)"),
+            (storage.root_key_path(), "*S-1-1-0:(R)"),
+        ] {
+            let status = std::process::Command::new("icacls")
+                .arg(path)
+                .arg("/grant")
+                .arg(grant)
+                .output()
+                .expect("icacls must be runnable on Windows");
+            assert!(
+                status.status.success(),
+                "precondition grant failed for {path:?}: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        let before = std::process::Command::new("icacls")
+            .arg(storage.root_key_path())
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&before.stdout).contains("(R)"),
+            "precondition: legacy key has a loose explicit grant"
+        );
+
+        storage.ensure_secure_permissions().unwrap();
+
+        let principal = current_windows_owner_principal().unwrap();
+        for (label, path) in [
+            ("root_key", storage.root_key_path()),
+            ("cert_dir", storage.cert_dir()),
+        ] {
+            let output = std::process::Command::new("icacls")
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(&format!("{principal}:")),
+                "{label} should grant the owner after migration: {stdout}"
+            );
+            assert!(
+                !stdout.contains("(I)"),
+                "{label} must not keep inherited ACEs: {stdout}"
+            );
+            assert!(
+                !stdout.contains("(R)"),
+                "{label} must drop the legacy explicit Everyone grant: {stdout}"
+            );
+        }
     }
 }

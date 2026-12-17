@@ -101,8 +101,11 @@ pub fn evaluate_offline(
         });
     }
     let headers = build_upstream_headers_from_entries(&request_headers)?;
+    let body_size_bytes = body.len();
     let mut request = ParsedProxyRequest {
         body,
+        body_size_bytes,
+        body_truncated: false,
         client_address: None,
         headers,
         host: url

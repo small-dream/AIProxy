@@ -887,37 +887,58 @@ fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
 
 #[tauri::command]
 pub fn list_agent_access_grants() -> AgentAccessGrantList {
+    // Kept synchronous (P1-3 allowlist): refreshes expiry and clones the
+    // in-memory grant list behind a short mutex; no file or subprocess work.
     list()
 }
 
 #[tauri::command]
-pub fn approve_agent_access_grant(
+pub async fn approve_agent_access_grant(
     app: AppHandle,
     input: ApproveAgentAccessGrantInput,
 ) -> Result<AgentGrant, String> {
-    let grant = approve(input)?;
-    let _ = app.emit("agent-access-grant-changed", &grant);
-    Ok(grant)
+    // P1-3: `approve` persists the grant store to disk (`persist_path`; on
+    // Windows also runs `icacls` to restrict the file ACL) before the event is
+    // emitted. Keep the durable write + emit order inside one blocking task so
+    // the IPC path never waits on disk/icacls and the frontend is only told
+    // about grants that were persisted successfully.
+    crate::commands::common::run_blocking_command("approve_agent_access_grant", move || {
+        let grant = approve(input)?;
+        let _ = app.emit("agent-access-grant-changed", &grant);
+        Ok(grant)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn deny_agent_access_grant(
+pub async fn deny_agent_access_grant(
     app: AppHandle,
     input: AgentAccessGrantInput,
 ) -> Result<AgentGrant, String> {
-    let grant = deny(input)?;
-    let _ = app.emit("agent-access-grant-changed", &grant);
-    Ok(grant)
+    // P1-3: same durable-persist-then-emit contract as approve; persistence
+    // may block on disk (and `icacls` on Windows), so it runs on the blocking
+    // pool. Failures still reject IPC without emitting an event.
+    crate::commands::common::run_blocking_command("deny_agent_access_grant", move || {
+        let grant = deny(input)?;
+        let _ = app.emit("agent-access-grant-changed", &grant);
+        Ok(grant)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn revoke_agent_access_grant(
+pub async fn revoke_agent_access_grant(
     app: AppHandle,
     input: RevokeAgentAccessGrantInput,
 ) -> Result<AgentGrant, String> {
-    let grant = revoke(input)?;
-    let _ = app.emit("agent-access-grant-changed", &grant);
-    Ok(grant)
+    // P1-3: revocation persists the updated grant store before notifying the
+    // UI; keep the blocking persist + event order on the blocking pool.
+    crate::commands::common::run_blocking_command("revoke_agent_access_grant", move || {
+        let grant = revoke(input)?;
+        let _ = app.emit("agent-access-grant-changed", &grant);
+        Ok(grant)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1203,5 +1224,80 @@ mod tests {
             completed_grant_status(AgentGrantStatus::Unknown, 1),
             AgentGrantStatus::Unknown
         );
+    }
+
+    // P1-3: the async command wrappers still call the same approve/deny/revoke
+    // transitions before emitting `agent-access-grant-changed`; lock down the
+    // durable state contract and error messages those commands return.
+    #[test]
+    fn approve_deny_revoke_transitions_and_errors_stay_compatible() {
+        let now = chrono::Utc::now();
+        let mut pending = test_grant(AgentGrantStatus::Pending, 0);
+        pending.id = "async-r4-pending".to_string();
+        pending.request_id = "async-r4-pending".to_string();
+        pending.expires_at = (now + chrono::Duration::seconds(60)).to_rfc3339();
+        pending.approved_at = None;
+        pending.max_uses = 0;
+
+        let mut deny_pending = pending.clone();
+        deny_pending.id = "async-r4-deny".to_string();
+        deny_pending.request_id = "async-r4-deny".to_string();
+
+        {
+            let mut guard = store().lock().unwrap_or_else(|error| error.into_inner());
+            guard
+                .grants
+                .retain(|grant| !grant.request_id.starts_with("async-r4-"));
+            guard.grants.push(pending);
+            guard.grants.push(deny_pending);
+        }
+
+        let approved = approve(ApproveAgentAccessGrantInput {
+            request_id: "async-r4-pending".to_string(),
+            option: AgentGrantApprovalOption::Once,
+        })
+        .expect("pending grant is approved");
+        assert_eq!(approved.status, AgentGrantStatus::Approved);
+        assert_eq!(approved.remaining_uses, 1);
+        assert_eq!(approved.max_uses, 1);
+        assert!(approved.approved_at.is_some());
+
+        let denied = deny(AgentAccessGrantInput {
+            request_id: "async-r4-deny".to_string(),
+        })
+        .expect("pending grant is denied");
+        assert_eq!(denied.status, AgentGrantStatus::Denied);
+        assert_eq!(denied.remaining_uses, 0);
+
+        let revoked = revoke(RevokeAgentAccessGrantInput {
+            grant_id: approved.id.clone(),
+        })
+        .expect("approved grant is revoked");
+        assert_eq!(revoked.status, AgentGrantStatus::Revoked);
+        assert_eq!(revoked.remaining_uses, 0);
+
+        // Error strings are part of the IPC error payload; keep them unchanged.
+        assert_eq!(
+            approve(ApproveAgentAccessGrantInput {
+                request_id: "async-r4-missing".to_string(),
+                option: AgentGrantApprovalOption::Once,
+            })
+            .expect_err("unknown request id must fail"),
+            "Agent grant request was not found"
+        );
+        assert_eq!(
+            revoke(RevokeAgentAccessGrantInput {
+                grant_id: "async-r4-missing".to_string(),
+            })
+            .expect_err("unknown grant id must fail"),
+            "Agent grant was not found"
+        );
+
+        {
+            let mut guard = store().lock().unwrap_or_else(|error| error.into_inner());
+            guard
+                .grants
+                .retain(|grant| !grant.request_id.starts_with("async-r4-"));
+        }
     }
 }
