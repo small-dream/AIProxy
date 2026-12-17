@@ -1786,11 +1786,25 @@ async fn append_spooled_chunk(
 /// process that no longer owns this proxy instance). Removing all such files
 /// here ensures they cannot sit outside the 1 GiB byte budget after restart.
 ///
-/// This runs before the listener accepts connections. A cleanup failure is
-/// returned so the proxy does not start with unaccounted spool bytes still on
-/// disk. Existing files tracked by this process are preserved, which keeps a
-/// restart of the listener from deleting a response still being streamed.
+/// This runs before the listener accepts connections. Directory enumeration
+/// failures are returned so the proxy does not start with an unreadable spool
+/// directory, but a single undeletable orphan is skipped with a warning: on
+/// Windows a sharing violation means another live process (desktop shell or
+/// the standalone capture CLI) still owns the file, and its bytes stay
+/// accounted by that process's own ledger. Existing files tracked by this
+/// process are preserved, which keeps a restart of the listener from
+/// deleting a response still being streamed.
 pub(crate) async fn cleanup_response_spool_on_startup() -> Result<(), String> {
+    cleanup_response_spool_with(|path| async move { tokio::fs::remove_file(&path).await }).await
+}
+
+/// Sweep implementation with an injectable removal step so tests can pin the
+/// "skip undeletable orphans" behavior without OS-specific file locking.
+async fn cleanup_response_spool_with<F, R>(remove: F) -> Result<(), String>
+where
+    F: Fn(std::path::PathBuf) -> R,
+    R: std::future::Future<Output = std::io::Result<()>>,
+{
     let dir = response_spool_dir();
     let mut read_dir = match tokio::fs::read_dir(&dir).await {
         Ok(read_dir) => read_dir,
@@ -1803,6 +1817,7 @@ pub(crate) async fn cleanup_response_spool_on_startup() -> Result<(), String> {
         }
     };
     let mut removed = 0usize;
+    let mut skipped = 0usize;
     loop {
         let entry = read_dir.next_entry().await.map_err(|error| {
             format!(
@@ -1833,16 +1848,25 @@ pub(crate) async fn cleanup_response_spool_on_startup() -> Result<(), String> {
             .entries
             .contains_key(&path);
         if !is_tracked {
-            match tokio::fs::remove_file(&path).await {
+            match remove(path.clone()).await {
                 Ok(()) => removed += 1,
                 // Parallel startup cleanup (or a TTL sweep) may have removed
                 // the orphan after our directory scan; that is success.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(format!(
-                        "remove orphaned response spool file '{}': {error}",
-                        path.display()
-                    ));
+                    // A live process in another instance still owns the file
+                    // (Windows sharing violation) or the current user cannot
+                    // delete it; either way it is not removable by us, and
+                    // its owner reclaims it via its own ledger, TTL sweep or
+                    // drop. Do not turn a side-channel artifact into a
+                    // proxy-start outage.
+                    skipped += 1;
+                    tracing::warn!(
+                        event = "response_spool_orphan_remove_skipped",
+                        path = %path.display(),
+                        error = %error,
+                        "failed to remove orphaned response spool file; skipping it"
+                    );
                 }
             }
         }
@@ -1856,6 +1880,13 @@ pub(crate) async fn cleanup_response_spool_on_startup() -> Result<(), String> {
             event = "response_spool_orphan_files_removed",
             count = removed,
             "response_spool_orphan_files_removed"
+        );
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            event = "response_spool_orphan_files_skipped",
+            count = skipped,
+            "response_spool_orphan_files_skipped"
         );
     }
     Ok(())
@@ -2127,6 +2158,73 @@ mod spool_guard_tests {
 
         let _ = fs::remove_file(&path);
         release_response_spool_bytes(&path);
+    }
+
+    /// Both startup-sweep tests exercise the shared real spool directory, so
+    /// they must not run concurrently (one test's sweep would remove the
+    /// other test's fixture file).
+    static STARTUP_CLEANUP_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Cross-process regression: another live process (desktop shell or the
+    /// standalone capture CLI) can hold a spool file open while this process
+    /// starts its listener. On Windows `remove_file` on such a file fails
+    /// with a sharing violation; the startup sweep must skip it instead of
+    /// failing the whole proxy start.
+    #[tokio::test]
+    async fn startup_cleanup_skips_undeletable_orphans_instead_of_failing() {
+        let _lock = STARTUP_CLEANUP_TEST_LOCK.lock().await;
+        let dir = response_spool_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join(format!(
+            "locked-by-live-process-{}.spool",
+            std::process::id()
+        ));
+        tokio::fs::write(&path, b"owned by another process")
+            .await
+            .unwrap();
+
+        let result = cleanup_response_spool_with(|path: std::path::PathBuf| async move {
+            // Simulate a live owner holding the file: removal is refused.
+            let _ = &path;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "sharing violation (simulated live owner)",
+            ))
+        })
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "startup cleanup must survive undeletable spool files: {result:?}"
+        );
+        assert!(
+            path.exists(),
+            "the undeletable orphan must be left in place for its live owner"
+        );
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    /// The sweep still deletes orphans whose removal succeeds.
+    #[tokio::test]
+    async fn startup_cleanup_removes_orphans_when_removal_succeeds() {
+        let _lock = STARTUP_CLEANUP_TEST_LOCK.lock().await;
+        let dir = response_spool_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join(format!("plain-orphan-{}.spool", std::process::id()));
+        tokio::fs::write(&path, b"left by a crashed process")
+            .await
+            .unwrap();
+
+        let result = cleanup_response_spool_with(|path: std::path::PathBuf| async move {
+            tokio::fs::remove_file(&path).await
+        })
+        .await;
+
+        assert!(result.is_ok(), "cleanup must succeed: {result:?}");
+        assert!(
+            !path.exists(),
+            "a removable orphan must be deleted by the sweep"
+        );
     }
 }
 

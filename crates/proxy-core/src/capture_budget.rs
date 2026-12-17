@@ -1185,6 +1185,10 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_send_is_bounded_when_budget_is_exhausted() {
+        // All CaptureSend override tests share the process-wide override
+        // slot; serialize them so a leaked value from one test cannot change
+        // another test's timing window.
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
         let _guard =
             crate::override_timeout_for_test(TimeoutKind::CaptureSend, Duration::from_millis(30));
         let budget = Arc::new(CaptureBudget::new(100));
@@ -1206,6 +1210,13 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_terminal_send_returns_reserved_bytes() {
+        // The outer cancellation window (10ms) must stay shorter than the
+        // terminal wait no matter what parallel tests do to the process-wide
+        // CaptureSend override slot: pin the wait explicitly and serialize
+        // with the other CaptureSend override tests.
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _guard =
+            crate::override_timeout_for_test(TimeoutKind::CaptureSend, Duration::from_millis(30));
         let budget = Arc::new(CaptureBudget::new(100));
         let (sender, mut receiver) = mpsc::channel::<u32>(1);
         // Fill the queue without using the budget so the next terminal send
@@ -1558,6 +1569,7 @@ mod tests {
     /// still accepted via its parked slot and delivered after its pending.
     #[tokio::test]
     async fn full_session_queue_still_admits_reserved_terminal_and_drops_unreserved_terminals() {
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
         let _guard =
             crate::override_timeout_for_test(TimeoutKind::CaptureSend, Duration::from_millis(30));
         let limit = 256 * 1024;
@@ -1739,6 +1751,7 @@ mod tests {
     /// the admitted pending's terminal still goes out through its reservation.
     #[tokio::test]
     async fn non_reserved_terminal_times_out_while_reserved_terminal_survives() {
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
         let _guard =
             crate::override_timeout_for_test(TimeoutKind::CaptureSend, Duration::from_millis(30));
         let limit = 64 * 1024;

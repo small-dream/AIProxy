@@ -249,4 +249,59 @@ describe("parseHarArchive", () => {
     expect(details).toHaveLength(1);
     expect(details[0]!.summary.httpVersion).toBe("2");
   });
+
+  // Imported bodies bypass the 20 MiB capture limit, so without a budget a
+  // multi-hundred-MiB HAR body would flow into the renderer store and later
+  // Repeat/Compose with 4-5 simultaneous in-memory copies. The budget aligns
+  // with the proxy's decompressed-body ceiling so anything the pipeline can
+  // capture stays importable.
+  it("rejects entries whose body exceeds the import budget with the entry number", () => {
+    const oversized = "x".repeat(65 * 1024 * 1024);
+    const har = JSON.stringify({
+      log: {
+        entries: [
+          {
+            request: {
+              headers: [],
+              method: "POST",
+              postData: { text: oversized },
+              url: "https://example.com/upload",
+            },
+            response: { content: {}, headers: [], status: 200 },
+          },
+        ],
+      },
+    });
+
+    expect(() => parseHarArchive(har)).toThrow(HarImportError);
+    try {
+      parseHarArchive(har);
+    } catch (error) {
+      expect(error).toBeInstanceOf(HarImportError);
+      expect((error as HarImportError).kind).toBe("bodyTooLarge");
+      expect((error as HarImportError).entryIndex).toBe(0);
+    }
+  }, 30_000);
+
+  it("accepts a body exactly at the import budget", () => {
+    const atBudget = "y".repeat(64 * 1024 * 1024);
+    const details = parseHarArchive(
+      JSON.stringify({
+        log: {
+          entries: [
+            {
+              request: {
+                headers: [],
+                method: "POST",
+                postData: { text: atBudget },
+                url: "https://example.com/upload",
+              },
+              response: { content: {}, headers: [], status: 200 },
+            },
+          ],
+        },
+      }),
+    );
+    expect(details[0]?.requestBody?.sizeBytes).toBe(64 * 1024 * 1024);
+  }, 30_000);
 });

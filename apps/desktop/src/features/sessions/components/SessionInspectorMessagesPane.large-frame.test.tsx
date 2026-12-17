@@ -20,10 +20,15 @@ import {
 const formatterSpies = vi.hoisted(() => ({
   buildHexDumpView: vi.fn(),
   formatHexDump: vi.fn(),
+  formatHexDumpAsync: vi.fn(),
   formatJsonPayload: vi.fn(),
 }));
 
-vi.mock("./session-ws-payload.helpers", async (importOriginal) => {
+// Register through the `@/` alias rather than a relative specifier: the
+// alias resolves to a canonical module id on Windows regardless of the drive
+// letter's case in the test runner's cwd, so the mock reliably intercepts the
+// component's `./session-ws-payload.helpers` import.
+vi.mock("@/features/sessions/components/session-ws-payload.helpers", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./session-ws-payload.helpers")>();
   return {
     ...actual,
@@ -34,6 +39,10 @@ vi.mock("./session-ws-payload.helpers", async (importOriginal) => {
     formatHexDump: (text: string) => {
       formatterSpies.formatHexDump(text);
       return actual.formatHexDump(text);
+    },
+    formatHexDumpAsync: async (text: string) => {
+      formatterSpies.formatHexDumpAsync(text);
+      return actual.formatHexDumpAsync(text);
     },
     formatJsonPayload: (text: string) => {
       formatterSpies.formatJsonPayload(text);
@@ -132,6 +141,7 @@ beforeEach(() => {
   useAppPreferencesStore.getState().setLanguagePreference("en");
   formatterSpies.buildHexDumpView.mockReset();
   formatterSpies.formatHexDump.mockReset();
+  formatterSpies.formatHexDumpAsync.mockReset();
   formatterSpies.formatJsonPayload.mockReset();
   vi.mocked(listWsMessages).mockReset();
   // jsdom has no clipboard; every test that exercises copy stubs it explicitly.
@@ -213,14 +223,16 @@ describe("SessionInspectorMessagesPane large WebSocket frames", () => {
     expect(document.querySelector('[data-hex-line-index="32768"]')).toBeNull();
     expect(hexRowElements().length).toBeLessThanOrEqual(64);
 
-    // Copy generates the complete hex dump on demand (not retained by the
-    // display state) and hands the exact full value to the clipboard.
+    // Copy generates the complete hex dump on demand, chunked with event-loop
+    // yields (not retained by the display state), and hands the exact full
+    // value to the clipboard.
     fireEvent.click(screen.getByRole("button", { name: "Copy Payload" }));
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith(fullHex);
     });
-    expect(formatterSpies.formatHexDump).toHaveBeenCalledTimes(1);
-    expect(formatterSpies.formatHexDump).toHaveBeenCalledWith(payload);
+    expect(formatterSpies.formatHexDump).not.toHaveBeenCalled();
+    expect(formatterSpies.formatHexDumpAsync).toHaveBeenCalledTimes(1);
+    expect(formatterSpies.formatHexDumpAsync).toHaveBeenCalledWith(payload);
     // The copy action did not rebuild the display prefix.
     expect(formatterSpies.buildHexDumpView).toHaveBeenCalledTimes(1);
     expect(fullHex.split("\n")).toHaveLength(expectedTotalLines);
@@ -288,8 +300,9 @@ describe("SessionInspectorMessagesPane large WebSocket frames", () => {
     await waitFor(() => {
       expect(writeText).toHaveBeenLastCalledWith(expectedHex);
     });
-    expect(formatterSpies.formatHexDump).toHaveBeenCalledTimes(1);
-    expect(formatterSpies.formatHexDump).toHaveBeenCalledWith(jsonText);
+    expect(formatterSpies.formatHexDump).not.toHaveBeenCalled();
+    expect(formatterSpies.formatHexDumpAsync).toHaveBeenCalledTimes(1);
+    expect(formatterSpies.formatHexDumpAsync).toHaveBeenCalledWith(jsonText);
 
     // Select a non-JSON small frame: it mounts with the text format directly
     // (no stale-format formatting pass) and copies its raw payload as-is.
@@ -301,10 +314,35 @@ describe("SessionInspectorMessagesPane large WebSocket frames", () => {
     await waitFor(() => {
       expect(writeText).toHaveBeenLastCalledWith(plainText);
     });
-    expect(formatterSpies.formatHexDump).toHaveBeenCalledTimes(1);
+    expect(formatterSpies.formatHexDumpAsync).toHaveBeenCalledTimes(1);
     expect(formatterSpies.formatJsonPayload).toHaveBeenCalledTimes(1);
     expect(formatterSpies.buildHexDumpView).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/Large frame: hex view/)).not.toBeInTheDocument();
+  }, 15_000);
+
+  it("ignores a second Copy click while a copy is still in flight", async () => {
+    const jsonText = '{"deeply":{"nested":[1,2,3]}}';
+    formatterSpies.formatHexDumpAsync.mockClear();
+    vi.mocked(listWsMessages).mockResolvedValue([buildMessage("guard-frame", jsonText)]);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    stubClipboard(writeText);
+
+    renderPane();
+    fireEvent.click(await screen.findByRole("option", { name: /deeply/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Hex" }));
+    await waitFor(() => {
+      expect(hexRowElements().length).toBeGreaterThan(0);
+    });
+
+    // Two rapid clicks while the async formatter is between chunks must not
+    // stack a second formatting pass or a second clipboard write.
+    fireEvent.click(screen.getByRole("button", { name: "Copy Payload" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy Payload" }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(formatHexDump(jsonText));
+    });
+    expect(formatterSpies.formatHexDumpAsync).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenCalledTimes(1);
   }, 15_000);
 });
 

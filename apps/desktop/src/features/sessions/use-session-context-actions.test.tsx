@@ -7,12 +7,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppPreferencesStore } from "@/app/store/app-preferences.store";
 import { I18nProvider } from "@/i18n";
 
+import { downloadTextFile } from "@/lib/download";
+
 import { useSessionContextActions } from "./use-session-context-actions";
 import { ensureSessionDetailContent } from "./session-detail-content";
 import { finishSessionRepeat } from "./use-session-repeat";
 import { sendComposedRequest } from "@/services/commands";
 
-vi.mock("./session-detail-content", () => ({
+// Alias-registered (not relative) so the mock id matches regardless of the
+// Windows drive-letter case in the test runner's cwd.
+vi.mock("@/features/sessions/session-detail-content", () => ({
   ensureSessionDetailContent: vi.fn(),
 }));
 
@@ -720,5 +724,72 @@ describe("useSessionContextActions Compose loading for base64-only bodies", () =
       { name: "Content-Type", value: "application/json" },
       { name: "X-Keep", value: "1" },
     ]);
+  });
+});
+
+vi.mock("@/lib/download", () => ({
+  downloadTextFile: vi.fn(),
+}));
+
+// M7: base64-only response bodies used to make "Save Response" fail silently
+// (and the batch path counted them nowhere). The handler must classify the
+// outcome so callers can route the user to the binary-capable flows.
+describe("useSessionContextActions save response outcomes", () => {
+  beforeEach(() => {
+    vi.mocked(ensureSessionDetailContent).mockReset();
+    vi.mocked(downloadTextFile).mockClear();
+    useAppPreferencesStore.setState({ languagePreference: "en" });
+  });
+
+  it("classifies base64-only bodies as binaryBody without writing a text file", async () => {
+    const detail = buildDetail(createSessionSummary());
+    detail.responseBody = {
+      base64Text: "aGVsbG8=",
+      mimeType: "application/octet-stream",
+      sizeBytes: 5,
+    };
+    vi.mocked(ensureSessionDetailContent).mockResolvedValue(detail);
+    const { result } = renderActionsHook();
+
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await result.current.handleSaveResponse(createSessionSummary());
+    });
+
+    expect(outcome).toBe("binaryBody");
+    expect(downloadTextFile).not.toHaveBeenCalled();
+  });
+
+  it("reports missingBody when the session has no response body", async () => {
+    const detail = buildDetail(createSessionSummary());
+    delete detail.responseBody;
+    vi.mocked(ensureSessionDetailContent).mockResolvedValue(detail);
+    const { result } = renderActionsHook();
+
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await result.current.handleSaveResponse(createSessionSummary());
+    });
+
+    expect(outcome).toBe("missingBody");
+    expect(downloadTextFile).not.toHaveBeenCalled();
+  });
+
+  it("saves textual bodies and returns saved", async () => {
+    vi.mocked(ensureSessionDetailContent).mockResolvedValue(buildDetail(createSessionSummary()));
+    const { result } = renderActionsHook();
+
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await result.current.handleSaveResponse(createSessionSummary());
+    });
+
+    expect(outcome).toBe("saved");
+    expect(downloadTextFile).toHaveBeenCalledTimes(1);
+    expect(downloadTextFile).toHaveBeenCalledWith(
+      expect.stringContaining(".json"),
+      '{"ok":true}',
+      "application/json",
+    );
   });
 });

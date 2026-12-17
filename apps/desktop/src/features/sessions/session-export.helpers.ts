@@ -55,12 +55,21 @@ export function buildCurlCommand(detail: SessionDetail) {
   // conditional and the object literal.
   const bodyText = getBodyText(detail.requestBody);
 
-  return generateCurlCommand({
+  // A base64-only body has no safe text representation, so it is omitted
+  // from the command. Say so with a shell comment instead of dropping the
+  // body silently — the command stays valid and the reader knows where the
+  // payload went.
+  const note =
+    !bodyText && detail.requestBody?.base64Text !== undefined
+      ? "# binary request body omitted (base64-only captured body)\n"
+      : "";
+
+  return `${note}${generateCurlCommand({
     method: detail.summary.method,
     url: detail.summary.url,
     headers: detail.requestHeaders,
     ...(bodyText ? { body: bodyText } : {}),
-  });
+  })}`;
 }
 
 export function buildCurlBundle(details: SessionDetail[]) {

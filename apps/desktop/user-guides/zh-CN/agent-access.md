@@ -135,7 +135,7 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 
 当 Agent 已经知道目标字段时，应使用 `get_session_body` 的 `jsonPaths`（例如 `$.preferences.local_premade_wizard_config_rc`），而不是分页读取完整消息体。JSON 字段提取采用流式扫描：单个消息体最多扫描 64 MiB，批量字段读取总预算为 256 MiB，但默认只返回目标字段。
 
-同一组工具的权限与响应预算：`get_session_body`/`get_session_fields` 的所有正文/字段读取模式都需要 **读取会话** 与 **读取正文**（`readSessions` + `readBodies`）；读取 raw/base64 还需 **读取原始正文**（`readRawBodies`），并保留临时授权询问流程。`get_websocket_messages` 只需要 **读取 WebSocket**（`readWebSocket`）。三者都受 `maxResponseBytes` 预算约束：WS 项在预算截断时可能带 `payloadTruncated=true`、`payloadTruncatedReason="responseBudget"`、`payloadReturnedBytes`（`meta.truncated=true`，`nextCursor` 指向下一条消息）；`get_session_fields` 可能返回 `data.hasMore=true` 与 `data.nextSessionIndex` 以续查剩余 session；仅字段限额裁剪用 `omittedByResultLimit`。连最小一项都放不下时返回 `RESULT_TOO_LARGE`。
+同一组工具的权限与响应预算：`get_session_body`/`get_session_fields` 的所有正文/字段读取模式都需要 **读取会话** 与 **读取正文**（`readSessions` + `readBodies`）；读取 raw/base64 还需 **读取原始正文**（`readRawBodies`），并保留临时授权询问流程。`get_websocket_messages` 只需要 **读取 WebSocket**（`readWebSocket`）。三者都受 `maxResponseBytes` 预算约束：WS 项在预算截断时可能带 `payloadTruncated=true`、`payloadTruncatedReason="responseBudget"`、`payloadReturnedBytes`，并在截断前缀无法做结构化键名脱敏时置 `redactionDegraded=true`——不完整的可见尾部以 `[REDACTION_TAIL_MASKED]` 掩码收尾（`meta.truncated=true`，`nextCursor` 指向下一条消息）；`get_session_fields` 可能返回 `data.hasMore=true` 与 `data.nextSessionIndex` 以续查剩余 session；仅字段限额裁剪用 `omittedByResultLimit`。连最小一项都放不下时返回 `RESULT_TOO_LARGE`。
 
 - 单个目标值最多返回 64 KiB；对象或数组超限时返回 `truncated=true` 和一层 `valueSummary`，其中最多列出 32 个直接 key 或 16 个数组项。
 - 需要继续下钻时，根据 `valueSummary.keys[].name` 拼接更具体的 `jsonPaths`，不要为了发现或读取已知字段而分页完整消息体。

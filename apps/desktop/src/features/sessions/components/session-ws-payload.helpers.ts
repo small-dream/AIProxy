@@ -41,9 +41,10 @@ const HEX_DIGITS = "0123456789abcdef";
  * Format bytes as a classic hex dump: 16 bytes per line with an 8-digit offset,
  * space-separated lowercase hex bytes and an ASCII gutter. Kept byte-for-byte
  * compatible with the previous inline implementation (copy output and tests
- * rely on this exact layout).
+ * rely on this exact layout). `offsetBase` keeps chunked formatting (see
+ * `formatHexDumpAsync`) on absolute line offsets.
  */
-function formatHexBytes(bytes: Uint8Array): string[] {
+function formatHexBytes(bytes: Uint8Array, offsetBase: number = 0): string[] {
   const lines: string[] = new Array(Math.ceil(bytes.length / WS_HEX_BYTES_PER_LINE));
 
   for (
@@ -64,8 +65,9 @@ function formatHexBytes(bytes: Uint8Array): string[] {
       ascii += byte >= 0x20 && byte < 0x7f ? String.fromCharCode(byte) : ".";
     }
 
+    const absoluteOffset = offsetBase + offset;
     lines[lineIndex] =
-      `${offset.toString(16).padStart(8, "0")}  ${hex.padEnd(48, " ")}  |${ascii}|`;
+      `${absoluteOffset.toString(16).padStart(8, "0")}  ${hex.padEnd(48, " ")}  |${ascii}|`;
   }
 
   return lines;
@@ -77,6 +79,55 @@ function formatHexBytes(bytes: Uint8Array): string[] {
  */
 export function formatHexDump(text: string): string {
   return formatHexBytes(new TextEncoder().encode(text)).join("\n");
+}
+
+/** Options for the chunked async hex formatter used by the Copy action. */
+export interface FormatHexDumpAsyncOptions {
+  /** Lines formatted per chunk before yielding (default 4096 ≈ 64 KiB). */
+  linesPerChunk?: number;
+  /** Yield callback between chunks; defaults to a `setTimeout(0)` macrotask. */
+  yieldBetweenChunks?: () => Promise<void>;
+}
+
+const HEX_LINES_PER_ASYNC_CHUNK = 4096;
+
+/**
+ * Full hex dump for the Copy action without freezing the main thread.
+ *
+ * P1-6 follow-up: a 16 MiB frame formats ~1M lines / ~80 MB of strings; doing
+ * that synchronously in the click handler froze the UI for seconds. This
+ * variant produces byte-for-byte the same output as `formatHexDump` but
+ * formats in line chunks and yields to the event loop between chunks, so the
+ * copy stays cancellable-feeling and re-clicks queue behind a disabled state
+ * instead of stacking more synchronous work.
+ */
+export async function formatHexDumpAsync(
+  text: string,
+  options?: FormatHexDumpAsyncOptions,
+): Promise<string> {
+  const linesPerChunk = Math.max(
+    1,
+    Math.floor(options?.linesPerChunk ?? HEX_LINES_PER_ASYNC_CHUNK),
+  );
+  const yieldBetweenChunks =
+    options?.yieldBetweenChunks ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length === 0) {
+    return "";
+  }
+  const totalLines = Math.ceil(bytes.length / WS_HEX_BYTES_PER_LINE);
+  const chunks: string[] = [];
+  for (let startLine = 0; startLine < totalLines; startLine += linesPerChunk) {
+    const endLine = Math.min(startLine + linesPerChunk, totalLines);
+    const startByte = startLine * WS_HEX_BYTES_PER_LINE;
+    const endByte = Math.min(endLine * WS_HEX_BYTES_PER_LINE, bytes.length);
+    chunks.push(formatHexBytes(bytes.subarray(startByte, endByte), startByte).join("\n"));
+    if (endLine < totalLines) {
+      await yieldBetweenChunks();
+    }
+  }
+  return chunks.join("\n");
 }
 
 /**

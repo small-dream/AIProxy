@@ -20,7 +20,37 @@ pub struct SendComposedRequestInput {
     pub multipart_entries: Option<Vec<MultipartEntry>>,
 }
 
+/// Upper bound for a decoded `bodyBase64` payload, aligned with the proxy's
+/// decompressed-body ceiling (64 MiB, `proxy-core/src/http_io/body_decode.rs`):
+/// every body the capture/import pipeline can produce stays repeatable, while
+/// multi-hundred-MiB payloads — which the JSON IPC path would hold as several
+/// simultaneous copies — fail fast with INVALID_INPUT before decoding.
+const MAX_BODY_BASE64_DECODED_BYTES: usize = 64 * 1024 * 1024;
+
 fn decode_body_base64(encoded: &str) -> Result<Vec<u8>, String> {
+    decode_body_base64_bounded(encoded, MAX_BODY_BASE64_DECODED_BYTES)
+}
+
+fn decode_body_base64_bounded(encoded: &str, max_decoded: usize) -> Result<Vec<u8>, String> {
+    // Estimate the decoded size from the encoded length (3 bytes per 4
+    // base64 characters, minus the `=` padding) so an oversized payload is
+    // rejected before the decode allocates its Vec.
+    let padding = encoded
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|byte| **byte == b'=')
+        .count()
+        .min(2);
+    let estimated_decoded = encoded.len() / 4 * 3 - padding;
+    if estimated_decoded > max_decoded {
+        return Err(app_error(
+            ERR_INVALID_INPUT,
+            format!(
+                "request bodyBase64 of about {estimated_decoded} bytes exceeds the bodyBase64 budget of {max_decoded} bytes"
+            ),
+        ));
+    }
     BASE64_STANDARD.decode(encoded.as_bytes()).map_err(|error| {
         app_error(
             ERR_INVALID_INPUT,
@@ -197,6 +227,30 @@ mod tests {
             .as_str()
             .expect("message string")
             .contains("invalid request bodyBase64"));
+    }
+
+    #[test]
+    fn decode_body_base64_rejects_payloads_over_the_budget_before_decoding() {
+        // The budget is aligned with the proxy's decompressed-body ceiling:
+        // every body the capture/import pipeline can produce stays
+        // repeatable, while multi-hundred-MiB payloads fail fast instead of
+        // holding several in-memory copies of the JSON IPC payload.
+        assert_eq!(MAX_BODY_BASE64_DECODED_BYTES, 64 * 1024 * 1024);
+
+        let sixteen = BASE64_STANDARD.encode(vec![0u8; 16]);
+        assert!(
+            decode_body_base64_bounded(&sixteen, 16).is_ok(),
+            "a payload exactly at the budget must decode"
+        );
+        let seventeen = BASE64_STANDARD.encode(vec![0u8; 17]);
+        let error = decode_body_base64_bounded(&seventeen, 16)
+            .expect_err("a payload over the budget must fail before decoding");
+        let parsed: serde_json::Value = serde_json::from_str(&error).expect("valid JSON");
+        assert_eq!(parsed["code"], "INVALID_INPUT");
+        assert!(parsed["message"]
+            .as_str()
+            .expect("message string")
+            .contains("exceeds the bodyBase64 budget"));
     }
 
     #[tokio::test]

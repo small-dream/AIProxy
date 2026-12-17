@@ -690,6 +690,38 @@ pub(crate) fn build_session_summary(input: SessionSummaryInput) -> ProxySessionS
     }
 }
 
+/// Bounded write for pre-tunnel responses: the CONNECT 200 answer and the
+/// plaintext error responses below. These run before the relay loop takes
+/// over, so an unbounded write would pin this connection's permit forever on
+/// a peer that advertises a zero window (P0-2 residual entry). The payloads
+/// are a few hundred bytes, so a total cap is sufficient.
+pub(crate) async fn write_pre_tunnel_bytes<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let deadline =
+        tokio::time::Instant::now() + crate::timeout_for(crate::TimeoutKind::PreTunnelWrite);
+    match tokio::time::timeout_at(deadline, stream.write_all(bytes)).await {
+        Ok(result) => result.map_err(map_io_error)?,
+        Err(_) => {
+            return Err(format!(
+                "pre-tunnel response write timed out after {}ms",
+                crate::timeout_for(crate::TimeoutKind::PreTunnelWrite).as_millis()
+            ))
+        }
+    }
+    match tokio::time::timeout_at(deadline, stream.flush()).await {
+        Ok(result) => result.map_err(map_io_error)?,
+        Err(_) => {
+            return Err(format!(
+                "pre-tunnel response flush timed out after {}ms",
+                crate::timeout_for(crate::TimeoutKind::PreTunnelWrite).as_millis()
+            ))
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn write_plain_text_response<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     status_code: StatusCode,
@@ -703,13 +735,7 @@ pub(crate) async fn write_plain_text_response<S: AsyncReadExt + AsyncWriteExt + 
         message
     );
 
-    stream
-        .write_all(response.as_bytes())
-        .await
-        .map_err(map_io_error)?;
-    stream.flush().await.map_err(map_io_error)?;
-
-    Ok(())
+    write_pre_tunnel_bytes(stream, response.as_bytes()).await
 }
 
 pub(crate) fn find_header_end(buffer: &[u8]) -> Option<usize> {
@@ -727,6 +753,38 @@ pub(crate) fn map_io_error(error: io::Error) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// P0-2 residual: pre-tunnel writes (the CONNECT 200 answer and plaintext
+    /// error responses) must not hang forever on a peer that stops reading.
+    /// A duplex buffer smaller than the response makes the write block
+    /// deterministically; the write must return a timeout error instead of
+    /// pinning the connection permit.
+    #[tokio::test]
+    async fn pre_tunnel_response_writes_are_bounded_when_the_peer_stops_reading() {
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _guard = crate::override_timeout_for_test(
+            crate::TimeoutKind::PreTunnelWrite,
+            std::time::Duration::from_millis(50),
+        );
+        let (mut client, _peer) = tokio::io::duplex(64);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            write_plain_text_response(&mut client, StatusCode::BAD_GATEWAY, &"x".repeat(256)),
+        )
+        .await;
+
+        let error = result
+            .expect(
+                "the bounded write must return an error instead of hanging on a \
+             non-reading peer",
+            )
+            .expect_err("a blocked pre-tunnel write must fail with a timeout error");
+        assert!(
+            error.to_lowercase().contains("timed out"),
+            "expected a timeout error, got: {error}"
+        );
+    }
 
     // -----------------------------------------------------------------------
     // should_render_body_as_text (P2-1)

@@ -815,10 +815,17 @@ export function SessionsPage() {
 
     let savedCount = 0;
     let failedCount = 0;
+    let skippedCount = 0;
     for (const session of selectedMultiSessions) {
       try {
-        if (await handleSaveResponse(session)) {
+        // M7: binary or missing bodies are skipped-with-reason instead of
+        // vanishing from every count — the user is routed to the
+        // binary-capable Save Response Files flow.
+        const outcome = await handleSaveResponse(session);
+        if (outcome === "saved") {
           savedCount += 1;
+        } else {
+          skippedCount += 1;
         }
       } catch (error) {
         // M-low: a failed save (e.g. detail load error) used to be skipped
@@ -840,8 +847,34 @@ export function SessionsPage() {
       );
       return;
     }
+    if (skippedCount > 0) {
+      showSnackbar(
+        t("sessionsPage.batchSaveResponsesDoneWithSkips", {
+          count: savedCount,
+          skippedCount: String(skippedCount),
+        }),
+      );
+      return;
+    }
     showSnackbar(t("sessionsPage.batchSaveResponsesDone", { count: savedCount }));
   }, [handleSaveResponse, selectedMultiSessions, showSnackbar, t]);
+
+  // M7: the context menu used to drop the save result on the floor, so a
+  // binary-only body failed with no feedback at all. Announce the outcome
+  // and route the user to the binary-capable flows.
+  const handleSaveResponseFromMenu = useCallback(
+    async (session: SessionSummary) => {
+      const outcome = await handleSaveResponse(session).catch(() => "failed" as const);
+      if (outcome === "binaryBody") {
+        showSnackbar(t("sessionsPage.saveResponseBinaryBody"));
+        return;
+      }
+      if (outcome === "missingBody") {
+        showSnackbar(t("sessionsPage.saveResponseNoBody"));
+      }
+    },
+    [handleSaveResponse, showSnackbar, t],
+  );
 
   const handleRequestDeleteSelected = useCallback(() => {
     if (selectedMultiSessions.length === 0) return;
@@ -1536,7 +1569,7 @@ export function SessionsPage() {
         onGoToRules={handleGoToRules}
         onIgnoreHost={handleIgnoreHost}
         onRepeat={handleRepeatSession}
-        onSaveResponse={handleSaveResponse}
+        onSaveResponse={handleSaveResponseFromMenu}
         onSaveToCollection={handleSaveToCollection}
         onSetCompareBase={handleSetCompareBase}
         onStopIgnoringHost={handleStopIgnoringHost}

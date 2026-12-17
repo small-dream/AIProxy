@@ -79,7 +79,7 @@ With a message selected, the right detail panel shows:
 
 ### Large frames in Hex view
 
-For large frames the Hex view is display-budgeted: it formats and renders only the first **512 KiB** (32,768 lines) inside a virtual window and shows a notice with the displayed/total line counts. The **Copy** button still copies the complete hex payload of the frame on demand; JSON and Text views are not truncated by the Hex display budget.
+For large frames the Hex view is display-budgeted: it formats and renders only the first **512 KiB** (32,768 lines) inside a virtual window and shows a notice with the displayed/total line counts. The **Copy** button still copies the complete hex payload of the frame on demand: the dump is generated in chunks with event-loop yields between them, the button stays disabled while it runs, and the UI never freezes for long; JSON and Text views are not truncated by the Hex display budget.
 
 ## Connection status
 

@@ -608,16 +608,21 @@ impl ProxySessionDetail {
                 .as_ref()
                 .map_or(0, ProxyBodyReference::resident_memory_bytes_estimate)
             + estimate_header_entries_memory(&self.response_headers)
-            + self.map_traces.capacity() * size_of::<MapTrace>()
-            + self.rewrite_traces.capacity() * size_of::<RewriteTrace>()
+            + estimate_map_traces_memory(&self.map_traces)
+            + estimate_rewrite_traces_memory(&self.rewrite_traces)
             + self.server_ip.as_ref().map_or(0, String::capacity)
             + self.summary.resident_memory_bytes_estimate()
             + self
                 .timing
                 .as_ref()
                 .map_or(0, |_| size_of::<ProxyTimingBreakdown>())
-            + self.script_traces.capacity() * size_of::<ScriptTrace>()
-            + self.throttle_traces.capacity() * size_of::<ThrottleTrace>()
+            + estimate_optional_string(&self.timing_source)
+            + self
+                .trailers
+                .as_deref()
+                .map_or(0, estimate_header_entries_memory)
+            + estimate_script_traces_memory(&self.script_traces)
+            + estimate_throttle_traces_memory(&self.throttle_traces)
             + self.failure.as_ref().map_or(0, |failure| {
                 size_of::<SessionFailure>()
                     + failure.origin.capacity()
@@ -727,6 +732,95 @@ fn estimate_header_entries_memory(entries: &[ProxyHeaderEntry]) -> usize {
         + entries
             .iter()
             .map(|entry| entry.name.capacity() + entry.value.capacity())
+            .sum::<usize>()
+}
+
+/// Heap bytes of one optional string, counted via `String::capacity`.
+fn estimate_optional_string(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::capacity)
+}
+
+/// Trace structs carry rule ids, urls, patterns and messages on the heap;
+/// the capture budget must count those bytes, not just the struct shells.
+fn estimate_map_traces_memory(traces: &[MapTrace]) -> usize {
+    std::mem::size_of_val(traces)
+        + traces
+            .iter()
+            .map(|trace| {
+                estimate_optional_string(&trace.failure_reason)
+                    + estimate_optional_string(&trace.local_path)
+                    + estimate_optional_string(&trace.mapped_url)
+                    + trace.mode.capacity()
+                    + trace.original_url.capacity()
+                    + trace.outcome.capacity()
+                    + trace.rule_id.capacity()
+                    + trace.rule_name.capacity()
+                    + trace.source_pattern.capacity()
+                    + trace.target_value.capacity()
+            })
+            .sum::<usize>()
+}
+
+fn estimate_rewrite_traces_memory(traces: &[RewriteTrace]) -> usize {
+    std::mem::size_of_val(traces)
+        + traces
+            .iter()
+            .map(|trace| {
+                std::mem::size_of_val(&trace.entries)
+                    + trace
+                        .entries
+                        .iter()
+                        .map(|entry| {
+                            estimate_optional_string(&entry.after)
+                                + estimate_optional_string(&entry.before)
+                                + entry.kind.capacity()
+                                + estimate_optional_string(&entry.key)
+                                + estimate_optional_string(&entry.message)
+                        })
+                        .sum::<usize>()
+                    + trace.outcome.capacity()
+                    + trace.rule_id.capacity()
+                    + trace.rule_name.capacity()
+                    + trace.rewrite_type.capacity()
+                    + trace.stage.capacity()
+            })
+            .sum::<usize>()
+}
+
+fn estimate_script_traces_memory(traces: &[ScriptTrace]) -> usize {
+    std::mem::size_of_val(traces)
+        + traces
+            .iter()
+            .map(|trace| {
+                std::mem::size_of_val(&trace.entries)
+                    + trace
+                        .entries
+                        .iter()
+                        .map(|entry| {
+                            estimate_optional_string(&entry.key)
+                                + estimate_optional_string(&entry.message)
+                                + estimate_optional_string(&entry.payload_json)
+                        })
+                        .sum::<usize>()
+                    + trace.rule_id.capacity()
+                    + trace.rule_name.capacity()
+            })
+            .sum::<usize>()
+}
+
+fn estimate_throttle_traces_memory(traces: &[ThrottleTrace]) -> usize {
+    std::mem::size_of_val(traces)
+        + traces
+            .iter()
+            .map(|trace| {
+                estimate_optional_string(&trace.message)
+                    + trace.outcome.capacity()
+                    + trace.profile_id.capacity()
+                    + trace.profile_name.capacity()
+                    + estimate_optional_string(&trace.rule_id)
+                    + estimate_optional_string(&trace.rule_name)
+                    + trace.stage.capacity()
+            })
             .sum::<usize>()
 }
 
@@ -1050,5 +1144,104 @@ mod types_tests {
         assert!(value.get("clientAddress").is_none());
         assert!(value.get("timing").is_none());
         assert!(value.get("viaUpstreamProxy").is_none());
+    }
+
+    /// Regression (capture budget undercount): the resident-memory estimate
+    /// feeds the shared capture byte budget, so it must count the heap bytes
+    /// of trailers, `timing_source` and the trace structs' string fields —
+    /// not just the struct shells. Shell-only counting let details with large
+    /// trailers or many rules enqueue far more memory than the budget
+    /// admitted.
+    #[test]
+    fn resident_memory_bytes_estimate_counts_trailers_timing_and_trace_strings() {
+        let trailer_value = "t".repeat(4096);
+        let timing_source = "s".repeat(2048);
+        let map_original_url = "o".repeat(1024);
+        let map_target_value = "v".repeat(1024);
+        let rewrite_before = "b".repeat(512);
+        let throttle_message = "m".repeat(256);
+        let detail = ProxySessionDetail {
+            client_address: None,
+            cookies: Vec::new(),
+            failure: None,
+            id: "sess-estimate".to_string(),
+            query_params: Vec::new(),
+            raw_request_head: None,
+            raw_response_head: None,
+            request_body: None,
+            request_headers: Vec::new(),
+            response_body: None,
+            response_headers: Vec::new(),
+            map_traces: vec![MapTrace {
+                duration_ms: 0,
+                failure_reason: None,
+                local_path: None,
+                mapped_url: None,
+                mode: "map-local".to_string(),
+                original_url: map_original_url.clone(),
+                outcome: "applied".to_string(),
+                rule_id: "rule-1".to_string(),
+                rule_name: "rule".to_string(),
+                source_pattern: "*".to_string(),
+                target_value: map_target_value.clone(),
+            }],
+            rewrite_traces: vec![RewriteTrace {
+                duration_ms: 0,
+                entries: vec![RewriteTraceEntry {
+                    after: None,
+                    before: Some(rewrite_before.clone()),
+                    kind: "header".to_string(),
+                    key: None,
+                    message: None,
+                    sequence: 0,
+                }],
+                outcome: "applied".to_string(),
+                rule_id: "rule-2".to_string(),
+                rule_name: "rewrite".to_string(),
+                rewrite_type: "header".to_string(),
+                stage: "request".to_string(),
+            }],
+            server_ip: None,
+            tls_cipher_suite: None,
+            tls_protocol: None,
+            summary: minimal_session_summary(),
+            script_traces: Vec::new(),
+            throttle_traces: vec![ThrottleTrace {
+                body_bytes: 0,
+                delay_ms: 0,
+                latency_ms: 0,
+                message: Some(throttle_message.clone()),
+                outcome: "applied".to_string(),
+                profile_id: "profile-1".to_string(),
+                profile_name: "profile".to_string(),
+                rule_id: None,
+                rule_name: None,
+                sequence: 0,
+                stage: "response".to_string(),
+                transfer_delay_ms: 0,
+            }],
+            timing: None,
+            timing_source: Some(timing_source.clone()),
+            trailers: Some(vec![ProxyHeaderEntry {
+                name: "x-big-trailer".to_string(),
+                value: trailer_value.clone(),
+                is_pseudo: None,
+            }]),
+            h2_stream_id: None,
+            via_upstream_proxy: None,
+        };
+
+        let counted_heap_bytes = trailer_value.len()
+            + timing_source.len()
+            + map_original_url.len()
+            + map_target_value.len()
+            + rewrite_before.len()
+            + throttle_message.len();
+        let estimate = detail.resident_memory_bytes_estimate();
+        assert!(
+            estimate >= counted_heap_bytes,
+            "estimate must count trailer, timing_source and trace string bytes; \
+             counted heap bytes alone are {counted_heap_bytes}, estimate was {estimate}"
+        );
     }
 }

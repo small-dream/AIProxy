@@ -48,7 +48,7 @@ import { onWsConnectionStatus, onWsMessage } from "@/services/events";
 import { SearchableCodeBlock, useVirtualWindow } from "./SessionInspectorShared";
 import {
   buildHexDumpView,
-  formatHexDump,
+  formatHexDumpAsync,
   formatJsonPayload,
   WS_HEX_DISPLAY_LINE_BUDGET,
 } from "./session-ws-payload.helpers";
@@ -979,13 +979,24 @@ function MessageDetail({
     return payloadText;
   }, [format, payloadText]);
 
-  const handleCopyPayload = useCallback(() => {
-    if (!payloadText) {
+  const [copyingPayload, setCopyingPayload] = useState(false);
+
+  // P1-6 follow-up: the complete hex dump for a large frame is formatted in
+  // chunks with event-loop yields (see formatHexDumpAsync); the button stays
+  // disabled while the copy is in flight so re-clicks cannot stack more
+  // formatting work on the main thread.
+  const handleCopyPayload = useCallback(async () => {
+    if (!payloadText || copyingPayload) {
       return;
     }
-    const value = format === "hex" ? formatHexDump(payloadText) : formattedTextPayload;
-    onCopy(value);
-  }, [format, formattedTextPayload, onCopy, payloadText]);
+    setCopyingPayload(true);
+    try {
+      const value = format === "hex" ? await formatHexDumpAsync(payloadText) : formattedTextPayload;
+      onCopy(value);
+    } finally {
+      setCopyingPayload(false);
+    }
+  }, [copyingPayload, format, formattedTextPayload, onCopy, payloadText]);
 
   const isBinaryWithoutText = message.opcode === "binary" && !message.payloadText;
 
@@ -1186,7 +1197,7 @@ function MessageDetail({
           <span>
             <IconButton
               aria-label={t("websocket.copyPayload")}
-              disabled={!payloadText}
+              disabled={!payloadText || copyingPayload}
               onClick={handleCopyPayload}
               size="small"
               sx={{ p: 0.75 }}

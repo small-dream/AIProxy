@@ -634,6 +634,9 @@ describe("body text helpers do not corrupt binary content", () => {
     expect(command).not.toContain("\u00ff");
     // No lossy text body is emitted for binary content.
     expect(command).not.toContain("-d ");
+    // The omission must be stated, not silent: a shell comment keeps the
+    // command valid while telling the reader where the body went.
+    expect(command).toContain("# binary request body omitted");
     expect(getBodyBase64(detail.requestBody)).toBe(base64Text);
   });
 

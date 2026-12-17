@@ -15,6 +15,7 @@ pub(crate) enum TimeoutKind {
     WsFrameRead,
     WsCaptureSend,
     CaptureSend,
+    PreTunnelWrite,
     ResponseBodyReadIdle,
     WsUpstreamBodyReadIdle,
     UpstreamProxyDial,
@@ -55,6 +56,14 @@ impl TimeoutKind {
             // a side channel: a slow collector must not stall the response or
             // pin the connection path. Pending captures never wait at all.
             Self::CaptureSend => Duration::from_millis(100),
+            // Bounds the pre-relay writes to the client: the CONNECT 200
+            // answer and plaintext error responses. These are a few hundred
+            // bytes, so a healthy TCP buffer absorbs them; a stuck write
+            // means the peer advertises a zero window or vanished behind a
+            // NAT. Without a cap such a write pins this connection's permit
+            // forever (P0-2 residual entry). A plain total cap is enough —
+            // no progress tracking needed at this size.
+            Self::PreTunnelWrite => Duration::from_secs(30),
             Self::ResponseBodyReadIdle => Duration::from_secs(30),
             Self::WsUpstreamBodyReadIdle => Duration::from_secs(10),
             Self::UpstreamProxyDial => Duration::from_secs(20),
@@ -80,6 +89,7 @@ impl TimeoutKind {
         static WS_FRAME_READ_MS: AtomicU64 = AtomicU64::new(0);
         static WS_CAPTURE_SEND_MS: AtomicU64 = AtomicU64::new(0);
         static CAPTURE_SEND_MS: AtomicU64 = AtomicU64::new(0);
+        static PRE_TUNNEL_WRITE_MS: AtomicU64 = AtomicU64::new(0);
         static RESPONSE_BODY_READ_IDLE_MS: AtomicU64 = AtomicU64::new(0);
         static WS_UPSTREAM_BODY_READ_IDLE_MS: AtomicU64 = AtomicU64::new(0);
         static UPSTREAM_PROXY_DIAL_MS: AtomicU64 = AtomicU64::new(0);
@@ -101,6 +111,7 @@ impl TimeoutKind {
             Self::WsFrameRead => &WS_FRAME_READ_MS,
             Self::WsCaptureSend => &WS_CAPTURE_SEND_MS,
             Self::CaptureSend => &CAPTURE_SEND_MS,
+            Self::PreTunnelWrite => &PRE_TUNNEL_WRITE_MS,
             Self::ResponseBodyReadIdle => &RESPONSE_BODY_READ_IDLE_MS,
             Self::WsUpstreamBodyReadIdle => &WS_UPSTREAM_BODY_READ_IDLE_MS,
             Self::UpstreamProxyDial => &UPSTREAM_PROXY_DIAL_MS,
@@ -166,6 +177,7 @@ mod tests {
             TimeoutKind::WsFrameRead,
             TimeoutKind::WsCaptureSend,
             TimeoutKind::CaptureSend,
+            TimeoutKind::PreTunnelWrite,
             TimeoutKind::ResponseBodyReadIdle,
             TimeoutKind::WsUpstreamBodyReadIdle,
             TimeoutKind::UpstreamProxyDial,

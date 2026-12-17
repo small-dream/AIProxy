@@ -14,9 +14,90 @@ use super::sessions::require_session_id;
 
 /// Serialized size of `{"items":[]}`, the empty response payload.
 const ITEMS_WRAPPER_BYTES: usize = 12;
-/// Reserve for the optional budget fields (`payloadTruncated*`) and the JSON
-/// string quoting around a payload so a truncated item always has room.
-const TRUNCATION_RESERVE_BYTES: usize = 64;
+/// Reserve for the optional budget fields (`payloadTruncated*`), the
+/// `redactionDegraded` marker and the JSON string quoting around a payload so
+/// a truncated item always has room.
+const TRUNCATION_RESERVE_BYTES: usize = 96;
+/// Marker replacing the incomplete tail of a truncated payload view.
+const REDACTION_TAIL_MASK_MARKER: &str = "[REDACTION_TAIL_MASKED]";
+
+/// Byte index from which a truncated payload view should be masked, or `None`
+/// when the prefix ends on a clean structural boundary.
+///
+/// The fetch budget cuts the raw prefix at an arbitrary byte boundary. When
+/// the cut lands inside a quoted string — the classic case is a secret value
+/// such as `"password":"sec…` — the quoted-key text rule never sees the
+/// closing quote and the structured pass cannot parse the partial document,
+/// so the secret's visible half would leak. Mask from the opening quote of
+/// the unterminated string. When the prefix ends inside a bare token (a
+/// number or `true`/`false`/`null`) mask from that token's start. Prefixes
+/// ending on a delimiter keep their full text.
+fn truncated_redaction_cut_index(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut string_start = 0usize;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+            string_start = index;
+        }
+    }
+    if in_string {
+        return Some(string_start);
+    }
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end == 0 || !bytes[end - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut start = end;
+    while start > 0 {
+        let byte = bytes[start - 1];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+' | b'e' | b'E') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    Some(start)
+}
+
+/// Mask the incomplete tail of a truncated payload view and set the
+/// `redactionDegraded` marker. Only budget-truncated items with a payload are
+/// affected; `payloadReturnedBytes` keeps reporting the raw prefix size the
+/// view covers.
+fn degrade_truncated_payload_tail(item: &mut Value) {
+    let Some(text) = item.get("payloadText").and_then(Value::as_str) else {
+        return;
+    };
+    if text.is_empty() {
+        return;
+    }
+    let cut = truncated_redaction_cut_index(text);
+    let masked = cut.map(|cut| {
+        let mut masked = String::with_capacity(cut + REDACTION_TAIL_MASK_MARKER.len());
+        masked.push_str(&text[..cut]);
+        masked.push_str(REDACTION_TAIL_MASK_MARKER);
+        masked
+    });
+    // The truncated view could not go through the structured key-based pass,
+    // so mark it degraded even when the tail happens to end cleanly.
+    item["redactionDegraded"] = Value::Bool(true);
+    if let Some(masked) = masked {
+        item["payloadText"] = Value::String(masked);
+    }
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -285,6 +366,9 @@ fn build_ws_item(
         item["payloadTruncated"] = json!(true);
         item["payloadTruncatedReason"] = json!("responseBudget");
         item["payloadReturnedBytes"] = json!(returned_bytes);
+        // Applied inside the item builder so the fit search's serialized-size
+        // budget accounts for the marker and the tail mask.
+        degrade_truncated_payload_tail(&mut item);
     }
     item
 }

@@ -1289,6 +1289,13 @@ pub(crate) enum ShutdownSystemProxyOutcome {
     /// Restoring failed; the snapshot was put back so the pending recovery file
     /// and in-memory state stay consistent for the next launch/disable retry.
     RestoreFailed,
+    /// The OS proxy was restored, but the exit cleanup could not acquire
+    /// `proxy_op_lock` within its bounded wait, so an in-flight enable may
+    /// still apply OS settings after this cleanup returns. The pending
+    /// recovery file was deliberately RETAINED: if the late apply wins, the
+    /// next launch's startup restore is the only path back to the user's
+    /// original settings.
+    RestoredPendingRetained,
     /// The status claimed the system proxy was enabled but no snapshot remained.
     SnapshotMissing,
 }
@@ -1383,6 +1390,11 @@ where
             None
         }
     };
+    // Holding `proxy_op_lock` proves no enable is executing (enable holds it
+    // across its whole apply). Without it, a hung in-flight enable may apply
+    // OS settings AFTER this cleanup restores them — see the retained-pending
+    // branch below.
+    let holds_proxy_op_lock = lifecycle_guards.is_some();
     // Keep the guards alive for the whole cleanup. They are dropped when this
     // function returns, including on the timeout/best-effort paths.
     let _lifecycle_guards = lifecycle_guards;
@@ -1418,6 +1430,23 @@ where
                     workspace_id = %workspace_id,
                     "shutdown_system_proxy_restored"
                 );
+                if !holds_proxy_op_lock {
+                    // The exit cleanup could not acquire `proxy_op_lock`, so an
+                    // in-flight enable may still be mid-apply; if its platform
+                    // command lands after this restore, the OS proxy points at
+                    // a port this process is about to close. Keep the pending
+                    // recovery file so the next launch's startup restore can
+                    // recover; restoring it again is idempotent when no late
+                    // apply happened.
+                    tracing::warn!(
+                        component = "desktop.app",
+                        event = "shutdown_pending_recovery_retained",
+                        reason = "proxy_op_lock wait timed out; an in-flight \
+                                  enable may still apply OS settings",
+                        "shutdown_pending_recovery_retained: OS proxy restored but the pending recovery file was kept because a lifecycle lock timed out"
+                    );
+                    return ShutdownSystemProxyOutcome::RestoredPendingRetained;
+                }
                 match clear_pending() {
                     Ok(()) => ShutdownSystemProxyOutcome::Restored,
                     Err(clear_error) => {
@@ -2393,7 +2422,12 @@ mod tests {
             .await
             .expect("exit cleanup must return within its bounded lock wait");
 
-            assert_eq!(outcome, ShutdownSystemProxyOutcome::Restored);
+            assert_eq!(
+                outcome,
+                ShutdownSystemProxyOutcome::RestoredPendingRetained,
+                "without proxy_op_lock an in-flight enable may still apply OS \
+                 settings, so the pending recovery file must be retained"
+            );
             assert_eq!(
                 restore_calls.load(std::sync::atomic::Ordering::SeqCst),
                 1,
@@ -2407,6 +2441,54 @@ mod tests {
             assert!(!state.has_system_proxy_snapshot());
 
             drop(system_guard);
+            drop(proxy_guard);
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn shutdown_cleanup_retains_pending_snapshot_when_proxy_lock_times_out() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            state.store_system_proxy_snapshot(test_system_proxy_snapshot());
+            state.set_system_proxy_enabled(true);
+
+            // An in-flight enable (hung platform apply) holds proxy_op_lock, so
+            // the exit cleanup times out and proceeds unlocked. That enable can
+            // still write OS proxy settings AFTER this cleanup restores them;
+            // clearing the pending recovery file here would remove the only
+            // recovery path for the resulting dead-port configuration.
+            let proxy_guard = state.proxy_op_lock().lock().await;
+            let clear_pending_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let clear_pending_calls_for_callback = Arc::clone(&clear_pending_calls);
+
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                run_proxy_shutdown_cleanup_with_timeout(
+                    Arc::clone(&state),
+                    "default".to_string(),
+                    |_| Ok(()),
+                    move || {
+                        clear_pending_calls_for_callback
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
+                    std::time::Duration::from_millis(50),
+                ),
+            )
+            .await
+            .expect("exit cleanup must return within its bounded lock wait");
+
+            assert_eq!(outcome, ShutdownSystemProxyOutcome::RestoredPendingRetained);
+            assert_eq!(
+                clear_pending_calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the pending recovery file must be retained when an in-flight \
+                 enable may still apply OS settings after exit"
+            );
+            assert!(!state.read_status().system_proxy_enabled);
+
             drop(proxy_guard);
             let _ = std::fs::remove_dir_all(body_store_dir);
         });

@@ -2932,7 +2932,9 @@ async fn websocket_large_payloads_are_budget_bounded_and_resume_with_cursor() {
         assert_eq!(item["payloadTruncatedReason"], "responseBudget");
         let payload_text = item["payloadText"].as_str().unwrap();
         let returned_bytes = item["payloadReturnedBytes"].as_u64().unwrap() as usize;
-        assert_eq!(returned_bytes, payload_text.len());
+        // The truncated tail is conservatively masked, so the visible text is
+        // never longer than the raw prefix it covers.
+        assert!(payload_text.len() <= returned_bytes);
         assert!(returned_bytes <= max_response_bytes);
         assert!(
             item["payloadSize"].as_u64().unwrap() as usize >= 1024 * 1024,
@@ -3020,6 +3022,10 @@ async fn websocket_large_payloads_are_budget_bounded_and_resume_with_cursor() {
         .as_str()
         .unwrap()
         .contains("password=x"));
+    // Items trimmed by the fit pass are marked as degraded redaction just
+    // like fetch-truncated items: neither view went through the structured
+    // key-based pass end to end.
+    assert_eq!(redacted_item["redactionDegraded"], true);
     assert!(redacted_meta.truncated);
     assert_eq!(
         redacted_meta.truncated_reason.as_deref(),
@@ -3051,6 +3057,66 @@ async fn websocket_large_payloads_are_budget_bounded_and_resume_with_cursor() {
     let details = too_large.details.unwrap();
     assert_eq!(details["reason"], "responseBudget");
     assert_eq!(details["maxResponseBytes"], 64);
+
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test]
+async fn websocket_truncated_prefix_masks_secret_cut_mid_value_and_marks_degraded_redaction() {
+    let (directory, context) = create_fixture("ws_trunc_secret");
+    insert_inline_body_session(&directory, "ws-cut", r#"{"ok":true}"#, "application/json");
+
+    // The response budget cuts the raw prefix inside a quoted secret value.
+    // The quoted-key text rule needs the value's closing quote and the
+    // structured pass cannot parse the truncated document, so without a
+    // conservative tail mask the first half of the secret would leak into
+    // the redacted view.
+    let mut payload = String::from("{\"pad\":\"");
+    while payload.len() < 3000 {
+        payload.push('x');
+    }
+    payload.push_str("\",\"password\":\"BOUNDARYSECRET");
+    while payload.len() < 8000 {
+        payload.push('0');
+    }
+    payload.push_str("\"}");
+    insert_ws_text_messages(&directory, "ws-cut", &[("cut-1".to_string(), payload)]);
+
+    write_limits(
+        &context,
+        AgentAccessLimits {
+            max_response_bytes: 4096,
+            ..AgentAccessLimits::default()
+        },
+    );
+    let (data, meta) = get_messages(
+        &context,
+        GetWebSocketMessagesRequest {
+            session_id: "ws-cut".to_string(),
+            direction: None,
+            keyword: None,
+            limit: Some(100),
+            cursor: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let item = &data["items"][0];
+    let text = item["payloadText"].as_str().unwrap();
+    assert!(
+        !text.contains("BOUNDARYSECRET"),
+        "a secret cut mid-value must not leak into the redacted prefix"
+    );
+    assert_eq!(
+        item["payloadTruncated"], true,
+        "the fetch budget still marks the item as truncated"
+    );
+    assert_eq!(
+        item["redactionDegraded"], true,
+        "truncated items must flag that key-based redaction could not cover the cut tail"
+    );
+    assert!(meta.truncated);
 
     let _ = std::fs::remove_dir_all(directory);
 }

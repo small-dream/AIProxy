@@ -1,4 +1,4 @@
-﻿import { Box, Paper, Stack, Tab, Tabs } from "@mui/material";
+﻿import { Alert, Box, Paper, Stack, Tab, Tabs } from "@mui/material";
 import { alpha } from "@mui/material/styles";
 import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
@@ -17,12 +17,18 @@ import { ScriptRulesPanel } from "@/features/rules/components/ScriptRulesPanel";
 import { RulesImportExportButtons } from "@/features/rules/components/RulesImportExportButtons";
 import type { RulesPanelHandle, RulesTabValue } from "@/features/rules/rules.helpers";
 import { useActiveWorkspaceId } from "@/hooks/use-active-workspace";
+import { useWorkspaceSwitchNotice } from "@/hooks/use-workspace-switch-notice";
 import { useI18n } from "@/i18n";
 
 export function RulesPage() {
   const { t } = useI18n();
   const location = useLocation();
   const activeWorkspaceId = useActiveWorkspaceId();
+  // P0-6 follow-up: a workspace switch remounts the workspace-scoped panels
+  // below (dropping their drafts by design, so nothing leaks across
+  // workspaces) — announce it instead of leaving the reset unexplained.
+  const [workspaceSwitchNotice, dismissWorkspaceSwitchNotice] =
+    useWorkspaceSwitchNotice(activeWorkspaceId);
   const [tab, setTab] = useState<RulesTabValue>("rewrite");
   const breakpointPanelRef = useRef<RulesPanelHandle>(null);
   const rewritePanelRef = useRef<RewriteRulesPanelHandle>(null);
@@ -87,6 +93,11 @@ export function RulesPage() {
 
   return (
     <Stack spacing={0.375} sx={{ height: "100%", minHeight: 0 }}>
+      {workspaceSwitchNotice && (
+        <Alert severity="info" onClose={dismissWorkspaceSwitchNotice} sx={{ mt: 0.5 }}>
+          {workspaceSwitchNotice}
+        </Alert>
+      )}
       <Paper
         elevation={0}
         sx={(theme) => ({
@@ -177,13 +188,21 @@ export function RulesPage() {
           <RulesImportExportButtons />
         </Stack>
 
-        <Box key={activeWorkspaceId} sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
-          {tab === "breakpoint" && <BreakpointRulesPanel ref={breakpointPanelRef} />}
-          {tab === "rewrite" && <RewriteRulesPanel ref={rewritePanelRef} />}
-          {tab === "mapping" && <MappingRulesPanel ref={mappingPanelRef} />}
-          {tab === "script" && <ScriptRulesPanel ref={scriptPanelRef} />}
-          {tab === "automation" && <AutomationChangesPanel />}
-        </Box>
+        {tab === "breakpoint" ? (
+          // Breakpoint rules have no workspace dimension, so the panel must
+          // NOT be remounted on a workspace switch (a remount would silently
+          // drop the in-progress draft for no scoping benefit).
+          <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
+            <BreakpointRulesPanel ref={breakpointPanelRef} />
+          </Box>
+        ) : (
+          <Box key={activeWorkspaceId} sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
+            {tab === "rewrite" && <RewriteRulesPanel ref={rewritePanelRef} />}
+            {tab === "mapping" && <MappingRulesPanel ref={mappingPanelRef} />}
+            {tab === "script" && <ScriptRulesPanel ref={scriptPanelRef} />}
+            {tab === "automation" && <AutomationChangesPanel />}
+          </Box>
+        )}
       </Paper>
     </Stack>
   );

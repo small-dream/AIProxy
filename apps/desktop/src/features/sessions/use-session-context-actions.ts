@@ -16,6 +16,13 @@ import { useProxyStatus } from "@/features/proxy-status/use-proxy-status";
 import { saveSessionToCollection, sendComposedRequest } from "@/services/commands";
 import { logDevWarn } from "@/services/logger/dev-logger";
 
+/**
+ * Outcome of the single-session "Save Response" action. `binaryBody` and
+ * `missingBody` never write a file; callers surface the reason and route the
+ * user to the binary-capable flows.
+ */
+export type SaveResponseOutcome = "saved" | "binaryBody" | "missingBody";
+
 import { getRawMessageText } from "@/features/sessions/components/session-inspector.helpers";
 import type { SaveResponseFilesTarget } from "@/features/sessions/components/SaveResponseFilesDialog";
 import { stripStaleBinaryReplayHeaders, stripStaleDecodedBodyHeaders } from "@/lib/request-headers";
@@ -345,22 +352,34 @@ export function useSessionContextActions({
     [copyToClipboard, queryClient, showSnackbar, t],
   );
 
+  // M7: "Save Response" writes text only. A base64-only body has no safe text
+  // representation, and a session without a response body has nothing to
+  // write; both used to fail silently (and the batch path counted them
+  // nowhere). Callers route on the outcome: binary bodies belong to the
+  // binary-capable "Save Response Files" / HAR export flows.
   const handleSaveResponse = useCallback(
-    async (session: SessionSummary): Promise<boolean> => {
+    async (session: SessionSummary): Promise<SaveResponseOutcome> => {
       const detail = await ensureSessionDetailContent(queryClient, session.id, {
         includeResponseBodyText: true,
       });
       const bodyText = getBodyText(detail?.responseBody);
 
       if (!bodyText) {
-        return false;
+        if (
+          detail?.responseBody &&
+          detail.responseBody.inlineText === undefined &&
+          detail.responseBody.base64Text !== undefined
+        ) {
+          return "binaryBody";
+        }
+        return "missingBody";
       }
 
       const mimeType = detail?.responseBody?.mimeType ?? "application/octet-stream";
       const extension = guessExtension(mimeType);
       const filename = `${session.host.replace(/[^a-zA-Z0-9.-]/g, "_")}-${session.id.slice(0, 8)}.${extension}`;
       await downloadTextFile(filename, bodyText, mimeType);
-      return true;
+      return "saved";
     },
     [queryClient],
   );

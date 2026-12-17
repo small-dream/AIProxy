@@ -1,5 +1,9 @@
 export const enMessages = {
   common: {
+    notices: {
+      workspaceSwitched:
+        "The active workspace changed. Workspace-scoped drafts and selections were reset.",
+    },
     actions: {
       add: "Add",
       addHeader: "Add Header",
@@ -1882,6 +1886,11 @@ export const enMessages = {
     batchSaveResponsesDone: "Saved {{count}} responses",
     batchSaveResponsesDoneWithFailures:
       "Saved {{count}} responses; {{failedCount}} failed (see the log for reasons)",
+    batchSaveResponsesDoneWithSkips:
+      "Saved {{count}} responses; skipped {{skippedCount}} binary or empty bodies — use Save Response Files for those",
+    saveResponseBinaryBody:
+      "This response has a binary body. Use Save Response Files or HAR export to keep its bytes.",
+    saveResponseNoBody: "This session has no response body to save.",
     clearOthersFailed: "Failed to clear the other sessions",
     clearSessionsConfirm:
       "This permanently deletes every captured session. This action cannot be undone.",
@@ -2139,6 +2148,7 @@ export const enMessages = {
       "Load a HAR archive into the Sessions workspace so we can inspect and re-export captured traffic.",
     invalidFileType: "Please choose a .har file.",
     messages: {
+      bodyTooLarge: "Entry {{index}} has a body over the 64 MB import budget.",
       importedHar: "Imported {{count}} HAR entrie(s).",
       invalidEntry: "Entry {{index}} is missing a valid request method or URL.",
       invalidHar: "The selected file is not a valid HAR archive.",

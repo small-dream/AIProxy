@@ -18,6 +18,15 @@ type HarBody = {
   text?: string;
 };
 
+/**
+ * Upper bound for one imported HAR body, aligned with the proxy's
+ * decompressed-body ceiling (64 MiB) and the Compose `bodyBase64` budget: a
+ * multi-hundred-MiB body would otherwise flow into the renderer store and
+ * later Repeat/Compose with several simultaneous in-memory copies of the
+ * JSON IPC payload.
+ */
+export const MAX_IMPORTED_BODY_BYTES = 64 * 1024 * 1024;
+
 type HarEntry = {
   startedDateTime?: string;
   time?: number;
@@ -61,6 +70,7 @@ function coerceHeaders(headers: HarHeader[] | undefined): HeaderEntry[] {
 function buildBodyReference(
   body: HarBody | undefined,
   fallbackSize = 0,
+  entryIndex = 0,
 ): BodyReference | undefined {
   if (!body || typeof body.text !== "string") {
     return undefined;
@@ -75,6 +85,9 @@ function buildBodyReference(
     body.encoding === "base64"
       ? base64DecodedByteLength(body.text)
       : new TextEncoder().encode(body.text).length;
+  if (textBytes > MAX_IMPORTED_BODY_BYTES) {
+    throw new HarImportError("bodyTooLarge", entryIndex);
+  }
   const sizeBytes = Math.max(textBytes, fallbackSize);
 
   if (body.encoding === "base64") {
@@ -164,7 +177,8 @@ export type HarImportErrorKind =
   | "invalidHar"
   | "noEntries"
   | "invalidEntry"
-  | "invalidUrl";
+  | "invalidUrl"
+  | "bodyTooLarge";
 
 export class HarImportError extends Error {
   readonly kind: HarImportErrorKind;
@@ -224,8 +238,12 @@ function parseHarEntry(entry: HarEntry, index: number): SessionDetail {
       : Array.from(parsedUrl.searchParams.entries(), ([name, value]) => ({ name, value }));
   const requestHeaders = coerceHeaders(request.headers);
   const responseHeaders = coerceHeaders(entry.response?.headers);
-  const requestBody = buildBodyReference(request.postData);
-  const responseBody = buildBodyReference(entry.response?.content, entry.response?.content?.size);
+  const requestBody = buildBodyReference(request.postData, 0, index);
+  const responseBody = buildBodyReference(
+    entry.response?.content,
+    entry.response?.content?.size,
+    index,
+  );
   const timing = buildTimingBreakdown(entry);
   const protocol = parsedUrl.protocol.replace(":", "");
   const harHttpVersion = request?.httpVersion || "HTTP/1.1";

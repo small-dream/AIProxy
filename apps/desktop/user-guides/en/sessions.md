@@ -124,9 +124,9 @@ A single run keeps at most **15,000** sessions. Past that, the oldest sessions o
 
 Right-clicking a session offers actions grouped roughly as:
 
-- **Copy**: Copy URL / Copy Request / Copy cURL / Copy Response
+- **Copy**: Copy URL / Copy Request / Copy cURL (base64-only binary bodies have no safe text form, so the command is prefixed with a `# binary request body omitted` comment) / Copy Response
 - **Compare**: Set as Compare Base / Compare with Base — for [session comparison](./session-compare.md)
-- **Save / Export**: Save Response, Export Request, Save to [Collection](./collections-and-environments.md)
+- **Save / Export**: Save Response (writes textual bodies; sessions with binary or empty bodies prompt you to use "Save Response Files" or HAR export instead, and batch saves report the skipped count), Export Request, Save to [Collection](./collections-and-environments.md)
 - **Request actions**: Compose (load into [Compose](./compose.md)), Repeat, Save to Collection, Export Request
 - **Create rule**: Rewrite / Throttling Rule / Map Local are pre-filled from the request; **Breakpoints…** opens the Breakpoint tab without seeding a rule
 - **SSL decryption**: Enable/Disable SSL Decryption for this host — an excluded host is relayed blind (no MITM); a running proxy restarts to apply
@@ -152,7 +152,7 @@ HAR export loads details batch by batch without filling the query cache, using o
 
 At most **100 imported sessions** are kept in memory for the AIProxy process (shared across workspaces, not counted per workspace). When a new import pushes the total past that cap, the oldest imported sessions are evicted from the list, selection, detail cache, and Insights. Importing also invalidates an in-flight list refresh so a pre-import snapshot cannot overwrite the newly imported rows.
 
-Binary bodies (images, fonts, archives) are exported with the HAR-standard `encoding: "base64"`, so they round-trip through this app or another HAR tool byte-for-byte; text bodies stay readable. Imported body sizes are counted in UTF-8 bytes / decoded bytes, and a malformed request URL is reported together with the offending entry number.
+Binary bodies (images, fonts, archives) are exported with the HAR-standard `encoding: "base64"`, so they round-trip through this app or another HAR tool byte-for-byte; text bodies stay readable. Imported body sizes are counted in UTF-8 bytes / decoded bytes; a single body over the **64 MB** import budget is rejected with the offending entry number, and a malformed request URL is reported the same way.
 
 ### Save captured files to disk
 

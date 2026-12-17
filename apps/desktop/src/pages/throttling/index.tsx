@@ -27,6 +27,7 @@ import { useState } from "react";
 
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { useProxyStatus } from "@/features/proxy-status/use-proxy-status";
+import { useWorkspaceSwitchNotice } from "@/hooks/use-workspace-switch-notice";
 import { AgentThrottleEndpointsPanel } from "@/features/throttling/components/AgentThrottleEndpointsPanel";
 import { ProfileEditor } from "@/features/throttling/components/ProfileEditor";
 import { RuleEditor } from "@/features/throttling/components/RuleEditor";
@@ -56,14 +57,27 @@ export function ThrottlingPage() {
   // workspaces. While status is still loading the default workspace keeps the
   // editor usable; once the real active workspace arrives it remounts.
   const activeWorkspaceId = proxyStatus?.activeWorkspaceId ?? DEFAULT_WORKSPACE_ID;
+  // P0-6 follow-up: the keyed remount below discards drafts, selections,
+  // temporary-enable timers and open confirmations by design; announce the
+  // switch instead of leaving the reset silent. Lives outside the keyed
+  // content so the notice itself survives the remount.
+  const [workspaceSwitchNotice, dismissWorkspaceSwitchNotice] =
+    useWorkspaceSwitchNotice(activeWorkspaceId);
 
   return (
-    <ThrottlingPageContent
-      key={activeWorkspaceId}
-      activeWorkspaceId={activeWorkspaceId}
-      hasProxyStatus={proxyStatus !== undefined}
-      proxyStatusError={proxyStatusError}
-    />
+    <>
+      {workspaceSwitchNotice && (
+        <Alert severity="info" onClose={dismissWorkspaceSwitchNotice} sx={{ mb: 1 }}>
+          {workspaceSwitchNotice}
+        </Alert>
+      )}
+      <ThrottlingPageContent
+        key={activeWorkspaceId}
+        activeWorkspaceId={activeWorkspaceId}
+        hasProxyStatus={proxyStatus !== undefined}
+        proxyStatusError={proxyStatusError}
+      />
+    </>
   );
 }
 

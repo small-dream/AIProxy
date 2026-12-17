@@ -2,6 +2,9 @@ import type { Messages } from "./en";
 
 export const zhCNMessages: Messages = {
   common: {
+    notices: {
+      workspaceSwitched: "活动工作区已切换。工作区相关的草稿与选中项已重置。",
+    },
     actions: {
       add: "添加",
       addHeader: "添加消息头",
@@ -1806,6 +1809,10 @@ export const zhCNMessages: Messages = {
     batchSaveResponsesDone: "已保存 {{count}} 个响应",
     batchSaveResponsesDoneWithFailures:
       "已保存 {{count}} 个响应，{{failedCount}} 个失败（原因见日志）",
+    batchSaveResponsesDoneWithSkips:
+      "已保存 {{count}} 个响应，跳过 {{skippedCount}} 条二进制或空正文——请对这些使用“保存响应文件”",
+    saveResponseBinaryBody: "该响应为二进制正文。请使用“保存响应文件”或 HAR 导出来保留原始字节。",
+    saveResponseNoBody: "该会话没有可保存的响应正文。",
     clearOthersFailed: "清除其他会话失败",
     clearSessionsConfirm: "将永久删除所有已捕获的会话，此操作无法撤销。",
     clearSessionsDontAskAgain: "不再确认清空会话",
@@ -2051,6 +2058,7 @@ export const zhCNMessages: Messages = {
     description: "把 HAR 文件导入到会话工作区里，方便继续查看、筛选和再次导出。",
     invalidFileType: "请选择 .har 文件。",
     messages: {
+      bodyTooLarge: "第 {{index}} 条记录的正文超过 64 MB 导入预算。",
       importedHar: "已导入 {{count}} 条 HAR 记录。",
       invalidEntry: "第 {{index}} 条记录缺少有效的请求方法或 URL。",
       invalidHar: "所选文件不是有效的 HAR 归档。",

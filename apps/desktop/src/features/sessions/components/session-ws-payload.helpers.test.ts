@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildHexDumpView,
   formatHexDump,
+  formatHexDumpAsync,
   formatJsonPayload,
   utf8ByteLength,
   WS_HEX_BYTES_PER_LINE,
@@ -42,6 +43,34 @@ describe("formatHexDump", () => {
 
   it("returns an empty string for an empty payload", () => {
     expect(formatHexDump("")).toBe("");
+  });
+});
+
+describe("formatHexDumpAsync", () => {
+  it("produces byte-for-byte the same output as the sync formatter", async () => {
+    const text = "héllo wörld — " + "payload ×".repeat(300);
+    expect(await formatHexDumpAsync(text)).toBe(formatHexDump(text));
+  });
+
+  it("handles empty payloads and multi-byte boundaries across chunks", async () => {
+    expect(await formatHexDumpAsync("")).toBe("");
+    // 16-byte lines with a chunk size that splits multi-byte characters.
+    const text = "é".repeat(40);
+    expect(await formatHexDumpAsync(text, { linesPerChunk: 1 })).toBe(formatHexDump(text));
+  });
+
+  it("yields to the event loop between chunks so Copy cannot freeze the UI", async () => {
+    const yields: number[] = [];
+    const text = "x".repeat(WS_HEX_BYTES_PER_LINE * 20);
+    const result = await formatHexDumpAsync(text, {
+      linesPerChunk: 4,
+      yieldBetweenChunks: async () => {
+        yields.push(yields.length);
+      },
+    });
+    expect(result).toBe(formatHexDump(text));
+    // 20 lines / 4 per chunk = 5 chunks, yielding between each pair (4+).
+    expect(yields.length).toBeGreaterThanOrEqual(4);
   });
 });
 

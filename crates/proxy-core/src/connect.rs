@@ -328,10 +328,14 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    // Upstream connected — now the tunnel is real. Tell the client.
-    if let Err(error) = client_stream
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await
+    // Upstream connected — now the tunnel is real. Tell the client. Bounded
+    // (P0-2 residual): a client that stops reading here must not pin this
+    // connection's permit forever.
+    if let Err(error) = crate::http_io::write_pre_tunnel_bytes(
+        &mut client_stream,
+        b"HTTP/1.1 200 Connection Established\r\n\r\n",
+    )
+    .await
     {
         // The upstream dial succeeded but the client vanished before the tunnel
         // was announced; close the tunnel record explicitly so it cannot stay
@@ -339,7 +343,7 @@ pub(crate) async fn tunnel_blind_relay<S: AsyncRead + AsyncWrite + Unpin>(
         if let Some(reporter) = encrypted_reporter.take() {
             reporter.finish(EncryptedTunnelStatus::Failed, 0, 0).await;
         }
-        return Err(map_io_error(error));
+        return Err(error);
     }
 
     // Bidirectional relay with IDLE-RESET timeout, honoring TCP half-close.
@@ -839,11 +843,14 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
     // Byte budget shared with the capture queue, forwarded into the context.
     capture_budget: Option<Arc<crate::capture_budget::CaptureBudget>>,
 ) -> Result<(), ProxyError> {
-    // Send 200 Connection Established
-    stream
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await
-        .map_err(ProxyError::IoError)?;
+    // Send 200 Connection Established. Bounded (P0-2 residual): a client that
+    // stops reading must not pin this connection's permit forever.
+    crate::http_io::write_pre_tunnel_bytes(
+        &mut stream,
+        b"HTTP/1.1 200 Connection Established\r\n\r\n",
+    )
+    .await
+    .map_err(|message| ProxyError::IoError(std::io::Error::other(message)))?;
 
     // P1-7: build the acceptor with the CONNECT target as the resolver
     // fallback. IP-literal clients never send SNI, so the shared config (whose

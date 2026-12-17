@@ -198,6 +198,11 @@ export function useSessionImportExport({
               t("sessionsImport.messages.invalidUrl", { index: index ?? "1" }),
             );
             break;
+          case "bodyTooLarge":
+            setImportSnackbarMessage(
+              t("sessionsImport.messages.bodyTooLarge", { index: index ?? "1" }),
+            );
+            break;
         }
         return;
       }

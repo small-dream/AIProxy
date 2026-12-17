@@ -708,20 +708,34 @@ fn write_file_atomic(path: &Path, contents: &str, secret: bool) -> Result<(), Tl
         let mut file = options.open(&tmp).map_err(|e| {
             TlsManagerError::StorageError(format!("failed to create temp file: {e}"))
         })?;
-        file.write_all(contents.as_bytes()).map_err(|e| {
-            TlsManagerError::StorageError(format!("failed to write temp file: {e}"))
-        })?;
-        file.sync_all()
-            .map_err(|e| TlsManagerError::StorageError(format!("failed to sync temp file: {e}")))?;
+        if let Err(e) = file.write_all(contents.as_bytes()) {
+            // A failed write can leave a partial secret on disk; remove it,
+            // mirroring the rename-failure cleanup below.
+            let _ = std::fs::remove_file(&tmp);
+            return Err(TlsManagerError::StorageError(format!(
+                "failed to write temp file: {e}"
+            )));
+        }
+        if let Err(e) = file.sync_all() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(TlsManagerError::StorageError(format!(
+                "failed to sync temp file: {e}"
+            )));
+        }
     }
     #[cfg(not(unix))]
     {
         // Windows: the directory was hardened before this write and the private
         // key gets an explicit owner-only ACL right after creation (O-3).
         let _ = secret;
-        std::fs::write(&tmp, contents).map_err(|e| {
-            TlsManagerError::StorageError(format!("failed to write temp file: {e}"))
-        })?;
+        if let Err(e) = std::fs::write(&tmp, contents) {
+            // A failed write can leave a partial secret on disk; remove it,
+            // mirroring the rename-failure cleanup below.
+            let _ = std::fs::remove_file(&tmp);
+            return Err(TlsManagerError::StorageError(format!(
+                "failed to write temp file: {e}"
+            )));
+        }
     }
 
     // Rename is atomic on the same filesystem.

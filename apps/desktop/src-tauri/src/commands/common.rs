@@ -93,7 +93,15 @@ where
 {
     tauri::async_runtime::spawn_blocking(task)
         .await
-        .map_err(|error| format!("{command_name} blocking task failed: {error}"))?
+        .map_err(|error| {
+            // Keep the structured app_error contract: a bare string would
+            // degrade to UNKNOWN_ERROR_CODE in the frontend's
+            // coerceAppError instead of a diagnosable INTERNAL_ERROR.
+            app_error(
+                ERR_INTERNAL,
+                format!("{command_name} blocking task failed: {error}"),
+            )
+        })?
 }
 
 #[cfg(test)]
@@ -295,8 +303,16 @@ mod tests {
         ))
         .expect_err("a panicking blocking task must return an error, not unwind the IPC path");
 
+        // The error must keep the structured `app_error` JSON contract so the
+        // frontend `coerceAppError` surfaces a code instead of degrading to
+        // UNKNOWN_ERROR_CODE.
+        let parsed: serde_json::Value = serde_json::from_str(&error).expect("valid JSON");
+        assert_eq!(parsed["code"], "INTERNAL_ERROR");
         assert!(
-            error.contains("panicking_command blocking task failed"),
+            parsed["message"]
+                .as_str()
+                .expect("message string")
+                .contains("panicking_command blocking task failed"),
             "error should name the failed command: {error}"
         );
     }

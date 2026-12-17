@@ -89,7 +89,7 @@ Compose requests are **inserted into the Sessions list as sessions**, so you can
 - **Does not go through proxy rules** (direct connection)
 - **No standalone request history** (persistence goes through [Collections](./collections-and-environments.md))
 - Bodies are truncated past **20 MB**
-- Binary/non-text bodies loaded from Sessions are **read-only** here and are sent from the original bytes; this version does not offer hex/text editing or binary cURL export for them
+- Binary/non-text bodies loaded from Sessions are **read-only** here and are sent from the original bytes (a `bodyBase64` whose decoded size exceeds **64 MB** is rejected with `INVALID_INPUT`); this version does not offer hex/text editing or binary cURL export for them
 
 ## FAQ
 
