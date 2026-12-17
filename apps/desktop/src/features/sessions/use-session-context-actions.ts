@@ -5,6 +5,7 @@ import { useCallback, useState } from "react";
 import type { Dispatch, MouseEvent as ReactMouseEvent, SetStateAction } from "react";
 
 import { useI18n } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import { downloadTextFile } from "@/lib/download";
 import { useProxyStatus } from "@/features/proxy-status/use-proxy-status";
 import { saveSessionToCollection, sendComposedRequest } from "@/services/commands";
@@ -149,15 +150,14 @@ export function useSessionContextActions({
       }
 
       // P2 4.3-9: clipboard writes reject when the document loses focus or the
-      // permission is denied — surface that instead of leaking an unhandled
-      // rejection from a fire-and-forget menu action.
-      try {
-        await navigator.clipboard?.writeText(text);
-        showSnackbar(message);
-      } catch (error) {
-        logDevWarn("ui.sessions", "context_menu_copy_failed", { error: String(error) });
-        showSnackbar(t("contextMenu.copyFailed"));
-      }
+      // permission is denied, and a missing Clipboard API used to resolve as a
+      // false success. The shared helper logs failures and reports success only
+      // after `writeText` resolves.
+      await copyText(text, {
+        successMessage: message,
+        failureMessage: t("contextMenu.copyFailed"),
+        notify: (feedbackMessage) => showSnackbar(feedbackMessage),
+      });
     },
     [showSnackbar, t],
   );

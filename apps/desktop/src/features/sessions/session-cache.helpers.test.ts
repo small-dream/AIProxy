@@ -1,10 +1,19 @@
 import type { SessionSummary } from "@aiproxy/shared-types";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
+  advanceSessionsListGeneration,
   buildPendingComposedSessionDetail,
+  filterSessionsListTombstones,
+  getSessionsListGeneration,
+  getSessionsSnapshotGeneration,
+  isSessionsSnapshotCurrent,
+  markSessionsSnapshotGeneration,
   markTimedOutPendingSession,
   PENDING_SESSION_TIMEOUT_MS,
+  registerSessionsListTombstones,
+  subscribeSessionsListGeneration,
+  unregisterSessionsListTombstones,
   upsertSessionSummaries,
   upsertSessionSummary,
 } from "./session-cache.helpers";
@@ -83,6 +92,94 @@ describe("upsertSessionSummaries", () => {
     const sessions = [createSessionSummary({ id: "s1" })];
 
     expect(upsertSessionSummaries(sessions, [])).toBe(sessions);
+  });
+});
+
+describe("sessions list snapshot generation", () => {
+  it("rejects a list snapshot once a destructive operation advances the generation", () => {
+    const snapshot = [createSessionSummary({ id: "stale" })];
+    markSessionsSnapshotGeneration(snapshot, getSessionsListGeneration());
+    expect(isSessionsSnapshotCurrent(snapshot)).toBe(true);
+
+    advanceSessionsListGeneration();
+
+    expect(isSessionsSnapshotCurrent(snapshot)).toBe(false);
+  });
+
+  it("treats unmarked event-written snapshots as current and marks new ones current", () => {
+    const eventSnapshot = [createSessionSummary({ id: "event" })];
+    expect(isSessionsSnapshotCurrent(eventSnapshot)).toBe(true);
+
+    advanceSessionsListGeneration();
+    const freshSnapshot = [createSessionSummary({ id: "fresh" })];
+    markSessionsSnapshotGeneration(freshSnapshot);
+
+    expect(isSessionsSnapshotCurrent(freshSnapshot)).toBe(true);
+    expect(isSessionsSnapshotCurrent(eventSnapshot)).toBe(true);
+  });
+
+  it("accepts an older equal-content array after a fresh snapshot for the new generation", () => {
+    const generationBefore = getSessionsListGeneration();
+    const olderSame = [createSessionSummary({ id: "s-shared" })];
+    const olderDifferent = [createSessionSummary({ id: "s-other" })];
+    const olderSameIdChangedFields = [createSessionSummary({ id: "s-shared", statusCode: 500 })];
+    markSessionsSnapshotGeneration(olderSame, generationBefore);
+    markSessionsSnapshotGeneration(olderDifferent, generationBefore);
+    markSessionsSnapshotGeneration(olderSameIdChangedFields, generationBefore);
+
+    advanceSessionsListGeneration();
+    const freshSame = [createSessionSummary({ id: "s-shared" })];
+    markSessionsSnapshotGeneration(freshSame);
+    const currentGeneration = getSessionsListGeneration();
+
+    // Structural sharing can return the older array for a new equal-content
+    // response; its content now matches the snapshot accepted for this gen.
+    expect(getSessionsSnapshotGeneration(olderSame)).toBe(currentGeneration);
+    expect(isSessionsSnapshotCurrent(olderSame)).toBe(true);
+    // Older arrays with different content remain stale.
+    expect(getSessionsSnapshotGeneration(olderDifferent)).toBe(generationBefore);
+    expect(isSessionsSnapshotCurrent(olderDifferent)).toBe(false);
+    // The same id with stale fields is not interchangeable with the new snapshot.
+    expect(getSessionsSnapshotGeneration(olderSameIdChangedFields)).toBe(generationBefore);
+    expect(isSessionsSnapshotCurrent(olderSameIdChangedFields)).toBe(false);
+  });
+
+  it("notifies subscribers when the generation advances and stops after unsubscribe", () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribeSessionsListGeneration(listener);
+    try {
+      advanceSessionsListGeneration();
+      expect(listener).toHaveBeenCalledTimes(1);
+      unsubscribe();
+      advanceSessionsListGeneration();
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+});
+
+describe("sessions list tombstone filtering", () => {
+  it("filters registered removal tombstones and preserves the snapshot mark", () => {
+    const tombstones = new Set(["s-evicted"]);
+    registerSessionsListTombstones(tombstones);
+    try {
+      const snapshot = [
+        createSessionSummary({ id: "s-evicted" }),
+        createSessionSummary({ id: "s-keep" }),
+      ];
+      const generation = getSessionsListGeneration();
+      markSessionsSnapshotGeneration(snapshot, generation);
+
+      const filtered = filterSessionsListTombstones(snapshot);
+
+      expect(filtered.map((session) => session.id)).toEqual(["s-keep"]);
+      expect(getSessionsSnapshotGeneration(filtered)).toBe(generation);
+      expect(isSessionsSnapshotCurrent(filtered)).toBe(true);
+      expect(filtered).not.toBe(snapshot);
+    } finally {
+      unregisterSessionsListTombstones(tombstones);
+    }
   });
 });
 

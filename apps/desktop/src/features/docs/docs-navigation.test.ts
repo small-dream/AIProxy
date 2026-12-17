@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 
+import { enMessages } from "@/i18n/messages/en";
+import { zhCNMessages } from "@/i18n/messages/zh-CN";
+
 import { docsEntries } from "./docs-manifest";
-import { contentSlugs, contentSlugsByLocale } from "./docs-content";
+import { contentSlugs, contentSlugsByLocale, getDocContent } from "./docs-content";
 import { groupDocsEntries, resolveDocLink, resolveInitialSlug } from "./docs-navigation";
 import { slugifyDocHeading } from "@/lib/markdown-heading";
 
@@ -128,6 +131,42 @@ describe("bilingual parity", () => {
     for (const entry of docsEntries) {
       expect(contentSlugsByLocale.en).toContain(entry.slug);
       expect(contentSlugsByLocale["zh-CN"]).toContain(entry.slug);
+    }
+  });
+});
+
+function markdownH1(content: string | undefined): string {
+  const match = content?.match(/^#\s+(.+)$/m);
+  return match?.[1]?.trim() ?? "";
+}
+
+describe("guide heading and TOC consistency", () => {
+  it("uses the page term for the Chinese weak-network guide", () => {
+    expect(zhCNMessages.throttlingPage.title).toBe("弱网");
+    expect(zhCNMessages.navigation.throttling).toBe(zhCNMessages.throttlingPage.title);
+    expect(zhCNMessages.docsPage.entries.throttling).toBe(zhCNMessages.throttlingPage.title);
+  });
+
+  it("keeps the Chinese weak-network H1 single instead of repeating the term", () => {
+    const title = markdownH1(getDocContent("throttling", "zh-CN"));
+
+    expect(title).toBe("弱网模拟使用指南");
+    expect(title.match(/弱网/g)).toHaveLength(1);
+  });
+
+  it("keeps the English weak-network TOC entry aligned with its H1", () => {
+    expect(enMessages.docsPage.entries.throttling).toBe("Throttling");
+    expect(markdownH1(getDocContent("throttling", "en"))).toBe(
+      "Throttling / Weak-Network Simulation Guide",
+    );
+  });
+
+  it("gives every guide exactly one H1 in both locales", () => {
+    for (const entry of docsEntries) {
+      for (const locale of ["en", "zh-CN"] as const) {
+        const content = getDocContent(entry.slug, locale) ?? "";
+        expect(content.match(/^#\s+.+$/gm) ?? [], `${locale}/${entry.slug}`).toHaveLength(1);
+      }
     }
   });
 });

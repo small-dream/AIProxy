@@ -1,4 +1,4 @@
-use super::SystemProxySettings;
+use super::{kde, SystemProxyApplyFailure, SystemProxySettings};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::process::Command;
@@ -57,7 +57,7 @@ fn detect_desktop_environment() -> Result<LinuxDesktopEnvironment, String> {
 pub struct LinuxSystemProxySnapshot {
     desktop: LinuxDesktopEnvironment,
     gnome: Option<GnomeProxySnapshot>,
-    kde: Option<KdeProxySnapshot>,
+    kde: Option<kde::KdeProxySnapshot>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -78,14 +78,6 @@ struct GnomeProxySnapshot {
     socks_host: Option<String>,
     socks_port: Option<u32>,
     use_same_proxy: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct KdeProxySnapshot {
-    proxy_type: Option<String>,
-    http_proxy: Option<String>,
-    https_proxy: Option<String>,
-    no_proxy_for: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -111,7 +103,7 @@ pub fn capture_system_proxy_snapshot() -> Result<LinuxSystemProxySnapshot, Strin
             })
         }
         LinuxDesktopEnvironment::Kde => {
-            let snapshot = capture_kde_snapshot()?;
+            let snapshot = kde::capture_kde_snapshot_with(&kde::SystemKdeConfig)?;
             tracing::debug!(
                 component = "desktop.system_proxy.linux",
                 event = "snapshot_captured",
@@ -130,6 +122,7 @@ pub fn capture_system_proxy_snapshot() -> Result<LinuxSystemProxySnapshot, Strin
 pub fn apply_system_proxy_settings(settings: &SystemProxySettings) -> Result<(), String> {
     let snapshot = capture_system_proxy_snapshot()?;
     apply_system_proxy_settings_with_pre_snapshot(settings, snapshot)
+        .map_err(|failure| failure.to_string())
 }
 
 /// Apply `settings`, rolling back to `snapshot` when any step fails.
@@ -145,25 +138,29 @@ pub fn apply_system_proxy_settings(settings: &SystemProxySettings) -> Result<(),
 pub fn apply_system_proxy_settings_with_pre_snapshot(
     settings: &SystemProxySettings,
     snapshot: LinuxSystemProxySnapshot,
-) -> Result<(), String> {
+) -> Result<(), SystemProxyApplyFailure> {
     let apply_result = match snapshot.desktop {
         LinuxDesktopEnvironment::Gnome => apply_gnome_proxy(settings, snapshot.gnome.as_ref()),
-        LinuxDesktopEnvironment::Kde => apply_kde_proxy(settings, snapshot.kde.as_ref()),
+        LinuxDesktopEnvironment::Kde => kde::apply_kde_proxy_with(settings, &kde::SystemKdeConfig),
     };
 
     match apply_result {
         Ok(()) => Ok(()),
-        Err(error) => Err(match restore_system_proxy(&snapshot) {
-            Ok(()) => error,
-            Err(rollback) => format!("{error}; rollback also failed: {rollback}"),
-        }),
+        Err(error) => match restore_system_proxy(&snapshot) {
+            Ok(()) => Err(SystemProxyApplyFailure::apply_failed(error)),
+            Err(rollback) => Err(SystemProxyApplyFailure::apply_and_rollback_failed(
+                error, rollback,
+            )),
+        },
     }
 }
 
 pub fn restore_system_proxy(snapshot: &LinuxSystemProxySnapshot) -> Result<(), String> {
     match snapshot.desktop {
         LinuxDesktopEnvironment::Gnome => restore_gnome(snapshot.gnome.as_ref()),
-        LinuxDesktopEnvironment::Kde => restore_kde(snapshot.kde.as_ref()),
+        LinuxDesktopEnvironment::Kde => {
+            kde::restore_kde_with(snapshot.kde.as_ref(), &kde::SystemKdeConfig)
+        }
     }
 }
 
@@ -457,158 +454,6 @@ fn parse_gsettings_array(raw: &str) -> Vec<String> {
         })
         .filter(|item| !item.is_empty())
         .collect()
-}
-
-// ---------------------------------------------------------------------------
-// KDE implementation (kwriteconfig6)
-// ---------------------------------------------------------------------------
-
-fn capture_kde_snapshot() -> Result<KdeProxySnapshot, String> {
-    Ok(KdeProxySnapshot {
-        proxy_type: kread_config("ProxyType"),
-        http_proxy: kread_config("httpProxy"),
-        https_proxy: kread_config("httpsProxy"),
-        no_proxy_for: kread_config("NoProxyFor"),
-    })
-}
-
-fn apply_kde_proxy(
-    settings: &SystemProxySettings,
-    _snapshot: Option<&KdeProxySnapshot>,
-) -> Result<(), String> {
-    let endpoint = settings.endpoint();
-
-    kwrite_config("ProxyType", "1")?; // 1 = manual
-    kwrite_config("httpProxy", &endpoint)?;
-    kwrite_config("httpsProxy", &endpoint)?;
-    kwrite_config("NoProxyFor", &PROXY_BYPASS_DOMAINS.join(","))?;
-
-    tracing::info!(
-        component = "desktop.system_proxy.linux",
-        event = "proxy_settings_applied",
-        desktop = "kde",
-        endpoint = %settings.endpoint(),
-        "proxy_settings_applied"
-    );
-
-    Ok(())
-}
-
-fn restore_kde(snapshot: Option<&KdeProxySnapshot>) -> Result<(), String> {
-    let snapshot = snapshot.ok_or_else(|| "missing KDE snapshot".to_string())?;
-
-    let mut errors = Vec::new();
-
-    // For each key: if the snapshot captured a value, write it back; if it was
-    // None (the key had no value before apply), DELETE the key so the value
-    // apply_kde_proxy wrote does not leak into the user's config after they
-    // disable the system proxy. This applies to all four keys, not just
-    // httpsProxy (H2 residual — previously None left the apply-written value
-    // in place).
-    let keys: [(&str, &Option<String>); 4] = [
-        ("ProxyType", &snapshot.proxy_type),
-        ("httpProxy", &snapshot.http_proxy),
-        ("httpsProxy", &snapshot.https_proxy),
-        ("NoProxyFor", &snapshot.no_proxy_for),
-    ];
-    for (key, value) in keys {
-        let result = match value {
-            Some(val) => kwrite_config(key, val),
-            None => kdelete_config(key),
-        };
-        if let Err(e) = result {
-            errors.push(format!("restore {key}: {e}"));
-        }
-    }
-
-    if !errors.is_empty() {
-        return Err(format!(
-            "failed to restore KDE proxy: {}",
-            errors.join(", ")
-        ));
-    }
-
-    tracing::info!(
-        component = "desktop.system_proxy.linux",
-        event = "proxy_settings_restored",
-        desktop = "kde",
-        "proxy_settings_restored"
-    );
-
-    Ok(())
-}
-
-fn kwrite_config(key: &str, value: &str) -> Result<(), String> {
-    let output = Command::new("kwriteconfig6")
-        .args([
-            "--file",
-            "kioslaverc",
-            "--group",
-            "Proxy Settings",
-            "--key",
-            key,
-            value,
-        ])
-        .output()
-        .map_err(|e| format!("kwriteconfig6 {key}: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(format!("kwriteconfig6 {key} failed: {stderr}"));
-    }
-
-    Ok(())
-}
-
-/// Delete a KDE config key (kwriteconfig6 --delete). Used during restore when
-/// the captured snapshot was `None` (the key had no value before apply), so the
-/// value apply_kde_proxy wrote does not leak into the user's config after they
-/// disable the system proxy (H2 residual).
-fn kdelete_config(key: &str) -> Result<(), String> {
-    let output = Command::new("kwriteconfig6")
-        .args([
-            "--file",
-            "kioslaverc",
-            "--group",
-            "Proxy Settings",
-            "--key",
-            key,
-            "--delete",
-        ])
-        .output()
-        .map_err(|e| format!("kwriteconfig6 --delete {key}: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(format!("kwriteconfig6 --delete {key} failed: {stderr}"));
-    }
-
-    Ok(())
-}
-
-fn kread_config(key: &str) -> Option<String> {
-    let output = Command::new("kreadconfig6")
-        .args([
-            "--file",
-            "kioslaverc",
-            "--group",
-            "Proxy Settings",
-            "--key",
-            key,
-        ])
-        .output();
-
-    match output {
-        Ok(o) if o.status.success() => {
-            let val = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if val.is_empty() {
-                None
-            } else {
-                Some(val)
-            }
-        }
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------

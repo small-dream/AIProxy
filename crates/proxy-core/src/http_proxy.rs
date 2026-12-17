@@ -1443,6 +1443,44 @@ async fn stage_process_streaming_response(
     let response_headers_for_session = response_headers;
     tokio::spawn(async move {
         let Ok(outcome) = completion_rx.await else {
+            // The pump owns the only completion sender. If it disappears without
+            // reporting an outcome (e.g. runtime shutdown or a panic), the
+            // pending record admitted at stage 4 must not be left pending
+            // forever: emit a terminal error record for the same session id.
+            let mut detail = build_session_detail(
+                &request,
+                status_code.as_u16(),
+                &response_headers_for_session,
+                &[],
+                0,
+                started_at,
+                started_at_instant,
+                ProxyTimingBreakdown {
+                    connect_ms: Some(connect_ms),
+                    connection_reused,
+                    connection_wait_ms,
+                    dns_ms: Some(dns_ms),
+                    request_send_ms,
+                    response_read_ms: Some(response_read_started_at.elapsed().as_millis()),
+                    tls_ms,
+                    total_ms: Some(started_at_instant.elapsed().as_millis()),
+                    waiting_ms: Some(waiting_ms),
+                },
+                false,
+                true, // the streamed body never produced a captured payload
+            );
+            detail.set_failure(Some(crate::SessionFailure::proxy(
+                "stream_pump_ended",
+                "The streamed response ended without a completion signal.",
+            )));
+            let result = crate::capture_budget::send_session_capture(
+                &session_sender,
+                capture_budget.as_deref(),
+                detail,
+                CaptureSendMode::Terminal,
+            )
+            .await;
+            log_capture_send_result("session_send_dropped", result);
             return;
         };
         let response_read_ms = response_read_started_at.elapsed().as_millis();
@@ -2911,5 +2949,98 @@ mod tests {
         );
 
         assert_eq!(detail.summary.status_code, 204);
+    }
+
+    /// P0-3 residual: when a request is cancelled after its pending capture was
+    /// admitted, the cancellation guard's Drop must still emit a terminal
+    /// (499 + client_closed failure) even though the shared capture budget has
+    /// been fully consumed by other traffic. The pending admission's reservation
+    /// is what makes this terminal guaranteed; it is degraded rather than
+    /// dropped, so draining the receiver yields no pending-only record.
+    #[tokio::test]
+    async fn cancelled_request_emits_terminal_under_capture_budget_pressure() {
+        use crate::capture_budget::{
+            capture_cost_session, send_session_capture, CaptureBudget, CaptureReceiver,
+        };
+
+        let limit = 64 * 1024;
+        let budget = Arc::new(CaptureBudget::with_session_channel(limit, 4));
+        let (sender, receiver) = mpsc::channel::<ProxySessionDetail>(4);
+        let mut rx =
+            CaptureReceiver::new_session(receiver, Some(Arc::clone(&budget)), capture_cost_session);
+
+        let mut request = make_proxy_request_for_mock_drop_test("sess-cancel");
+        // A 48 KiB request body makes the pending capture consume most of the
+        // 64 KiB budget, mirroring the budget-pressure scenario from the server
+        // regression test.
+        request.body = vec![b'x'; 48 * 1024];
+        let started_at = Utc::now();
+        let started_at_instant = Instant::now();
+
+        let pending_detail = build_pending_session_detail(&request, started_at);
+        send_session_capture(
+            &sender,
+            Some(&budget),
+            pending_detail,
+            CaptureSendMode::Pending,
+        )
+        .await
+        .expect("pending should be admitted within the 64 KiB budget");
+        assert_eq!(budget.pending_reservation_count(), 1);
+
+        // Consume every byte left outside the pending's terminal reserve.
+        let held_outside_reserve = budget
+            .hold_available_bytes_for_test()
+            .expect("the 48 KiB pending leaves some non-reserved budget to consume");
+        assert_eq!(budget.available_bytes(), 0);
+
+        // An armed guard dropped here is the cancellation path: its Drop spawns
+        // the terminal send for `client_closed`.
+        {
+            let guard = PendingRequestCancellationGuard::new(
+                request.clone(),
+                sender.clone(),
+                Some(Arc::clone(&budget)),
+                started_at,
+                started_at_instant,
+                Vec::new(),
+            );
+            drop(guard);
+        }
+
+        let pending = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("pending capture is delivered")
+            .expect("session receiver open");
+        assert_eq!(pending.id, "sess-cancel");
+        assert_eq!(pending.summary.status_code, 0);
+        assert!(pending.failure.is_none());
+
+        let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("cancelled session's terminal must still be captured")
+            .expect("session receiver open");
+        assert_eq!(terminal.id, "sess-cancel");
+        assert_eq!(terminal.summary.status_code, CLIENT_CLOSED_REQUEST_STATUS);
+        let failure = terminal
+            .failure
+            .as_ref()
+            .expect("cancellation terminal carries a failure marker");
+        assert_eq!(failure.origin, "client");
+        assert_eq!(failure.kind, "client_closed");
+        assert_eq!(
+            terminal.summary.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("client_closed")
+        );
+        // The guard already built a bodyless detail; budget pressure may strip
+        // more auxiliary metadata, but the terminal marker and id survive.
+        assert!(terminal.request_body.is_none());
+        assert!(terminal.response_body.is_none());
+        assert!(rx.try_recv().is_err(), "no duplicate terminal records");
+
+        drop(held_outside_reserve);
+        assert_eq!(budget.pending_reservation_count(), 0);
+        assert_eq!(budget.available_bytes(), limit);
+        assert_eq!(budget.session_slots_available(), Some(4));
     }
 }

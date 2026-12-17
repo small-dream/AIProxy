@@ -75,8 +75,13 @@ AIProxy 通过本地根证书解密 HTTPS 流量。本文说明三平台(macOS /
 
 ### <a id="linux-desktop-unsupported"></a>Linux 上开启系统代理失败(非 GNOME/KDE)
 - **症状**:设置向导或状态栏开启系统代理时失败,提示 `unsupported Linux desktop environment`。
-- **原因**:自动接管系统代理目前仅支持 GNOME(gsettings)与 KDE(kwriteconfig5);其他桌面环境(仅窗口管理器的会话、Hyprland、sway 等)没有统一的系统代理协议。
+- **原因**:自动接管系统代理目前仅支持 GNOME(gsettings)与 KDE(`kreadconfig6` / `kwriteconfig6`);其他桌面环境(仅窗口管理器的会话、Hyprland、sway 等)没有统一的系统代理协议。
 - **解决**:不要反复重试——桌面环境不会因此改变。改用向导里的「我将手动配置代理」,或在你的桌面环境/浏览器网络设置里手动把 HTTP/HTTPS 代理指向 `127.0.0.1:<端口>`。
+
+### <a id="system-proxy-recovery"></a>系统代理开启失败，或重启后出现恢复告警
+- **症状**:开启系统代理时在状态变为已开启前就报错，或重启/开启失败后状态栏、设置页出现系统代理恢复警告。
+- **原因**:AIProxy 无法读取原有系统代理设置（例如 KDE 的 `kreadconfig6` 执行失败）、应用代理失败，或待恢复快照未能清除。在 KDE 上，读取原配置失败现在会在写入或删除任何代理键**之前**中止启用；如果 apply 失败且回滚成功，待恢复快照会被删除，避免下次启动覆盖之后手工修改的代理设置。
+- **解决**:若在应用前就失败，确认当前桌面会话可执行 `kreadconfig6` / `kwriteconfig6`（GNOME 为 `gsettings`）后重试。若告警说明原代理已恢复但待恢复快照未能清除，或恢复失败，请先检查系统 HTTP/HTTPS 代理设置再重启 AIProxy，并在 `logs/dev/aiproxy-desktop-dev.log` 中查看 `pending_snapshot_clear_failed` / `pending_snapshot_restore_failed`。平台/版本不兼容、`captured_at` 非法或超前超过 24 小时、带 `invalidated` 标记的启动快照会被跳过并记录告警，不会覆盖你的设置。
 
 ### <a id="installer-failed"></a>系统安装器无法打开
 - **症状**:点「安装证书」后系统安装器未弹出或报错。

@@ -411,23 +411,23 @@ AIProxy 当前不是一个需要推倒重写的项目。它的模块拆分、ADR
 
 | 检查 | 结果 |
 |---|---|
-| `cargo test --workspace` | **exit 0**；desktop 313 passed、proxy-core 450 passed、其余 crate 全部通过（1 个既有 ignored） |
+| `cargo test --workspace` | **exit 0**；desktop **363** passed、proxy-core **460** passed、其余 crate 全部通过（1 个既有 ignored） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | **exit 0**，无 warning |
 | `cargo fmt --all -- --check` | **exit 0** |
 | `pnpm --filter @aiproxy/desktop typecheck` | **exit 0** |
-| `pnpm --filter @aiproxy/desktop lint` | **exit 0**；50 条既有 `no-feature-to-feature` warning，0 error |
+| `pnpm --filter @aiproxy/desktop lint` | **exit 0**；dependency-cruiser 保持 **50 warnings / 0 errors**（597 modules/2439 deps），另有 3 条既有 react-hooks warning |
 | `pnpm --filter @aiproxy/desktop format:check` | **exit 0** |
-| `pnpm --filter @aiproxy/desktop test` | 第二轮修复后完整重跑：**134 test files / 1073 tests passed** |
+| `pnpm --filter @aiproxy/desktop test` | 第三轮收尾后完整重跑：**142 test files / 1171 tests passed**；最后仅再改用户指南文本后，docs/i18n 定向 3 文件 36 tests 重跑通过 |
 | `git diff --check` | 通过（无空白错误；仅提示两文件 CRLF 未来转 LF） |
 
 ### 9.2 本次修复的明确边界与后续项
 
-- **P0-1 退出路径**：`main.rs` 的 `run_heavy_shutdown_cleanup` 仍未取生命周期锁；enable/stop/start 主路径已串行，退出清理与在途 enable/stop 的理论交叠、`apply` 失败后 pending 文件清理（P1-1）留作后续统一协调器工作。
+- **P0-1/P1-1 残余**：退出清理已接入 `proxy_op_lock → system_proxy_op_lock`（两把锁各等 5 秒，超时记 error 后 best-effort），KDE 读取失败、apply 失败回滚后的 pending 清理、启动快照元数据校验均已落地（见 §9.4）。仍保留：退出时的平台 restore 命令本身是同步调用、无独立超时；pending 删除与 `invalidated` 标记写入同时失败的极端磁盘/权限故障仍可能留下旧快照（只告警/日志）；启动恢复不探测当前 OS 代理是否仍指向 AIProxy；时钟回拨超过 24 小时会拒绝快照并保留 warning。
 - **P0-4 范围**：只对流式 `text/event-stream` 且无响应级改写/脚本/断点/弱网的响应启用透传；NDJSON、长轮询、gRPC、大文件下载等仍完整缓冲 + spool（>20 MiB 且命中响应改写仍跳过改写，既有语义）。gRPC trailers 仅在 SSE 流式路径转发；>20 MiB 上传仍 413（P1-2 未纳入本次）。h2 上游 SSE 仅用 `StreamingBody` 单测覆盖，未做真实 MITM/h2 端到端。SSE 独立泵超时与下游停滞已在 §9.3 修复，不再依赖 hyper poll；spool TTL 清理仍会把超过 6h 且慢客户端仍在读的旧文件 unlink（Unix 上已打开句柄可读完，但配额提前释放）。
-- **P0-3 阈值与语义**：256 MiB 为单 server 默认字节预算；Tauri collector 每次可批量取出的已接收消息在消费前不再计入队列预算（上限受批次大小约束），需要在慢 DB + 大 Body 压测中校准；spool 配额为单进程常量（1 GiB），未暴露 UI/配置。预算/队列满时 pending 可入队而终态被丢，极端持续过载下可能留下没有终态的 pending 记录；后续需终端预留/保底或合并式捕获队列。
+- **P0-3 阈值与语义**：256 MiB 为单 server 默认字节预算；Tauri collector 每次可批量取出的已接收消息在消费前不再计入队列预算（上限受批次大小约束），需要在慢 DB + 大 Body 压测中校准；spool 配额为单进程常量（1 GiB），未暴露 UI/配置。预算/队列满时的 pending 悬空已在 §9.4 用“pending 准入预留下一次 terminal 字节+队列槽、terminal 无正文降级”修复；剩余边界为进程崩溃/强杀或 collector drain 超时 abort 留下的 pending-only DB 行、以及绕过 `send_session_capture` 直接写 raw session 通道会破坏槽位会计（当前无此路径）。
 - **P0-5 边界**：正文清理失败不即时重试，孤儿 Body 由下一次 clear 或启动清理回收；淘汰路径在 DB 删除期间可能短暂从缓存移出仍持久化摘要，失败时恢复并重发 `session-upsert`，此后无新 upsert 时不会主动重试删除（缓存可能暂时超过 15k 上限）；旧同步 `delete_sessions_by_ids` 保留为无调用者的兼容 API。
 - **P0-6 边界**：前端仍没有实际工作区切换 UI（`useLoadWorkspace` 仅保留 hook 与失效测试），非 default 工作区路径由 Agent 控制/后端 API 触发；Rust 的 rules delete/bulk/delete-throttle 仍按全局唯一 id 操作、不校验 workspace 归属（前端不向 IPC 传额外字段，workspace 仅用于本地 fallback）。跨工作区导入的 throttle profile 不再沿用源 id，规则依赖与预览打开时的工作区锁定见 §9.3。弱网 Hits/Drops/Delay 是进程级全局累计，不是工作区统计；使用单一全局缓存键并在页面标注，未实现按工作区拆分。Map/DNS/Script 批量删除已补 workspace-scoped 缓存失效；`deleteSessionsExcept` 部分成功会同步清理导入详情、容器 store 与 sessions 查询缓存。工作区切换会通过 key 重挂载编辑器并丢弃未保存草稿（缺少切换前确认，属已知交互风险）；`useActiveWorkspaceId` 在 proxyStatus 尚未就绪时回落 `default` 的冷启动窗口仍存在。
-- **未改变**：本次仅修复 P0，未处理 §5 中其余 P1/O 项（如 >20 MiB 上传、Tauri 同步命令、MCP 权限矩阵、运行时 parser 缺口、CI 平台矩阵）；完整桌面/平台实机验证仍需按 §7 执行。
+- **未改变（第三轮后）**：阶段 0 收尾已覆盖 P1-1/P1-4/P1-5/O-4/O-8/O-9 与 P0-3 残余（§9.4）；仍未处理 >20 MiB 上传（P1-2）、Tauri 同步命令（P1-3）、WS 大帧/MCP 字节预算（P1-6）、Repeat 二进制保护（P1-7）、其余运行时 parser（P1-8）、平台 CI/E2E（P1-9）、MCP 权限矩阵（O-1）、TLS 探测三态/Windows CA ACL（O-2/O-3）等；完整桌面/平台实机验证仍需按 §7 执行。
 
 ### 9.3 第二轮复核（2026-12-17）
 
@@ -441,3 +441,26 @@ AIProxy 当前不是一个需要推倒重写的项目。它的模块拆分、ADR
 | SSE 空闲超时依赖下游 poll（中） | 属实（上一轮已知限制）。`StreamingBody` 改为由独立后台泵任务读取上游，经 16 帧有界通道供下游读取；泵任务同时持有 `H1StreamLifetime`、捕获与完成通知。空闲上限既覆盖上游静默，也覆盖下游通道已满导致的无进展；超时/断开立即释放上游连接或池租约并发送终态。下游停滞记录 `client_write_stalled`，上游静默记 `upstream_timeout`，客户端断开记 `client_closed`。 | 新增 `idle_timeout_fires_even_when_client_body_is_never_polled` 与 `stalled_downstream_channel_times_out_without_body_polling` 两项真实 loopback 测试；原有 SSE 逐事件、客户端断开、空闲超时、改写缓冲用例继续通过。 |
 
 **用户指南同步**：新增中英文 [流式响应与工作区作用域](D:/AI/AIProxy/apps/desktop/user-guides/en/streaming-and-workspace-scope.md) / [zh-CN](D:/AI/AIProxy/apps/desktop/user-guides/zh-CN/streaming-and-workspace-scope.md)，说明适用 SSE 条件、响应级规则触发缓冲、20 MiB 捕获上限、流中断/空闲/下游停滞行为、活动工作区规则作用域、草稿丢弃、导入 profile 依赖规则与进程级统计口径；更新 `docs-manifest.ts`、中英文 `docsPage.entries`、以及中英文 `rewrite-rules.md`（修正“落到默认工作区”的过时说明并补充导入依赖）与 `throttling.md`（统计全局口径和导入限制）。架构与 API 规范同步到 [ARCHITECTURE.md §18](D:/AI/AIProxy/docs/ARCHITECTURE.md) 与 [API_SPEC.md §5.8](D:/AI/AIProxy/docs/API_SPEC.md)。
+
+### 9.4 第三轮：阶段 0 收尾（2026-12-17）
+
+按 §7.2 阶段 0 与 §9.2 后续项完成 6 组修复，并经过独立只读复核（task-21）：复核中提出的 3 项中影响（SessionExplorer 父行键盘不可达、列表 generation 与 TanStack 结构共享/淘汰冲突、WS 列表选中行卸载后失去 Tab 入口）及若干低项（O-4 行内 JSON 解码、`session-remove` 淘汰处理、clear pending 失败告警、退出锁无界等待、role=tree 非法子节点、用户指南两处失实说明）均在交付前修复；复核最终结论为 **无未解决高/中影响缺陷**。
+
+| 工作项 | 修复结果 | 回归覆盖/验证 |
+|---|---|---|
+| P1-1 / 0-A 系统代理失败安全与退出协调 | 新增 `system_proxy/kde.rs`：`kreadconfig6 --default <sentinel>` 区分命令失败/非零退出（`Err`）、sentinel 键缺失（`None`）与空值（`Some("")`）；捕获任一键失败即中止，不 apply、不产生会删键的快照；恢复时仅缺失键执行 delete，四键全部尝试。`enable_system_proxy_impl` 以可注入 backend 编排：capture/persist 失败不 apply；apply 失败且回滚成功才清 pending；回滚失败重试 restore，仍失败保留 pending/内存快照/已启用标志并写 warning；disable/stop/exit 在 restore 成功但 pending 清除失败时携带/记录 `systemProxyRecoveryWarning`。退出清理按 `proxy_op_lock → system_proxy_op_lock`，两把锁各等 5 秒，超时记 error 后 best-effort。启动恢复先校验 schema/platform/`captured_at`（超前 >24h 拒绝）与 `invalidated` 标记，再解码/恢复，拒绝路径绝不调用平台 restore。 | `cargo test -p aiproxy-desktop` **363 passed**（系统代理 fake backend、Linux-only fake `kreadconfig6/kwriteconfig6` 脚本用例、apply/rollback/pending 清理失败注入、锁等待/超时、启动恢复校验与 invalidated 标记）；`cargo clippy --workspace --all-targets -- -D warnings` exit 0 |
+| P1-4 / 0-C / 0-D 派生缓存一致性 | Insights 无 active session 时强制 `EMPTY_INSIGHTS_RESULT`，不沿用 `keepPreviousData`/旧 backendData；clear/delete/import 取消/移除 `["insights"]` 并推进 `["sessions"]` generation。clear/delete/import 同步 cancel 在途列表，响应带 generation 标记；`useSessions` 禁用 structuralSharing，并以当前 generation 最新接受快照内容兜底弱标记丢失；`session-remove`（仅 15k 缓存淘汰使用）不再推进 generation 或取消列表，改为注册 tombstone 过滤延迟列表/seed 中的淘汰行；stale 重试按 generation 记录，generation 再变或失败后可重试。HAR 导入超过全局 100 条时，淘汰 id 同步移出 query cache、detail cache、容器 store、选中状态与页面 seed；页面 import 前后清理派生缓存。 | 新增/更新 `use-insights-data.test.tsx`、`use-proxy-status.test.tsx`、`use-sessions.test.tsx`、`use-session-import-export.test.tsx`、`use-session-events.test.tsx`、`session-cache.helpers.test.ts`、`pages/sessions.test.tsx` 等：清空后 Insights=0、延迟旧列表不复活、淘汰不取消合法刷新、多次 generation 后 stale 重试成功、分批导入 120 条后最早 20 条不在 store/DOM/query；前端全量 **142 files / 1171 tests passed** |
+| P1-5 / 0-E 键盘与可访问性 + O-8/O-9 | SessionExplorer 使用单一 Tab stop 的 `role="tree"` + `treeitem` + `aria-activedescendant`：`↑/↓/Home/End` 遍历全部可见行（host、branch、Encrypted 分组、会话叶、加密隧道），`Enter/Space` 切换展开或选择，`←/→` 折叠/展开或父/首子移动；全部由 `visibleRows` 驱动 `virtualizer.scrollToIndex`，移除 rAF querySelector/scrollIntoView；loading/空态/Alert 移出 tree role。WS Messages 的 selected 只从 filtered 解析，隐藏选中项时清空并展示筛选空态 + 清除筛选；WS 行可键盘激活，选中行卸载后由首个挂载 option 承担 Tab stop。新增共享 `lib/clipboard.ts`，所有文本复制（会话/Inspector/编辑菜单/Compose/设置/证书/Breakpoint/Insights/Encrypted 等）统一处理剪贴板缺失/拒绝/日志/反馈，图片 ClipboardItem 补失败反馈；Compare 配置 AI 深链到 `/settings?section=ai`；修正中文弱网 H1/目录术语。 | `SessionExplorerPane.test.tsx` 18 项（真实容器键盘路径、40+ 会话滚动、过滤顺序、ARIA/非 tree 节点）；`SessionInspectorMessagesPane.test.tsx`（筛选清空、空态/清除、键盘、虚拟窗口 unmount Tab 入口）；`lib/clipboard.test.ts` 及 10 余个页面/组件失败反馈测试；`docs-navigation.test.ts`、docs/i18n 测试；dependency-cruiser 保持 **50 warnings / 0 errors** |
+| O-4 DB 查询/解码错误语义 | `load_session_detail_for_ipc` / `load_session_summary_for_ipc` 仅在真正无行时 `Ok(None)`；DB 查询/IO 返回 `INTERNAL_ERROR`，poison 保留 `DB_POISONED`。`AppState::read_session_detail` 传播错误且不写缓存；`detail_row_to_proxy` 改为 `Result`，对 headers/cookies/query、body refs、timing、trailers 的行内 JSON 做严格类型解码并指出字段；只有真正缺失时 `get_session_detail` / `get_session_detail_content` 返回 `SESSION_NOT_FOUND`。导出批量路径的 missing（`Ok(None)`）与 failed（`Err`）分类保持。 | `bootstrap::repository` IPC loader 的缺失/查询失败/解码失败/poison 测试；`commands::sessions` 的 command 错误码、真实 SQL 损坏行注入 10 类解码失败与合法行 round-trip 测试；`aiproxy-desktop` 363 passed |
+| P0-3 残余：终态捕获悬空 | `CaptureBudget` 在 pending 准入时用 `try_take` 预留下一次 terminal 的字节额度（limit/8，8–64 KiB，默认 64 KiB）并预占两个 session 队列槽，按 session id 保存 reservation。已入队 pending 的 terminal 消费该预留：永不等待共享预算/队列，完整详情超预留时按固定顺序降级（先去正文，再去 trace/trailer/raw/headers，最后最小终态记录），始终保留 id、状态/失败标记，并补 `capture_terminal_unmarked` 兜底；无 pending 的 terminal 仍走最多 100 ms 的普通路径。streaming `completion_rx` 发送端消失时补发带 `stream_pump_ended` failure 的 terminal；取消 guard、WS/HTTP 各分支均审计。 | `capture_budget` 18 项：队列满/预算满/WS 压力/取消/超时/降级/预留回收/槽位守恒；`server` 端到端“饱和后 drain 无 pending-only”、取消客户端得到终态；`http_proxy` guard 取消测试；`cargo test -p aiproxy-proxy-core` **460 passed** |
+| 测试稳定性 | `cleanup_response_spool_on_startup` 对 readdir 后文件被 TTL sweep/并发启动清理删除（metadata 或 remove 返回 NotFound）视为已清理，不再让并发启动的 SSE/spool 测试偶发失败。 | `cargo test --workspace` 最终 **exit 0**（desktop 363、proxy-core 460，其余 crate 通过，1 个既有 ignored） |
+
+**文档同步**：更新 `docs/SYSTEM_PROXY.md`（kde.rs、KDE 三态/失败中止、apply 回滚与 pending 清理、退出锁 5s 有界、启动快照校验/invalidated、残余限制）、`docs/ARCHITECTURE.md §18`（pending terminal 预留不变量、系统代理失败安全、派生缓存 generation/tombstone、键盘语义、O-4 错误语义）、`docs/API_SPEC.md`（`get_session_detail(_content)` 错误码与 IPC loader 约定）；中英文用户指南同步 `sessions.md`（树键盘导航、清空后 Insights/迟到响应、HAR 100 条进程级上限与淘汰范围、复制失败反馈）、`websocket-inspector.md`（筛选空态/清除、键盘与虚拟窗口、复制反馈）、`session-compare.md`（AI 深链）、`insights.md`（空集强制零值）、`certificate-setup.md`（系统代理开启/恢复告警与 KDE 工具排障）。
+
+**三轮后仍保留的边界（不冒充已修复）**：
+- 本机为 Windows：未在真实 Linux/KDE/GNOME、macOS、Windows 系统代理环境执行平台命令；Linux-only fake 测试未在本机编译运行；未做真实 MITM/h2 SSE、桌面 E2E、打包或 256 MiB/15k 会话压力基准。
+- P1-1：退出时平台 restore 命令本身无独立超时；pending 删除与 `invalidated` 标记双失败只告警/日志（退出时 warning 也只在即将销毁的内存状态）；启动恢复不探测当前 OS 代理是否仍指向 AIProxy；时钟回拨 >24h 拒绝恢复；退出锁超时后 best-effort 可能与超过 5s 的慢操作并发（有 error 日志）。
+- P0-3：进程崩溃/强杀或 collector drain 超时 abort 仍可能留下 pending-only DB 行；重复 pending 同一 id 会丢弃旧 reservation（已 warn，正常路径不会出现）；Tauri collector 每批 50 条取出即释放预算、DB 写入前不计入；未做慢 DB/大 Body 压测校准。
+- 缓存/可访问性：tombstone 过滤依赖 `useSessionEvents` 常驻挂载且沿用 5000 上限；关闭 structural sharing 使相等刷新产生新引用（多一次渲染）；`latestAcceptedSessionsSnapshot` 会强引用最近一次接受的整份会话数组直到下次成功快照/清理（低内存滞留）；`SessionExplorer` 的 ↑/↓ 现在按标准树遍历分组行（有意变化）；未做真实浏览器/读屏 E2E、未安装 axe；中文其他“限速”文案未全部统一为“弱网”；原生编辑菜单复制/剪切现在也会显示成功/失败 snackbar。
+- O-4：严格 JSON 解码会使极老/外部写坏的会话行更早返回 `INTERNAL_ERROR`（有意）；`automation.rs` 轮询与 `agent_send.rs` 对详情读错误仍有吞错重试/超时路径（不会伪装 not found，但错误未立刻上抛）；`save_response_files` 的 failed/skipped 分类仅底层契约测试，未做文件对话框端到端失败注入。
+- 仍未处理的报告条目：P1-2（>20 MiB 上传仍 413）、P1-3（同步 Tauri 命令）、P1-6（WS 大帧/MCP/导出字节预算）、P1-7（Repeat 防重入与二进制）、P1-8（运行时 parser 缺口）、P1-9（平台 CI/E2E）、O-1/O-2/O-3 等；见 §9.2 与 §5。

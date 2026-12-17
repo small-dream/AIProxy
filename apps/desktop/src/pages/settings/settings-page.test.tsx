@@ -39,6 +39,8 @@ async function choosePermissionPreset(option: string) {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  // @ts-expect-error -- jsdom has no clipboard; undo per-test stubs.
+  delete navigator.clipboard;
 });
 
 describe("SettingsPage navigation", () => {
@@ -353,6 +355,52 @@ describe("SettingsPage navigation", () => {
 
     expect(await screen.findByText(/Headless CLI unavailable/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy path: Headless CLI" })).toBeNull();
+  });
+
+  it("reports copy success only after the clipboard write resolves and surfaces rejections", async () => {
+    const saved = await commands.getAgentAccessSettings();
+    vi.spyOn(commands, "getAgentAccessSettings").mockResolvedValue({
+      ...saved,
+      captureCliPath: "/opt/AI Proxy/aiproxy-capture",
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    renderSettings("/settings?section=agent");
+
+    fireEvent.click(await screen.findByText("Diagnostics"));
+    const copyButton = await screen.findByRole("button", { name: "Copy path: Headless CLI" });
+    fireEvent.click(copyButton);
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+    expect(await screen.findByText("Copied to clipboard.")).toBeInTheDocument();
+    expect(screen.queryByText("Could not copy the configuration.")).not.toBeInTheDocument();
+
+    writeText.mockRejectedValueOnce(new Error("document not focused"));
+    fireEvent.click(copyButton);
+
+    expect(await screen.findByText("Could not copy the configuration.")).toBeInTheDocument();
+  });
+
+  it("reports a copy failure instead of success when the Clipboard API is missing", async () => {
+    const saved = await commands.getAgentAccessSettings();
+    vi.spyOn(commands, "getAgentAccessSettings").mockResolvedValue({
+      ...saved,
+      captureCliPath: "/opt/AI Proxy/aiproxy-capture",
+    });
+    // @ts-expect-error -- jsdom has no clipboard; exercise the unavailable path.
+    delete navigator.clipboard;
+    renderSettings("/settings?section=agent");
+
+    fireEvent.click(await screen.findByText("Diagnostics"));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy path: Headless CLI" }));
+
+    expect(await screen.findByText("Could not copy the configuration.")).toBeInTheDocument();
+    expect(screen.queryByText("Copied to clipboard.")).not.toBeInTheDocument();
   });
 
   it("verifies the connection and lists per-check results", async () => {

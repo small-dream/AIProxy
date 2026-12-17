@@ -227,7 +227,7 @@ export function ComparePage() {
           model={cmp.aiSettings?.model}
           mutationData={cmp.summaryMutation.data?.summary}
           mutationError={cmp.summaryMutation.error}
-          onConfigure={() => navigate("/settings")}
+          onConfigure={() => navigate("/settings?section=ai")}
         />
       </Box>
       <Dialog

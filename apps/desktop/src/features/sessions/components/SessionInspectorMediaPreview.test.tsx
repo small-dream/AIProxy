@@ -360,5 +360,46 @@ describe("SessionInspectorMediaPreview", () => {
 
       vi.restoreAllMocks();
     });
+
+    it("reports a copy failure when copying the image to the clipboard fails", async () => {
+      class ClipboardItemStub {
+        constructor(readonly items: Record<string, Blob>) {}
+      }
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({
+          blob: async () => new Blob(["image-bytes"], { type: "image/png" }),
+        }),
+      );
+      vi.stubGlobal("ClipboardItem", ClipboardItemStub);
+      vi.stubGlobal("navigator", {
+        ...navigator,
+        clipboard: { write: vi.fn().mockRejectedValue(new Error("permission denied")) },
+      });
+
+      try {
+        const detail = createSessionDetail();
+        const { container } = render(
+          <AppProviders>
+            <SessionInspectorMediaPreview
+              detail={detail}
+              isLoading={false}
+              session={createSessionSummary()}
+            />
+          </AppProviders>,
+        );
+
+        const img = container.querySelector("img")!;
+        fireEvent.contextMenu(img, { clientX: 100, clientY: 200 });
+        fireEvent.click(screen.getByText("Copy Image"));
+
+        expect(await screen.findByText("Copy failed")).toBeInTheDocument();
+        expect(screen.queryByText("Copied to clipboard")).not.toBeInTheDocument();
+      } finally {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+      }
+    });
   });
 });

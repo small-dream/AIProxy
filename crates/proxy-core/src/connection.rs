@@ -86,8 +86,11 @@ impl ConnectionContext {
     /// Send one session capture through the byte-budgeted side channel.
     ///
     /// Callers on the forwarding path use `CaptureSendMode::Pending`, which
-    /// never waits; terminal records use `CaptureSendMode::Terminal`, bounded
-    /// by `TimeoutKind::CaptureSend`.
+    /// never waits and reserves the byte/queue resources of its terminal.
+    /// Terminal records use `CaptureSendMode::Terminal`: a terminal for an
+    /// admitted pending is guaranteed (degraded to a bodyless summary if the
+    /// budget is exhausted); a terminal for a session without a pending record
+    /// is bounded by `TimeoutKind::CaptureSend`.
     pub(crate) async fn send_session(
         &self,
         detail: ProxySessionDetail,

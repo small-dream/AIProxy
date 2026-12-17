@@ -77,7 +77,7 @@ Configure an **OpenAI-compatible** model in **Settings**:
 - Model name
 - (optional) Temperature, timeout
 
-When unconfigured, the panel prompts and offers a **Configure AI Model** button to jump to Settings.
+When unconfigured, the panel prompts and offers a **Configure AI Model** button that jumps straight to the **AI** section in Settings.
 
 ### Usage
 

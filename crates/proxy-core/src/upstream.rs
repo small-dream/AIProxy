@@ -1607,9 +1607,18 @@ pub(crate) async fn cleanup_response_spool_on_startup() -> Result<(), String> {
         })?;
         let Some(entry) = entry else { break };
         let path = entry.path();
-        let metadata = entry.metadata().await.map_err(|error| {
-            format!("read response spool metadata '{}': {error}", path.display())
-        })?;
+        let metadata = match entry.metadata().await {
+            Ok(metadata) => metadata,
+            // A TTL sweep or another startup cleanup may remove the orphan
+            // between readdir and metadata; it is already gone.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "read response spool metadata '{}': {error}",
+                    path.display()
+                ));
+            }
+        };
         if !metadata.is_file() {
             continue;
         }
@@ -1619,13 +1628,18 @@ pub(crate) async fn cleanup_response_spool_on_startup() -> Result<(), String> {
             .entries
             .contains_key(&path);
         if !is_tracked {
-            tokio::fs::remove_file(&path).await.map_err(|error| {
-                format!(
-                    "remove orphaned response spool file '{}': {error}",
-                    path.display()
-                )
-            })?;
-            removed += 1;
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => removed += 1,
+                // Parallel startup cleanup (or a TTL sweep) may have removed
+                // the orphan after our directory scan; that is success.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "remove orphaned response spool file '{}': {error}",
+                        path.display()
+                    ));
+                }
+            }
         }
     }
     let mut ledger = response_spool_ledger()

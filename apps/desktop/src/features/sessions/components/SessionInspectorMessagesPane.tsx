@@ -7,6 +7,7 @@ import {
   alpha,
   Box,
   Button,
+  ButtonBase,
   Chip,
   Collapse,
   IconButton,
@@ -22,7 +23,15 @@ import {
   useTheme,
 } from "@mui/material";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   coerceAppError,
   type WsConnectionStatusValue,
@@ -33,6 +42,7 @@ import {
 
 import { useI18n } from "@/i18n";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { copyText } from "@/lib/clipboard";
 import { getWsConnectionStatus, injectWsMessage, listWsMessages } from "@/services/commands/ws";
 import { onWsConnectionStatus, onWsMessage } from "@/services/events";
 import { SearchableCodeBlock } from "./SessionInspectorShared";
@@ -300,7 +310,19 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
     });
   }, [messages, directionFilter, opcodeFilter, debouncedSearch]);
 
-  const selected = useMemo(() => messages.find((m) => m.id === selectedId), [messages, selectedId]);
+  // The inspector must resolve selection from the filtered list: a direction,
+  // opcode, or search change can hide the selected row while `messages` still
+  // contains it. Deriving from `filtered` means the detail pane can never show
+  // a message that is not visible in the list.
+  const selected = useMemo(() => filtered.find((m) => m.id === selectedId), [filtered, selectedId]);
+
+  // Once a filter hides the selected row, clear the stale selection so
+  // restoring the filter does not silently re-open it.
+  useEffect(() => {
+    if (selectedId !== null && !filtered.some((message) => message.id === selectedId)) {
+      setSelectedId(null);
+    }
+  }, [filtered, selectedId]);
 
   const listVirtualizer = useVirtualizer({
     count: filtered.length,
@@ -308,6 +330,16 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
     estimateSize: () => MESSAGE_ROW_HEIGHT,
     overscan: MESSAGE_ROW_OVERSCAN,
   });
+  const virtualItems = listVirtualizer.getVirtualItems();
+  // Roving tabindex needs a mounted owner. When the selected row scrolls out
+  // of the virtual window it is unmounted, so every rendered option would have
+  // tabIndex=-1 and Tab could never re-enter the listbox. Hand the single tab
+  // stop to the first mounted option in that case; arrow/Home/End selection
+  // still moves through the full filtered list via `handleMoveSelection`.
+  const hasMountedSelection =
+    selectedId !== null &&
+    virtualItems.some((virtualItem) => filtered[virtualItem.index]?.id === selectedId);
+  const fallbackTabStopIndex = hasMountedSelection ? undefined : virtualItems[0]?.index;
 
   const handleDirectionChange = useCallback((_: unknown, val: string) => {
     setDirectionFilter(val as DirectionFilter);
@@ -317,12 +349,47 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
     setOpcodeFilter(val as OpcodeFilter);
   }, []);
 
+  const handleClearFilters = useCallback(() => {
+    setDirectionFilter("all");
+    setOpcodeFilter("all");
+    setSearch("");
+    setSelectedId(null);
+  }, []);
+
+  const handleMoveSelection = useCallback(
+    (index: number) => {
+      const next = filtered[index];
+      if (!next) return;
+      setSelectedId(next.id);
+      listVirtualizer.scrollToIndex(index);
+      const row = listContainerRef.current?.querySelector<HTMLElement>(
+        `[data-ws-message-index="${index}"]`,
+      );
+      if (row) {
+        row.focus();
+        return;
+      }
+      // Focus after the virtualizer has had a chance to render the target row.
+      requestAnimationFrame(() => {
+        listContainerRef.current
+          ?.querySelector<HTMLElement>(`[data-ws-message-index="${index}"]`)
+          ?.focus();
+      });
+    },
+    [filtered, listVirtualizer],
+  );
+
   const handleCopy = useCallback(
     async (text: string) => {
       if (!text) return;
-      await navigator.clipboard?.writeText(text);
-      setSnackbarMsg(t("contextMenu.copiedToClipboard"));
-      setSnackbarOpen(true);
+      await copyText(text, {
+        successMessage: t("contextMenu.copiedToClipboard"),
+        failureMessage: t("contextMenu.copyFailed"),
+        notify: (message) => {
+          setSnackbarMsg(message);
+          setSnackbarOpen(true);
+        },
+      });
     },
     [t],
   );
@@ -492,58 +559,95 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
         </Tooltip>
       </Stack>
       {/* Message list + detail */}
-      <Box sx={{ display: "flex", flex: 1, minHeight: 0, overflow: "hidden" }}>
-        <Box
-          ref={listContainerRef}
-          sx={{ flex: 1, borderRight: 1, borderColor: "divider", overflow: "auto" }}
+      {filtered.length === 0 ? (
+        <Stack
+          role="status"
+          sx={{
+            alignItems: "center",
+            flex: 1,
+            gap: 1,
+            justifyContent: "center",
+            px: 2,
+            py: 4,
+            textAlign: "center",
+          }}
         >
-          <Box sx={{ height: listVirtualizer.getTotalSize(), position: "relative" }}>
-            {listVirtualizer.getVirtualItems().map((virtualItem) => {
-              const msg = filtered[virtualItem.index];
-              if (!msg) return null;
+          <Typography variant="body1" sx={{ color: "text.secondary" }}>
+            {t("websocket.filteredEmptyTitle")}
+          </Typography>
+          <Typography variant="body2" sx={{ color: "text.secondary" }}>
+            {t("websocket.filteredEmptyDescription")}
+          </Typography>
+          <Button size="small" variant="outlined" onClick={handleClearFilters}>
+            {t("websocket.clearFilters")}
+          </Button>
+        </Stack>
+      ) : (
+        <Box sx={{ display: "flex", flex: 1, minHeight: 0, overflow: "hidden" }}>
+          <Box
+            ref={listContainerRef}
+            role="listbox"
+            aria-label={t("websocket.messagesListLabel")}
+            sx={{ flex: 1, borderRight: 1, borderColor: "divider", overflow: "auto" }}
+          >
+            <Box sx={{ height: listVirtualizer.getTotalSize(), position: "relative" }}>
+              {virtualItems.map((virtualItem) => {
+                const msg = filtered[virtualItem.index];
+                if (!msg) return null;
 
-              return (
-                <Box
-                  key={virtualItem.key}
-                  data-index={virtualItem.index}
-                  style={{
-                    position: "absolute",
-                    top: virtualItem.start,
-                    left: 0,
-                    width: "100%",
-                    height: virtualItem.size,
-                  }}
-                >
-                  <MessageRow
-                    message={msg}
-                    selected={msg.id === selectedId}
-                    isActive={isActive}
-                    onClick={() => setSelectedId(msg.id)}
-                    onReplay={handleEditReplay}
-                  />
-                </Box>
-              );
-            })}
+                return (
+                  <Box
+                    key={virtualItem.key}
+                    data-index={virtualItem.index}
+                    style={{
+                      position: "absolute",
+                      top: virtualItem.start,
+                      left: 0,
+                      width: "100%",
+                      height: virtualItem.size,
+                    }}
+                  >
+                    <MessageRow
+                      count={filtered.length}
+                      index={virtualItem.index}
+                      message={msg}
+                      selected={msg.id === selected?.id}
+                      tabIndex={
+                        msg.id === selected?.id
+                          ? 0
+                          : virtualItem.index === fallbackTabStopIndex
+                            ? 0
+                            : -1
+                      }
+                      isActive={isActive}
+                      onMoveSelection={handleMoveSelection}
+                      onSelect={() => setSelectedId(msg.id)}
+                      onReplay={handleEditReplay}
+                    />
+                  </Box>
+                );
+              })}
+            </Box>
+          </Box>
+
+          <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
+            {selected ? (
+              <MessageDetail message={selected} onCopy={handleCopy} />
+            ) : (
+              <Typography
+                variant="body2"
+                sx={{
+                  color: "text.secondary",
+                  pt: 2,
+                  textAlign: "center",
+                }}
+              >
+                {t("websocket.selectMessage")}
+              </Typography>
+            )}
           </Box>
         </Box>
-
-        <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
-          {selected ? (
-            <MessageDetail message={selected} onCopy={handleCopy} />
-          ) : (
-            <Typography
-              variant="body2"
-              sx={{
-                color: "text.secondary",
-                pt: 2,
-                textAlign: "center",
-              }}
-            >
-              {t("websocket.selectMessage")}
-            </Typography>
-          )}
-        </Box>
-      </Box>
+      )}
       {/* Compose panel */}
       <Collapse in={composeOpen}>
         <Stack
@@ -670,16 +774,24 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
 }
 
 function MessageRowImpl({
+  count,
+  index,
   message,
   selected,
+  tabIndex,
   isActive,
-  onClick,
+  onMoveSelection,
+  onSelect,
   onReplay,
 }: {
+  count: number;
+  index: number;
   message: WsMessage;
   selected: boolean;
+  tabIndex: number;
   isActive: boolean;
-  onClick: () => void;
+  onMoveSelection: (index: number) => void;
+  onSelect: () => void;
   onReplay: (msg: WsMessage) => void;
 }) {
   const { t } = useI18n();
@@ -693,19 +805,62 @@ function MessageRowImpl({
 
   const canReplay = isActive && !!message.payloadText;
 
+  const handleKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      // The replay button owns its own keyboard activation.
+      if (event.target !== event.currentTarget) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        onSelect();
+        return;
+      }
+      if (
+        event.key !== "ArrowDown" &&
+        event.key !== "ArrowUp" &&
+        event.key !== "Home" &&
+        event.key !== "End"
+      ) {
+        return;
+      }
+      event.preventDefault();
+      const nextIndex =
+        event.key === "ArrowDown"
+          ? Math.min(index + 1, count - 1)
+          : event.key === "ArrowUp"
+            ? Math.max(index - 1, 0)
+            : event.key === "Home"
+              ? 0
+              : count - 1;
+      if (nextIndex !== index) {
+        onMoveSelection(nextIndex);
+      }
+    },
+    [count, index, onMoveSelection, onSelect],
+  );
+
   return (
-    <Stack
-      direction="row"
-      spacing={1}
-      onClick={onClick}
+    <ButtonBase
+      component="div"
+      role="option"
+      aria-selected={selected}
+      data-ws-message-index={index}
+      tabIndex={tabIndex}
+      onClick={onSelect}
+      onKeyDown={handleKeyDown}
       sx={{
         alignItems: "center",
+        borderRadius: 1,
+        boxSizing: "border-box",
         cursor: "pointer",
+        display: "flex",
+        gap: 1,
+        justifyContent: "flex-start",
         px: 1.5,
         py: 0.75,
         mx: 0.5,
         my: 0.25,
-        borderRadius: 1,
+        textAlign: "left",
+        width: "calc(100% - 8px)",
 
         bgcolor: selected
           ? "action.selected"
@@ -722,6 +877,11 @@ function MessageRowImpl({
             : isSent
               ? alpha(theme.palette.primary.main, 0.1)
               : "action.hover",
+        },
+        "&:focus-visible": {
+          outline: "2px solid",
+          outlineColor: "primary.main",
+          outlineOffset: -2,
         },
       }}
     >
@@ -776,18 +936,20 @@ function MessageRowImpl({
       {canReplay && (
         <Tooltip arrow title={t("websocket.replayTooltip")}>
           <IconButton
+            aria-label={t("websocket.replayButton")}
             size="small"
             onClick={(e) => {
               e.stopPropagation();
               onReplay(message);
             }}
+            onKeyDown={(event) => event.stopPropagation()}
             sx={{ p: 0.25 }}
           >
             <PlayArrowRoundedIcon sx={{ fontSize: 16 }} />
           </IconButton>
         </Tooltip>
       )}
-    </Stack>
+    </ButtonBase>
   );
 }
 

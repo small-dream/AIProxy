@@ -7,7 +7,12 @@ import { useI18n } from "@/i18n";
 import { downloadTextFile } from "@/lib/download";
 import { pickAndReadHarFile } from "@/services/commands";
 import { upsertImportedSessions } from "@/features/sessions/imported-sessions.store";
-import { upsertSessionSummary } from "@/features/sessions/session-cache.helpers";
+import {
+  invalidateSessionsDerivedCaches,
+  SESSIONS_QUERY_KEY,
+  upsertSessionSummary,
+} from "@/features/sessions/session-cache.helpers";
+import { useSessionContainerStore } from "@/features/sessions/session-container.store";
 import {
   buildHarArchive,
   buildHarExportFilename,
@@ -112,6 +117,11 @@ export function useSessionImportExport({
     (details: SessionDetail[]) => {
       if (details.length === 0) return;
 
+      // An import changes the active session set: reject pre-import list
+      // snapshots, cancel any in-flight list request and clear cached insights
+      // before writing the new sessions into the caches.
+      invalidateSessionsDerivedCaches(queryClient);
+
       const evictedIds = upsertImportedSessions(details);
       const evicted = new Set(evictedIds);
       // Sessions evicted by the memory cap must not stay in the list, the
@@ -119,7 +129,14 @@ export function useSessionImportExport({
       // or exporting them fails (P2-26). Only retained details are surfaced.
       const retained = details.filter((detail) => !evicted.has(detail.id));
 
-      queryClient.setQueryData<SessionSummary[]>(["sessions"], (current = []) => {
+      if (evictedIds.length > 0) {
+        // Drop evicted summaries from the container store too. The store
+        // adjusts any selection that pointed at an evicted session, so no
+        // ghost row without a detail remains in the visible tree.
+        useSessionContainerStore.getState().removeSummaries(evictedIds);
+      }
+
+      queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (current = []) => {
         let next = current;
         for (const detail of retained) {
           next = upsertSessionSummary(next, detail.summary);

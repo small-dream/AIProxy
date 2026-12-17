@@ -2,6 +2,7 @@ import { Chip, IconButton, MenuItem, Select, Stack, Typography } from "@mui/mate
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import { SectionCard } from "@/components/shared/SectionCard";
 import { useI18n } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import { fontFamilies } from "@/themes/fonts";
 
 type Props = {
@@ -25,9 +26,11 @@ export function NetworkInfoPanel({
   const { t } = useI18n();
 
   const handleCopyProxy = () => {
-    if (proxyAddress) {
-      navigator.clipboard.writeText(proxyAddress);
-    }
+    if (!proxyAddress) return;
+    void copyText(proxyAddress, {
+      successMessage: t("contextMenu.copiedToClipboard"),
+      failureMessage: t("contextMenu.copyFailed"),
+    });
   };
 
   const canSwitchIp = !ipsLoading && !!localIp && !!ips && ips.length > 1 && !!onSelectIp;
@@ -122,6 +125,7 @@ export function NetworkInfoPanel({
                 {proxyAddress}
               </Typography>
               <IconButton
+                aria-label={t("certificatesPage.mobile.copyProxyAddress")}
                 size="small"
                 onClick={handleCopyProxy}
                 title={t("certificatesPage.mobile.copyProxyAddress")}

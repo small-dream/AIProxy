@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useSessionContainerStore } from "./session-container.store";
+import { getSessionsListGeneration } from "./session-cache.helpers";
 import { SESSION_DETAIL_QUERY_KEY } from "./use-session-detail";
 import { useSessionEvents } from "./use-session-events";
 import { SESSIONS_QUERY_KEY } from "./use-sessions";
@@ -337,6 +338,125 @@ describe("useSessionEvents", () => {
     expect(useSessionContainerStore.getState().activeSessionIds).toContain("s-restore");
     const sessions = queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY) ?? [];
     expect(sessions.some((s) => s.id === "s-restore")).toBe(true);
+  });
+
+  it("clears a delayed pre-clear list response and stale insights on clear", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(queryClient) });
+    const handlers = latestHandlers();
+
+    queryClient.setQueryData(["insights", ["s-old"], "", null, []], { totalRequests: 7 });
+    let resolveList!: (sessions: SessionSummary[]) => void;
+    const pendingList = queryClient.fetchQuery({
+      queryKey: SESSIONS_QUERY_KEY,
+      queryFn: () =>
+        new Promise<SessionSummary[]>((resolve) => {
+          resolveList = resolve;
+        }),
+    });
+    pendingList.catch(() => undefined);
+    await waitFor(() => expect(resolveList).toBeDefined());
+
+    useSessionContainerStore.getState().seedSessions([buildSummary("s-old")]);
+    queryClient.setQueryData(SESSIONS_QUERY_KEY, [buildSummary("s-old")]);
+
+    handlers.cleared("2026-12-14T06:00:00.000Z");
+
+    expect(useSessionContainerStore.getState().activeSessionIds).toEqual([]);
+    expect(queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY)).toEqual([]);
+    expect(queryClient.getQueryCache().findAll({ queryKey: ["insights"] })).toHaveLength(0);
+
+    // The response was issued before the clear; it must not resurrect the list.
+    resolveList([buildSummary("s-old"), buildSummary("s-also-old")]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(useSessionContainerStore.getState().activeSessionIds).toEqual([]);
+    expect(queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY)).toEqual([]);
+  });
+
+  it("invalidates insights and cancels a delayed list when sessions are removed", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(queryClient) });
+    const handlers = latestHandlers();
+
+    const sDelete = buildSummary("s-delete");
+    const sKeep = buildSummary("s-keep");
+    useSessionContainerStore.getState().seedSessions([sDelete, sKeep]);
+    queryClient.setQueryData(SESSIONS_QUERY_KEY, [sDelete, sKeep]);
+    queryClient.setQueryData(["insights", ["s-delete", "s-keep"], "", null, []], {
+      totalRequests: 2,
+    });
+
+    let resolveList!: (sessions: SessionSummary[]) => void;
+    const pendingList = queryClient.fetchQuery({
+      queryKey: ["sessions"],
+      queryFn: () =>
+        new Promise<SessionSummary[]>((resolve) => {
+          resolveList = resolve;
+        }),
+    });
+    pendingList.catch(() => undefined);
+    await waitFor(() => expect(resolveList).toBeDefined());
+
+    handlers.removed(["s-delete"]);
+
+    expect(useSessionContainerStore.getState().activeSessionIds).toEqual(["s-keep"]);
+    expect(queryClient.getQueryCache().findAll({ queryKey: ["insights"] })).toHaveLength(0);
+
+    resolveList([sDelete, sKeep]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const cached = queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY) ?? [];
+    expect(cached.map((session) => session.id)).toEqual(["s-keep"]);
+  });
+
+  it("keeps the list generation and in-flight list intact for a buffered retention eviction", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(queryClient) });
+    const handlers = latestHandlers();
+
+    const sEvict = buildSummary("s-evict");
+    const generationBefore = getSessionsListGeneration();
+    const cancelSpy = vi.spyOn(queryClient, "cancelQueries");
+    useSessionContainerStore.getState().seedSessions([sEvict]);
+    queryClient.setQueryData(SESSIONS_QUERY_KEY, [sEvict]);
+    queryClient.setQueryData(["insights", ["s-evict"], "", null, []], { totalRequests: 1 });
+
+    let resolveList!: (sessions: SessionSummary[]) => void;
+    const pendingList = queryClient.fetchQuery({
+      queryKey: SESSIONS_QUERY_KEY,
+      queryFn: () =>
+        new Promise<SessionSummary[]>((resolve) => {
+          resolveList = resolve;
+        }),
+    });
+    pendingList.catch(() => undefined);
+    await waitFor(() => expect(resolveList).toBeDefined());
+
+    // A retention eviction is coalesced into the 100ms flush and must not
+    // advance the list generation or cancel the in-flight list request; the
+    // registered tombstone filters the evicted id from that response instead.
+    handlers.remove("s-evict");
+
+    expect(getSessionsListGeneration()).toBe(generationBefore);
+    expect(
+      cancelSpy.mock.calls.some(
+        ([filters]) =>
+          JSON.stringify((filters as { queryKey?: unknown } | undefined)?.queryKey) ===
+          JSON.stringify(["sessions"]),
+      ),
+    ).toBe(false);
+    expect(queryClient.getQueryCache().findAll({ queryKey: ["insights"] })).toHaveLength(0);
+    expect(queryClient.getQueryState(SESSIONS_QUERY_KEY)?.fetchStatus).toBe("fetching");
+
+    resolveList([sEvict]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    await waitFor(() => {
+      expect(useSessionContainerStore.getState().activeSessionIds).toEqual([]);
+    });
+    expect(queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY)).toEqual([]);
+    expect(getSessionsListGeneration()).toBe(generationBefore);
   });
 
   // Once the backend summary cap is reached every captured request evicts the

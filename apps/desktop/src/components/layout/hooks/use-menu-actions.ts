@@ -7,6 +7,7 @@ import type { SessionsMenuAction } from "@/features/sessions/session-menu-action
 import { checkForUpdateAndStore } from "@/features/updater/update-status";
 import type { ProxyStatus } from "@aiproxy/shared-types";
 import { useI18n } from "@/i18n";
+import { copyText, readTextFromClipboard } from "@/lib/clipboard";
 import { onMenuEvent } from "@/services/events";
 import { logDevWarn } from "@/services/logger/dev-logger";
 import { showLogFile } from "@/services/commands";
@@ -89,6 +90,11 @@ export function useMenuActions(deps: MenuHandlerDeps) {
 
   function handleMenuCommand(menuId: string) {
     const h = menuHandlerRef.current;
+    const clipboardFeedback: ClipboardFeedback = {
+      successMessage: h.t("contextMenu.copiedToClipboard"),
+      failureMessage: h.t("contextMenu.copyFailed"),
+      notify: (message) => h.onSnackbarMessage(message),
+    };
     const navigateToSessionsMenuAction = (menuAction: SessionsMenuAction) => {
       h.navigate("/", {
         state: {
@@ -241,7 +247,7 @@ export function useMenuActions(deps: MenuHandlerDeps) {
       case "edit_copy":
       case "edit_paste":
       case "edit_select_all":
-        void runDocumentEditCommand(menuId).catch((error) => {
+        void runDocumentEditCommand(menuId, clipboardFeedback).catch((error) => {
           h.onSnackbarMessage(getErrorMessage(error, h.t("common.errors.unexpected")));
         });
         break;
@@ -254,7 +260,7 @@ export function useMenuActions(deps: MenuHandlerDeps) {
     }
   }
 
-  function runDocumentEditCommand(menuId: string) {
+  function runDocumentEditCommand(menuId: string, clipboardFeedback: ClipboardFeedback) {
     const activeElement = document.activeElement;
     const textControl = getEditableTextControl(activeElement);
 
@@ -275,11 +281,11 @@ export function useMenuActions(deps: MenuHandlerDeps) {
     }
 
     if (menuId === "edit_copy") {
-      return copySelection(textControl);
+      return copySelection(textControl, clipboardFeedback);
     }
 
     if (menuId === "edit_cut") {
-      return cutSelection(textControl, activeElement);
+      return cutSelection(textControl, activeElement, clipboardFeedback);
     }
 
     if (menuId === "edit_paste") {
@@ -395,21 +401,31 @@ function getSelectedText(textControl: HTMLInputElement | HTMLTextAreaElement | n
   return window.getSelection()?.toString() ?? "";
 }
 
-async function copySelection(textControl: HTMLInputElement | HTMLTextAreaElement | null) {
+type ClipboardFeedback = {
+  successMessage: string;
+  failureMessage: string;
+  notify: (message: string) => void;
+};
+
+async function copySelection(
+  textControl: HTMLInputElement | HTMLTextAreaElement | null,
+  feedback: ClipboardFeedback,
+) {
   const selectedText = getSelectedText(textControl);
-  if (selectedText) {
-    await navigator.clipboard?.writeText(selectedText);
-  }
+  if (!selectedText) return false;
+  return copyText(selectedText, feedback);
 }
 
 async function cutSelection(
   textControl: HTMLInputElement | HTMLTextAreaElement | null,
   activeElement: Element | null,
+  feedback: ClipboardFeedback,
 ) {
   const selectedText = getSelectedText(textControl);
   if (!selectedText) return;
 
-  await navigator.clipboard?.writeText(selectedText);
+  const copied = await copyText(selectedText, feedback);
+  if (!copied) return;
 
   if (textControl) {
     textControl.setRangeText("", textControl.selectionStart ?? 0, textControl.selectionEnd ?? 0);
@@ -426,7 +442,17 @@ async function pasteIntoSelection(
   textControl: HTMLInputElement | HTMLTextAreaElement | null,
   activeElement: Element | null,
 ) {
-  const text = await navigator.clipboard?.readText();
+  const result = await readTextFromClipboard();
+  if (!result.ok) {
+    // Preserve the menu's existing semantics: a missing Clipboard API is a
+    // no-op, while a rejected read still surfaces through the menu error path.
+    if (result.reason === "rejected") {
+      throw result.error;
+    }
+    return;
+  }
+
+  const text = result.text;
   if (!text) return;
 
   if (textControl) {

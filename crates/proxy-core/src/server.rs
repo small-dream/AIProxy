@@ -123,12 +123,18 @@ async fn start_proxy_server_at(
     crate::upstream::cleanup_response_spool_on_startup().await?;
 
     let (shutdown_sender, mut shutdown_receiver) = oneshot::channel::<()>();
-    let (session_sender, session_receiver) = mpsc::channel(4096);
+    let (session_sender, session_receiver) =
+        mpsc::channel(crate::capture_budget::SESSION_CAPTURE_CHANNEL_CAPACITY);
     // Capture is a side channel. Item-count bounds alone let the queue mirror
     // 4096 large (decoded) bodies into multi-GB memory; pair it with a shared
     // byte budget that admissions reserve and the receiver releases.
-    let capture_budget = Arc::new(crate::capture_budget::CaptureBudget::new(
+    //
+    // The budget also owns the session channel's queue-slot credits: pending
+    // admission parks a slot for its terminal, so a terminal for an admitted
+    // pending record can always be enqueued even when every other slot is full.
+    let capture_budget = Arc::new(crate::capture_budget::CaptureBudget::with_session_channel(
         capture_budget_bytes,
+        crate::capture_budget::SESSION_CAPTURE_CHANNEL_CAPACITY,
     ));
     let (ws_message_sender, ws_message_receiver) = mpsc::channel(4096);
     // Encrypted-tunnel snapshots are tiny and batched by the desktop cache;
@@ -279,7 +285,7 @@ async fn start_proxy_server_at(
             join_handle,
             upstream_pool: Some(upstream_pool),
         },
-        session_receiver: crate::capture_budget::CaptureReceiver::new(
+        session_receiver: crate::capture_budget::CaptureReceiver::new_session(
             session_receiver,
             Some(Arc::clone(&capture_budget)),
             crate::capture_budget::capture_cost_session,
@@ -949,7 +955,7 @@ mod tests {
     use super::encrypted_tunnel_reason;
     use super::format_listener_bind_error;
     use super::Url;
-    use super::{EncryptedTunnelReason, SslProxyingDecision};
+    use super::{EncryptedTunnelReason, ProxySessionDetail, SslProxyingDecision};
 
     #[test]
     fn serializes_port_in_use_bind_failures_as_app_errors() {
@@ -1042,9 +1048,16 @@ mod tests {
     /// path or let item count alone mirror large bodies into memory. The
     /// collector is intentionally not polled while eight 48 KiB POSTs run
     /// against a 64 KiB budget: every client must still receive its 200 reply
-    /// promptly, only one pending capture may be admitted, and final captures
-    /// are dropped after the bounded wait. Draining the receiver returns the
-    /// budget so the next session captures normally.
+    /// promptly and only one pending capture may be admitted.
+    ///
+    /// P0-3 residual: the admitted pending record must NOT be left without a
+    /// terminal. Its terminal is guaranteed by the byte reserve taken at
+    /// pending admission; because the full request body no longer fits, that
+    /// terminal is degraded to a bodyless summary (status 200, original
+    /// `size_bytes`, matching session id). Pending captures that could not be
+    /// admitted are dropped up front, so draining the receiver yields no
+    /// pending-only (status 0, no failure) record. Once drained, all reserved
+    /// bytes return and a follow-up request captures pending + terminal again.
     #[tokio::test]
     async fn capture_budget_drops_overflow_without_stalling_forwarding() {
         use crate::{ProxyConfig, ProxyManagers, ProxyRuntimeConfig};
@@ -1169,8 +1182,8 @@ mod tests {
                 .unwrap();
         }
 
-        // The collector has not polled the receiver yet: the single admitted
-        // pending capture holds most of the byte budget.
+        // The collector has not polled the receiver yet: the admitted pending
+        // capture and its reserved terminal bytes hold most of the byte budget.
         assert!(
             proxy
                 .session_receiver
@@ -1189,20 +1202,74 @@ mod tests {
                 Err(_) => break,
             }
         }
+        // Invariant: every pending-only record (status 0 without failure) must
+        // be closed by a terminal record for the same session id.
+        let pending_only: Vec<&ProxySessionDetail> = admitted
+            .iter()
+            .filter(|detail| detail.summary.status_code == 0 && detail.failure.is_none())
+            .collect();
+        assert_eq!(
+            pending_only.len(),
+            1,
+            "only one 48 KiB pending capture fits a 64 KiB budget alongside its terminal reserve; got {admitted:?}"
+        );
+        let pending = pending_only[0];
+        let terminal = admitted
+            .iter()
+            .find(|detail| {
+                detail.id == pending.id
+                    && (detail.summary.status_code > 0 || detail.failure.is_some())
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "pending session {} was left without a terminal record; admitted statuses: {:?}",
+                    pending.id,
+                    admitted
+                        .iter()
+                        .map(|detail| (
+                            detail.id.as_str(),
+                            detail.summary.status_code,
+                            detail.failure.is_some()
+                        ))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(
+            terminal.summary.status_code, 200,
+            "degraded terminal must keep the terminal status"
+        );
+        assert_eq!(
+            terminal.summary.size_bytes, 2,
+            "degraded terminal must keep the response size in the summary"
+        );
         assert_eq!(
             admitted.len(),
-            1,
-            "only one 48 KiB pending capture fits a 64 KiB budget"
+            2,
+            "expected one admitted pending record plus its degraded terminal record"
         );
-        assert_eq!(admitted[0].summary.status_code, 0);
+        assert!(
+            terminal.request_body.is_none(),
+            "a 48 KiB body cannot fit the terminal reserve under a 64 KiB budget; the terminal must be bodyless"
+        );
+        assert!(
+            terminal.response_body.is_none(),
+            "the degraded terminal must not carry a response body either"
+        );
+        assert!(
+            admitted
+                .iter()
+                .filter(|detail| detail.id != pending.id)
+                .all(|detail| detail.summary.status_code > 0 || detail.failure.is_some()),
+            "over-budget pending captures must be dropped instead of leaving pending-only records"
+        );
         assert_eq!(
             proxy.session_receiver.available_budget_bytes(),
             Some(BUDGET_BYTES),
-            "receiving a capture returns its reserved bytes"
+            "receiving pending + terminal returns both the pending quota and the unused terminal reserve"
         );
 
         // Budget restored: a small follow-up request captures both its pending
-        // and final records and returns a normal 200.
+        // and full terminal records (FIFO order) and returns a normal 200.
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         let request = format!(
             "GET http://127.0.0.1:{upstream_port}/after-budget HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nConnection: close\r\n\r\n"
@@ -1215,20 +1282,164 @@ mod tests {
             .unwrap();
         assert!(response.contains("HTTP/1.1 200 OK"));
 
-        let final_detail = tokio::time::timeout(Duration::from_secs(2), async {
+        let recovered_pending =
+            tokio::time::timeout(Duration::from_secs(2), proxy.session_receiver.recv())
+                .await
+                .expect("pending capture is admitted again after budget drain")
+                .expect("session receiver still open");
+        assert_eq!(recovered_pending.summary.status_code, 0);
+        let final_detail =
+            tokio::time::timeout(Duration::from_secs(2), proxy.session_receiver.recv())
+                .await
+                .expect("completed session is captured after budget drain")
+                .expect("session receiver still open");
+        assert_eq!(final_detail.id, recovered_pending.id);
+        assert_eq!(final_detail.summary.status_code, 200);
+        assert!(
+            final_detail.request_body.is_none(),
+            "the follow-up GET has no request body"
+        );
+        assert!(
+            final_detail.response_body.is_some(),
+            "with the budget restored the terminal keeps its response body"
+        );
+        assert_eq!(
+            proxy.session_receiver.available_budget_bytes(),
+            Some(BUDGET_BYTES)
+        );
+
+        proxy.server_handle.shutdown().await;
+        upstream_task.abort();
+    }
+
+    /// P0-3 residual: a client that disconnects after its pending capture was
+    /// admitted must not leave a pending-only record behind. Hyper cancels the
+    /// in-flight handler, the pending-request cancellation guard's Drop runs,
+    /// and its terminal (499 + `client_closed`) is emitted through the
+    /// reservation taken at pending admission. Draining the receiver therefore
+    /// shows a pending record immediately followed by its terminal record.
+    #[tokio::test]
+    async fn cancelled_client_session_gets_terminal_instead_of_pending_only() {
+        use crate::{ProxyConfig, ProxyManagers, ProxyRuntimeConfig};
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            // Accept and hold the upstream connection without responding: the
+            // request stays in the upstream wait until the client cancels.
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = upstream_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let config = ProxyConfig {
+            runtime: ProxyRuntimeConfig {
+                port: 0,
+                ssl_enabled: false,
+                http2_enabled: None,
+                verify_upstream_tls: false,
+                tls_verify_hosts: std::sync::Arc::from(Vec::<String>::new()),
+                ssl_blind_hosts: std::sync::Arc::from(Vec::<String>::new()),
+                upstream_proxy: None,
+                ssl_proxying: None,
+            },
+            workspace_id: None,
+            event_emitter: None,
+        };
+        let managers = ProxyManagers {
+            tls: None,
+            breakpoint: None,
+            rewrite: None,
+            map: None,
+            script: None,
+            throttle: None,
+            dns: None,
+        };
+        let mut proxy = super::start_loopback_proxy_server(config, managers)
+            .await
+            .expect("loopback proxy starts");
+        let proxy_port = proxy.bound_port;
+
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "GET http://127.0.0.1:{upstream_port}/cancel HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+
+        // Wait until the pending capture was admitted: at that point the
+        // request is in the upstream wait with an armed cancellation guard.
+        let pending = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                let detail = proxy.session_receiver.recv().await.unwrap();
-                if detail.summary.status_code > 0 {
+                let detail = proxy
+                    .session_receiver
+                    .recv()
+                    .await
+                    .expect("session receiver open");
+                if detail.summary.status_code == 0 {
                     break detail;
                 }
             }
         })
         .await
-        .expect("completed session is captured after budget drain");
-        assert_eq!(final_detail.summary.status_code, 200);
+        .expect("pending capture admitted before client cancellation");
+        assert!(pending.failure.is_none());
+
+        // Drop the client connection entirely so hyper cancels the in-flight
+        // handler and drops its PendingRequestCancellationGuard.
+        drop(client);
+
+        let terminal = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let detail = proxy
+                    .session_receiver
+                    .recv()
+                    .await
+                    .expect("session receiver open");
+                if detail.id == pending.id
+                    && (detail.summary.status_code > 0 || detail.failure.is_some())
+                {
+                    break detail;
+                }
+            }
+        })
+        .await
+        .expect("cancelled request must emit a terminal capture instead of leaving pending-only");
+        assert_eq!(terminal.summary.status_code, 499);
+        let failure = terminal
+            .failure
+            .as_ref()
+            .expect("cancellation terminal must carry a failure marker");
+        assert_eq!(failure.origin, "client");
+        assert_eq!(failure.kind, "client_closed");
         assert_eq!(
-            proxy.session_receiver.available_budget_bytes(),
-            Some(BUDGET_BYTES)
+            terminal.summary.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("client_closed")
+        );
+
+        // No other pending-only records remain after a short drain.
+        let mut pending_only = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, proxy.session_receiver.recv()).await {
+                Ok(Some(detail)) => {
+                    if detail.summary.status_code == 0 && detail.failure.is_none() {
+                        pending_only.push(detail.id);
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            pending_only.is_empty(),
+            "cancellation left pending-only captures: {pending_only:?}"
         );
 
         proxy.server_handle.shutdown().await;

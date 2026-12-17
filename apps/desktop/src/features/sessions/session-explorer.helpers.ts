@@ -215,6 +215,137 @@ export function collectVisibleSessionIds(
   return ids;
 }
 
+export type SessionExplorerKeyboardDirection = "down" | "end" | "home" | "up";
+
+export type SessionExplorerKeyboardExpandableKind = "branch" | "encrypted-group" | "host";
+
+type SessionExplorerKeyboardEntryBase = {
+  /** ARIA tree level (1 = host / Encrypted group row). */
+  level: number;
+  /** Flattened index in the renderer's visible rows. */
+  rowIndex: number;
+  /** Stable identity for active-row tracking across expand/collapse relayouts. */
+  rowKey: string;
+};
+
+export type SessionExplorerKeyboardExpandableEntry = SessionExplorerKeyboardEntryBase & {
+  expandKey: string;
+  expanded: boolean;
+  kind: SessionExplorerKeyboardExpandableKind;
+};
+
+export type SessionExplorerKeyboardLeafEntry = SessionExplorerKeyboardEntryBase & {
+  kind: "leaf";
+  sessionId: string;
+};
+
+export type SessionExplorerKeyboardTunnelEntry = SessionExplorerKeyboardEntryBase & {
+  kind: "encrypted-tunnel";
+  tunnelKey: string;
+};
+
+/**
+ * A keyboard-traversable explorer row paired with its index in the flattened
+ * `visibleRows` list rendered by the virtualizer. Expandable rows (hosts,
+ * branches, Encrypted groups) are part of the tree keyboard traversal too, so
+ * keyboard users can expand/collapse them without a pointer. Keeping the row
+ * index here lets navigation scroll to the exact virtual row instead of looking
+ * it up in the DOM (off-screen rows are not mounted).
+ */
+export type SessionExplorerKeyboardEntry =
+  | SessionExplorerKeyboardExpandableEntry
+  | SessionExplorerKeyboardLeafEntry
+  | SessionExplorerKeyboardTunnelEntry;
+
+export type SessionExplorerKeyboardSelection = {
+  encryptedTunnelKey?: string | undefined;
+  sessionId?: string | undefined;
+};
+
+export function findSessionExplorerKeyboardEntry(
+  entries: readonly SessionExplorerKeyboardEntry[],
+  selection: SessionExplorerKeyboardSelection,
+): SessionExplorerKeyboardEntry | undefined {
+  return entries.find((entry) => {
+    if (entry.kind === "leaf") {
+      return entry.sessionId === selection.sessionId;
+    }
+
+    if (entry.kind === "encrypted-tunnel") {
+      return entry.tunnelKey === selection.encryptedTunnelKey;
+    }
+
+    return false;
+  });
+}
+
+export function resolveSessionExplorerKeyboardEntry(
+  entries: readonly SessionExplorerKeyboardEntry[],
+  currentIndex: number,
+  direction: SessionExplorerKeyboardDirection,
+): SessionExplorerKeyboardEntry | undefined {
+  if (entries.length === 0) {
+    return undefined;
+  }
+
+  let nextIndex: number;
+
+  if (direction === "home") {
+    nextIndex = 0;
+  } else if (direction === "end") {
+    nextIndex = entries.length - 1;
+  } else if (currentIndex === -1) {
+    nextIndex = 0;
+  } else if (direction === "down") {
+    nextIndex = Math.min(currentIndex + 1, entries.length - 1);
+  } else {
+    nextIndex = Math.max(currentIndex - 1, 0);
+  }
+
+  return entries[nextIndex];
+}
+
+/**
+ * Parent row for ArrowLeft: nearest preceding row with a smaller tree level.
+ * Works for leaves (parent branch/host), encrypted tunnels (Encrypted group)
+ * and collapsed branches (parent host/path branch).
+ */
+export function getSessionExplorerParentEntry(
+  entries: readonly SessionExplorerKeyboardEntry[],
+  currentIndex: number,
+): SessionExplorerKeyboardEntry | undefined {
+  const current = entries[currentIndex];
+  if (!current) {
+    return undefined;
+  }
+
+  for (let index = currentIndex - 1; index >= 0; index -= 1) {
+    const candidate = entries[index];
+    if (candidate && candidate.level < current.level) {
+      return candidate;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * First child row for ArrowRight on an expanded row: the immediately following
+ * entry when it is one tree level deeper.
+ */
+export function getSessionExplorerFirstChildEntry(
+  entries: readonly SessionExplorerKeyboardEntry[],
+  currentIndex: number,
+): SessionExplorerKeyboardEntry | undefined {
+  const current = entries[currentIndex];
+  const next = entries[currentIndex + 1];
+  if (!current || !next || next.level <= current.level) {
+    return undefined;
+  }
+
+  return next;
+}
+
 /**
  * Every session under a tree node, in tree order. Used by the folder context
  * menu so "save all files here" covers the whole subtree, not just the node's

@@ -146,6 +146,18 @@ describe("useSessionContextActions host URL copy", () => {
     expect(writeText).toHaveBeenCalledWith("https://api.example.com");
     expect(result.current.snackbarMessage).toBe("Copied to clipboard");
   });
+
+  it("reports a failure instead of success when the Clipboard API is missing", async () => {
+    // @ts-expect-error -- jsdom has no clipboard; make sure no previous stub lingers.
+    delete navigator.clipboard;
+    const { result } = renderActionsHook();
+
+    await act(async () => {
+      await result.current.handleCopyHostUrl("https://api.example.com");
+    });
+
+    expect(result.current.snackbarMessage).toBe("Copy failed");
+  });
 });
 
 // P7: Repeat used to hardcode workspaceId "default", so a repeat fired while

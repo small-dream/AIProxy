@@ -468,8 +468,12 @@ impl Repository {
     /// Load a session detail row from the database for an IPC-reachable path,
     /// with tracing. Fail-closed on poison: returns a structured `DB_POISONED`
     /// error so session-detail IPC commands stay consistent with all other IPC
-    /// DB commands. Returns `Ok(None)` when the row doesn't exist or a DB
-    /// error occurs (both cases are logged). See ADR-005.
+    /// DB commands.
+    ///
+    /// Only a missing row returns `Ok(None)`. Query, row-decode, and I/O errors
+    /// return a structured `INTERNAL_ERROR` so callers can distinguish "the
+    /// session does not exist" from "the database could not be read" and never
+    /// report a database failure as `SESSION_NOT_FOUND`. See ADR-005.
     pub fn load_session_detail_for_ipc(
         &self,
         session_id: &str,
@@ -502,13 +506,18 @@ impl Repository {
                     error = %error,
                     "load_session_detail_failed"
                 );
-                Ok(None)
+                Err(persistence_error(
+                    "INTERNAL_ERROR",
+                    format!("load session detail for session '{session_id}': {error}"),
+                ))
             }
         }
     }
 
     /// Load a session summary row from the database for an IPC-reachable path,
-    /// with tracing. Fail-closed on poison (returns `DB_POISONED`). See
+    /// with tracing. Fail-closed on poison (returns `DB_POISONED`). Returns
+    /// `Ok(None)` only when the row is missing; DB/query/decode errors are
+    /// returned as structured `INTERNAL_ERROR`. See
     /// [`load_session_detail_for_ipc`]. See ADR-005.
     pub fn load_session_summary_for_ipc(
         &self,
@@ -542,7 +551,10 @@ impl Repository {
                     error = %error,
                     "load_session_summary_failed"
                 );
-                Ok(None)
+                Err(persistence_error(
+                    "INTERNAL_ERROR",
+                    format!("load session summary for session '{session_id}': {error}"),
+                ))
             }
         }
     }
@@ -1278,6 +1290,38 @@ mod tests {
         .unwrap();
     }
 
+    fn insert_detail_row(conn: &aiproxy_db::rusqlite::Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO session_details
+                (id, session_summary_id, query_params, cookies, request_headers, response_headers)
+             VALUES (?1, ?2, '[]', '[]', '[]', '[]')",
+            aiproxy_db::rusqlite::params![format!("{id}-detail"), id],
+        )
+        .unwrap();
+    }
+
+    fn migrated_repository() -> (Repository, std::path::PathBuf) {
+        let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+        aiproxy_db::schema::run_migrations(&conn).unwrap();
+        make_repository(conn)
+    }
+
+    fn error_payload(error: &str) -> serde_json::Value {
+        serde_json::from_str(error).expect("DB loader errors must be structured JSON")
+    }
+
+    /// `SessionDetailRow` has no `Debug` impl (so `expect_err` cannot print its
+    /// `Ok` value). Project the `Ok` payload to a debug-friendly id; the error
+    /// type stays `String`.
+    fn expect_detail_loader_error(
+        result: Result<Option<aiproxy_db::sessions::SessionDetailRow>, String>,
+        message: &str,
+    ) -> String {
+        result
+            .map(|row| row.map(|row| row.session_summary_id))
+            .expect_err(message)
+    }
+
     fn summary_row_count(repository: &Repository, id: &str) -> i64 {
         let conn = repository.lock_or_recover("test_verify");
         conn.query_row(
@@ -1486,6 +1530,167 @@ mod tests {
         );
         assert!(repository.body_store().read_body(&relative_path).is_ok());
         assert_eq!(summary_row_count(&repository, "session-1"), 1);
+
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    // O-4: both IPC loaders must report a genuinely absent row as `Ok(None)` so
+    // the command layer can map only that case to SESSION_NOT_FOUND.
+    #[test]
+    fn ipc_session_loaders_return_none_only_when_the_row_is_missing() {
+        let (repository, body_store_dir) = migrated_repository();
+
+        assert!(repository
+            .load_session_detail_for_ipc("missing")
+            .expect("missing detail row is not an error")
+            .is_none());
+        assert!(repository
+            .load_session_summary_for_ipc("missing")
+            .expect("missing summary row is not an error")
+            .is_none());
+
+        {
+            let conn = repository.lock_or_recover("test_insert");
+            insert_summary_row(&conn, "session-1");
+            insert_detail_row(&conn, "session-1");
+        }
+
+        let detail = repository
+            .load_session_detail_for_ipc("session-1")
+            .expect("stored detail must load")
+            .expect("stored detail row must exist");
+        assert_eq!(detail.session_summary_id, "session-1");
+
+        let summary = repository
+            .load_session_summary_for_ipc("session-1")
+            .expect("stored summary must load")
+            .expect("stored summary row must exist");
+        assert_eq!(summary.id, "session-1");
+
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    // O-4: a row that exists but cannot be decoded is a query/decode failure,
+    // not a missing session. The loader must surface INTERNAL_ERROR.
+    #[test]
+    fn ipc_detail_loader_returns_internal_error_on_decode_failure() {
+        let (repository, body_store_dir) = migrated_repository();
+        {
+            let conn = repository.lock_or_recover("test_insert");
+            insert_summary_row(&conn, "session-1");
+            insert_detail_row(&conn, "session-1");
+            conn.execute(
+                "UPDATE session_details SET via_upstream_proxy = 'not-an-integer'
+                 WHERE session_summary_id = 'session-1'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let error = expect_detail_loader_error(
+            repository.load_session_detail_for_ipc("session-1"),
+            "a detail decode failure must not be reported as a missing row",
+        );
+        let payload = error_payload(&error);
+        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_ne!(payload["code"], "SESSION_NOT_FOUND");
+        let message = payload["message"].as_str().expect("error message string");
+        assert!(
+            message.contains("load session detail"),
+            "unexpected message: {message}"
+        );
+
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    #[test]
+    fn ipc_summary_loader_returns_internal_error_on_decode_failure() {
+        let (repository, body_store_dir) = migrated_repository();
+        {
+            let conn = repository.lock_or_recover("test_insert");
+            insert_summary_row(&conn, "session-1");
+            conn.execute(
+                "UPDATE session_summaries SET status_code = 'not-an-integer' WHERE id = 'session-1'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let error = repository
+            .load_session_summary_for_ipc("session-1")
+            .expect_err("a summary decode failure must not be reported as a missing row");
+        let payload = error_payload(&error);
+        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_ne!(payload["code"], "SESSION_NOT_FOUND");
+        let message = payload["message"].as_str().expect("error message string");
+        assert!(
+            message.contains("load session summary"),
+            "unexpected message: {message}"
+        );
+
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    // O-4: real SQLite query errors (here: the table vanished mid-read) must
+    // also surface INTERNAL_ERROR instead of being swallowed as `Ok(None)`.
+    #[test]
+    fn ipc_detail_loader_returns_internal_error_on_query_failure() {
+        let (repository, body_store_dir) = migrated_repository();
+        {
+            let conn = repository.lock_or_recover("test_insert");
+            insert_summary_row(&conn, "session-1");
+            insert_detail_row(&conn, "session-1");
+            conn.execute_batch("DROP TABLE session_details;").unwrap();
+        }
+
+        let error = expect_detail_loader_error(
+            repository.load_session_detail_for_ipc("session-1"),
+            "a detail query failure must not be reported as a missing row",
+        );
+        let payload = error_payload(&error);
+        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_ne!(payload["code"], "SESSION_NOT_FOUND");
+
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    #[test]
+    fn ipc_summary_loader_returns_internal_error_on_query_failure() {
+        let (repository, body_store_dir) = migrated_repository();
+        {
+            let conn = repository.lock_or_recover("test_insert");
+            insert_summary_row(&conn, "session-1");
+            conn.execute_batch("DROP TABLE session_summaries;").unwrap();
+        }
+
+        let error = repository
+            .load_session_summary_for_ipc("session-1")
+            .expect_err("a summary query failure must not be reported as a missing row");
+        let payload = error_payload(&error);
+        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_ne!(payload["code"], "SESSION_NOT_FOUND");
+
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    // ADR-005: poison must stay fail-closed for both IPC loaders. It must not be
+    // remapped to INTERNAL_ERROR, SESSION_NOT_FOUND, or an empty `Ok(None)`.
+    #[test]
+    fn ipc_session_loaders_keep_db_poisoned_error() {
+        let (repository, body_store_dir) = migrated_repository();
+        let db = Arc::clone(repository.db());
+        poison_db(&db);
+
+        let detail_error = expect_detail_loader_error(
+            repository.load_session_detail_for_ipc("session-1"),
+            "poisoned detail load must fail",
+        );
+        assert_eq!(error_payload(&detail_error)["code"], "DB_POISONED");
+
+        let summary_error = repository
+            .load_session_summary_for_ipc("session-1")
+            .expect_err("poisoned summary load must fail");
+        assert_eq!(error_payload(&summary_error)["code"], "DB_POISONED");
 
         let _ = std::fs::remove_dir_all(body_store_dir);
     }

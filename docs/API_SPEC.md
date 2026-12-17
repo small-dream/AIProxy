@@ -1088,6 +1088,7 @@ type GetSessionDetailOutput = SessionDetail;
 
 当前阶段约束：
 
+- 仅当会话确实不存在（缓存未命中且数据库无对应行）时返回 `SESSION_NOT_FOUND`；DB 查询/IO 错误、锁 poison 或行内 JSON 字段解码失败必须返回结构化错误（`INTERNAL_ERROR` 或 `DB_POISONED`），不得伪装为 `SESSION_NOT_FOUND`。IPC loader 只在真正无行时返回 `Ok(None)`。
 - `requestHeaders` 与 `responseHeaders` 返回真实抓包头信息
 - `requestBody` 与 `responseBody` 对小体积内容优先返回 `inlineText`，非 UTF-8 内容回退到 `base64Text`
 - 大体积 raw/body 内容可返回 `rawRequestDeferred`、`rawResponseDeferred`、`textDeferred`、`base64Deferred`，由 `get_session_detail_content` 按需加载
@@ -1116,6 +1117,7 @@ type GetSessionDetailContentOutput = SessionDetailContentPatch;
 说明：
 
 - 用于按需加载详情中被延迟的 raw request / raw response / request body / response body 内容
+- 错误语义与 `get_session_detail` 一致：只有会话真正缺失才返回 `SESSION_NOT_FOUND`；DB 查询/解码失败返回 `INTERNAL_ERROR`（锁 poison 为 `DB_POISONED`）
 - 前端通过 `mergeSessionDetailContent()` 合并 patch，避免列表轮询或详情首屏携带大体积 payload
 - `includeResponseBodyBase64` 用于媒体预览场景：当响应 MIME 类型为 `image/*`、`audio/*`、`video/*` 时，前端切换到 Preview Tab 后按需请求 base64 数据，构造 data URI 进行行内渲染
 

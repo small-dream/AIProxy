@@ -1,14 +1,16 @@
-import type { SessionSummary } from "@aiproxy/shared-types";
+import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { useAppPreferencesStore } from "@/app/store/app-preferences.store";
 import { I18nProvider } from "@/i18n";
 
 import { SessionInspectorResponsePane } from "./SessionInspectorResponsePane";
 import type { ResponseInspectorTab } from "./session-inspector.helpers";
 
 type PaneOptions = {
+  detail?: SessionDetail | undefined;
   onResponseTabChange: (tab: ResponseInspectorTab) => void;
   responseTab: ResponseInspectorTab;
   session: SessionSummary;
@@ -41,7 +43,7 @@ function paneElement(queryClient: QueryClient, options: PaneOptions) {
     <QueryClientProvider client={queryClient}>
       <I18nProvider>
         <SessionInspectorResponsePane
-          detail={undefined}
+          detail={options.detail}
           isResponseBodyBase64Loading={false}
           isResponseBodyLoading={false}
           isResponseRawLoading={false}
@@ -96,5 +98,86 @@ describe("SessionInspectorResponsePane media auto-preview", () => {
     );
     expect(onResponseTabChange).toHaveBeenCalledTimes(2);
     expect(onResponseTabChange).toHaveBeenLastCalledWith("preview");
+  });
+});
+
+function createTextDetail(session: SessionSummary): SessionDetail {
+  return {
+    id: session.id,
+    summary: session,
+    cookies: [],
+    queryParams: [],
+    requestHeaders: [],
+    responseHeaders: [],
+    responseBody: {
+      inlineText: "plain-text-response",
+      mimeType: "text/plain",
+      sizeBytes: 19,
+    },
+  };
+}
+
+describe("SessionInspectorResponsePane copy feedback", () => {
+  function removeClipboard() {
+    // @ts-expect-error -- jsdom has no clipboard; undo the test stub.
+    delete navigator.clipboard;
+  }
+
+  function stubClipboard(value: unknown) {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value,
+    });
+  }
+
+  function renderCopyPane() {
+    useAppPreferencesStore.getState().setLanguagePreference("en");
+    const session = createSession({ responseMimeType: "text/plain" });
+    return render(
+      paneElement(paneQueryClient(), {
+        detail: createTextDetail(session),
+        onResponseTabChange: vi.fn(),
+        responseTab: "text",
+        session,
+      }),
+    );
+  }
+
+  afterEach(() => {
+    removeClipboard();
+  });
+
+  it("reports success only after the clipboard write resolves", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    stubClipboard({ writeText });
+    renderCopyPane();
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy content" }));
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("plain-text-response");
+    });
+    expect(await screen.findByText("Copied to clipboard")).toBeInTheDocument();
+    expect(screen.queryByText("Copy failed")).not.toBeInTheDocument();
+  });
+
+  it("reports a failure when the clipboard write rejects", async () => {
+    stubClipboard({ writeText: vi.fn().mockRejectedValue(new Error("document not focused")) });
+    renderCopyPane();
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy content" }));
+
+    expect(await screen.findByText("Copy failed")).toBeInTheDocument();
+    expect(screen.queryByText("Copied to clipboard")).not.toBeInTheDocument();
+  });
+
+  it("reports a failure instead of success when the Clipboard API is missing", async () => {
+    removeClipboard();
+    renderCopyPane();
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy content" }));
+
+    expect(await screen.findByText("Copy failed")).toBeInTheDocument();
+    expect(screen.queryByText("Copied to clipboard")).not.toBeInTheDocument();
   });
 });

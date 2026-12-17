@@ -60,6 +60,8 @@ Filter by opcode using the second tab set:
 
 Type a keyword in the search box to filter the currently loaded messages in real time. Search matches both message content (`payloadText`) and opcode. Note it only covers the loaded window described above — not the full database history of a long session.
 
+Direction, type, and search filters combine. If the active filters hide the currently selected message, the detail pane clears its selection and shows a filtered-empty state with a **Clear filters** action; a hidden message never stays in the detail pane. Use `Tab` to enter the message list, `↑`/`↓` and `Home`/`End` to move the active option (including while virtualized), and `Enter`/`Space` to select it. Replay and copy controls remain keyboard accessible.
+
 ### Oversized messages
 
 A single WebSocket message is reassembled from its frames up to **20 MiB**; larger messages keep only the first 20 MiB. Those rows show a **Truncated** chip in the list, and the detail panel explains that only a prefix of the original payload was captured.
@@ -73,7 +75,7 @@ With a message selected, the right detail panel shows:
   - **Text**: raw text
   - **JSON**: auto-detect and pretty-print JSON (only for JSON content)
   - **Hex**: hex dump view
-- **Copy button**: copy the current format's content to the clipboard
+- **Copy button**: copy the current format's content to the clipboard; a **Copied** message appears only after the clipboard write succeeds, while a missing or denied clipboard shows **Copy failed**
 
 ## Connection status
 

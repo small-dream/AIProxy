@@ -25,7 +25,7 @@ import { alpha, type Theme } from "@mui/material/styles";
 import type { SessionSummary } from "@aiproxy/shared-types";
 import type { SvgIconProps } from "@mui/material/SvgIcon";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import type { TranslationKey } from "@/i18n";
 import { useI18n } from "@/i18n";
@@ -35,8 +35,14 @@ import { SessionFilterChips } from "./SessionFilterChips";
 import { getWorkbenchFontSize } from "./SessionInspectorShared";
 import { ENCRYPTED_GROUP_KEY, type EncryptedTunnelGroup } from "../encrypted-tunnels.helpers";
 import {
+  findSessionExplorerKeyboardEntry,
+  getSessionExplorerFirstChildEntry,
+  getSessionExplorerParentEntry,
   getSessionQuerySuffix,
   getSessionResourceKind,
+  resolveSessionExplorerKeyboardEntry,
+  type SessionExplorerKeyboardDirection,
+  type SessionExplorerKeyboardEntry,
   type SessionExplorerResourceKind,
   type SessionHostGroup,
   type SessionPathBranch,
@@ -73,11 +79,20 @@ type SessionExplorerPaneProps = {
   selectedSessionId: string | undefined;
   selectedEncryptedTunnelKey: string | undefined;
   showOnlyThrottled: boolean;
+  /**
+   * Retained for range selection in the sessions page. Keyboard navigation
+   * derives its entries from the rendered `visibleRows` instead, so filtered
+   * rows and virtual indices can never drift apart.
+   */
   visibleSessionOrder: string[];
 };
 
 const SESSION_EXPLORER_ROW_HEIGHT = 26;
 const SESSION_EXPLORER_OVERSCAN = 12;
+
+function getExplorerRowId(treeId: string, rowIndex: number): string {
+  return `${treeId}-row-${rowIndex}`;
+}
 
 function BatchActionButton({
   destructive = false,
@@ -168,11 +183,13 @@ export function SessionExplorerPane({
   selectedSessionId,
   selectedEncryptedTunnelKey,
   showOnlyThrottled,
-  visibleSessionOrder,
 }: SessionExplorerPaneProps) {
   const { t } = useI18n();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const treeContainerRef = useRef<HTMLDivElement | null>(null);
+  const treeId = useId();
   const [localFilterValue, setLocalFilterValue] = useState(searchValue);
+  const [activeRowKey, setActiveRowKey] = useState<string | null>(null);
   const debouncedFilterValue = useDebouncedValue(localFilterValue, 150);
   const pendingBreakpointHits = useBreakpointStore((s) => s.pendingHits);
 
@@ -231,70 +248,195 @@ export function SessionExplorerPane({
     estimateSize: () => SESSION_EXPLORER_ROW_HEIGHT,
     overscan: SESSION_EXPLORER_OVERSCAN,
   });
+  const virtualItems = virtualizer.getVirtualItems();
 
-  // Arrow/Home/End navigation follows the same visible order as the tree:
-  // regular session leaves first, then expanded Encrypted host entries.
-  const keyboardNavigationItems = useMemo(() => {
-    const items: Array<{ kind: "session"; id: string } | { kind: "encrypted"; key: string }> =
-      visibleSessionOrder.map((id) => ({ kind: "session", id }));
-    if (encryptedGroups.length > 0 && expandedHostSet.has(ENCRYPTED_GROUP_KEY)) {
-      for (const group of encryptedGroups) {
-        items.push({ kind: "encrypted", key: group.key });
-      }
-    }
-    return items;
-  }, [encryptedGroups, expandedHostSet, visibleSessionOrder]);
+  // Tree keyboard traversal follows the rendered rows themselves, including
+  // expandable host/branch/Encrypted group rows. Each entry carries its
+  // flattened row index so the virtualizer can scroll to rows that are
+  // currently outside the mounted window.
+  const keyboardEntries = useMemo<SessionExplorerKeyboardEntry[]>(() => {
+    const entries: SessionExplorerKeyboardEntry[] = [];
 
-  const navigateWithKeyboard = useMemo(
-    () => (direction: "up" | "down" | "home" | "end") => {
-      if (keyboardNavigationItems.length === 0) return;
-
-      const currentIndex = keyboardNavigationItems.findIndex((item) =>
-        item.kind === "session"
-          ? item.id === selectedSessionId
-          : item.key === selectedEncryptedTunnelKey,
-      );
-      let nextIndex: number;
-
-      if (direction === "home") {
-        nextIndex = 0;
-      } else if (direction === "end") {
-        nextIndex = keyboardNavigationItems.length - 1;
-      } else if (currentIndex === -1) {
-        nextIndex = 0;
-      } else if (direction === "down") {
-        nextIndex = Math.min(currentIndex + 1, keyboardNavigationItems.length - 1);
-      } else {
-        nextIndex = Math.max(currentIndex - 1, 0);
+    visibleRows.forEach((row, rowIndex) => {
+      if (row.kind === "host") {
+        entries.push({
+          expandKey: row.group.key,
+          expanded: expandedHostSet.has(row.group.key),
+          kind: "host",
+          level: 1,
+          rowIndex,
+          rowKey: `host:${row.group.key}`,
+        });
+        return;
       }
 
-      const nextItem = keyboardNavigationItems[nextIndex];
-      if (!nextItem) return;
-      if (nextItem.kind === "session") {
-        if (nextItem.id === selectedSessionId) return;
-        onSelectSession(nextItem.id);
-      } else {
-        if (nextItem.key === selectedEncryptedTunnelKey) return;
-        onSelectEncryptedTunnel(nextItem.key);
+      if (row.kind === "encrypted-group") {
+        entries.push({
+          expandKey: ENCRYPTED_GROUP_KEY,
+          expanded: expandedHostSet.has(ENCRYPTED_GROUP_KEY),
+          kind: "encrypted-group",
+          level: 1,
+          rowIndex,
+          rowKey: "encrypted-group",
+        });
+        return;
       }
 
-      window.requestAnimationFrame(() => {
-        const selector =
-          nextItem.kind === "session"
-            ? `[data-session-id="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(nextItem.id) : nextItem.id}"]`
-            : `[data-encrypted-key="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(nextItem.key) : nextItem.key}"]`;
-        const element = scrollContainerRef.current?.querySelector<HTMLElement>(selector);
-        element?.scrollIntoView?.({ block: "nearest" });
+      if (row.kind === "encrypted-tunnel") {
+        entries.push({
+          kind: "encrypted-tunnel",
+          level: 2,
+          rowIndex,
+          rowKey: `encrypted-tunnel:${row.group.key}`,
+          tunnelKey: row.group.key,
+        });
+        return;
+      }
+
+      if (row.node.kind === "leaf") {
+        entries.push({
+          kind: "leaf",
+          level: row.depth + 2,
+          rowIndex,
+          rowKey: `leaf:${row.node.session.id}`,
+          sessionId: row.node.session.id,
+        });
+        return;
+      }
+
+      const expandKey = `${row.groupKey}::${row.node.pathKey}`;
+      entries.push({
+        expandKey,
+        expanded: expandedHostSet.has(expandKey),
+        kind: "branch",
+        level: row.depth + 2,
+        rowIndex,
+        rowKey: `branch:${expandKey}`,
       });
+    });
+
+    return entries;
+  }, [expandedHostSet, visibleRows]);
+
+  const selectedKeyboardEntry = useMemo(
+    () =>
+      findSessionExplorerKeyboardEntry(keyboardEntries, {
+        encryptedTunnelKey: selectedEncryptedTunnelKey,
+        sessionId: selectedSessionId,
+      }),
+    [keyboardEntries, selectedEncryptedTunnelKey, selectedSessionId],
+  );
+  const lastSyncedSelectionRef = useRef<{
+    encryptedTunnelKey: string | undefined;
+    sessionId: string | undefined;
+  } | null>(null);
+
+  // Selection coming from outside keyboard traversal (click, import, parent
+  // rerender) becomes the active row. Only explicit selection changes move the
+  // active row, so expand/collapse/filter relayouts keep focus on a branch/host.
+  useEffect(() => {
+    const previous = lastSyncedSelectionRef.current;
+    lastSyncedSelectionRef.current = {
+      encryptedTunnelKey: selectedEncryptedTunnelKey,
+      sessionId: selectedSessionId,
+    };
+    if (
+      previous &&
+      previous.encryptedTunnelKey === selectedEncryptedTunnelKey &&
+      previous.sessionId === selectedSessionId
+    ) {
+      return;
+    }
+    if (selectedKeyboardEntry) {
+      setActiveRowKey(selectedKeyboardEntry.rowKey);
+    }
+  }, [selectedEncryptedTunnelKey, selectedKeyboardEntry, selectedSessionId]);
+
+  const activeKeyboardEntry = useMemo(() => {
+    if (activeRowKey) {
+      const activeByKey = keyboardEntries.find((entry) => entry.rowKey === activeRowKey);
+      if (activeByKey) return activeByKey;
+    }
+    return selectedKeyboardEntry ?? keyboardEntries[0];
+  }, [activeRowKey, keyboardEntries, selectedKeyboardEntry]);
+  const activeKeyboardIndex = activeKeyboardEntry
+    ? keyboardEntries.indexOf(activeKeyboardEntry)
+    : -1;
+  const activeDescendantId =
+    activeKeyboardEntry &&
+    virtualItems.some((virtualItem) => virtualItem.index === activeKeyboardEntry.rowIndex)
+      ? getExplorerRowId(treeId, activeKeyboardEntry.rowIndex)
+      : undefined;
+
+  const focusKeyboardEntry = useCallback(
+    (entry: SessionExplorerKeyboardEntry) => {
+      setActiveRowKey(entry.rowKey);
+      // Virtual rows outside the viewport are not mounted, so DOM
+      // querySelector/scrollIntoView cannot reach them. Scroll the exact
+      // flattened row index instead.
+      virtualizer.scrollToIndex(entry.rowIndex, { align: "auto" });
+
+      if (entry.kind === "leaf") {
+        if (entry.sessionId !== selectedSessionId) {
+          onSelectSession(entry.sessionId);
+        }
+      } else if (entry.kind === "encrypted-tunnel") {
+        if (entry.tunnelKey !== selectedEncryptedTunnelKey) {
+          onSelectEncryptedTunnel(entry.tunnelKey);
+        }
+      }
     },
     [
-      keyboardNavigationItems,
       onSelectEncryptedTunnel,
       onSelectSession,
       selectedEncryptedTunnelKey,
       selectedSessionId,
+      virtualizer,
     ],
   );
+
+  const activateKeyboardEntry = useCallback(
+    (entry: SessionExplorerKeyboardEntry | undefined) => {
+      if (!entry) return;
+      setActiveRowKey(entry.rowKey);
+
+      if (entry.kind === "leaf") {
+        onSelectSession(entry.sessionId);
+      } else if (entry.kind === "encrypted-tunnel") {
+        onSelectEncryptedTunnel(entry.tunnelKey);
+      } else {
+        onToggleHost(entry.expandKey);
+      }
+    },
+    [onSelectEncryptedTunnel, onSelectSession, onToggleHost],
+  );
+
+  const navigateWithKeyboard = useMemo(
+    () => (direction: SessionExplorerKeyboardDirection) => {
+      const nextEntry = resolveSessionExplorerKeyboardEntry(
+        keyboardEntries,
+        activeKeyboardIndex,
+        direction,
+      );
+      if (!nextEntry) return;
+
+      focusKeyboardEntry(nextEntry);
+    },
+    [activeKeyboardIndex, focusKeyboardEntry, keyboardEntries],
+  );
+
+  const handleTreeRowInteraction = (event: React.SyntheticEvent<HTMLDivElement>) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const rowElement = target?.closest<HTMLElement>('[role="treeitem"]');
+    const rowContainer = rowElement?.closest<HTMLElement>("[data-index]");
+    if (!rowContainer) return;
+
+    const rowIndex = Number(rowContainer.dataset.index);
+    const entry = keyboardEntries.find((candidate) => candidate.rowIndex === rowIndex);
+    if (entry) {
+      setActiveRowKey(entry.rowKey);
+    }
+  };
 
   const handleExplorerKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -304,21 +446,83 @@ export function SessionExplorerPane({
       return;
     }
 
+    const focusTreeContainer = () => {
+      const container = treeContainerRef.current;
+      if (container && document.activeElement !== container) {
+        container.focus({ preventScroll: true });
+      }
+    };
+
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
+      // Keep DOM focus on the single-tab-stop tree container so
+      // aria-activedescendant tracks the keyboard selection.
+      focusTreeContainer();
       navigateWithKeyboard(event.key === "ArrowDown" ? "down" : "up");
       return;
     }
 
     if (event.key === "Home") {
       event.preventDefault();
+      focusTreeContainer();
       navigateWithKeyboard("home");
       return;
     }
 
     if (event.key === "End") {
       event.preventDefault();
+      focusTreeContainer();
       navigateWithKeyboard("end");
+      return;
+    }
+
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      focusTreeContainer();
+      const entry = activeKeyboardEntry;
+      if (!entry || entry.kind === "leaf" || entry.kind === "encrypted-tunnel") return;
+
+      if (!entry.expanded) {
+        activateKeyboardEntry(entry);
+        return;
+      }
+
+      const firstChild = getSessionExplorerFirstChildEntry(keyboardEntries, activeKeyboardIndex);
+      if (firstChild) {
+        focusKeyboardEntry(firstChild);
+      }
+      return;
+    }
+
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      focusTreeContainer();
+      const entry = activeKeyboardEntry;
+      if (!entry) return;
+
+      if (entry.kind !== "leaf" && entry.kind !== "encrypted-tunnel" && entry.expanded) {
+        activateKeyboardEntry(entry);
+        return;
+      }
+
+      const parent = getSessionExplorerParentEntry(keyboardEntries, activeKeyboardIndex);
+      if (parent) {
+        focusKeyboardEntry(parent);
+      }
+      return;
+    }
+
+    // Rows are ListItemButton instances and already synthesize clicks for
+    // Enter/Space when focused. Only handle activation when the tree container
+    // itself has focus (single tab stop + aria-activedescendant pattern).
+    if ((event.key === "Enter" || event.key === " ") && event.target === event.currentTarget) {
+      event.preventDefault();
+      const entry = activeKeyboardEntry;
+      if (!entry) return;
+      if (!virtualItems.some((virtualItem) => virtualItem.index === entry.rowIndex)) {
+        virtualizer.scrollToIndex(entry.rowIndex, { align: "auto" });
+      }
+      activateKeyboardEntry(entry);
       return;
     }
 
@@ -399,13 +603,9 @@ export function SessionExplorerPane({
 
       <Box
         ref={scrollContainerRef}
-        onKeyDown={handleExplorerKeyDown}
-        role="listbox"
-        tabIndex={0}
         sx={{
           flex: 1,
           minHeight: 0,
-          outline: "none",
           overflow: "auto",
           py: 0.5,
         }}
@@ -502,27 +702,126 @@ export function SessionExplorerPane({
               </Box>
             ) : null}
             <Box
+              aria-activedescendant={activeDescendantId}
+              aria-label={t("navigation.sessions")}
+              aria-multiselectable
+              onClickCapture={handleTreeRowInteraction}
+              onFocusCapture={handleTreeRowInteraction}
+              onKeyDown={handleExplorerKeyDown}
+              ref={treeContainerRef}
+              role="tree"
+              tabIndex={0}
               sx={{
-                height: virtualizer.getTotalSize(),
-                minWidth: "100%",
+                outline: "none",
                 position: "relative",
-                width: "max-content",
               }}
             >
-              {virtualizer.getVirtualItems().map((virtualItem) => {
-                const row = visibleRows[virtualItem.index];
-                if (!row) return null;
+              <Box
+                role="presentation"
+                sx={{
+                  height: virtualizer.getTotalSize(),
+                  minWidth: "100%",
+                  position: "relative",
+                  width: "max-content",
+                }}
+              >
+                {virtualItems.map((virtualItem) => {
+                  const row = visibleRows[virtualItem.index];
+                  if (!row) return null;
 
-                if (row.kind === "host") {
-                  const expanded = expandedHostSet.has(row.group.key);
-                  const hostContextMenu = row.group.host
-                    ? (event: React.MouseEvent) => onContextMenuHost?.(row.group.host!, event)
-                    : undefined;
+                  if (row.kind === "host") {
+                    const expanded = expandedHostSet.has(row.group.key);
+                    const hostContextMenu = row.group.host
+                      ? (event: React.MouseEvent) => onContextMenuHost?.(row.group.host!, event)
+                      : undefined;
+
+                    return (
+                      <Box
+                        key={virtualItem.key}
+                        data-index={virtualItem.index}
+                        role="presentation"
+                        style={{
+                          position: "absolute",
+                          top: virtualItem.start,
+                          left: 0,
+                          width: "100%",
+                          height: virtualItem.size,
+                        }}
+                      >
+                        <HostRow
+                          expanded={expanded}
+                          group={row.group}
+                          onContextMenu={hostContextMenu}
+                          onToggle={() => onToggleHost(row.group.key)}
+                          rowId={getExplorerRowId(treeId, virtualItem.index)}
+                        />
+                      </Box>
+                    );
+                  }
+
+                  if (row.kind === "encrypted-group") {
+                    return (
+                      <Box
+                        key={virtualItem.key}
+                        data-index={virtualItem.index}
+                        role="presentation"
+                        style={{
+                          position: "absolute",
+                          top: virtualItem.start,
+                          left: 0,
+                          width: "100%",
+                          height: virtualItem.size,
+                        }}
+                      >
+                        <EncryptedGroupRow
+                          count={encryptedGroups.length}
+                          expanded={expandedHostSet.has(ENCRYPTED_GROUP_KEY)}
+                          onToggle={() => onToggleHost(ENCRYPTED_GROUP_KEY)}
+                          rowId={getExplorerRowId(treeId, virtualItem.index)}
+                        />
+                      </Box>
+                    );
+                  }
+
+                  if (row.kind === "encrypted-tunnel") {
+                    return (
+                      <Box
+                        key={virtualItem.key}
+                        data-encrypted-key={row.group.key}
+                        data-index={virtualItem.index}
+                        role="presentation"
+                        style={{
+                          position: "absolute",
+                          top: virtualItem.start,
+                          left: 0,
+                          width: "100%",
+                          height: virtualItem.size,
+                        }}
+                      >
+                        <EncryptedTunnelRow
+                          group={row.group}
+                          onContextMenu={
+                            onContextMenuEncryptedTunnel
+                              ? (event) => {
+                                  event.preventDefault();
+                                  onContextMenuEncryptedTunnel(row.group, event);
+                                }
+                              : undefined
+                          }
+                          onSelect={() => onSelectEncryptedTunnel(row.group.key)}
+                          rowId={getExplorerRowId(treeId, virtualItem.index)}
+                          selected={selectedEncryptedTunnelKey === row.group.key}
+                        />
+                      </Box>
+                    );
+                  }
 
                   return (
                     <Box
                       key={virtualItem.key}
+                      data-session-id={row.node.kind === "leaf" ? row.node.session.id : undefined}
                       data-index={virtualItem.index}
+                      role="presentation"
                       style={{
                         position: "absolute",
                         top: virtualItem.start,
@@ -531,105 +830,31 @@ export function SessionExplorerPane({
                         height: virtualItem.size,
                       }}
                     >
-                      <HostRow
-                        expanded={expanded}
-                        group={row.group}
-                        onContextMenu={hostContextMenu}
-                        onToggle={() => onToggleHost(row.group.key)}
-                      />
-                    </Box>
-                  );
-                }
-
-                if (row.kind === "encrypted-group") {
-                  return (
-                    <Box
-                      key={virtualItem.key}
-                      data-index={virtualItem.index}
-                      style={{
-                        position: "absolute",
-                        top: virtualItem.start,
-                        left: 0,
-                        width: "100%",
-                        height: virtualItem.size,
-                      }}
-                    >
-                      <EncryptedGroupRow
-                        count={encryptedGroups.length}
-                        expanded={expandedHostSet.has(ENCRYPTED_GROUP_KEY)}
-                        onToggle={() => onToggleHost(ENCRYPTED_GROUP_KEY)}
-                      />
-                    </Box>
-                  );
-                }
-
-                if (row.kind === "encrypted-tunnel") {
-                  return (
-                    <Box
-                      key={virtualItem.key}
-                      data-encrypted-key={row.group.key}
-                      data-index={virtualItem.index}
-                      style={{
-                        position: "absolute",
-                        top: virtualItem.start,
-                        left: 0,
-                        width: "100%",
-                        height: virtualItem.size,
-                      }}
-                    >
-                      <EncryptedTunnelRow
-                        group={row.group}
-                        onContextMenu={
-                          onContextMenuEncryptedTunnel
-                            ? (event) => {
-                                event.preventDefault();
-                                onContextMenuEncryptedTunnel(row.group, event);
-                              }
-                            : undefined
+                      <SessionTreeFlatNode
+                        depth={row.depth}
+                        expanded={
+                          row.node.kind === "branch" &&
+                          expandedHostSet.has(`${row.groupKey}::${row.node.pathKey}`)
                         }
-                        onSelect={() => onSelectEncryptedTunnel(row.group.key)}
-                        selected={selectedEncryptedTunnelKey === row.group.key}
+                        getResourceTooltip={(resourceKind) =>
+                          getResourceTooltipLabel(resourceKind, t)
+                        }
+                        groupKey={row.groupKey}
+                        multiSelectedSessionIds={multiSelectedSessionIds}
+                        node={row.node}
+                        onContextMenuFolder={onContextMenuFolder}
+                        onContextMenuHost={onContextMenuHost}
+                        onContextMenuSession={onContextMenuSession}
+                        onSelectSession={onSelectSession}
+                        onToggleHost={onToggleHost}
+                        pendingBreakpointSessionIds={pendingBreakpointSessionIds}
+                        rowId={getExplorerRowId(treeId, virtualItem.index)}
+                        selectedSessionId={selectedSessionId}
                       />
                     </Box>
                   );
-                }
-
-                return (
-                  <Box
-                    key={virtualItem.key}
-                    data-session-id={row.node.kind === "leaf" ? row.node.session.id : undefined}
-                    data-index={virtualItem.index}
-                    style={{
-                      position: "absolute",
-                      top: virtualItem.start,
-                      left: 0,
-                      width: "100%",
-                      height: virtualItem.size,
-                    }}
-                  >
-                    <SessionTreeFlatNode
-                      depth={row.depth}
-                      expanded={
-                        row.node.kind === "branch" &&
-                        expandedHostSet.has(`${row.groupKey}::${row.node.pathKey}`)
-                      }
-                      getResourceTooltip={(resourceKind) =>
-                        getResourceTooltipLabel(resourceKind, t)
-                      }
-                      groupKey={row.groupKey}
-                      multiSelectedSessionIds={multiSelectedSessionIds}
-                      node={row.node}
-                      onContextMenuFolder={onContextMenuFolder}
-                      onContextMenuHost={onContextMenuHost}
-                      onContextMenuSession={onContextMenuSession}
-                      onSelectSession={onSelectSession}
-                      onToggleHost={onToggleHost}
-                      pendingBreakpointSessionIds={pendingBreakpointSessionIds}
-                      selectedSessionId={selectedSessionId}
-                    />
-                  </Box>
-                );
-              })}
+                })}
+              </Box>
             </Box>
           </>
         )}
@@ -693,9 +918,10 @@ type HostRowProps = {
   group: SessionHostGroup;
   onContextMenu?: ((event: React.MouseEvent) => void) | undefined;
   onToggle: () => void;
+  rowId: string;
 };
 
-function HostRowImpl({ expanded, group, onContextMenu, onToggle }: HostRowProps) {
+function HostRowImpl({ expanded, group, onContextMenu, onToggle, rowId }: HostRowProps) {
   const [flashVisible, setFlashVisible] = useState(false);
   const previousLatestStartedAtRef = useRef(group.latestStartedAt);
   const flashTimeoutRef = useRef<number | null>(null);
@@ -729,9 +955,13 @@ function HostRowImpl({ expanded, group, onContextMenu, onToggle }: HostRowProps)
   return (
     <ListItemButton
       aria-expanded={expanded}
+      aria-level={1}
       dense
+      id={rowId}
       onClick={onToggle}
       onContextMenu={onContextMenu}
+      role="treeitem"
+      tabIndex={-1}
       sx={(theme) => ({
         bgcolor: flashVisible
           ? alpha(theme.palette.info.main, theme.palette.mode === "dark" ? 0.1 : 0.055)
@@ -814,6 +1044,7 @@ type SessionTreeFlatNodeProps = {
   onSelectSession: (sessionId: string, options?: { additive?: boolean; range?: boolean }) => void;
   onToggleHost: (key: string) => void;
   pendingBreakpointSessionIds: ReadonlySet<string>;
+  rowId: string;
   selectedSessionId: string | undefined;
 };
 
@@ -830,6 +1061,7 @@ function SessionTreeFlatNode({
   onSelectSession,
   onToggleHost,
   pendingBreakpointSessionIds,
+  rowId,
   selectedSessionId,
 }: SessionTreeFlatNodeProps) {
   if (node.kind === "leaf") {
@@ -856,6 +1088,7 @@ function SessionTreeFlatNode({
               }
             : undefined
         }
+        rowId={rowId}
         selected={selectedSessionId === node.session.id}
         session={node.session}
       />
@@ -880,9 +1113,14 @@ function SessionTreeFlatNode({
 
   return (
     <ListItemButton
+      aria-expanded={expanded}
+      aria-level={depth + 2}
       dense
+      id={rowId}
       onClick={() => onToggleHost(expandedKey)}
       onContextMenu={handleBranchContextMenu}
+      role="treeitem"
+      tabIndex={-1}
       sx={{
         borderRadius: 1,
         minHeight: 24,
@@ -929,6 +1167,7 @@ type SessionLeafNodeProps = {
   leafLabel: string;
   onClick: (event: React.MouseEvent) => void;
   onContextMenu?: ((event: React.MouseEvent) => void) | undefined;
+  rowId: string;
   selected: boolean;
   session: SessionSummary;
 };
@@ -939,18 +1178,24 @@ function EncryptedGroupRowImpl({
   count,
   expanded,
   onToggle,
+  rowId,
 }: {
   count: number;
   expanded: boolean;
   onToggle: () => void;
+  rowId: string;
 }) {
   const { t } = useI18n();
 
   return (
     <ListItemButton
       aria-expanded={expanded}
+      aria-level={1}
       dense
+      id={rowId}
       onClick={onToggle}
+      role="treeitem"
+      tabIndex={-1}
       sx={{
         borderRadius: 1,
         minHeight: 26,
@@ -992,23 +1237,28 @@ function EncryptedTunnelRowImpl({
   group,
   onContextMenu,
   onSelect,
+  rowId,
   selected,
 }: {
   group: EncryptedTunnelGroup;
   onContextMenu?: ((event: React.MouseEvent) => void) | undefined;
   onSelect: () => void;
+  rowId: string;
   selected: boolean;
 }) {
   const { t } = useI18n();
 
   return (
     <ListItemButton
+      aria-level={2}
       aria-selected={selected}
       dense
+      id={rowId}
       onClick={onSelect}
       onContextMenu={onContextMenu}
-      role="option"
+      role="treeitem"
       selected={selected}
+      tabIndex={-1}
       sx={(theme) => ({
         borderRadius: 1,
         minHeight: 22,
@@ -1081,6 +1331,7 @@ function SessionLeafNodeImpl({
   leafLabel,
   onClick,
   onContextMenu,
+  rowId,
   selected,
   session,
 }: SessionLeafNodeProps) {
@@ -1093,10 +1344,15 @@ function SessionLeafNodeImpl({
 
   return (
     <ListItemButton
+      aria-level={depth + 2}
+      aria-selected={selected || isMultiSelected}
       dense
+      id={rowId}
       onClick={onClick}
       onContextMenu={onContextMenu}
+      role="treeitem"
       selected={selected}
+      tabIndex={-1}
       sx={(theme) => ({
         borderRadius: 1,
         minHeight: 22,

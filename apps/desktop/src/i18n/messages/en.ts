@@ -2618,6 +2618,7 @@ export const enMessages = {
   },
   websocket: {
     messagesTab: "Messages",
+    messagesListLabel: "WebSocket messages",
     directionAll: "All",
     directionSent: "Sent",
     directionReceived: "Received",
@@ -2643,6 +2644,10 @@ export const enMessages = {
     formatHex: "Hex",
     copyPayload: "Copy Payload",
     selectMessage: "Select a message to inspect",
+    filteredEmptyTitle: "No Messages Match the Filters",
+    filteredEmptyDescription:
+      "Try a different direction, opcode, or search term, or clear the filters.",
+    clearFilters: "Clear Filters",
     binaryHexUnavailable: "Binary payload ({{size}}) — hex view requires base64 support",
     connectionActive: "Active",
     connectionClosed: "Closed",

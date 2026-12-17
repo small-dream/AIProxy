@@ -1,7 +1,7 @@
 import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 
 import { useAppPreferencesStore } from "@/app/store/app-preferences.store";
 import { AppProviders } from "@/app/providers/AppProviders";
@@ -12,6 +12,11 @@ import {
 import { syncSessionCompareScopes } from "@/features/sessions/session-scope-registry";
 
 import { ComparePage } from "./compare";
+
+function LocationProbe() {
+  const location = useLocation();
+  return <div data-testid="location-probe">{`${location.pathname}${location.search}`}</div>;
+}
 
 function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
   return {
@@ -248,5 +253,27 @@ describe("ComparePage", () => {
 
     expect(await screen.findByText(/"compareMode": "session"/)).toBeInTheDocument();
     expect(screen.getByText(/"domainFilter":/)).toBeInTheDocument();
+  });
+
+  it("deep-links Configure AI Model to the AI settings section", async () => {
+    useAppPreferencesStore.getState().setLanguagePreference("en");
+    render(
+      <AppProviders>
+        <MemoryRouter initialEntries={["/compare"]}>
+          <ComparePage />
+          <LocationProbe />
+        </MemoryRouter>
+      </AppProviders>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Configure AI Model" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent("/settings?section=ai");
+    });
+    // Let the provider-level font/settings effects settle before unmounting.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
   });
 });

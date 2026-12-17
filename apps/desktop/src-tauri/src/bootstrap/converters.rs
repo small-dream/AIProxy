@@ -227,110 +227,155 @@ pub(crate) fn summary_row_to_proxy(row: SessionSummaryRow) -> ProxySessionSummar
     }
 }
 
-fn headers_from_json(json: &str) -> Vec<ProxyHeaderEntry> {
-    serde_json::from_str(json).unwrap_or_default()
+/// Structured IPC error for a DB row whose inline JSON cannot be decoded.
+/// Corrupt rows must fail the read instead of quietly degrading to empty
+/// headers/timing/trailers or a missing body reference.
+fn detail_decode_error(field: &str, detail: impl std::fmt::Display) -> String {
+    serde_json::json!({
+        "code": "INTERNAL_ERROR",
+        "message": format!("decode session detail field '{field}': {detail}"),
+    })
+    .to_string()
 }
 
-fn body_ref_from_json(json: Option<&str>, body_store: &BodyStore) -> Option<ProxyBodyReference> {
-    json.and_then(|j| {
-        let v: serde_json::Value = serde_json::from_str(j).ok()?;
-        let file_path = v
-            .get("file_path")
-            .and_then(|value| value.as_str())
-            .map(|path| {
-                body_store
-                    .resolve_body_path(path)
-                    .to_string_lossy()
-                    .into_owned()
-            });
+fn decode_json_field<T: serde::de::DeserializeOwned>(field: &str, json: &str) -> Result<T, String> {
+    serde_json::from_str(json).map_err(|error| detail_decode_error(field, error))
+}
 
-        ProxyBodyReference::from_serialized_fields(
-            v.get("inline_text")
-                .and_then(|value| value.as_str())
-                .map(String::from),
-            v.get("base64_text")
-                .and_then(|value| value.as_str())
-                .map(String::from),
-            v.get("mime_type")
-                .and_then(|value| value.as_str())
-                .map(String::from),
-            v.get("encoding")
-                .and_then(|value| value.as_str())
-                .map(String::from),
-            v.get("size_bytes")
-                .and_then(|value| value.as_u64())
-                .unwrap_or(0) as usize,
-            v.get("truncated")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false),
-            file_path,
+/// JSON shape written by `capture-store::proxy_detail_to_row` for a body
+/// reference. A typed struct makes wrong field types (not only malformed JSON)
+/// a decode error instead of silently falling back to defaults.
+#[derive(serde::Deserialize)]
+struct SerializedBodyReference {
+    #[serde(default)]
+    size_bytes: u64,
+    #[serde(default)]
+    truncated: bool,
+    file_path: Option<String>,
+    inline_text: Option<String>,
+    base64_text: Option<String>,
+    mime_type: Option<String>,
+    encoding: Option<String>,
+}
+
+/// JSON shape written by `capture-store::proxy_detail_to_row` for timing:
+/// `ProxyTimingBreakdown` fields plus the optional `timing_source`.
+#[derive(serde::Deserialize)]
+struct SerializedTiming {
+    connect_ms: Option<u64>,
+    connection_reused: Option<bool>,
+    connection_wait_ms: Option<u64>,
+    dns_ms: Option<u64>,
+    request_send_ms: Option<u64>,
+    response_read_ms: Option<u64>,
+    tls_ms: Option<u64>,
+    total_ms: Option<u64>,
+    waiting_ms: Option<u64>,
+    timing_source: Option<String>,
+}
+
+fn body_ref_from_json(
+    field: &str,
+    json: Option<&str>,
+    body_store: &BodyStore,
+) -> Result<Option<ProxyBodyReference>, String> {
+    let Some(json) = json else {
+        return Ok(None);
+    };
+    let parsed: SerializedBodyReference = decode_json_field(field, json)?;
+    let file_path = parsed.file_path.map(|path| {
+        body_store
+            .resolve_body_path(&path)
+            .to_string_lossy()
+            .into_owned()
+    });
+
+    ProxyBodyReference::from_serialized_fields(
+        parsed.inline_text,
+        parsed.base64_text,
+        parsed.mime_type,
+        parsed.encoding,
+        parsed.size_bytes as usize,
+        parsed.truncated,
+        file_path,
+    )
+    .map(Some)
+    .ok_or_else(|| {
+        detail_decode_error(
+            field,
+            "body reference has no file path and no decodable inline/base64 payload",
         )
     })
 }
 
+/// Convert a stored detail row into the domain model.
+///
+/// Returns a structured `INTERNAL_ERROR` when a JSON column cannot be decoded,
+/// so a corrupt row is surfaced as a failed read (`get_session_detail` returns
+/// `INTERNAL_ERROR`, never `SESSION_NOT_FOUND` or a silently empty detail).
 pub(crate) fn detail_row_to_proxy(
     row: &SessionDetailRow,
     summary: ProxySessionSummary,
     body_store: &BodyStore,
-) -> ProxySessionDetail {
-    let timing_json_value = row.timing.as_ref().and_then(|j| {
-        let v: serde_json::Value = serde_json::from_str(j).ok()?;
-        Some(v)
-    });
+) -> Result<ProxySessionDetail, String> {
+    let (timing, timing_source) = match row.timing.as_deref() {
+        Some(json) => {
+            let parsed: SerializedTiming = decode_json_field("timing", json)?;
+            let timing_source = parsed.timing_source.clone();
+            (
+                Some(ProxyTimingBreakdown {
+                    connect_ms: parsed.connect_ms.map(u128::from),
+                    connection_reused: parsed.connection_reused,
+                    connection_wait_ms: parsed.connection_wait_ms.map(u128::from),
+                    dns_ms: parsed.dns_ms.map(u128::from),
+                    request_send_ms: parsed.request_send_ms.map(u128::from),
+                    response_read_ms: parsed.response_read_ms.map(u128::from),
+                    tls_ms: parsed.tls_ms.map(u128::from),
+                    total_ms: parsed.total_ms.map(u128::from),
+                    waiting_ms: parsed.waiting_ms.map(u128::from),
+                }),
+                timing_source,
+            )
+        }
+        None => (None, None),
+    };
 
-    let timing = timing_json_value.as_ref().map(|v| ProxyTimingBreakdown {
-        connect_ms: v
-            .get("connect_ms")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u128),
-        connection_reused: v.get("connection_reused").and_then(|v| v.as_bool()),
-        connection_wait_ms: v
-            .get("connection_wait_ms")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u128),
-        dns_ms: v.get("dns_ms").and_then(|v| v.as_u64()).map(|v| v as u128),
-        request_send_ms: v
-            .get("request_send_ms")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u128),
-        response_read_ms: v
-            .get("response_read_ms")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u128),
-        tls_ms: v.get("tls_ms").and_then(|v| v.as_u64()).map(|v| v as u128),
-        total_ms: v
-            .get("total_ms")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u128),
-        waiting_ms: v
-            .get("waiting_ms")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u128),
-    });
-
-    let timing_source = timing_json_value
-        .as_ref()
-        .and_then(|v| v.get("timing_source"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
-    let trailers = row
-        .trailers
-        .as_ref()
-        .and_then(|json| serde_json::from_str(json).ok());
+    let trailers = match row.trailers.as_deref() {
+        Some(json) => Some(decode_json_field::<Vec<ProxyHeaderEntry>>(
+            "trailers", json,
+        )?),
+        None => None,
+    };
     let failure = summary.failure.clone();
 
-    ProxySessionDetail {
+    Ok(ProxySessionDetail {
         client_address: row.client_address.clone(),
         id: row.session_summary_id.clone(),
-        query_params: headers_from_json(&row.query_params),
-        cookies: headers_from_json(&row.cookies),
+        query_params: decode_json_field::<Vec<ProxyHeaderEntry>>(
+            "query_params",
+            &row.query_params,
+        )?,
+        cookies: decode_json_field::<Vec<ProxyHeaderEntry>>("cookies", &row.cookies)?,
         raw_request_head: row.raw_request.as_deref().map(extract_raw_message_head),
         raw_response_head: row.raw_response.as_deref().map(extract_raw_message_head),
-        request_body: body_ref_from_json(row.request_body_ref.as_deref(), body_store),
-        request_headers: headers_from_json(&row.request_headers),
-        response_body: body_ref_from_json(row.response_body_ref.as_deref(), body_store),
-        response_headers: headers_from_json(&row.response_headers),
+        request_body: body_ref_from_json(
+            "request_body_ref",
+            row.request_body_ref.as_deref(),
+            body_store,
+        )?,
+        request_headers: decode_json_field::<Vec<ProxyHeaderEntry>>(
+            "request_headers",
+            &row.request_headers,
+        )?,
+        response_body: body_ref_from_json(
+            "response_body_ref",
+            row.response_body_ref.as_deref(),
+            body_store,
+        )?,
+        response_headers: decode_json_field::<Vec<ProxyHeaderEntry>>(
+            "response_headers",
+            &row.response_headers,
+        )?,
         map_traces: Vec::new(),
         rewrite_traces: Vec::new(),
         server_ip: row.server_ip.clone(),
@@ -345,7 +390,7 @@ pub(crate) fn detail_row_to_proxy(
         h2_stream_id: row.h2_stream_id,
         via_upstream_proxy: row.via_upstream_proxy,
         failure,
-    }
+    })
 }
 
 pub(crate) fn extract_raw_message_head(raw_message: &str) -> String {

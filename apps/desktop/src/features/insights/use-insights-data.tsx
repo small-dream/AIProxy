@@ -16,6 +16,7 @@ import {
   buildSessionIdsSignature,
   parseSessionIdsSignature,
   computeInsightsFromSummaries,
+  EMPTY_INSIGHTS_RESULT,
   normalizeHostValue,
   type InsightsComputationFilters,
 } from "@/features/insights/compute-insights.helpers";
@@ -25,8 +26,8 @@ import { useSessionContainerStore } from "@/features/sessions/session-container.
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { useThrottledValue } from "@/hooks/use-throttled-value";
 import { useI18n } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import { invokeGetInsights } from "@/services/commands/sessions";
-import { logDevWarn } from "@/services/logger/dev-logger";
 
 export function useInsightsData() {
   const { t } = useI18n();
@@ -129,16 +130,14 @@ export function useInsightsData() {
 
   const handleCopyHost = useCallback(
     async (host: string) => {
-      // P2 4.3-9 (M-low): clipboard writes reject when the document loses
-      // focus — await and only announce success when it actually landed,
-      // matching the sessions-side copyToClipboard fix.
-      try {
-        await navigator.clipboard?.writeText(host);
-        setSnackbarMessage(t("contextMenu.copiedToClipboard"));
-      } catch (error) {
-        logDevWarn("ui.insights", "copy_host_failed", { error: String(error) });
-        setSnackbarMessage(t("contextMenu.copyFailed"));
-      }
+      // P2 4.3-9: await the shared clipboard helper and only announce success
+      // when the write actually landed; missing APIs/rejections surface as a
+      // failure message instead of a false success.
+      await copyText(host, {
+        successMessage: t("contextMenu.copiedToClipboard"),
+        failureMessage: t("contextMenu.copyFailed"),
+        notify: (message) => setSnackbarMessage(message),
+      });
     },
     [t],
   );
@@ -237,6 +236,10 @@ export function useInsightsData() {
   // Keep the previous result while the debounced sessionIds/filter keys change,
   // so the page does not flip back into a loading state every time a fresh
   // query is issued (e.g. when activeSessionIds settles after the 5s debounce).
+  const isCapturing = useMemo(
+    () => !areSessionIdsEqual(activeSessionIds, debouncedSessionIds),
+    [activeSessionIds, debouncedSessionIds],
+  );
   const {
     data: backendData,
     isLoading,
@@ -244,7 +247,11 @@ export function useInsightsData() {
   } = useQuery({
     queryKey: ["insights", debouncedSessionIds, debouncedDomain, hostExact, excludedHosts],
     queryFn: () => invokeGetInsights(input),
-    enabled: debouncedSessionIds.length > 0,
+    // Only query the backend once the debounced ids match the live active set;
+    // while they differ (including right after a clear/delete/import) the live
+    // fallback is authoritative and querying the old ids would only fetch a
+    // stale snapshot.
+    enabled: activeSessionIds.length > 0 && debouncedSessionIds.length > 0 && !isCapturing,
     placeholderData: keepPreviousData,
   });
   const fallbackData = useMemo(
@@ -261,23 +268,27 @@ export function useInsightsData() {
   // over from the previous query key. Both paths are numerically equivalent; the
   // persisted backend result only takes over once the ids realign AND it
   // reflects the current snapshot.
-  const isCapturing = useMemo(
-    () => !areSessionIdsEqual(activeSessionIds, debouncedSessionIds),
-    [activeSessionIds, debouncedSessionIds],
-  );
-  const data: InsightsResult =
-    !isCapturing && !isPlaceholderData && backendData !== undefined && backendData.totalRequests > 0
-      ? backendData
+  const hasActiveSessions = activeSessionIds.length > 0;
+  // With no active sessions the result is always empty. `enabled=false` plus
+  // `keepPreviousData` can still carry a previous `backendData`, and the
+  // throttled fallback can briefly lag behind the cleared store; neither may
+  // surface old statistics after a clear/delete.
+  const currentBackendData =
+    hasActiveSessions && !isCapturing && !isPlaceholderData ? backendData : undefined;
+  const data: InsightsResult = !hasActiveSessions
+    ? EMPTY_INSIGHTS_RESULT
+    : currentBackendData !== undefined && currentBackendData.totalRequests > 0
+      ? currentBackendData
       : fallbackData.totalRequests > 0
         ? fallbackData
-        : (backendData ?? fallbackData);
-  const hasAnyData = Boolean(backendData) || fallbackData.totalRequests > 0;
+        : (currentBackendData ?? fallbackData);
+  const hasAnyData = hasActiveSessions && (Boolean(backendData) || fallbackData.totalRequests > 0);
   // Only show the full-page loader when there is genuinely nothing to render:
   // the backend query is fetching for the first time AND the frontend fallback
   // has no data. Background refetches (re-keyed by debounced sessionIds) keep
   // the previous result via keepPreviousData, so they stay on the content view
   // instead of flickering the page back to a spinner.
-  const showLoading = isLoading && !hasAnyData;
+  const showLoading = hasActiveSessions && isLoading && !hasAnyData;
   const hasActiveFilters = Boolean(debouncedDomain.trim() || hostExact || excludedHosts.length > 0);
   const filteredOutAllData = hasActiveFilters && data.totalRequests === 0;
 

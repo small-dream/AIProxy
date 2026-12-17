@@ -1,5 +1,6 @@
 use super::certificates::try_load_tls_manager;
 use super::common::*;
+use crate::system_proxy::{SystemProxyApplyFailure, SystemProxySnapshot};
 use crate::system_proxy_recovery;
 
 #[derive(Debug, Deserialize)]
@@ -784,6 +785,234 @@ pub(crate) async fn shutdown_proxy_runtime_with_grace(
     true
 }
 
+/// Backend seam for the enable-system-proxy orchestration. Production wires the
+/// real platform snapshot/apply/restore calls and the pending recovery file;
+/// tests inject failures without touching the host's system proxy settings.
+trait EnableSystemProxyBackend {
+    fn capture_snapshot(&self) -> Result<SystemProxySnapshot, String>;
+    fn persist_pending_snapshot(
+        &self,
+        workspace_id: Option<&str>,
+        snapshot: &SystemProxySnapshot,
+    ) -> Result<(), String>;
+    fn apply_settings(
+        &self,
+        settings: &SystemProxySettings,
+        snapshot: &SystemProxySnapshot,
+    ) -> Result<(), SystemProxyApplyFailure>;
+    fn restore_snapshot(&self, snapshot: &SystemProxySnapshot) -> Result<(), String>;
+    fn clear_pending_snapshot(&self) -> Result<(), String>;
+}
+
+struct PlatformEnableSystemProxyBackend {
+    app_handle: Option<tauri::AppHandle>,
+}
+
+impl EnableSystemProxyBackend for PlatformEnableSystemProxyBackend {
+    fn capture_snapshot(&self) -> Result<SystemProxySnapshot, String> {
+        capture_system_proxy_snapshot()
+    }
+
+    fn persist_pending_snapshot(
+        &self,
+        workspace_id: Option<&str>,
+        snapshot: &SystemProxySnapshot,
+    ) -> Result<(), String> {
+        match &self.app_handle {
+            Some(handle) => system_proxy_recovery::persist_pending_snapshot(
+                handle,
+                workspace_id.map(str::to_string),
+                snapshot,
+            ),
+            // Non-Tauri callers/tests have no app-data directory; there is no
+            // recovery file to write, and no OS proxy change is hidden.
+            None => Ok(()),
+        }
+    }
+
+    fn apply_settings(
+        &self,
+        settings: &SystemProxySettings,
+        snapshot: &SystemProxySnapshot,
+    ) -> Result<(), SystemProxyApplyFailure> {
+        apply_system_proxy_settings_with_pre_snapshot(settings, snapshot.clone())
+    }
+
+    fn restore_snapshot(&self, snapshot: &SystemProxySnapshot) -> Result<(), String> {
+        restore_system_proxy(snapshot)
+    }
+
+    fn clear_pending_snapshot(&self) -> Result<(), String> {
+        match &self.app_handle {
+            Some(handle) => system_proxy_recovery::clear_pending_snapshot(handle),
+            None => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum EnableSystemProxyAttemptOutcome {
+    /// Capture, persist and apply all succeeded. The pending snapshot MUST stay
+    /// on disk until disable/exit restores it.
+    Applied(SystemProxySnapshot),
+    /// Capture or recovery-file persist failed before the OS was touched.
+    Aborted { error: String },
+    /// Apply failed, the original OS settings were restored, and the pending
+    /// snapshot was cleared so the next launch cannot overwrite later changes.
+    RolledBack { error: String },
+    /// Apply failed and was rolled back, but the pending snapshot could not be
+    /// removed. The caller must surface an explicit recovery warning.
+    RolledBackPendingClearFailed { error: String, clear_error: String },
+    /// Apply failed AND restoring the original settings failed. The recovery
+    /// snapshot is kept (and stored in memory) so shutdown/disable/next launch
+    /// can retry; the caller must surface the warning and enabled state.
+    RecoveryRequired {
+        error: String,
+        snapshot: SystemProxySnapshot,
+    },
+}
+
+fn finish_rolled_back<B: EnableSystemProxyBackend>(
+    backend: &B,
+    error: String,
+) -> EnableSystemProxyAttemptOutcome {
+    match backend.clear_pending_snapshot() {
+        Ok(()) => EnableSystemProxyAttemptOutcome::RolledBack { error },
+        Err(clear_error) => {
+            tracing::error!(
+                component = "desktop.commands",
+                event = "enable_system_proxy_clear_recovery_failed",
+                error = %clear_error,
+                "pending recovery snapshot could not be cleared after a successful rollback"
+            );
+            EnableSystemProxyAttemptOutcome::RolledBackPendingClearFailed { error, clear_error }
+        }
+    }
+}
+
+/// Shared warning for "OS proxy was restored successfully, but the pending
+/// recovery snapshot could not be removed/invalidated". The stale file is only
+/// a risk if the user changes the system proxy before the next launch, so the
+/// message tells them to verify/confirm the settings before restarting.
+fn pending_recovery_clear_warning(clear_error: &str) -> String {
+    format!(
+        "The original system proxy settings were restored, but the pending recovery snapshot could not be cleared ({clear_error}). Before restarting, confirm the system proxy settings are correct; otherwise AIProxy may try to restore the stale snapshot on the next launch."
+    )
+}
+
+/// Capture -> persist pending snapshot -> apply, with failure-safe rollback.
+///
+/// Invariants:
+/// * A capture/persist failure never calls apply (so no OS change to undo).
+/// * If apply fails and the platform rollback succeeded, the pending snapshot
+///   is cleared: leaving it would let the next startup overwrite a proxy the
+///   user configured afterwards.
+/// * If the platform rollback failed, retry restore once. If the retry also
+///   fails, return `RecoveryRequired` with the snapshot so the caller stores it
+///   in memory and leaves the pending file intact for a later retry.
+fn enable_system_proxy_attempt<B: EnableSystemProxyBackend>(
+    backend: &B,
+    settings: &SystemProxySettings,
+    workspace_id: Option<&str>,
+) -> EnableSystemProxyAttemptOutcome {
+    let snapshot = match backend.capture_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::warn!(
+                component = "desktop.commands",
+                event = "enable_system_proxy_capture_failed",
+                error = %error,
+                "enable_system_proxy_capture_failed: OS proxy settings were not changed"
+            );
+            return EnableSystemProxyAttemptOutcome::Aborted { error };
+        }
+    };
+
+    if let Err(error) = backend.persist_pending_snapshot(workspace_id, &snapshot) {
+        tracing::error!(
+            component = "desktop.commands",
+            event = "enable_system_proxy_persist_recovery_failed",
+            error = %error,
+            "enable_system_proxy_persist_recovery_failed: apply skipped because the recovery snapshot could not be written"
+        );
+        return EnableSystemProxyAttemptOutcome::Aborted { error };
+    }
+
+    match backend.apply_settings(settings, &snapshot) {
+        Ok(()) => EnableSystemProxyAttemptOutcome::Applied(snapshot),
+        Err(failure) => {
+            let apply_error = failure.apply_error;
+            if let Some(first_rollback_error) = failure.rollback_error {
+                // The platform already tried to restore; give the rollback one
+                // more attempt to ride out a transient command/registry failure.
+                // Only a successful restore allows the pending file to be
+                // cleared — otherwise next startup keeps the recoverable state.
+                match backend.restore_snapshot(&snapshot) {
+                    Ok(()) => {
+                        tracing::warn!(
+                            component = "desktop.commands",
+                            event = "enable_system_proxy_rollback_retry_succeeded",
+                            first_rollback_error = %first_rollback_error,
+                            "initial rollback failed but a retry restored the original system proxy settings"
+                        );
+                        let error = format!(
+                            "{apply_error}; rollback initially failed ({first_rollback_error}) but a retry restored the original settings"
+                        );
+                        finish_rolled_back(backend, error)
+                    }
+                    Err(retry_rollback_error) => {
+                        let error = format!(
+                            "{apply_error}; rollback failed: {first_rollback_error}; rollback retry also failed: {retry_rollback_error}"
+                        );
+                        tracing::error!(
+                            component = "desktop.commands",
+                            event = "enable_system_proxy_rollback_failed",
+                            error = %error,
+                            "enable_system_proxy_rollback_failed: keeping recovery snapshot for retry on shutdown/disable/next launch"
+                        );
+                        EnableSystemProxyAttemptOutcome::RecoveryRequired { error, snapshot }
+                    }
+                }
+            } else {
+                finish_rolled_back(backend, apply_error)
+            }
+        }
+    }
+}
+
+fn apply_enable_attempt_outcome(
+    state: &AppState,
+    outcome: EnableSystemProxyAttemptOutcome,
+) -> Result<(), String> {
+    match outcome {
+        EnableSystemProxyAttemptOutcome::Applied(snapshot) => {
+            state.store_system_proxy_snapshot(snapshot);
+            Ok(())
+        }
+        EnableSystemProxyAttemptOutcome::Aborted { error }
+        | EnableSystemProxyAttemptOutcome::RolledBack { error } => Err(error),
+        EnableSystemProxyAttemptOutcome::RolledBackPendingClearFailed { error, clear_error } => {
+            let warning = pending_recovery_clear_warning(&clear_error);
+            state.set_system_proxy_recovery_warning(Some(warning));
+            Err(format!(
+                "{error}; original settings were restored but the pending recovery snapshot could not be cleared: {clear_error}"
+            ))
+        }
+        EnableSystemProxyAttemptOutcome::RecoveryRequired { error, snapshot } => {
+            state.store_system_proxy_snapshot(snapshot);
+            // The OS may still point at AIProxy (or be half-applied): report
+            // enabled so disable/stop/exit will retry the restore and the UI can
+            // surface the warning. The pending file is intentionally kept.
+            state.set_system_proxy_enabled(true);
+            let warning = format!(
+                "The system proxy could not be fully applied or restored ({error}). The original settings were saved and will be retried on the next launch or when the system proxy is turned off. If network access is broken, turn off the system proxy in Settings or restore it manually."
+            );
+            state.set_system_proxy_recovery_warning(Some(warning));
+            Err(error)
+        }
+    }
+}
+
 pub(crate) async fn enable_system_proxy_impl(
     state: Arc<AppState>,
 ) -> Result<BootstrapStatus, String> {
@@ -834,29 +1063,24 @@ pub(crate) async fn enable_system_proxy_impl(
         // H11: snapshot capture + persist + apply are all blocking; run them in
         // one spawn_blocking task so the ordering (persist-before-apply, see
         // system_proxy_recovery) is preserved without parking a worker thread.
+        // P1-1: failures are reported as a structured outcome so the pending
+        // snapshot can be cleared after a successful rollback (or explicitly
+        // kept + surfaced when rollback failed).
         let settings_for_blocking = settings.clone();
-        let app_handle_for_blocking = app_handle.clone();
         let workspace_id_for_blocking = workspace_id.clone();
-        let snapshot = run_blocking_command(
-            "enable_system_proxy_capture_apply",
-            move || -> Result<crate::system_proxy::SystemProxySnapshot, String> {
-                let snapshot = capture_system_proxy_snapshot()?;
-                if let Some(handle) = &app_handle_for_blocking {
-                    system_proxy_recovery::persist_pending_snapshot(
-                        handle,
-                        workspace_id_for_blocking.clone(),
-                        &snapshot,
-                    )?;
-                }
-                apply_system_proxy_settings_with_pre_snapshot(
+        let backend = PlatformEnableSystemProxyBackend {
+            app_handle: app_handle.clone(),
+        };
+        let outcome: EnableSystemProxyAttemptOutcome =
+            run_blocking_command("enable_system_proxy_capture_apply", move || {
+                Ok(enable_system_proxy_attempt(
+                    &backend,
                     &settings_for_blocking,
-                    snapshot.clone(),
-                )?;
-                Ok(snapshot)
-            },
-        )
-        .await?;
-        state.store_system_proxy_snapshot(snapshot);
+                    workspace_id_for_blocking.as_deref(),
+                ))
+            })
+            .await?;
+        apply_enable_attempt_outcome(&state, outcome)?;
     }
 
     tracing::info!(
@@ -909,6 +1133,45 @@ pub(crate) async fn enable_system_proxy_impl(
     Ok(status)
 }
 
+fn build_disable_warning(
+    persist_failed: bool,
+    pending_clear_error: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if persist_failed {
+        parts.push(
+            "The system proxy was disabled, but the preference could not be saved. It may revert after restarting the app. Retry saving from Settings."
+                .to_string(),
+        );
+    }
+    if let Some(clear_error) = pending_clear_error {
+        parts.push(pending_recovery_clear_warning(clear_error));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+/// Apply the final disabled state and any degraded-mode warnings.
+///
+/// `set_system_proxy_enabled(false)` clears an older recovery warning, so the
+/// pending-clear warning MUST be applied afterwards; otherwise a restored OS
+/// proxy whose stale pending file could not be cleared would silently look
+/// healthy and could overwrite later user changes on the next launch.
+fn finalize_disable_status(
+    state: &AppState,
+    persist_failed: bool,
+    pending_clear_error: Option<&str>,
+) -> BootstrapStatus {
+    let mut status = state.set_system_proxy_enabled(false);
+    if let Some(warning) = build_disable_warning(persist_failed, pending_clear_error) {
+        status = state.set_system_proxy_recovery_warning(Some(warning));
+    }
+    status
+}
+
 pub(crate) async fn disable_system_proxy_impl(
     state: Arc<AppState>,
 ) -> Result<BootstrapStatus, String> {
@@ -950,18 +1213,20 @@ pub(crate) async fn disable_system_proxy_impl(
         }
     }
 
+    let mut pending_clear_error: Option<String> = None;
     if let Some(app_handle) = state.read_app_handle() {
         if let Err(error) = run_blocking_command("disable_system_proxy_clear_recovery", move || {
             system_proxy_recovery::clear_pending_snapshot(&app_handle)
         })
         .await
         {
-            tracing::warn!(
+            tracing::error!(
                 component = "desktop.commands",
                 event = "disable_system_proxy_recovery_clear_failed",
                 error = %error,
-                "disable_system_proxy_recovery_clear_failed"
+                "disable_system_proxy_recovery_clear_failed: OS proxy restored but the pending recovery snapshot could not be cleared"
             );
+            pending_clear_error = Some(error);
         }
     }
 
@@ -999,13 +1264,201 @@ pub(crate) async fn disable_system_proxy_impl(
         false
     };
 
-    let mut status = state.set_system_proxy_enabled(false);
-    if persist_failed {
-        status = state.set_system_proxy_recovery_warning(Some(
-            "The system proxy was disabled, but the preference could not be saved. It may revert after restarting the app. Retry saving from Settings.".to_string(),
-        ));
-    }
+    let status = finalize_disable_status(&state, persist_failed, pending_clear_error.as_deref());
     Ok(status)
+}
+
+/// Maximum time exit cleanup waits for each lifecycle lock. A hung platform
+/// command in an in-flight enable/stop must not block app exit forever; after
+/// this bound we log an error and continue a best-effort restore without
+/// waiting for any further lock.
+const SHUTDOWN_LIFECYCLE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShutdownSystemProxyOutcome {
+    /// No in-memory snapshot and the system proxy was not marked enabled.
+    NotNeeded,
+    /// The original system proxy settings were restored and the pending
+    /// recovery file was cleared/invalidated.
+    Restored,
+    /// The OS proxy was restored, but the pending recovery file could not be
+    /// cleared/invalidated. A recovery warning was set on the state; the caller
+    /// should surface it/log it (the process may be exiting).
+    RestoredPendingClearFailed,
+    /// Restoring failed; the snapshot was put back so the pending recovery file
+    /// and in-memory state stay consistent for the next launch/disable retry.
+    RestoreFailed,
+    /// The status claimed the system proxy was enabled but no snapshot remained.
+    SnapshotMissing,
+}
+
+/// Proxy teardown + system-proxy restore for the app-exit path.
+///
+/// P1-1/0-A: this used to bypass the lifecycle locks entirely, so an in-flight
+/// enable/start/stop could interleave with the exit cleanup. It now acquires
+/// `proxy_op_lock` -> `system_proxy_op_lock` (the same order as
+/// enable/start/stop) and calls only lock-free internals while holding them:
+/// `shutdown_proxy_runtime_with_grace`, `state.stop_proxy`, the injected restore
+/// callback and the state snapshot accessors. Do NOT call `stop_proxy_impl` or
+/// `disable_system_proxy_impl` from here: both would re-acquire a lock already
+/// held and deadlock.
+///
+/// `restore` and `clear_pending` are parameters so tests can assert the
+/// lock/state transitions without touching the host's system proxy settings or
+/// app-data files; production passes `restore_system_proxy` and the pending
+/// recovery-file cleanup.
+///
+/// Lock waits are bounded by [`SHUTDOWN_LIFECYCLE_LOCK_TIMEOUT`]: a hung
+/// platform command in an in-flight enable/stop must not block app exit
+/// forever. On timeout an error is logged and the remaining cleanup runs as a
+/// best-effort pass without taking any further lock (never in reverse order).
+pub(crate) async fn run_proxy_shutdown_cleanup<F, C>(
+    state: Arc<AppState>,
+    workspace_id: String,
+    restore: F,
+    clear_pending: C,
+) -> ShutdownSystemProxyOutcome
+where
+    F: FnOnce(&SystemProxySnapshot) -> Result<(), String>,
+    C: FnOnce() -> Result<(), String>,
+{
+    run_proxy_shutdown_cleanup_with_timeout(
+        state,
+        workspace_id,
+        restore,
+        clear_pending,
+        SHUTDOWN_LIFECYCLE_LOCK_TIMEOUT,
+    )
+    .await
+}
+
+/// Each lifecycle lock is waited on independently: at most
+/// `2 * lock_wait_timeout` when both are held by a stuck operation. If the
+/// first lock times out, we do not attempt to acquire `system_proxy_op_lock`
+/// on its own (that would be a reverse-order grab and could block behind an
+/// in-flight enable waiting for the system lock); we simply continue the exit
+/// cleanup unlocked, which is the only way to exit when an operation is hung.
+async fn run_proxy_shutdown_cleanup_with_timeout<F, C>(
+    state: Arc<AppState>,
+    workspace_id: String,
+    restore: F,
+    clear_pending: C,
+    lock_wait_timeout: std::time::Duration,
+) -> ShutdownSystemProxyOutcome
+where
+    F: FnOnce(&SystemProxySnapshot) -> Result<(), String>,
+    C: FnOnce() -> Result<(), String>,
+{
+    let lifecycle_guards = match tokio::time::timeout(
+        lock_wait_timeout,
+        state.proxy_op_lock().lock(),
+    )
+    .await
+    {
+        Ok(proxy_op_guard) => {
+            match tokio::time::timeout(lock_wait_timeout, state.system_proxy_op_lock().lock()).await
+            {
+                Ok(system_proxy_op_guard) => Some((proxy_op_guard, Some(system_proxy_op_guard))),
+                Err(_) => {
+                    tracing::error!(
+                        component = "desktop.app",
+                        event = "shutdown_lifecycle_lock_timeout",
+                        lock = "system_proxy_op_lock",
+                        timeout_ms = lock_wait_timeout.as_millis() as u64,
+                        "timed out waiting for system_proxy_op_lock during exit cleanup; continuing best-effort cleanup while holding proxy_op_lock"
+                    );
+                    Some((proxy_op_guard, None))
+                }
+            }
+        }
+        Err(_) => {
+            tracing::error!(
+                component = "desktop.app",
+                event = "shutdown_lifecycle_lock_timeout",
+                lock = "proxy_op_lock",
+                timeout_ms = lock_wait_timeout.as_millis() as u64,
+                "timed out waiting for proxy_op_lock during exit cleanup; continuing best-effort cleanup without lifecycle locks"
+            );
+            None
+        }
+    };
+    // Keep the guards alive for the whole cleanup. They are dropped when this
+    // function returns, including on the timeout/best-effort paths.
+    let _lifecycle_guards = lifecycle_guards;
+
+    // An in-flight start/stop may have changed the active workspace while this
+    // cleanup waited for the locks; report the authoritative value.
+    let workspace_id = state
+        .read_status()
+        .active_workspace_id
+        .unwrap_or(workspace_id);
+
+    // P2-1: no drain grace on exit — session storage is cleared on the next
+    // launch, and a lingering WebSocket must not delay quitting.
+    let runtime_stopped =
+        shutdown_proxy_runtime_with_grace(Arc::clone(&state), std::time::Duration::ZERO).await;
+    if runtime_stopped {
+        let _ = state.stop_proxy(workspace_id.clone());
+        tracing::info!(
+            component = "desktop.app",
+            event = "shutdown_proxy_runtime_stopped",
+            workspace_id = %workspace_id,
+            "shutdown_proxy_runtime_stopped"
+        );
+    }
+
+    if let Some(snapshot) = state.take_system_proxy_snapshot() {
+        match restore(&snapshot) {
+            Ok(()) => {
+                let _ = state.set_system_proxy_enabled(false);
+                tracing::info!(
+                    component = "desktop.app",
+                    event = "shutdown_system_proxy_restored",
+                    workspace_id = %workspace_id,
+                    "shutdown_system_proxy_restored"
+                );
+                match clear_pending() {
+                    Ok(()) => ShutdownSystemProxyOutcome::Restored,
+                    Err(clear_error) => {
+                        // `set_system_proxy_enabled(false)` cleared any older
+                        // warning, so install the clear-failure warning AFTER
+                        // it. Otherwise the stale pending file could restore
+                        // old settings over the user's later changes silently.
+                        let warning = pending_recovery_clear_warning(&clear_error);
+                        state.set_system_proxy_recovery_warning(Some(warning));
+                        tracing::error!(
+                            component = "desktop.app",
+                            event = "shutdown_system_proxy_recovery_clear_failed",
+                            error = %clear_error,
+                            "shutdown_system_proxy_recovery_clear_failed: OS proxy restored but the pending recovery snapshot could not be cleared"
+                        );
+                        ShutdownSystemProxyOutcome::RestoredPendingClearFailed
+                    }
+                }
+            }
+            Err(error) => {
+                state.store_system_proxy_snapshot(snapshot);
+                tracing::error!(
+                    component = "desktop.app",
+                    event = "shutdown_system_proxy_restore_failed",
+                    error = %error,
+                    "shutdown_system_proxy_restore_failed"
+                );
+                ShutdownSystemProxyOutcome::RestoreFailed
+            }
+        }
+    } else if state.read_status().system_proxy_enabled {
+        let _ = state.set_system_proxy_enabled(false);
+        tracing::warn!(
+            component = "desktop.app",
+            event = "shutdown_system_proxy_snapshot_missing",
+            reason = "system proxy was enabled but no snapshot remained for restore",
+            "shutdown_system_proxy_snapshot_missing"
+        );
+        ShutdownSystemProxyOutcome::SnapshotMissing
+    } else {
+        ShutdownSystemProxyOutcome::NotNeeded
+    }
 }
 
 // --- Certificate command implementations ---
@@ -1013,12 +1466,36 @@ pub(crate) async fn disable_system_proxy_impl(
 #[cfg(test)]
 mod tests {
     use super::{
-        enable_system_proxy_impl, shutdown_proxy_runtime, stop_proxy_impl, StopProxyInput,
-        ERR_PROXY_NOT_RUNNING,
+        apply_enable_attempt_outcome, enable_system_proxy_attempt, enable_system_proxy_impl,
+        finalize_disable_status, pending_recovery_clear_warning, run_proxy_shutdown_cleanup,
+        run_proxy_shutdown_cleanup_with_timeout, shutdown_proxy_runtime, stop_proxy_impl,
+        EnableSystemProxyAttemptOutcome, EnableSystemProxyBackend, ShutdownSystemProxyOutcome,
+        StopProxyInput, ERR_PROXY_NOT_RUNNING,
     };
     use crate::bootstrap::{AppState, RuntimeHandles};
+    use crate::system_proxy::{SystemProxyApplyFailure, SystemProxySettings, SystemProxySnapshot};
     use aiproxy_db::body_store::BodyStore;
+    use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
+
+    // Minimal platform-valid snapshot payloads; tests only pass these to
+    // injected fake backends/restore closures, never to the real OS backend.
+    #[cfg(target_os = "windows")]
+    fn test_system_proxy_snapshot() -> SystemProxySnapshot {
+        serde_json::from_str(
+            r#"{"auto_config_url":null,"auto_detect":null,"proxy_enable":0,"proxy_override":null,"proxy_server":null}"#,
+        )
+        .expect("valid Windows snapshot fixture")
+    }
+    #[cfg(target_os = "linux")]
+    fn test_system_proxy_snapshot() -> SystemProxySnapshot {
+        serde_json::from_str(r#"{"desktop":"Kde","gnome":null,"kde":null}"#)
+            .expect("valid Linux snapshot fixture")
+    }
+    #[cfg(target_os = "macos")]
+    fn test_system_proxy_snapshot() -> SystemProxySnapshot {
+        serde_json::from_str(r#"{"services":[]}"#).expect("valid macOS snapshot fixture")
+    }
 
     fn empty_state() -> (AppState, std::path::PathBuf) {
         let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
@@ -1262,6 +1739,717 @@ mod tests {
                 "the collector must finish through the channel-close drain, not an abort"
             );
 
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    // --- P1-1: enable orchestration failure injection -----------------------
+
+    struct FakeEnableBackend {
+        snapshot: SystemProxySnapshot,
+        capture_error: Option<String>,
+        persist_error: Option<String>,
+        apply_result: Option<Result<(), SystemProxyApplyFailure>>,
+        restore_results: RefCell<Vec<Result<(), String>>>,
+        clear_result: Option<Result<(), String>>,
+        calls: RefCell<Vec<&'static str>>,
+    }
+
+    impl FakeEnableBackend {
+        fn new() -> Self {
+            Self {
+                snapshot: test_system_proxy_snapshot(),
+                capture_error: None,
+                persist_error: None,
+                apply_result: None,
+                restore_results: RefCell::new(Vec::new()),
+                clear_result: None,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl EnableSystemProxyBackend for FakeEnableBackend {
+        fn capture_snapshot(&self) -> Result<SystemProxySnapshot, String> {
+            self.calls.borrow_mut().push("capture");
+            match &self.capture_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(self.snapshot.clone()),
+            }
+        }
+
+        fn persist_pending_snapshot(
+            &self,
+            _workspace_id: Option<&str>,
+            _snapshot: &SystemProxySnapshot,
+        ) -> Result<(), String> {
+            self.calls.borrow_mut().push("persist");
+            match &self.persist_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        }
+
+        fn apply_settings(
+            &self,
+            _settings: &SystemProxySettings,
+            _snapshot: &SystemProxySnapshot,
+        ) -> Result<(), SystemProxyApplyFailure> {
+            self.calls.borrow_mut().push("apply");
+            self.apply_result.clone().unwrap_or(Ok(()))
+        }
+
+        fn restore_snapshot(&self, _snapshot: &SystemProxySnapshot) -> Result<(), String> {
+            self.calls.borrow_mut().push("restore");
+            let mut results = self.restore_results.borrow_mut();
+            if results.is_empty() {
+                Ok(())
+            } else {
+                results.remove(0)
+            }
+        }
+
+        fn clear_pending_snapshot(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("clear");
+            self.clear_result.clone().unwrap_or(Ok(()))
+        }
+    }
+
+    #[test]
+    fn enable_attempt_apply_failure_with_successful_rollback_clears_pending() {
+        let mut backend = FakeEnableBackend::new();
+        backend.apply_result = Some(Err(SystemProxyApplyFailure::apply_failed("apply boom")));
+
+        let outcome = enable_system_proxy_attempt(
+            &backend,
+            &SystemProxySettings::localhost(8888),
+            Some("default"),
+        );
+
+        match outcome {
+            EnableSystemProxyAttemptOutcome::RolledBack { error } => {
+                assert!(error.contains("apply boom"), "{error}");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(
+            backend.calls(),
+            vec!["capture", "persist", "apply", "clear"],
+            "a successful rollback must clear the pending snapshot without retrying restore"
+        );
+    }
+
+    #[test]
+    fn enable_attempt_rollback_retry_success_clears_pending() {
+        let mut backend = FakeEnableBackend::new();
+        backend.apply_result = Some(Err(SystemProxyApplyFailure::apply_and_rollback_failed(
+            "apply boom",
+            "first rollback boom",
+        )));
+        backend.restore_results = RefCell::new(vec![Ok(())]);
+
+        let outcome =
+            enable_system_proxy_attempt(&backend, &SystemProxySettings::localhost(8888), None);
+
+        match outcome {
+            EnableSystemProxyAttemptOutcome::RolledBack { error } => {
+                assert!(error.contains("apply boom"), "{error}");
+                assert!(error.contains("retry restored"), "{error}");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(
+            backend.calls(),
+            vec!["capture", "persist", "apply", "restore", "clear"],
+            "a successful rollback retry must also clear the pending snapshot"
+        );
+    }
+
+    #[test]
+    fn enable_attempt_restore_failure_keeps_pending_snapshot_for_recovery() {
+        let mut backend = FakeEnableBackend::new();
+        backend.apply_result = Some(Err(SystemProxyApplyFailure::apply_and_rollback_failed(
+            "apply boom",
+            "first rollback boom",
+        )));
+        backend.restore_results = RefCell::new(vec![Err("retry boom".to_string())]);
+
+        let outcome =
+            enable_system_proxy_attempt(&backend, &SystemProxySettings::localhost(8888), None);
+
+        match outcome {
+            EnableSystemProxyAttemptOutcome::RecoveryRequired { error, snapshot } => {
+                assert!(error.contains("apply boom"), "{error}");
+                assert!(error.contains("first rollback boom"), "{error}");
+                assert!(error.contains("retry boom"), "{error}");
+                assert_eq!(
+                    serde_json::to_value(&snapshot).unwrap(),
+                    serde_json::to_value(test_system_proxy_snapshot()).unwrap()
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(
+            backend.calls(),
+            vec!["capture", "persist", "apply", "restore"],
+            "a failed rollback retry must keep (not clear) the pending snapshot"
+        );
+    }
+
+    #[test]
+    fn enable_attempt_pending_clear_failure_is_surfaced() {
+        let mut backend = FakeEnableBackend::new();
+        backend.apply_result = Some(Err(SystemProxyApplyFailure::apply_failed("apply boom")));
+        backend.clear_result = Some(Err("clear boom".to_string()));
+
+        let outcome =
+            enable_system_proxy_attempt(&backend, &SystemProxySettings::localhost(8888), None);
+
+        match outcome {
+            EnableSystemProxyAttemptOutcome::RolledBackPendingClearFailed {
+                error,
+                clear_error,
+            } => {
+                assert_eq!(error, "apply boom");
+                assert_eq!(clear_error, "clear boom");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(
+            backend.calls(),
+            vec!["capture", "persist", "apply", "clear"]
+        );
+    }
+
+    #[test]
+    fn enable_attempt_capture_or_persist_failure_aborts_before_apply() {
+        let mut capture_backend = FakeEnableBackend::new();
+        capture_backend.capture_error = Some("capture boom".to_string());
+        let outcome = enable_system_proxy_attempt(
+            &capture_backend,
+            &SystemProxySettings::localhost(8888),
+            None,
+        );
+        assert!(matches!(
+            outcome,
+            EnableSystemProxyAttemptOutcome::Aborted { ref error } if error.contains("capture boom")
+        ));
+        assert_eq!(capture_backend.calls(), vec!["capture"]);
+
+        let mut persist_backend = FakeEnableBackend::new();
+        persist_backend.persist_error = Some("persist boom".to_string());
+        let outcome = enable_system_proxy_attempt(
+            &persist_backend,
+            &SystemProxySettings::localhost(8888),
+            None,
+        );
+        assert!(matches!(
+            outcome,
+            EnableSystemProxyAttemptOutcome::Aborted { ref error } if error.contains("persist boom")
+        ));
+        assert_eq!(
+            persist_backend.calls(),
+            vec!["capture", "persist"],
+            "apply must not run when the recovery snapshot could not be persisted"
+        );
+    }
+
+    #[test]
+    fn enable_attempt_success_keeps_pending_snapshot() {
+        let mut backend = FakeEnableBackend::new();
+        backend.apply_result = Some(Ok(()));
+        let outcome =
+            enable_system_proxy_attempt(&backend, &SystemProxySettings::localhost(8888), None);
+        assert!(matches!(
+            outcome,
+            EnableSystemProxyAttemptOutcome::Applied(_)
+        ));
+        assert_eq!(
+            backend.calls(),
+            vec!["capture", "persist", "apply"],
+            "a successful apply must keep the pending snapshot until disable/exit"
+        );
+    }
+
+    #[test]
+    fn enable_outcome_apply_rollback_success_leaves_state_disabled_without_snapshot() {
+        let (state, body_store_dir) = empty_state();
+        let state = Arc::new(state);
+
+        let error = apply_enable_attempt_outcome(
+            &state,
+            EnableSystemProxyAttemptOutcome::RolledBack {
+                error: "apply boom".to_string(),
+            },
+        )
+        .expect_err("failed enable must stay an error");
+
+        assert!(error.contains("apply boom"), "{error}");
+        assert!(!state.read_status().system_proxy_enabled);
+        assert!(!state.has_system_proxy_snapshot());
+        assert!(state.read_status().system_proxy_recovery_warning.is_none());
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    #[test]
+    fn enable_outcome_restore_failure_keeps_snapshot_and_recovery_warning() {
+        let (state, body_store_dir) = empty_state();
+        let state = Arc::new(state);
+
+        let error = apply_enable_attempt_outcome(
+            &state,
+            EnableSystemProxyAttemptOutcome::RecoveryRequired {
+                error: "apply boom; rollback failed".to_string(),
+                snapshot: test_system_proxy_snapshot(),
+            },
+        )
+        .expect_err("unrecoverable enable must stay an error");
+
+        assert!(error.contains("rollback failed"), "{error}");
+        assert!(
+            state.read_status().system_proxy_enabled,
+            "a half-applied proxy must be reported enabled so disable/exit retries restore"
+        );
+        assert!(state.has_system_proxy_snapshot());
+        let warning = state
+            .read_status()
+            .system_proxy_recovery_warning
+            .expect("recovery warning must be explicit");
+        assert!(warning.contains("retried"), "{warning}");
+        assert!(warning.contains("rollback failed"), "{warning}");
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    #[test]
+    fn enable_outcome_pending_clear_failure_sets_warning_without_enabling() {
+        let (state, body_store_dir) = empty_state();
+        let state = Arc::new(state);
+
+        let error = apply_enable_attempt_outcome(
+            &state,
+            EnableSystemProxyAttemptOutcome::RolledBackPendingClearFailed {
+                error: "apply boom".to_string(),
+                clear_error: "clear boom".to_string(),
+            },
+        )
+        .expect_err("failed enable must stay an error");
+
+        assert!(error.contains("could not be cleared"), "{error}");
+        assert!(!state.read_status().system_proxy_enabled);
+        assert!(!state.has_system_proxy_snapshot());
+        let warning = state
+            .read_status()
+            .system_proxy_recovery_warning
+            .expect("stale pending snapshot must raise a recovery warning");
+        assert!(warning.contains("could not be cleared"), "{warning}");
+        assert!(warning.contains("restarting"), "{warning}");
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    // --- P1-1/0-A: shutdown cleanup lifecycle locks -------------------------
+
+    #[test]
+    fn shutdown_cleanup_waits_for_proxy_op_lock_before_taking_system_lock() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            let proxy_guard = state.proxy_op_lock().lock().await;
+
+            let (done_tx, mut done_rx) =
+                tokio::sync::oneshot::channel::<ShutdownSystemProxyOutcome>();
+            let cleanup_state = Arc::clone(&state);
+            let cleanup_task = tauri::async_runtime::spawn(async move {
+                let outcome = run_proxy_shutdown_cleanup(
+                    cleanup_state,
+                    "default".to_string(),
+                    |_| Ok(()),
+                    || Ok(()),
+                )
+                .await;
+                let _ = done_tx.send(outcome);
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            assert!(
+                done_rx.try_recv().is_err(),
+                "shutdown cleanup must wait for an in-flight proxy lifecycle operation"
+            );
+            assert!(
+                state.system_proxy_op_lock().try_lock().is_ok(),
+                "shutdown cleanup must not take system_proxy_op_lock before proxy_op_lock"
+            );
+
+            drop(proxy_guard);
+            let outcome = done_rx
+                .await
+                .expect("cleanup should finish after lock release");
+            assert_eq!(outcome, ShutdownSystemProxyOutcome::NotNeeded);
+            cleanup_task.await.expect("cleanup task should not panic");
+            assert!(
+                state.system_proxy_op_lock().try_lock().is_ok(),
+                "shutdown cleanup must release both lifecycle locks"
+            );
+
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn shutdown_cleanup_serializes_with_enable_while_waiting_for_system_lock() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            // Park cleanup between its two locks: it owns proxy_op_lock and
+            // waits for system_proxy_op_lock (held here by the test).
+            let system_guard = state.system_proxy_op_lock().lock().await;
+
+            let (cleanup_done_tx, mut cleanup_done_rx) =
+                tokio::sync::oneshot::channel::<ShutdownSystemProxyOutcome>();
+            let cleanup_state = Arc::clone(&state);
+            let cleanup_task = tauri::async_runtime::spawn(async move {
+                let outcome = run_proxy_shutdown_cleanup(
+                    cleanup_state,
+                    "default".to_string(),
+                    |_| Ok(()),
+                    || Ok(()),
+                )
+                .await;
+                let _ = cleanup_done_tx.send(outcome);
+            });
+            assert!(
+                wait_until_proxy_op_lock_is_held(&state).await,
+                "cleanup must hold proxy_op_lock while waiting for system_proxy_op_lock"
+            );
+
+            let (enable_started_tx, enable_started_rx) = tokio::sync::oneshot::channel::<()>();
+            let (enable_done_tx, mut enable_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let enable_state = Arc::clone(&state);
+            let enable_task = tauri::async_runtime::spawn(async move {
+                let _ = enable_started_tx.send(());
+                let result = enable_system_proxy_impl(enable_state).await;
+                let _ = enable_done_tx.send(());
+                result
+            });
+            enable_started_rx.await.expect("enable task should start");
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            assert!(
+                enable_done_rx.try_recv().is_err(),
+                "enable must not run while exit cleanup holds the lifecycle locks"
+            );
+            assert!(
+                cleanup_done_rx.try_recv().is_err(),
+                "cleanup must still be waiting for system_proxy_op_lock"
+            );
+
+            drop(system_guard);
+            let cleanup_outcome = cleanup_done_rx
+                .await
+                .expect("cleanup should finish after system lock release");
+            assert_eq!(cleanup_outcome, ShutdownSystemProxyOutcome::NotNeeded);
+            cleanup_task.await.expect("cleanup task should not panic");
+
+            let enable_error = enable_task
+                .await
+                .expect("enable task should not panic")
+                .expect_err("proxy is not running, so enable must fail after cleanup");
+            assert!(
+                enable_error.contains(ERR_PROXY_NOT_RUNNING),
+                "unexpected enable error: {enable_error}"
+            );
+
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn shutdown_cleanup_restores_snapshot_and_reports_restored() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            state.store_system_proxy_snapshot(test_system_proxy_snapshot());
+            state.set_system_proxy_enabled(true);
+
+            let restore_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let restore_calls_for_callback = Arc::clone(&restore_calls);
+            let outcome = run_proxy_shutdown_cleanup(
+                Arc::clone(&state),
+                "default".to_string(),
+                move |_| {
+                    restore_calls_for_callback.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .await;
+
+            assert_eq!(outcome, ShutdownSystemProxyOutcome::Restored);
+            assert_eq!(restore_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(!state.read_status().system_proxy_enabled);
+            assert!(!state.has_system_proxy_snapshot());
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn shutdown_cleanup_restore_failure_keeps_snapshot_for_retry() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            state.store_system_proxy_snapshot(test_system_proxy_snapshot());
+            state.set_system_proxy_enabled(true);
+
+            let outcome = run_proxy_shutdown_cleanup(
+                Arc::clone(&state),
+                "default".to_string(),
+                |_| Err("restore boom".to_string()),
+                || panic!("clear must not run when restore failed"),
+            )
+            .await;
+
+            assert_eq!(outcome, ShutdownSystemProxyOutcome::RestoreFailed);
+            assert!(
+                state.has_system_proxy_snapshot(),
+                "failed restore must retain the snapshot for the next retry"
+            );
+            assert!(state.read_status().system_proxy_enabled);
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn shutdown_cleanup_reports_missing_snapshot_when_flag_still_enabled() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            state.set_system_proxy_enabled(true);
+
+            let outcome = run_proxy_shutdown_cleanup(
+                Arc::clone(&state),
+                "default".to_string(),
+                |_| panic!("there is no snapshot to restore"),
+                || Ok(()),
+            )
+            .await;
+
+            assert_eq!(outcome, ShutdownSystemProxyOutcome::SnapshotMissing);
+            assert!(!state.read_status().system_proxy_enabled);
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn disable_pending_clear_failure_sets_warning_after_disabled_state() {
+        let (state, body_store_dir) = empty_state();
+        let state = Arc::new(state);
+        state.set_system_proxy_recovery_warning(Some("older warning".to_string()));
+
+        let status = finalize_disable_status(&state, false, Some("clear boom"));
+
+        assert!(!status.system_proxy_enabled);
+        let warning = status
+            .system_proxy_recovery_warning
+            .expect("pending clear failure must leave an explicit recovery warning");
+        assert!(warning.contains("could not be cleared"), "{warning}");
+        assert!(warning.contains("clear boom"), "{warning}");
+        assert!(warning.contains("restarting"), "{warning}");
+        assert_eq!(
+            state
+                .read_status()
+                .system_proxy_recovery_warning
+                .as_deref(),
+            Some(warning.as_str()),
+            "the warning must be applied after set_system_proxy_enabled(false) clears older warnings"
+        );
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    #[test]
+    fn disable_persist_and_pending_clear_failures_combine_warnings() {
+        let (state, body_store_dir) = empty_state();
+        let state = Arc::new(state);
+
+        let status = finalize_disable_status(&state, true, Some("clear boom"));
+
+        let warning = status
+            .system_proxy_recovery_warning
+            .expect("both degraded paths need a warning");
+        assert!(
+            warning.contains("preference could not be saved"),
+            "{warning}"
+        );
+        assert!(warning.contains("could not be cleared"), "{warning}");
+        assert!(warning.contains("clear boom"), "{warning}");
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    #[test]
+    fn disable_success_clears_stale_recovery_warning() {
+        let (state, body_store_dir) = empty_state();
+        let state = Arc::new(state);
+        state.set_system_proxy_recovery_warning(Some("older warning".to_string()));
+
+        let status = finalize_disable_status(&state, false, None);
+
+        assert!(!status.system_proxy_enabled);
+        assert!(status.system_proxy_recovery_warning.is_none());
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    #[test]
+    fn stop_proxy_status_passes_through_pending_clear_recovery_warning() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            let warning = pending_recovery_clear_warning("clear boom");
+            state.set_system_proxy_recovery_warning(Some(warning.clone()));
+
+            let status = stop_proxy_impl(
+                StopProxyInput {
+                    workspace_id: "default".to_string(),
+                },
+                state,
+            )
+            .await
+            .expect("stop_proxy without an enabled system proxy should still succeed");
+
+            assert!(!status.system_proxy_enabled);
+            assert_eq!(
+                status.system_proxy_recovery_warning.as_deref(),
+                Some(warning.as_str()),
+                "stop_proxy's BootstrapStatus must surface the warning set by disable/clear cleanup"
+            );
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn shutdown_cleanup_pending_clear_failure_sets_warning_and_reports_outcome() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            state.store_system_proxy_snapshot(test_system_proxy_snapshot());
+            state.set_system_proxy_enabled(true);
+
+            let outcome = run_proxy_shutdown_cleanup(
+                Arc::clone(&state),
+                "default".to_string(),
+                |_| Ok(()),
+                || Err("clear boom".to_string()),
+            )
+            .await;
+
+            assert_eq!(
+                outcome,
+                ShutdownSystemProxyOutcome::RestoredPendingClearFailed
+            );
+            assert!(!state.read_status().system_proxy_enabled);
+            assert!(!state.has_system_proxy_snapshot());
+            let warning = state
+                .read_status()
+                .system_proxy_recovery_warning
+                .expect("pending clear failure must set an explicit recovery warning");
+            assert!(warning.contains("could not be cleared"), "{warning}");
+            assert!(warning.contains("clear boom"), "{warning}");
+            assert!(warning.contains("restarting"), "{warning}");
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn shutdown_cleanup_times_out_on_held_proxy_lock_and_still_restores_snapshot() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            state.store_system_proxy_snapshot(test_system_proxy_snapshot());
+            state.set_system_proxy_enabled(true);
+
+            // Model an in-flight enable/stop that hung while holding both
+            // lifecycle locks. Exit cleanup must not wait forever.
+            let proxy_guard = state.proxy_op_lock().lock().await;
+            let system_guard = state.system_proxy_op_lock().lock().await;
+
+            let restore_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let restore_calls_for_callback = Arc::clone(&restore_calls);
+            let started = std::time::Instant::now();
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                run_proxy_shutdown_cleanup_with_timeout(
+                    Arc::clone(&state),
+                    "default".to_string(),
+                    move |_| {
+                        restore_calls_for_callback
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
+                    || Ok(()),
+                    std::time::Duration::from_millis(50),
+                ),
+            )
+            .await
+            .expect("exit cleanup must return within its bounded lock wait");
+
+            assert_eq!(outcome, ShutdownSystemProxyOutcome::Restored);
+            assert_eq!(
+                restore_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "timed-out lock wait must still attempt the exit restore"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "exit cleanup must be bounded when proxy_op_lock is held"
+            );
+            assert!(!state.read_status().system_proxy_enabled);
+            assert!(!state.has_system_proxy_snapshot());
+
+            drop(system_guard);
+            drop(proxy_guard);
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn shutdown_cleanup_times_out_on_held_system_lock_and_releases_proxy_lock() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            state.store_system_proxy_snapshot(test_system_proxy_snapshot());
+            state.set_system_proxy_enabled(true);
+
+            // A standalone disable (or a hung enable) holds only the system
+            // lock. Cleanup acquires proxy_op_lock first, then times out on the
+            // system lock without blocking forever or re-acquiring in reverse.
+            let system_guard = state.system_proxy_op_lock().lock().await;
+            let started = std::time::Instant::now();
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                run_proxy_shutdown_cleanup_with_timeout(
+                    Arc::clone(&state),
+                    "default".to_string(),
+                    |_| Ok(()),
+                    || Ok(()),
+                    std::time::Duration::from_millis(50),
+                ),
+            )
+            .await
+            .expect("exit cleanup must return within its bounded lock wait");
+
+            assert_eq!(outcome, ShutdownSystemProxyOutcome::Restored);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "exit cleanup must be bounded when system_proxy_op_lock is held"
+            );
+            assert!(
+                state.proxy_op_lock().try_lock().is_ok(),
+                "the proxy_op_lock guard acquired before the timeout must be released"
+            );
+            assert!(!state.read_status().system_proxy_enabled);
+            assert!(!state.has_system_proxy_snapshot());
+
+            drop(system_guard);
             let _ = std::fs::remove_dir_all(body_store_dir);
         });
     }

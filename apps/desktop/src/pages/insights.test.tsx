@@ -1,10 +1,11 @@
 import type { SessionSummary } from "@aiproxy/shared-types";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AppProviders } from "@/app/providers/AppProviders";
 import { useInsightsFilterStore } from "@/features/insights/insights-filter.store";
 import { useSessionContainerFilterStore } from "@/features/sessions/session-container.store";
+import { invokeGetInsights } from "@/services/commands/sessions";
 
 import { InsightsPage } from "./insights";
 
@@ -169,5 +170,51 @@ describe("InsightsPage host filters", () => {
         },
       },
     });
+  });
+
+  it("shows the empty state immediately after the active sessions are cleared", async () => {
+    vi.mocked(invokeGetInsights).mockResolvedValueOnce({
+      totalRequests: 2,
+      totalErrors: 0,
+      errorRate: 0,
+      avgDurationMs: 100,
+      p50DurationMs: 100,
+      p95DurationMs: 150,
+      p99DurationMs: 150,
+      totalBytes: 256,
+      byHost: [
+        {
+          host: "stale-backend.example.com",
+          requestCount: 1,
+          errorCount: 0,
+          avgDurationMs: 100,
+          p95DurationMs: 100,
+          totalBytes: 128,
+        },
+        {
+          host: "other-backend.example.com",
+          requestCount: 1,
+          errorCount: 0,
+          avgDurationMs: 100,
+          p95DurationMs: 100,
+          totalBytes: 128,
+        },
+      ],
+      byStatusCode: [{ statusCode: 200, count: 2 }],
+      byMethod: [{ method: "GET", count: 2 }],
+      slowRequests: [],
+      largestRequests: [],
+    });
+    renderInsights();
+
+    expect(await screen.findByText("stale-backend.example.com")).toBeInTheDocument();
+
+    act(() => {
+      useSessionContainerFilterStore.getState().clearSessions();
+    });
+
+    expect(await screen.findByText("No session data available")).toBeInTheDocument();
+    expect(screen.queryByText("stale-backend.example.com")).not.toBeInTheDocument();
+    expect(screen.queryByText("Total Requests")).not.toBeInTheDocument();
   });
 });

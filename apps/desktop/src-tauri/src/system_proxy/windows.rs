@@ -1,4 +1,4 @@
-use super::SystemProxySettings;
+use super::{SystemProxyApplyFailure, SystemProxySettings};
 use serde::{Deserialize, Serialize};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Networking::WinInet::{
@@ -46,13 +46,14 @@ pub fn capture_system_proxy_snapshot() -> Result<WindowsSystemProxySnapshot, Str
 pub fn apply_system_proxy_settings(settings: &SystemProxySettings) -> Result<(), String> {
     let snapshot = capture_system_proxy_snapshot()?;
     apply_system_proxy_settings_with_pre_snapshot(settings, snapshot)
+        .map_err(|failure| failure.to_string())
 }
 
 pub fn apply_system_proxy_settings_with_pre_snapshot(
     settings: &SystemProxySettings,
     snapshot: WindowsSystemProxySnapshot,
-) -> Result<(), String> {
-    let key = open_settings_key()?;
+) -> Result<(), SystemProxyApplyFailure> {
+    let key = open_settings_key().map_err(SystemProxyApplyFailure::apply_failed)?;
     let endpoint = settings.endpoint();
 
     // H9: write the server/override/AutoConfigURL/AutoDetect values BEFORE the
@@ -92,10 +93,9 @@ pub fn apply_system_proxy_settings_with_pre_snapshot(
         // Best-effort rollback to the pre-apply snapshot; if rollback also
         // fails, surface both errors so the user knows the registry may be in
         // a transient state and can repair manually.
-        let rollback_error = restore_system_proxy(&snapshot).err();
-        return Err(match rollback_error {
-            Some(rollback) => format!("{error}; rollback also failed: {rollback}"),
-            None => error,
+        return Err(match restore_system_proxy(&snapshot) {
+            Ok(()) => SystemProxyApplyFailure::apply_failed(error),
+            Err(rollback) => SystemProxyApplyFailure::apply_and_rollback_failed(error, rollback),
         });
     }
 

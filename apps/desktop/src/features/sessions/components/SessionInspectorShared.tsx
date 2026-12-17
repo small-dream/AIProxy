@@ -34,6 +34,7 @@ import {
 import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 
 import { useI18n } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import { getSelectionHighlightColor, getSyntaxColors } from "@/themes/app-theme";
 import { appFontCssVars, defaultAppFontSize } from "@/themes/fonts";
 import {
@@ -547,8 +548,11 @@ export function EllipsizedCell({
   }, [text]);
 
   const handleCopy = useCallback(() => {
-    void navigator.clipboard?.writeText(text);
-  }, [text]);
+    void copyText(text, {
+      successMessage: t("contextMenu.copiedToClipboard"),
+      failureMessage: t("contextMenu.copyFailed"),
+    });
+  }, [t, text]);
 
   return (
     <>
@@ -1217,10 +1221,13 @@ export function SearchableCodeBlock({
   const copyContextText = useCallback(
     async (text: string | undefined) => {
       if (!text) return;
-      await navigator.clipboard?.writeText(text);
+      await copyText(text, {
+        successMessage: t("contextMenu.copiedToClipboard"),
+        failureMessage: t("contextMenu.copyFailed"),
+      });
       closeContextMenu(true);
     },
-    [closeContextMenu],
+    [closeContextMenu, t],
   );
 
   const handleCopySelection = useCallback(

@@ -5,7 +5,15 @@ import { Snackbar, Stack } from "@mui/material";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
 import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useLocation, useNavigate, useOutletContext } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 
@@ -64,9 +72,18 @@ import {
   FOCUSED_HOSTS_STORAGE_KEY,
 } from "@/features/sessions/use-session-explorer-layout";
 import { SESSIONS_QUERY_KEY, useSessions } from "@/features/sessions/use-sessions";
-import { removeSessionSummaries } from "@/features/sessions/session-cache.helpers";
+import {
+  beginSessionsListInvalidation,
+  filterSessionsListTombstones,
+  getSessionsListGeneration,
+  getSessionsSnapshotGeneration,
+  invalidateInsightsCache,
+  removeSessionSummaries,
+  subscribeSessionsListGeneration,
+} from "@/features/sessions/session-cache.helpers";
 import { useEncryptedTunnels } from "@/features/sessions/use-encrypted-tunnels";
 import { useI18n } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import {
   deleteSessions,
   deleteSessionsExcept,
@@ -391,15 +408,71 @@ export function SessionsPage() {
   //    skip the backend list entirely.
   // When the cache was not filled by a fetch after this page mounted, ask for one
   // once; a genuinely fetched list then seeds normally.
+  const listGeneration = useSyncExternalStore(
+    subscribeSessionsListGeneration,
+    getSessionsListGeneration,
+    getSessionsListGeneration,
+  );
   const refetchSessionsRequestedRef = useRef(false);
+  // Stale retries are allowed once per list generation (not once per mount):
+  // another clear/delete/import advances the generation and triggers a fresh
+  // retry; a failed retry clears the latch so a later recovery can try again;
+  // seeding a current snapshot resets it.
+  const staleRetryGenerationRef = useRef<number | null>(null);
+  const pageMountedGenerationRef = useRef(listGeneration);
 
   useEffect(() => {
-    if (areSessionsLoading || areSessionsFetching || sessionsError) {
+    if (sessionsError) {
+      // A failed list request (including a stale-snapshot retry) must not
+      // leave the retry latch closed; a later recovery can try again.
+      staleRetryGenerationRef.current = null;
+      return;
+    }
+    if (areSessionsLoading || areSessionsFetching) {
       return;
     }
     if (useSessionContainerStore.getState().hydrated) {
       return;
     }
+
+    // An array marked with an older generation is definitely stale. Unmarked
+    // arrays come from event handlers/query-cache writes; they are current only
+    // when the page has not observed a destructive generation change since it
+    // mounted (empty post-clear lists are always safe to seed). A fresh
+    // equal-content response may reuse an older array reference under
+    // structural sharing; getSessionsSnapshotGeneration resolves that to the
+    // current generation when its content matches the latest accepted snapshot.
+    const snapshotGeneration = getSessionsSnapshotGeneration(runtimeSessions);
+    const snapshotIsCurrent =
+      snapshotGeneration !== undefined
+        ? snapshotGeneration === listGeneration
+        : listGeneration === pageMountedGenerationRef.current || runtimeSessions.length === 0;
+    if (!snapshotIsCurrent) {
+      // A list snapshot accepted before a clear/delete/import must never seed
+      // the store again. Ask for one fresh authoritative list instead of
+      // latching stale rows back into Zustand.
+      if (staleRetryGenerationRef.current !== listGeneration) {
+        staleRetryGenerationRef.current = listGeneration;
+        const retry = refetchSessions();
+        if (retry && typeof retry.then === "function") {
+          void retry.then(
+            (result) => {
+              const resultError = (result as { error?: unknown } | undefined)?.error;
+              if (resultError && staleRetryGenerationRef.current === listGeneration) {
+                staleRetryGenerationRef.current = null;
+              }
+            },
+            () => {
+              if (staleRetryGenerationRef.current === listGeneration) {
+                staleRetryGenerationRef.current = null;
+              }
+            },
+          );
+        }
+      }
+      return;
+    }
+    staleRetryGenerationRef.current = null;
 
     if (!sessionsFetchedAfterMount) {
       if (!refetchSessionsRequestedRef.current) {
@@ -411,15 +484,21 @@ export function SessionsPage() {
 
     // Keep sessions that arrived through events between the fetch and this seed:
     // the snapshot cannot contain a capture that completed after it was taken.
-    const knownIds = new Set(runtimeSessions.map((session) => session.id));
-    const storeOnlySessions = Object.values(
-      useSessionContainerStore.getState().sessionSummaryById,
-    ).filter((session) => !knownIds.has(session.id));
+    // Eviction tombstones recorded after this render must also stay out of the
+    // store even if the rendered snapshot predates them.
+    const seedableRuntimeSessions = filterSessionsListTombstones(runtimeSessions);
+    const knownIds = new Set(seedableRuntimeSessions.map((session) => session.id));
+    const storeOnlySessions = filterSessionsListTombstones(
+      Object.values(useSessionContainerStore.getState().sessionSummaryById).filter(
+        (session) => !knownIds.has(session.id),
+      ),
+    );
 
-    seedSessions([...runtimeSessions, ...storeOnlySessions]);
+    seedSessions([...seedableRuntimeSessions, ...storeOnlySessions]);
   }, [
     areSessionsFetching,
     areSessionsLoading,
+    listGeneration,
     refetchSessions,
     runtimeSessions,
     seedSessions,
@@ -619,13 +698,11 @@ export function SessionsPage() {
 
   const handleCopyEncryptedHost = useCallback(
     (host: string) => {
-      void navigator.clipboard
-        ?.writeText(host)
-        .then(() => showSnackbar(t("contextMenu.copiedToClipboard")))
-        .catch((error: unknown) => {
-          logDevWarn("ui.sessions", "context_menu_copy_failed", { error: String(error) });
-          showSnackbar(t("contextMenu.copyFailed"));
-        });
+      void copyText(host, {
+        successMessage: t("contextMenu.copiedToClipboard"),
+        failureMessage: t("contextMenu.copyFailed"),
+        notify: (message) => showSnackbar(message),
+      });
     },
     [showSnackbar, t],
   );
@@ -662,6 +739,7 @@ export function SessionsPage() {
     queryClient,
     visibleSessions,
     onImportComplete: (details) => {
+      clearMultiSelection();
       for (const d of details) {
         useSessionContainerStore.getState().upsertSummary(d.summary);
       }
@@ -690,6 +768,7 @@ export function SessionsPage() {
           removeSessionSummaries(current, importedIdsToRemove),
         );
       };
+      beginSessionsListInvalidation(queryClient);
       try {
         await deleteSessionsExcept(session.id);
       } catch (error) {
@@ -702,11 +781,13 @@ export function SessionsPage() {
         // still prune renderer-only imports from the container store and the
         // sessions query cache; the service already removed their detail map.
         if (coerceAppError(error).details?.sessionsDeleted === true) {
+          invalidateInsightsCache(queryClient);
           pruneImportedFromUi();
         }
         showSnackbar(t("sessionsPage.clearOthersFailed"));
         return;
       }
+      invalidateInsightsCache(queryClient);
       if (!isTauriRuntime()) {
         // No backend events outside the Tauri runtime; remove locally.
         clearOtherSessions(session.id);
@@ -775,6 +856,7 @@ export function SessionsPage() {
     }
 
     const ids = selectedMultiSessions.map((session) => session.id);
+    beginSessionsListInvalidation(queryClient);
     try {
       await deleteSessions(ids);
     } catch (error) {
@@ -786,6 +868,7 @@ export function SessionsPage() {
       return;
     }
 
+    invalidateInsightsCache(queryClient);
     if (!isTauriRuntime()) {
       // No backend events outside the Tauri runtime; remove locally.
       for (const id of ids) {
@@ -797,7 +880,14 @@ export function SessionsPage() {
     clearMultiSelection();
     setBatchDeleteConfirmOpen(false);
     showSnackbar(t("sessionsPage.batchDeleteDone", { count }));
-  }, [clearMultiSelection, removeSummaryFromStore, selectedMultiSessions, showSnackbar, t]);
+  }, [
+    clearMultiSelection,
+    queryClient,
+    removeSummaryFromStore,
+    selectedMultiSessions,
+    showSnackbar,
+    t,
+  ]);
 
   // ═══ save captured files (tree folder → directory) ══════════════
 

@@ -1,5 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { DEFAULT_PROXY_PORT, type ProxyStatus, type StartProxyInput } from "@aiproxy/shared-types";
+import {
+  coerceAppError,
+  DEFAULT_PROXY_PORT,
+  type ProxyStatus,
+  type StartProxyInput,
+} from "@aiproxy/shared-types";
 
 import {
   clearSessions,
@@ -10,6 +15,7 @@ import {
   stopProxy,
 } from "@/services/commands";
 import { logDevError, logDevInfo } from "@/services/logger/dev-logger";
+import { invalidateSessionsDerivedCaches } from "@/lib/session-cache";
 import { SESSIONS_QUERY_KEY } from "@/features/sessions/use-sessions";
 import { WORKSPACES_KEY } from "@/features/workspace-manager/use-workspaces";
 
@@ -134,12 +140,28 @@ export function useClearSessions() {
 
   return useMutation({
     mutationFn: clearSessions,
+    onMutate: () => {
+      // The backend mirrors a clear optimistically before SQLite commits, so
+      // reject pre-clear list snapshots and cached insights before the command
+      // starts. A late `list_sessions` response must not repopulate the cache
+      // or be seeded back into the store after the clear.
+      invalidateSessionsDerivedCaches(queryClient);
+    },
     onError: (error) => {
       logDevError("ui.sessions", "clear_sessions_mutation_failed", {
         error,
       });
+      // The database clear committed even though body cleanup reported an
+      // error; mirror the partial success so stale caches cannot survive if
+      // the backend event was delayed or missed.
+      if (coerceAppError(error).details?.sessionsCleared === true) {
+        invalidateSessionsDerivedCaches(queryClient);
+        queryClient.setQueryData(SESSIONS_QUERY_KEY, []);
+        queryClient.removeQueries({ queryKey: SESSION_DETAIL_QUERY_KEY });
+      }
     },
     onSuccess: () => {
+      invalidateSessionsDerivedCaches(queryClient);
       queryClient.setQueryData(SESSIONS_QUERY_KEY, []);
       queryClient.removeQueries({ queryKey: SESSION_DETAIL_QUERY_KEY });
       logDevInfo("ui.sessions", "clear_sessions_mutation_succeeded");

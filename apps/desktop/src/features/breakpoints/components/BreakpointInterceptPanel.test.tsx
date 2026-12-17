@@ -1,8 +1,9 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { BreakpointHit } from "@aiproxy/shared-types";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AppProviders } from "@/app/providers/AppProviders";
+import { useNotificationStore } from "@/services/notification.store";
 import { resolveBreakpoint } from "@/services/commands";
 
 import { useBreakpointStore } from "../breakpoint.store";
@@ -55,7 +56,59 @@ function renderPanel(hit: BreakpointHit = createHit()) {
 describe("BreakpointInterceptPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useNotificationStore.setState({ queue: [] });
     useBreakpointStore.setState({ activeHitId: null, pendingHits: [], rules: [] });
+  });
+
+  afterEach(() => {
+    // @ts-expect-error -- jsdom has no clipboard; undo the test stub.
+    delete navigator.clipboard;
+    useNotificationStore.setState({ queue: [] });
+  });
+
+  it("copies the request body and reports success only after the write resolves", async () => {
+    const hit = createHit({
+      requestBody: { inlineText: "copy this body", mimeType: "text/plain", sizeBytes: 15 },
+      requestHeaders: [{ name: "Content-Type", value: "text/plain" }],
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    renderPanel(hit);
+
+    fireEvent.click(screen.getAllByRole("tab", { name: "Body" })[0]!);
+    fireEvent.click(screen.getAllByRole("button", { name: "Copy body" })[0]!);
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("copy this body");
+    });
+    await waitFor(() => {
+      expect(useNotificationStore.getState().queue).toEqual([
+        { id: expect.any(String), message: "Copied to clipboard", severity: "success" },
+      ]);
+    });
+  });
+
+  it("reports a copy failure instead of success when the Clipboard API is missing", async () => {
+    const hit = createHit({
+      requestBody: { inlineText: "copy this body", mimeType: "text/plain", sizeBytes: 15 },
+      requestHeaders: [{ name: "Content-Type", value: "text/plain" }],
+    });
+    renderPanel(hit);
+
+    fireEvent.click(screen.getAllByRole("tab", { name: "Body" })[0]!);
+    fireEvent.click(screen.getAllByRole("button", { name: "Copy body" })[0]!);
+
+    await waitFor(() => {
+      expect(useNotificationStore.getState().queue).toEqual([
+        { id: expect.any(String), message: "Copy failed", severity: "error" },
+      ]);
+    });
+    expect(useNotificationStore.getState().queue).not.toContainEqual(
+      expect.objectContaining({ message: "Copied to clipboard" }),
+    );
   });
 
   it("renders the intercepted exchange as a compact workbench", () => {

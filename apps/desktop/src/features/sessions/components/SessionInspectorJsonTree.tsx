@@ -29,6 +29,7 @@ import {
 } from "react";
 
 import { useI18n } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import {
   buildContextMenuSlotProps,
   contextMenuItemTextProps,
@@ -97,7 +98,7 @@ export function SessionInspectorJsonTree({
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set(["root"]));
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [contextMenuState, setContextMenuState] = useState<JsonTreeContextMenuState | null>(null);
-  const [snackbarOpen, setSnackbarOpen] = useState(false);
+  const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
   const [nameColumnRatio, setNameColumnRatio] = useState(JSON_TREE_NAME_COLUMN_RATIO_DEFAULT);
   const [typeColumnRatio, setTypeColumnRatio] = useState(JSON_TREE_TYPE_COLUMN_RATIO_DEFAULT);
   const [viewportHeight, setViewportHeight] = useState(0);
@@ -116,7 +117,7 @@ export function SessionInspectorJsonTree({
     setExpandedPaths(new Set(["root"]));
     setSelectedPath(null);
     setContextMenuState(null);
-    setSnackbarOpen(false);
+    setSnackbarMessage(null);
   }, [value]);
 
   useEffect(() => {
@@ -141,24 +142,34 @@ export function SessionInspectorJsonTree({
   }, []);
 
   const handleCopyKey = useCallback(async () => {
-    if (!contextMenuState || !navigator.clipboard?.writeText) {
+    if (!contextMenuState) {
       return;
     }
 
-    await navigator.clipboard.writeText(contextMenuState.row.name ?? t("inspector.json.root"));
-    setSnackbarOpen(true);
-    setContextMenuState(null);
+    const copied = await copyText(contextMenuState.row.name ?? t("inspector.json.root"), {
+      successMessage: t("contextMenu.copiedToClipboard"),
+      failureMessage: t("contextMenu.copyFailed"),
+      notify: (message) => setSnackbarMessage(message),
+    });
+    if (copied) {
+      setContextMenuState(null);
+    }
   }, [contextMenuState, t]);
 
   const handleCopyValue = useCallback(async () => {
-    if (!contextMenuState || !navigator.clipboard?.writeText) {
+    if (!contextMenuState) {
       return;
     }
 
-    await navigator.clipboard.writeText(serializeJsonNode(contextMenuState.row.value));
-    setSnackbarOpen(true);
-    setContextMenuState(null);
-  }, [contextMenuState]);
+    const copied = await copyText(serializeJsonNode(contextMenuState.row.value), {
+      successMessage: t("contextMenu.copiedToClipboard"),
+      failureMessage: t("contextMenu.copyFailed"),
+      notify: (message) => setSnackbarMessage(message),
+    });
+    if (copied) {
+      setContextMenuState(null);
+    }
+  }, [contextMenuState, t]);
 
   const togglePath = useCallback((path: string) => {
     setExpandedPaths((currentPaths) => {
@@ -456,9 +467,9 @@ export function SessionInspectorJsonTree({
 
       <Snackbar
         autoHideDuration={1800}
-        message={t("contextMenu.copiedToClipboard")}
-        onClose={() => setSnackbarOpen(false)}
-        open={snackbarOpen}
+        message={snackbarMessage}
+        onClose={() => setSnackbarMessage(null)}
+        open={snackbarMessage !== null}
       />
     </Box>
   );

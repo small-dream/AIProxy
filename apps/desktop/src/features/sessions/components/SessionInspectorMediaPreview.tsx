@@ -22,6 +22,8 @@ import type { BodyReference, SessionDetail, SessionSummary } from "@aiproxy/shar
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "@/i18n";
 import { guessExtension } from "@/features/sessions/session-ui.helpers";
+import { copyText } from "@/lib/clipboard";
+import { logDevWarn } from "@/services/logger/dev-logger";
 import {
   buildContextMenuSlotProps,
   contextMenuItemTextProps,
@@ -134,8 +136,9 @@ export const SessionInspectorMediaPreview = function SessionInspectorMediaPrevie
       const blob = await response.blob();
       await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
       showSnackbar(t("contextMenu.copiedToClipboard"));
-    } catch {
-      showSnackbar(t("inspector.response.preview.loadFailed"));
+    } catch (error) {
+      logDevWarn("ui.sessions", "copy_image_failed", { error: String(error) });
+      showSnackbar(t("contextMenu.copyFailed"));
     }
   }, [closeContextMenu, dataUri, showSnackbar, t]);
 
@@ -187,8 +190,11 @@ export const SessionInspectorMediaPreview = function SessionInspectorMediaPrevie
 
   const handleCopyUrl = useCallback(async () => {
     closeContextMenu();
-    await navigator.clipboard.writeText(session.url);
-    showSnackbar(t("contextMenu.copiedToClipboard"));
+    await copyText(session.url, {
+      successMessage: t("contextMenu.copiedToClipboard"),
+      failureMessage: t("contextMenu.copyFailed"),
+      notify: (message) => showSnackbar(message),
+    });
   }, [closeContextMenu, session.url, showSnackbar, t]);
 
   const handleOpenInBrowser = useCallback(async () => {

@@ -3,7 +3,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useAppPreferencesStore } from "@/app/store/app-preferences.store";
 import { I18nProvider } from "@/i18n";
-import { InspectorKeyValueTable, SearchableCodeBlock } from "./SessionInspectorShared";
+import { useNotificationStore } from "@/services/notification.store";
+import {
+  EllipsizedCell,
+  InspectorKeyValueTable,
+  SearchableCodeBlock,
+} from "./SessionInspectorShared";
+
+vi.mock("@/services/logger/dev-logger", () => ({
+  logDevDebug: vi.fn(),
+  logDevInfo: vi.fn(),
+  logDevWarn: vi.fn(),
+  logDevError: vi.fn(),
+}));
 
 function createLargeCodeBlock() {
   return Array.from({ length: 400 }, (_value, index) => `line ${index} match`).join("\n");
@@ -114,6 +126,85 @@ describe("InspectorKeyValueTable", () => {
 
     expect(screen.getByText("伪标头")).toBeInTheDocument();
     expect(screen.queryByText("pseudo")).not.toBeInTheDocument();
+  });
+});
+
+describe("clipboard failure feedback", () => {
+  function removeClipboard() {
+    // @ts-expect-error -- jsdom has no clipboard; undo the test stub.
+    delete navigator.clipboard;
+  }
+
+  function stubClipboard(value: unknown) {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value,
+    });
+  }
+
+  afterEach(() => {
+    removeClipboard();
+    useNotificationStore.setState({ queue: [] });
+  });
+
+  it("reports a copy failure instead of success when the Clipboard API is missing", async () => {
+    removeClipboard();
+    useNotificationStore.setState({ queue: [] });
+    renderWithProviders(<EllipsizedCell text="copy me" />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+
+    await waitFor(() => {
+      expect(useNotificationStore.getState().queue).toEqual([
+        { id: expect.any(String), message: "Copy failed", severity: "error" },
+      ]);
+    });
+    expect(useNotificationStore.getState().queue).not.toContainEqual(
+      expect.objectContaining({ message: "Copied to clipboard" }),
+    );
+  });
+
+  it("reports success only after the clipboard write resolves", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    stubClipboard({ writeText });
+    useNotificationStore.setState({ queue: [] });
+    renderWithProviders(<EllipsizedCell text="copy me" />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("copy me");
+    });
+    await waitFor(() => {
+      expect(useNotificationStore.getState().queue).toEqual([
+        { id: expect.any(String), message: "Copied to clipboard", severity: "success" },
+      ]);
+    });
+  });
+
+  it("surfaces a rejected context-menu copy and still restores the selection", async () => {
+    stubClipboard({ writeText: vi.fn().mockRejectedValue(new Error("permission denied")) });
+    useNotificationStore.setState({ queue: [] });
+    const getSelectionSpy = mockWindowSelection("selected text to copy");
+    renderWithProviders(<SearchableCodeBlock code="selected text to copy" searchQuery="" />);
+
+    act(() => {
+      fireEvent.contextMenu(document.querySelector("pre")!, { clientX: 100, clientY: 100 });
+    });
+    act(() => {
+      fireEvent.click(screen.getByText("Copy"));
+    });
+
+    try {
+      await waitFor(() => {
+        expect(useNotificationStore.getState().queue).toEqual([
+          { id: expect.any(String), message: "Copy failed", severity: "error" },
+        ]);
+      });
+      expect(screen.queryByText("Copy")).not.toBeInTheDocument();
+    } finally {
+      getSelectionSpy.mockRestore();
+    }
   });
 });
 

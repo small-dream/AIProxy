@@ -1,4 +1,4 @@
-use super::SystemProxySettings;
+use super::{SystemProxyApplyFailure, SystemProxySettings};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
@@ -62,12 +62,13 @@ pub fn capture_system_proxy_snapshot() -> Result<MacosSystemProxySnapshot, Strin
 pub fn apply_system_proxy_settings(settings: &SystemProxySettings) -> Result<(), String> {
     let snapshot = capture_system_proxy_snapshot()?;
     apply_system_proxy_settings_with_pre_snapshot(settings, snapshot)
+        .map_err(|failure| failure.to_string())
 }
 
 pub fn apply_system_proxy_settings_with_pre_snapshot(
     settings: &SystemProxySettings,
     snapshot: MacosSystemProxySnapshot,
-) -> Result<(), String> {
+) -> Result<(), SystemProxyApplyFailure> {
     match apply_system_proxy_settings_with_snapshot(settings, &snapshot) {
         Ok(()) => {
             tracing::info!(
@@ -122,7 +123,7 @@ pub fn restore_system_proxy(snapshot: &MacosSystemProxySnapshot) -> Result<(), S
 fn apply_system_proxy_settings_with_snapshot(
     settings: &SystemProxySettings,
     snapshot: &MacosSystemProxySnapshot,
-) -> Result<(), String> {
+) -> Result<(), SystemProxyApplyFailure> {
     // M27: previously the first `?` on any service aborted the whole apply,
     // leaving the remaining services unmodified AND the failed service in a
     // half-applied state (PAC disabled, web proxy server set but not enabled,
@@ -150,9 +151,10 @@ fn apply_system_proxy_settings_with_snapshot(
     }
 
     // At least one service failed — roll back every service so we do not leave
-    // the system in a half-applied (multi-service) state. The rollback itself
-    // is best-effort; a rollback failure is logged and appended to the error
-    // message so the operator has the full picture.
+    // the system in a half-applied (multi-service) state. Rollback failures are
+    // collected separately so callers can tell "apply failed but OS restored"
+    // from "OS may still be half-applied and the recovery snapshot is needed".
+    let mut rollback_failures: Vec<String> = Vec::new();
     for service in &snapshot.services {
         if let Err(restore_error) = restore_service_proxy_settings(service) {
             tracing::error!(
@@ -162,17 +164,28 @@ fn apply_system_proxy_settings_with_snapshot(
                 error = %restore_error,
                 "apply_rollback_service_failed"
             );
-            failures.push(format!(
+            rollback_failures.push(format!(
                 "rollback {}: {restore_error}",
                 service.service_name
             ));
         }
     }
 
-    Err(format!(
+    let apply_error = format!(
         "failed to apply macOS proxy settings to one or more services: {}",
         failures.join(", ")
-    ))
+    );
+    if rollback_failures.is_empty() {
+        Err(SystemProxyApplyFailure::apply_failed(apply_error))
+    } else {
+        Err(SystemProxyApplyFailure::apply_and_rollback_failed(
+            apply_error,
+            format!(
+                "failed to restore macOS proxy settings: {}",
+                rollback_failures.join(", ")
+            ),
+        ))
+    }
 }
 
 /// M27: apply the proxy settings to a single network service. Extracted from

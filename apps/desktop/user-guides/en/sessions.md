@@ -58,7 +58,7 @@ When SSL decryption is on and the Include allowlist narrows what is decrypted, h
 
 ### Multi-select & keyboard navigation
 
-`Ctrl/Cmd`+click adds a session to the selection, `Shift`+click selects a visual range; `↑`/`↓` move the selection, `Home`/`End` jump to the first/last row, `Esc` clears it. With rows selected, a batch bar appears offering Export (HAR), Save responses, Delete (with confirmation), and Clear. Selection applies to the sessions visible under the current filter.
+`Tab` enters the session tree once; `↑`/`↓` and `Home`/`End` move the active row through all visible rows, including host groups, path folders, the Encrypted group, and session rows. `Enter`/`Space` toggles an expandable group/folder or opens the active session; `←`/`→` collapse/expand a row or move to its parent/first child. Moving onto a session selects it; `Esc` clears selection. `Ctrl/Cmd`+click adds a session to multi-select and `Shift`+click selects a visual range. With rows selected, a batch bar appears offering Export (HAR), Save responses, Delete (with confirmation), and Clear. Selection applies to the sessions visible under the current filter.
 
 ### Filter & search
 
@@ -66,7 +66,7 @@ When SSL decryption is on and the Include allowlist narrows what is decrypted, h
 - **Failure lookup**: use status codes and keywords in this page for a quick search. Through [Agent Access](./agent-access.md), the Agent can additionally filter with `failedOnly`, `failureKind`, and `failureOrigin` for connection, TLS, timeout, and upstream failures
 - **Focus / Ignore chips**: focused and ignored hosts render as removable chips above the list (an active throttle as a warning chip); a category with many hosts collapses into one summary chip whose popover lists each host individually
 - **Throttled / All Sessions**: toggle at the top to show only requests affected by [throttling](./throttling.md)
-- **Clear Session**: clears all sessions in the current container. The list empties immediately, while the database rows and large body files finish deleting in the background right after, so the UI responds instantly no matter how many sessions are stored. Disk usage may stay elevated briefly until that finishes, and the next launch resumes cleanup of any temporary directory left behind. Tick "clear without asking again" in the confirm dialog to skip it from then on (re-enable the confirmation in Settings → Notifications & confirmations)
+- **Clear Session**: clears all sessions in the current container. The list empties immediately, Insights resets to zero/empty, and any earlier in-flight list response is discarded so cleared rows cannot reappear. Database rows and large body files finish deleting in the background right after, so the UI responds instantly no matter how many sessions are stored. Disk usage may stay elevated briefly until that finishes, and the next launch resumes cleanup of any temporary directory left behind. Tick "clear without asking again" in the confirm dialog to skip it from then on (re-enable the confirmation in Settings → Notifications & confirmations)
 
 ### Focus & ignore
 
@@ -133,6 +133,8 @@ Right-clicking a session offers actions grouped roughly as:
 - **Host management**: Add/Remove Focus, Ignore/Stop Ignoring
 - **Clear others**: keep only the current session
 
+Copy actions show **Copied** only after the system/browser clipboard actually accepts the write. If the clipboard API is unavailable or permission is denied, AIProxy shows **Copy failed** instead.
+
 Right-clicking a host group also lets you **Copy Host URL** (the protocol + host + explicit port, without the path or query string), **Export Host**, or Focus / Ignore that host. Path folder nodes offer **Save All Files…** (see [Import & export](#import--export)).
 
 Right-clicking an Encrypted entry offers **Add to Include list**, **Copy Host** (without the port), and **Ignore Host / Stop Ignoring Host**. Adding to Include saves the workspace and restarts the proxy; if the host matches an enabled Exclude rule, the change is refused with a prompt to remove it from Exclude first.
@@ -143,6 +145,8 @@ AIProxy supports the **HAR** format:
 
 - **Export**: choose a scope — All Sessions / Filtered Sessions / Selected Domain / Selected Session — and export a `.har` file
 - **Import**: load a HAR file into the current workspace to keep viewing, filtering, and re-exporting
+
+At most **100 imported sessions** are kept in memory for the AIProxy process (shared across workspaces, not counted per workspace). When a new import pushes the total past that cap, the oldest imported sessions are evicted from the list, selection, detail cache, and Insights. Importing also invalidates an in-flight list refresh so a pre-import snapshot cannot overwrite the newly imported rows.
 
 Binary bodies (images, fonts, archives) are exported with the HAR-standard `encoding: "base64"`, so they round-trip through this app or another HAR tool byte-for-byte; text bodies stay readable. Imported body sizes are counted in UTF-8 bytes / decoded bytes, and a malformed request URL is reported together with the offending entry number.
 

@@ -4,8 +4,17 @@ import { useQueryClient } from "@tanstack/react-query";
 
 import { useSessionContainerStore } from "./session-container.store";
 import { isEncryptedTunnelBeforeCutoff } from "./encrypted-tunnels.helpers";
-import { removeSessionSummaries, upsertSessionSummaries } from "./session-cache.helpers";
-import { SESSIONS_QUERY_KEY } from "./use-sessions";
+import {
+  beginSessionsListInvalidation,
+  invalidateInsightsCache,
+  invalidateSessionsDerivedCaches,
+  markSessionsSnapshotGeneration,
+  registerSessionsListTombstones,
+  removeSessionSummaries,
+  SESSIONS_QUERY_KEY,
+  unregisterSessionsListTombstones,
+  upsertSessionSummaries,
+} from "./session-cache.helpers";
 import { ENCRYPTED_TUNNELS_QUERY_KEY } from "./use-encrypted-tunnels";
 import { SESSION_DETAIL_QUERY_KEY } from "./use-session-detail";
 import {
@@ -70,6 +79,10 @@ export function useSessionEvents() {
     // removed by a destructive operation so an already-queued backend upsert
     // cannot resurrect the deleted session after the remove/clear event.
     const removedSessionIds = new Set<string>();
+    // The same tombstones filter in-flight `list_sessions` responses while
+    // this hook is mounted, so retention evictions do not need to churn the
+    // list generation or cancel the current list request.
+    registerSessionsListTombstones(removedSessionIds);
     // Tunnels are keyed by a per-connection UUID, so the same tombstone
     // approach protects against a queued snapshot resurrecting a record the
     // retention cap or a clear already removed.
@@ -166,6 +179,12 @@ export function useSessionEvents() {
     onSessionRemove((sessionId) => {
       if (cancelled) return;
       rememberRemovedSessionIds(removedSessionIds, [sessionId]);
+      // Retention-cap evictions (`session-remove`) must not advance the list
+      // generation or cancel an in-flight list request: a large batch would
+      // otherwise repeatedly reject the same list snapshot. The registered
+      // tombstone filters the evicted id from delayed list responses, and the
+      // buffered removal below drops it from store/cache within 100ms.
+      invalidateInsightsCache(queryClient);
       removeBuffer.add(sessionId);
       scheduleFlush();
     }).then((fn) => {
@@ -175,6 +194,10 @@ export function useSessionEvents() {
 
     onSessionsCleared((encryptedTunnelCutoff) => {
       if (cancelled) return;
+      // A clear is a destructive boundary for derived caches: advance the list
+      // generation, cancel in-flight list requests and drop old insights so a
+      // delayed `list_sessions` response cannot resurrect the cleared list.
+      invalidateSessionsDerivedCaches(queryClient);
       // A missing cutoff only happens with a malformed/legacy payload; keep the
       // old clear-all behavior in that case rather than resurrecting records.
       const clearedByCutoff = (tunnel: EncryptedTunnelSummary) =>
@@ -237,6 +260,11 @@ export function useSessionEvents() {
     // those ids are alive again because nothing was actually deleted.
     onSessionsRestored((summaries) => {
       if (cancelled) return;
+      // The restore event is the authoritative post-failure snapshot. Advance
+      // the generation so a list request started around the failed clear cannot
+      // overwrite it, and drop any insights cached before the clear.
+      beginSessionsListInvalidation(queryClient);
+      invalidateInsightsCache(queryClient);
       // The clear failed, so its optimistic tunnel tombstones must not block
       // the snapshots the backend re-emits right after this event.
       const rollback = encryptedClearRollback;
@@ -257,8 +285,16 @@ export function useSessionEvents() {
         useSessionContainerStore.getState().clearEncryptedTunnelTombstones();
         useSessionContainerStore.getState().setEncryptedTunnelCutoff("");
       }
+      // Nothing was deleted by the failed clear: restored ids are alive again
+      // and must not stay filtered out of later list snapshots or events.
+      for (const summary of summaries) {
+        removedSessionIds.delete(summary.id);
+      }
       useSessionContainerStore.getState().upsertSummaries(summaries);
-      queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, summaries);
+      queryClient.setQueryData<SessionSummary[]>(
+        SESSIONS_QUERY_KEY,
+        markSessionsSnapshotGeneration(summaries),
+      );
     }).then((fn) => {
       if (!cancelled) unlistenFns.push(fn);
       else fn();
@@ -266,6 +302,9 @@ export function useSessionEvents() {
 
     onSessionsRemoved((ids) => {
       if (cancelled) return;
+      // Removing sessions changes the cached statistics; drop them together
+      // with any in-flight list request before applying the removal.
+      invalidateSessionsDerivedCaches(queryClient);
       // P1-15: same buffered-upsert race as onSessionRemove — drop buffered
       // entries for the removed ids so a later flush cannot resurrect them.
       const removedIds = new Set(ids);
@@ -318,6 +357,7 @@ export function useSessionEvents() {
       for (const fn of unlistenFns) {
         fn();
       }
+      unregisterSessionsListTombstones(removedSessionIds);
     };
   }, [queryClient]);
 }

@@ -16,12 +16,20 @@ import {
   listImportedSessionSummaries,
   upsertImportedSessions,
 } from "@/features/sessions/imported-sessions.store";
+import {
+  advanceSessionsListGeneration,
+  getSessionsListGeneration,
+  isSessionsSnapshotCurrent,
+  registerSessionsListTombstones,
+  unregisterSessionsListTombstones,
+} from "@/features/sessions/session-cache.helpers";
 import { isTauriRuntime, reportCommandFailure } from "./runtime";
 import {
   clearSessions,
   deleteSessions,
   deleteSessionsExcept,
   isCapturedSessionNotFoundError,
+  listSessions,
 } from "./sessions";
 
 function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
@@ -256,5 +264,75 @@ describe("deleteSessionsExcept", () => {
       code: "BODY_DELETE_FAILED",
     });
     expect(listImportedSessionSummaries().map((s) => s.id)).toEqual(["keep-1"]);
+  });
+});
+
+describe("listSessions snapshot generation", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearImportedSessions();
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    clearImportedSessions();
+    vi.restoreAllMocks();
+  });
+
+  it("discards a list response whose generation was advanced while it was in flight", async () => {
+    let resolveInvoke!: (value: unknown) => void;
+    vi.mocked(invoke).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveInvoke = resolve;
+      }),
+    );
+
+    const pending = listSessions();
+    advanceSessionsListGeneration();
+    resolveInvoke([summary({ id: "stale-session" })]);
+
+    const sessions = await pending;
+
+    expect(sessions).toEqual([]);
+    expect(isSessionsSnapshotCurrent(sessions)).toBe(false);
+  });
+
+  it("marks a current list snapshot so the page may seed it", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce([summary({ id: "fresh-session" })]);
+
+    const sessions = await listSessions();
+
+    expect(sessions.map((session) => session.id)).toEqual(["fresh-session"]);
+    expect(isSessionsSnapshotCurrent(sessions)).toBe(true);
+  });
+
+  it("advances the generation when a destructive command commits", async () => {
+    const beforeClear = getSessionsListGeneration();
+    await clearSessions();
+    const afterClear = getSessionsListGeneration();
+    expect(afterClear).toBeGreaterThan(beforeClear);
+
+    const beforeDelete = getSessionsListGeneration();
+    await deleteSessions(["session-1"]);
+    const afterDelete = getSessionsListGeneration();
+    expect(afterDelete).toBeGreaterThan(beforeDelete);
+  });
+
+  it("filters registered eviction tombstones from the backend list snapshot", async () => {
+    const tombstones = new Set(["s-evicted"]);
+    registerSessionsListTombstones(tombstones);
+    try {
+      vi.mocked(invoke).mockResolvedValueOnce([
+        summary({ id: "s-evicted" }),
+        summary({ id: "s-keep" }),
+      ]);
+
+      const sessions = await listSessions();
+
+      expect(sessions.map((session) => session.id)).toEqual(["s-keep"]);
+      expect(isSessionsSnapshotCurrent(sessions)).toBe(true);
+    } finally {
+      unregisterSessionsListTombstones(tombstones);
+    }
   });
 });

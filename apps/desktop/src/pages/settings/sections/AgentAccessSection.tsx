@@ -102,6 +102,7 @@ import {
 } from "@/features/throttling/use-agent-throttle-endpoints";
 import { useUnsavedChangesGuard } from "@/hooks/use-unsaved-changes-guard";
 import { useI18n, type TranslationKey } from "@/i18n";
+import { copyText as copyClipboardText } from "@/lib/clipboard";
 import {
   getAgentAccessSettings,
   getAgentAuditLog,
@@ -966,20 +967,11 @@ export function AgentAccessSection({
   }
 
   async function copyText(value: string, area: FeedbackArea = "client") {
-    try {
-      await navigator.clipboard.writeText(value);
-      setFeedback({
-        area,
-        severity: "success",
-        message: t("settingsPage.agentAccess.copiedToClipboard"),
-      });
-    } catch (error) {
-      setFeedback({
-        area,
-        severity: "error",
-        message: coerceAppError(error).message || t("settingsPage.agentAccess.copyFailed"),
-      });
-    }
+    await copyClipboardText(value, {
+      successMessage: t("settingsPage.agentAccess.copiedToClipboard"),
+      failureMessage: t("settingsPage.agentAccess.copyFailed"),
+      notify: (message, severity) => setFeedback({ area, severity, message }),
+    });
   }
 
   function openConnectDialog(info: AgentClientInfo) {

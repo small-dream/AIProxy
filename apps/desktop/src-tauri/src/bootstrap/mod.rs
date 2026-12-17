@@ -532,7 +532,17 @@ impl AppState {
             },
         };
 
-        let detail = detail_row_to_proxy(&row, summary, self.repository.body_store().as_ref());
+        let detail = detail_row_to_proxy(&row, summary, self.repository.body_store().as_ref())
+            .map_err(|error| {
+                tracing::error!(
+                    component = "desktop.sessions",
+                    event = "session_detail_row_decode_failed",
+                    session_id = %session_id,
+                    error = %error,
+                    "session_detail_row_decode_failed"
+                );
+                error
+            })?;
 
         self.cache
             .insert_detail(session_id.to_string(), detail.clone());

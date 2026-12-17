@@ -26,31 +26,51 @@ import {
   listImportedSessionSummaries,
   removeImportedSessions,
 } from "@/features/sessions/imported-sessions.store";
+import {
+  advanceSessionsListGeneration,
+  filterSessionsListTombstones,
+  getSessionsListGeneration,
+  isSessionsListGenerationCurrent,
+  markSessionsSnapshotGeneration,
+} from "@/features/sessions/session-cache.helpers";
 
 import { isTauriRuntime, reportCommandFailure } from "./runtime";
 import { AppCommandError } from "./errors";
 
 export async function listSessions(): Promise<SessionSummary[]> {
+  const generation = getSessionsListGeneration();
   const importedSessions = listImportedSessionSummaries();
 
   if (!isTauriRuntime()) {
     logDevDebug("ui.commands", "list_sessions_bypassed_non_tauri_runtime");
-    return importedSessions;
+    return markSessionsSnapshotGeneration(
+      filterSessionsListTombstones(importedSessions),
+      generation,
+    );
   }
 
   try {
     logDevDebug("ui.commands", "list_sessions_requested");
     const payload = await invoke<unknown>("list_sessions");
-    const sessions = mergeImportedSessionSummaries(
-      parseSessionSummaries(payload),
-      importedSessions,
+    if (!isSessionsListGenerationCurrent(generation)) {
+      // A clear/delete/import advanced the list generation while this
+      // snapshot was in flight. Discard it instead of resurrecting sessions
+      // that no longer exist (or overwriting sessions just imported).
+      logDevDebug("ui.commands", "list_sessions_discarded_stale_snapshot", {
+        generation,
+        currentGeneration: getSessionsListGeneration(),
+      });
+      return markSessionsSnapshotGeneration([], generation);
+    }
+    const sessions = filterSessionsListTombstones(
+      mergeImportedSessionSummaries(parseSessionSummaries(payload), importedSessions),
     );
 
     logDevDebug("ui.commands", "list_sessions_succeeded", {
       sessionCount: sessions.length,
     });
 
-    return sessions;
+    return markSessionsSnapshotGeneration(sessions, generation);
   } catch (error) {
     reportCommandFailure("list_sessions", error);
     throw coerceAppError(error);
@@ -250,6 +270,7 @@ export async function getSessionDetailWithContent(
 
 export async function clearSessions(): Promise<void> {
   if (!isTauriRuntime()) {
+    advanceSessionsListGeneration();
     clearImportedSessions();
     logDevDebug("ui.commands", "clear_sessions_bypassed_non_tauri_runtime");
     return;
@@ -258,6 +279,7 @@ export async function clearSessions(): Promise<void> {
   try {
     logDevInfo("ui.commands", "clear_sessions_requested");
     await invoke("clear_sessions");
+    advanceSessionsListGeneration();
     clearImportedSessions();
     logDevInfo("ui.commands", "clear_sessions_succeeded");
   } catch (error) {
@@ -266,6 +288,7 @@ export async function clearSessions(): Promise<void> {
     // cleanup failure. Keep renderer-only imports in sync with that partial
     // success, while retaining them when the database operation itself failed.
     if (appError.details?.sessionsCleared === true) {
+      advanceSessionsListGeneration();
       clearImportedSessions();
     }
     reportCommandFailure("clear_sessions", error);
@@ -282,6 +305,7 @@ export async function deleteSessions(sessionIds: string[]): Promise<void> {
   if (!isTauriRuntime()) {
     // Imported (HAR) sessions live only in the renderer; the backend never saw
     // them, so they are dropped from the import store here.
+    advanceSessionsListGeneration();
     removeImportedSessions(sessionIds);
     logDevDebug("ui.commands", "delete_sessions_bypassed_non_tauri_runtime", {
       sessionCount: sessionIds.length,
@@ -294,6 +318,7 @@ export async function deleteSessions(sessionIds: string[]): Promise<void> {
       sessionCount: sessionIds.length,
     });
     await invoke("delete_sessions", { input: { sessionIds } });
+    advanceSessionsListGeneration();
     removeImportedSessions(sessionIds);
     logDevInfo("ui.commands", "delete_sessions_succeeded", {
       sessionCount: sessionIds.length,
@@ -304,6 +329,7 @@ export async function deleteSessions(sessionIds: string[]): Promise<void> {
     // cleanup failure happens after the database commit and is marked so the
     // renderer can still discard the matching imported sessions.
     if (appError.details?.sessionsDeleted === true) {
+      advanceSessionsListGeneration();
       removeImportedSessions(sessionIds);
     }
     reportCommandFailure("delete_sessions", error);
@@ -315,6 +341,7 @@ export async function deleteSessionsExcept(keepSessionId: string): Promise<void>
   if (!isTauriRuntime()) {
     // Imported (HAR) sessions live only in the renderer; the backend never saw
     // them, so the web fallback drops them directly.
+    advanceSessionsListGeneration();
     keepOnlyImportedSession(keepSessionId);
     logDevDebug("ui.commands", "delete_sessions_except_bypassed_non_tauri_runtime", {
       keepSessionId,
@@ -328,6 +355,7 @@ export async function deleteSessionsExcept(keepSessionId: string): Promise<void>
     // Only prune renderer-only imports once the backend delete committed: a
     // failed invoke must not destroy imported sessions the backend never knew
     // about (mirrors deleteSessions / clearSessions).
+    advanceSessionsListGeneration();
     keepOnlyImportedSession(keepSessionId);
     logDevInfo("ui.commands", "delete_sessions_except_succeeded", { keepSessionId });
   } catch (error) {
@@ -337,6 +365,7 @@ export async function deleteSessionsExcept(keepSessionId: string): Promise<void>
     // rows are gone, so renderer-only imports must be pruned too. Only a
     // failure before the commit keeps imported sessions intact.
     if (appError.details?.sessionsDeleted === true) {
+      advanceSessionsListGeneration();
       keepOnlyImportedSession(keepSessionId);
     }
     reportCommandFailure("delete_sessions_except", error);

@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AppProviders } from "@/app/providers/AppProviders";
 import {
@@ -181,5 +181,29 @@ describe("SessionInspectorJsonTree", () => {
     });
 
     expect(container).not.toHaveTextContent("value 0");
+  });
+
+  afterEach(() => {
+    // @ts-expect-error -- jsdom has no clipboard; undo the test stub.
+    delete navigator.clipboard;
+  });
+
+  it("reports a copy failure instead of success when the clipboard write rejects", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn().mockRejectedValue(new Error("document not focused")) },
+    });
+
+    render(
+      <AppProviders>
+        <SessionInspectorJsonTree searchQuery="" value={{ user: { name: "Alice" } }} />
+      </AppProviders>,
+    );
+
+    fireEvent.contextMenu(screen.getByText("user"), { clientX: 80, clientY: 120 });
+    fireEvent.click(await screen.findByText("Copy Key"));
+
+    expect(await screen.findByText("Copy failed")).toBeInTheDocument();
+    expect(screen.queryByText("Copied to clipboard")).not.toBeInTheDocument();
   });
 });

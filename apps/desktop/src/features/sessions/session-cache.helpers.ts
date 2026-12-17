@@ -11,6 +11,27 @@ import { inferProtocolMetadata } from "./session-protocol.helpers";
 
 export const PENDING_SESSION_TIMEOUT_MS = 120_000;
 
+// Re-export the shared destructive-cache helpers so existing session callers
+// keep their imports while the implementation stays free of feature deps.
+export {
+  advanceSessionsListGeneration,
+  beginSessionsListInvalidation,
+  filterSessionsListTombstones,
+  getSessionsListGeneration,
+  getSessionsSnapshotGeneration,
+  INSIGHTS_QUERY_KEY,
+  invalidateInsightsCache,
+  invalidateSessionsDerivedCaches,
+  isSessionListTombstoned,
+  isSessionsListGenerationCurrent,
+  isSessionsSnapshotCurrent,
+  markSessionsSnapshotGeneration,
+  registerSessionsListTombstones,
+  SESSIONS_QUERY_KEY,
+  subscribeSessionsListGeneration,
+  unregisterSessionsListTombstones,
+} from "@/lib/session-cache";
+
 export function upsertSessionSummary(
   sessions: SessionSummary[],
   nextSession: SessionSummary,

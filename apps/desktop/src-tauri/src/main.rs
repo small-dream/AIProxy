@@ -499,7 +499,7 @@ fn run_heavy_shutdown_cleanup(app_handle: &tauri::AppHandle) {
             "grant_store_clear_failed"
         );
     }
-    let app_state = app_handle.state::<Arc<AppState>>();
+    let app_state = Arc::clone(app_handle.state::<Arc<AppState>>().inner());
     agent_status::write_shutdown(&app_state);
     let workspace_id = app_state
         .read_status()
@@ -513,65 +513,19 @@ fn run_heavy_shutdown_cleanup(app_handle: &tauri::AppHandle) {
         "shutdown_cleanup_started"
     );
 
-    if let Some(runtime_handles) = app_state.take_runtime() {
-        app_state.set_runtime(runtime_handles);
-        tauri::async_runtime::block_on(async {
-            // P2-1: no drain grace on exit — session storage is cleared on the
-            // next launch, and a lingering WebSocket must not delay quitting.
-            let _ = commands::shutdown_proxy_runtime_with_grace(
-                Arc::clone(&app_state),
-                std::time::Duration::ZERO,
-            )
-            .await;
-        });
-
-        let _ = app_state.stop_proxy(workspace_id.clone());
-        tracing::info!(
-            component = "desktop.app",
-            event = "shutdown_proxy_runtime_stopped",
-            workspace_id = %workspace_id,
-            "shutdown_proxy_runtime_stopped"
-        );
-    }
-
-    if let Some(snapshot) = app_state.take_system_proxy_snapshot() {
-        match restore_system_proxy(&snapshot) {
-            Ok(()) => {
-                let _ = app_state.set_system_proxy_enabled(false);
-                if let Err(error) = system_proxy_recovery::clear_pending_snapshot(app_handle) {
-                    tracing::warn!(
-                        component = "desktop.app",
-                        event = "shutdown_system_proxy_recovery_clear_failed",
-                        error = %error,
-                        "shutdown_system_proxy_recovery_clear_failed"
-                    );
-                }
-                tracing::info!(
-                    component = "desktop.app",
-                    event = "shutdown_system_proxy_restored",
-                    workspace_id = %workspace_id,
-                    "shutdown_system_proxy_restored"
-                );
-            }
-            Err(error) => {
-                app_state.store_system_proxy_snapshot(snapshot);
-                tracing::error!(
-                    component = "desktop.app",
-                    event = "shutdown_system_proxy_restore_failed",
-                    error = %error,
-                    "shutdown_system_proxy_restore_failed"
-                );
-            }
-        }
-    } else if app_state.read_status().system_proxy_enabled {
-        let _ = app_state.set_system_proxy_enabled(false);
-        tracing::warn!(
-            component = "desktop.app",
-            event = "shutdown_system_proxy_snapshot_missing",
-            reason = "system proxy was enabled but no snapshot remained for restore",
-            "shutdown_system_proxy_snapshot_missing"
-        );
-    }
+    // P1-1/0-A: tear down the runtime and restore the system proxy under the
+    // same lifecycle locks as enable/start/stop (`proxy_op_lock` ->
+    // `system_proxy_op_lock`), with a bounded wait per lock so a hung platform
+    // command cannot block exit forever. The helper only calls lock-free
+    // internals, so running it from the exit hook cannot re-enter a held lock
+    // or deadlock. Pending-file cleanup (including the clear-failure warning)
+    // runs inside the helper while the lifecycle locks are still held.
+    let _cleanup_outcome = tauri::async_runtime::block_on(commands::run_proxy_shutdown_cleanup(
+        Arc::clone(&app_state),
+        workspace_id.clone(),
+        restore_system_proxy,
+        || system_proxy_recovery::clear_pending_snapshot(app_handle),
+    ));
 
     // Clear session data on exit (safety net for cases where startup cleanup misses stale data)
     app_state.clear_session_storage();

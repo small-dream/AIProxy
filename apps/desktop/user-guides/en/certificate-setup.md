@@ -75,8 +75,13 @@ Keychain prompts, administrator passwords, and Windows certificate confirmations
 
 ### <a id="linux-desktop-unsupported"></a>Enabling the system proxy fails on Linux (non-GNOME/KDE)
 - **Symptom**: enabling the system proxy in the setup wizard or status bar fails with `unsupported Linux desktop environment`.
-- **Cause**: automatic system-proxy takeover supports GNOME (gsettings) and KDE (kwriteconfig5) only; other desktop environments (window-manager-only sessions, Hyprland, sway, …) have no unified system-proxy protocol.
+- **Cause**: automatic system-proxy takeover supports GNOME (gsettings) and KDE (`kreadconfig6` / `kwriteconfig6`) only; other desktop environments (window-manager-only sessions, Hyprland, sway, …) have no unified system-proxy protocol.
 - **Fix**: don't retry — the desktop environment won't change. Use "I'll configure the proxy manually" in the wizard, or point your DE/browser HTTP/HTTPS proxy at `127.0.0.1:<port>` by hand.
+
+### <a id="system-proxy-recovery"></a>System proxy failed to enable, or a recovery warning appears after restart
+- **Symptom**: enabling the system proxy reports an error before the status changes to on, or the status bar/settings shows a system-proxy recovery warning after a restart or failed enable.
+- **Cause**: AIProxy could not read the original proxy settings (for example `kreadconfig6` failed on KDE), the apply failed, or a pending recovery snapshot could not be cleared. On KDE, a failed read now aborts enabling **before** writing or deleting any proxy keys. If apply fails and rollback succeeds, the pending snapshot is removed so later manual proxy changes are not overwritten on the next start.
+- **Fix**: if enabling failed before applying, confirm `kreadconfig6` / `kwriteconfig6` (GNOME: `gsettings`) are available in the desktop session and retry. If a warning says the original proxy was restored but the pending snapshot could not be cleared, or that restoration failed, check the system HTTP/HTTPS proxy settings before restarting AIProxy; see `logs/dev/aiproxy-desktop-dev.log` for `pending_snapshot_clear_failed` / `pending_snapshot_restore_failed`. Snapshots with an incompatible platform/schema, an invalid or more-than-24-hours-future `captured_at`, or an `invalidated` marker are skipped on startup with a warning instead of overwriting your settings.
 
 ### <a id="installer-failed"></a>System installer won't open
 - **Symptom**: clicking **Install Certificate** doesn't open the system installer, or it errors.

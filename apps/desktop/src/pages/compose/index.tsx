@@ -51,8 +51,8 @@ import { useProxyStatus } from "@/features/proxy-status/use-proxy-status";
 import { SaveToCollectionDialog } from "@/features/collections/components/SaveToCollectionDialog";
 import { useUpsertCollectionItem } from "@/features/collections/use-collection-items";
 import { useNotificationStore } from "@/services/notification.store";
-import { logDevWarn } from "@/services/logger/dev-logger";
 import { useI18n } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import { readStoredNumber, writeStorageValue } from "@/lib/storage";
 import { appFontCssVars } from "@/themes/fonts";
 
@@ -220,18 +220,17 @@ export function ComposePage() {
       ...(encodedBody !== undefined ? { body: encodedBody } : {}),
       ...(multipartEntries && multipartEntries.length > 0 ? { multipartEntries } : {}),
     });
-    // P2 4.3-9 (M-low): clipboard writes reject when the document loses
-    // focus — await and only announce success when it actually landed,
-    // matching the sessions-side copyToClipboard fix.
-    try {
-      await navigator.clipboard?.writeText(cmd);
-      setSnackbarMessage(t("composePage.copiedCurl"));
-      setSnackbarOpen(true);
-    } catch (error) {
-      logDevWarn("ui.compose", "copy_curl_failed", { error: String(error) });
-      setSnackbarMessage(t("contextMenu.copyFailed"));
-      setSnackbarOpen(true);
-    }
+    // P2 4.3-9: announce success only after the shared clipboard helper
+    // confirms the write landed; missing APIs and rejections surface as
+    // failures instead of leaking or reporting a false success.
+    await copyText(cmd, {
+      successMessage: t("composePage.copiedCurl"),
+      failureMessage: t("contextMenu.copyFailed"),
+      notify: (message) => {
+        setSnackbarMessage(message);
+        setSnackbarOpen(true);
+      },
+    });
   }, [method, encodeBody, t]);
 
   const handleSaveToCollection = useCallback(
@@ -449,6 +448,7 @@ export function ComposePage() {
             <Tooltip title={t("composePage.copyAsCurl")}>
               <span style={{ display: "flex" }}>
                 <IconButton
+                  aria-label={t("composePage.copyAsCurl")}
                   disabled={!url.trim()}
                   onClick={() => void handleExportCurl()}
                   size="small"

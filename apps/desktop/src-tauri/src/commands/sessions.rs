@@ -196,17 +196,14 @@ pub fn get_session_detail(
     input: GetSessionDetailInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SessionDetailPayload, String> {
-    let detail = match state.read_session_detail(&input.session_id)? {
-        Some(detail) => detail,
-        None => {
-            log_session_not_found(
-                "get_session_detail",
-                &input.session_id,
-                state.inner().as_ref(),
-            );
-            return Err(session_not_found_error(&input.session_id));
-        }
-    };
+    get_session_detail_impl(state.inner().as_ref(), &input)
+}
+
+fn get_session_detail_impl(
+    state: &AppState,
+    input: &GetSessionDetailInput,
+) -> Result<SessionDetailPayload, String> {
+    let detail = read_session_detail_or_not_found(state, "get_session_detail", &input.session_id)?;
     let payload = build_session_detail_payload(&detail);
 
     log_session_detail_serialization_stats(&detail, &payload);
@@ -224,18 +221,39 @@ pub async fn get_session_detail_content(
     // can be large; offload so the IPC worker is not parked.
     let state = Arc::clone(state.inner());
     run_blocking_command("get_session_detail_content", move || {
-        let detail = match state.read_session_detail(&input.session_id)? {
-            Some(detail) => detail,
-            None => {
-                log_session_not_found("get_session_detail_content", &input.session_id, &state);
-                return Err(session_not_found_error(&input.session_id));
-            }
-        };
-        let payload = build_session_detail_content_patch(&detail, &input);
-        log_session_detail_content_stats(&detail, &payload, &input);
-        Ok(payload)
+        get_session_detail_content_impl(state.as_ref(), &input)
     })
     .await
+}
+
+fn get_session_detail_content_impl(
+    state: &AppState,
+    input: &GetSessionDetailContentInput,
+) -> Result<SessionDetailContentPatchPayload, String> {
+    let detail =
+        read_session_detail_or_not_found(state, "get_session_detail_content", &input.session_id)?;
+    let payload = build_session_detail_content_patch(&detail, input);
+    log_session_detail_content_stats(&detail, &payload, input);
+    Ok(payload)
+}
+
+/// Shared not-found mapping for both detail IPC commands.
+///
+/// `AppState::read_session_detail` propagates database errors unchanged, so only
+/// a genuine `Ok(None)` (the row does not exist) becomes SESSION_NOT_FOUND here;
+/// DB/decode/IO failures keep their structured INTERNAL_ERROR/DB_POISONED code.
+fn read_session_detail_or_not_found(
+    state: &AppState,
+    command_name: &'static str,
+    session_id: &str,
+) -> Result<ProxySessionDetail, String> {
+    match state.read_session_detail(session_id)? {
+        Some(detail) => Ok(detail),
+        None => {
+            log_session_not_found(command_name, session_id, state);
+            Err(session_not_found_error(session_id))
+        }
+    }
 }
 
 fn session_not_found_error(session_id: &str) -> String {
@@ -282,11 +300,18 @@ mod tests {
     }
 
     fn make_session_detail(via_upstream_proxy: Option<bool>) -> ProxySessionDetail {
+        make_session_detail_for("session-1", via_upstream_proxy)
+    }
+
+    fn make_session_detail_for(
+        session_id: &str,
+        via_upstream_proxy: Option<bool>,
+    ) -> ProxySessionDetail {
         ProxySessionDetail {
             client_address: None,
             cookies: Vec::new(),
             failure: None,
-            id: "session-1".to_string(),
+            id: session_id.to_string(),
             query_params: Vec::new(),
             raw_request_head: None,
             raw_response_head: None,
@@ -300,7 +325,7 @@ mod tests {
             tls_cipher_suite: None,
             tls_protocol: None,
             summary: ProxySessionSummary {
-                id: "session-1".to_string(),
+                id: session_id.to_string(),
                 method: "GET".to_string(),
                 host: "example.com".to_string(),
                 path: "/".to_string(),
@@ -326,6 +351,91 @@ mod tests {
             h2_stream_id: None,
             via_upstream_proxy,
         }
+    }
+
+    fn make_test_state() -> (AppState, tempfile::TempDir) {
+        use aiproxy_db::body_store::BodyStore;
+        use std::sync::Mutex;
+
+        let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+        aiproxy_db::schema::run_migrations(&conn).unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let body_store = Arc::new(BodyStore::new(dir.path().join("bodies")));
+        body_store.ensure_dir().unwrap();
+        let state = AppState::new(Arc::new(Mutex::new(conn)), body_store);
+        (state, dir)
+    }
+
+    fn poison_db(db: &Arc<std::sync::Mutex<aiproxy_db::rusqlite::Connection>>) {
+        let db_clone = Arc::clone(db);
+        let handle = std::thread::spawn(move || {
+            let _guard = db_clone.lock().unwrap();
+            panic!("intentional poison for test");
+        });
+        handle.join().ok();
+    }
+
+    fn content_input(session_id: &str) -> GetSessionDetailContentInput {
+        GetSessionDetailContentInput {
+            session_id: session_id.to_string(),
+            include_raw_request: Some(true),
+            include_raw_response: Some(true),
+            include_request_body_text: Some(true),
+            include_response_body_text: Some(true),
+            include_request_body_base64: Some(true),
+            include_response_body_base64: Some(true),
+        }
+    }
+
+    fn error_payload(error: &str) -> serde_json::Value {
+        serde_json::from_str(error).expect("command errors must be structured JSON")
+    }
+
+    fn insert_summary_and_detail_rows(
+        state: &AppState,
+        id: &str,
+        summary_status_code: &str,
+        detail_via_upstream_proxy: Option<&str>,
+    ) {
+        let conn = state.lock_db_for_ipc().unwrap();
+        conn.execute(
+            "INSERT INTO session_summaries
+                (id, method, host, path, protocol, started_at, finished_at, status_code, url)
+             VALUES (?1, 'GET', 'example.com', '/', 'HTTP/1.1',
+                     '2026-09-18T00:00:00Z', '2026-09-18T00:00:01Z', ?2, 'http://example.com/')",
+            aiproxy_db::rusqlite::params![id, summary_status_code],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_details
+                (id, session_summary_id, query_params, cookies, request_headers, response_headers,
+                 via_upstream_proxy)
+             VALUES (?1, ?2, '[]', '[]', '[]', '[]', ?3)",
+            aiproxy_db::rusqlite::params![format!("{id}-detail"), id, detail_via_upstream_proxy],
+        )
+        .unwrap();
+    }
+
+    fn reset_detail_json_columns(state: &AppState, id: &str) {
+        let conn = state.lock_db_for_ipc().unwrap();
+        conn.execute(
+            "UPDATE session_details
+                SET query_params = '[]', cookies = '[]', request_headers = '[]',
+                    response_headers = '[]', request_body_ref = NULL, response_body_ref = NULL,
+                    timing = NULL, trailers = NULL
+              WHERE session_summary_id = ?1",
+            [id],
+        )
+        .unwrap();
+    }
+
+    fn set_detail_column(state: &AppState, id: &str, column: &str, value: &str) {
+        let conn = state.lock_db_for_ipc().unwrap();
+        conn.execute(
+            &format!("UPDATE session_details SET {column} = ?1 WHERE session_summary_id = ?2"),
+            aiproxy_db::rusqlite::params![value, id],
+        )
+        .unwrap();
     }
 
     // H6: `get_session_detail` must surface the upstream-proxy routing flag
@@ -356,6 +466,373 @@ mod tests {
             json.get("viaUpstreamProxy").is_none(),
             "viaUpstreamProxy must be omitted when the routing decision is unknown"
         );
+    }
+
+    // O-4: only a genuinely missing row may become SESSION_NOT_FOUND. Both
+    // detail commands still load a stored session normally.
+    #[test]
+    fn session_detail_commands_report_session_not_found_only_for_missing_rows() {
+        let (state, _dir) = make_test_state();
+
+        let detail_error = get_session_detail_impl(
+            &state,
+            &GetSessionDetailInput {
+                session_id: "missing".to_string(),
+            },
+        )
+        .expect_err("a missing session detail must fail");
+        let detail_payload = error_payload(&detail_error);
+        assert_eq!(detail_payload["code"], "SESSION_NOT_FOUND");
+        assert_eq!(detail_payload["details"]["sessionId"], "missing");
+
+        let content_error = get_session_detail_content_impl(&state, &content_input("missing"))
+            .expect_err("missing session content must fail");
+        let content_payload = error_payload(&content_error);
+        assert_eq!(content_payload["code"], "SESSION_NOT_FOUND");
+        assert_eq!(content_payload["details"]["sessionId"], "missing");
+
+        insert_summary_and_detail_rows(&state, "session-1", "200", None);
+
+        let detail = get_session_detail_impl(
+            &state,
+            &GetSessionDetailInput {
+                session_id: "session-1".to_string(),
+            },
+        )
+        .expect("stored session detail must load");
+        assert_eq!(detail.id, "session-1");
+        assert_eq!(detail.summary.id, "session-1");
+
+        let content = get_session_detail_content_impl(&state, &content_input("session-1"))
+            .expect("stored session content must load");
+        assert_eq!(content.session_id, "session-1");
+    }
+
+    // O-4: detail decode/query errors must keep their real error code and must
+    // never be downgraded to SESSION_NOT_FOUND.
+    #[test]
+    fn get_session_detail_surfaces_db_errors_instead_of_session_not_found() {
+        let (state, _dir) = make_test_state();
+
+        // Decode failure: rows exist but a column carries a corrupt type.
+        insert_summary_and_detail_rows(&state, "decode-error", "200", Some("not-an-integer"));
+        let decode_error = get_session_detail_impl(
+            &state,
+            &GetSessionDetailInput {
+                session_id: "decode-error".to_string(),
+            },
+        )
+        .expect_err("a detail decode failure must surface an error");
+        let payload = error_payload(&decode_error);
+        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_ne!(payload["code"], "SESSION_NOT_FOUND");
+
+        // Query failure: the table disappears between capture and read.
+        insert_summary_and_detail_rows(&state, "query-error", "200", None);
+        {
+            let conn = state.lock_db_for_ipc().unwrap();
+            conn.execute_batch("DROP TABLE session_details;").unwrap();
+        }
+        let query_error = get_session_detail_impl(
+            &state,
+            &GetSessionDetailInput {
+                session_id: "query-error".to_string(),
+            },
+        )
+        .expect_err("a detail query failure must surface an error");
+        let payload = error_payload(&query_error);
+        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_ne!(payload["code"], "SESSION_NOT_FOUND");
+    }
+
+    #[test]
+    fn get_session_detail_content_surfaces_db_errors_instead_of_session_not_found() {
+        let (state, _dir) = make_test_state();
+        insert_summary_and_detail_rows(&state, "content-query-error", "200", None);
+        {
+            let conn = state.lock_db_for_ipc().unwrap();
+            conn.execute_batch("ALTER TABLE session_details RENAME TO session_details_offline;")
+                .unwrap();
+        }
+
+        let error = get_session_detail_content_impl(&state, &content_input("content-query-error"))
+            .expect_err("a detail query failure must surface an error");
+        let payload = error_payload(&error);
+        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_ne!(payload["code"], "SESSION_NOT_FOUND");
+    }
+
+    // The detail row loads, but the fallback summary lookup fails to decode the
+    // stored row. That is still an internal failure, never "not found".
+    #[test]
+    fn get_session_detail_content_surfaces_summary_decode_errors() {
+        let (state, _dir) = make_test_state();
+        insert_summary_and_detail_rows(&state, "summary-decode-error", "not-an-integer", None);
+
+        let error = get_session_detail_content_impl(&state, &content_input("summary-decode-error"))
+            .expect_err("a summary decode failure must surface an error");
+        let payload = error_payload(&error);
+        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_ne!(payload["code"], "SESSION_NOT_FOUND");
+        let message = payload["message"].as_str().expect("error message string");
+        assert!(
+            message.contains("load session summary"),
+            "unexpected message: {message}"
+        );
+    }
+
+    // ADR-005: both detail commands keep DB_POISONED fail-closed.
+    #[test]
+    fn session_detail_commands_keep_db_poisoned_error() {
+        let (state, _dir) = make_test_state();
+        let db = Arc::clone(state.read_db_connection());
+        poison_db(&db);
+
+        let detail_error = get_session_detail_impl(
+            &state,
+            &GetSessionDetailInput {
+                session_id: "session-1".to_string(),
+            },
+        )
+        .expect_err("poisoned detail read must fail");
+        assert_eq!(error_payload(&detail_error)["code"], "DB_POISONED");
+
+        let content_error = get_session_detail_content_impl(&state, &content_input("session-1"))
+            .expect_err("poisoned detail content read must fail");
+        assert_eq!(error_payload(&content_error)["code"], "DB_POISONED");
+    }
+
+    // O-4 / 0-C export semantics: `save_response_files`' `write_response_file`
+    // (commands/files.rs) counts `read_session_detail` `Ok(None)` as skipped and
+    // `Err` as failed. Lock in that both in-cache sessions take those distinct
+    // channels: a deleted detail row is a skip (missing), while a DB read failure
+    // is a failure rather than missing/skipped.
+    #[test]
+    fn export_classification_separates_missing_detail_from_db_read_failure() {
+        let (state, _dir) = make_test_state();
+        for id in ["missing-detail", "db-read-failure"] {
+            tauri::async_runtime::block_on(
+                state.upsert_session_async(make_session_detail_for(id, None)),
+            );
+        }
+        assert_eq!(state.read_sessions().len(), 2);
+
+        let mut skipped_count = 0usize;
+        let mut failed_count = 0usize;
+
+        // A session whose detail row is truly gone: export skips it as missing.
+        {
+            let conn = state.lock_db_for_ipc().unwrap();
+            conn.execute(
+                "DELETE FROM session_details WHERE session_summary_id = 'missing-detail'",
+                [],
+            )
+            .unwrap();
+        }
+        match state.read_session_detail("missing-detail") {
+            Ok(None) => skipped_count += 1,
+            Ok(Some(_)) => panic!("deleted detail row must not load"),
+            Err(error) => panic!("a missing row must not be reported as a DB failure: {error}"),
+        }
+
+        // A DB read error: export must count it as failed, not missing/skipped.
+        {
+            let conn = state.lock_db_for_ipc().unwrap();
+            conn.execute_batch("ALTER TABLE session_details RENAME TO session_details_offline;")
+                .unwrap();
+        }
+        match state.read_session_detail("db-read-failure") {
+            Err(error) => {
+                assert_eq!(error_payload(&error)["code"], "INTERNAL_ERROR");
+                failed_count += 1;
+            }
+            Ok(Some(_)) => panic!("renamed detail table must not load"),
+            Ok(None) => panic!("a DB read failure must not be classified as missing/skipped"),
+        }
+
+        assert_eq!(skipped_count, 1);
+        assert_eq!(failed_count, 1);
+    }
+
+    // O-4 low residual: valid JSON columns written by capture-store must
+    // round-trip exactly; the stricter decoding must not drop timing, trailers,
+    // pseudo-header flags, or body references for legitimate rows.
+    #[test]
+    fn session_detail_round_trips_json_columns_without_degrading() {
+        use aiproxy_proxy_core::ProxyBodyReference;
+
+        let (state, _dir) = make_test_state();
+        let mut detail = make_session_detail_for("json-roundtrip", Some(true));
+        let query_params = vec![ProxyHeaderEntry {
+            name: "page".into(),
+            value: "2".into(),
+            is_pseudo: None,
+        }];
+        let cookies = vec![ProxyHeaderEntry {
+            name: "sid".into(),
+            value: "abc".into(),
+            is_pseudo: None,
+        }];
+        let request_headers = vec![
+            ProxyHeaderEntry {
+                name: "Host".into(),
+                value: "example.com".into(),
+                is_pseudo: None,
+            },
+            ProxyHeaderEntry {
+                name: ":method".into(),
+                value: "GET".into(),
+                is_pseudo: Some(true),
+            },
+        ];
+        let response_headers = vec![ProxyHeaderEntry {
+            name: "X-Response".into(),
+            value: "2".into(),
+            is_pseudo: None,
+        }];
+        let trailers = vec![ProxyHeaderEntry {
+            name: "x-trailer".into(),
+            value: "done".into(),
+            is_pseudo: None,
+        }];
+        let timing = ProxyTimingBreakdown {
+            connect_ms: Some(5),
+            connection_reused: Some(true),
+            connection_wait_ms: Some(1),
+            dns_ms: Some(2),
+            request_send_ms: Some(3),
+            response_read_ms: Some(4),
+            tls_ms: Some(6),
+            total_ms: Some(21),
+            waiting_ms: Some(7),
+        };
+        detail.query_params = query_params.clone();
+        detail.cookies = cookies.clone();
+        detail.request_headers = request_headers.clone();
+        detail.response_headers = response_headers.clone();
+        detail.trailers = Some(trailers.clone());
+        detail.timing = Some(timing.clone());
+        detail.timing_source = Some("proxy".into());
+        detail.request_body = Some(ProxyBodyReference::from_decoded_bytes(
+            b"req-body".to_vec(),
+            Some("text/plain".into()),
+            8,
+            false,
+            true,
+        ));
+        detail.response_body = Some(ProxyBodyReference::from_decoded_bytes(
+            vec![0, 1],
+            Some("application/octet-stream".into()),
+            2,
+            true,
+            false,
+        ));
+
+        tauri::async_runtime::block_on(state.upsert_session_async(detail));
+
+        let loaded = get_session_detail_impl(
+            &state,
+            &GetSessionDetailInput {
+                session_id: "json-roundtrip".to_string(),
+            },
+        )
+        .expect("valid JSON columns must decode");
+
+        assert_eq!(loaded.query_params, query_params);
+        assert_eq!(loaded.cookies, cookies);
+        assert_eq!(loaded.request_headers, request_headers);
+        assert_eq!(loaded.response_headers, response_headers);
+        assert_eq!(loaded.trailers, Some(trailers));
+        assert_eq!(loaded.timing, Some(timing));
+        assert_eq!(loaded.timing_source.as_deref(), Some("proxy"));
+
+        let request_body = loaded.request_body.as_ref().expect("request body");
+        assert_eq!(request_body.inline_text.as_deref(), Some("req-body"));
+        assert_eq!(request_body.mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(request_body.encoding.as_deref(), Some("utf-8"));
+        assert_eq!(request_body.size_bytes, 8);
+
+        let response_body = loaded.response_body.as_ref().expect("response body");
+        assert_eq!(response_body.base64_deferred, Some(true));
+        assert_eq!(response_body.base64_text, None);
+        assert_eq!(response_body.inline_text, None);
+        assert_eq!(response_body.size_bytes, 2);
+        assert_eq!(response_body.truncated, Some(true));
+
+        // `get_session_detail` defers base64 bodies; fetch the content patch to
+        // prove the stored body reference still decodes to the original bytes.
+        let content = get_session_detail_content_impl(&state, &content_input("json-roundtrip"))
+            .expect("deferred content must load");
+        let content_response = content
+            .response_body
+            .as_ref()
+            .expect("response body content");
+        assert_eq!(content_response.base64_text.as_deref(), Some("AAE="));
+        assert_eq!(content_response.inline_text, None);
+        assert_eq!(content_response.base64_deferred, Some(false));
+    }
+
+    // O-4 low residual: a row whose inline JSON columns are corrupt must fail
+    // with INTERNAL_ERROR (never degrade to empty headers/default timing or
+    // SESSION_NOT_FOUND).
+    #[test]
+    fn session_detail_row_json_decode_failures_return_internal_error() {
+        let (state, _dir) = make_test_state();
+        insert_summary_and_detail_rows(&state, "json-decode-error", "200", None);
+
+        let cases: [(&str, &str, &str); 10] = [
+            ("query_params", "not json", "query_params"),
+            ("cookies", "{}", "cookies"),
+            (
+                "request_headers",
+                "[{\"name\":\"Host\"}]",
+                "request_headers",
+            ),
+            ("response_headers", "null", "response_headers"),
+            ("request_body_ref", "not json", "request_body_ref"),
+            (
+                "response_body_ref",
+                "{\"truncated\":\"yes\"}",
+                "response_body_ref",
+            ),
+            (
+                "request_body_ref",
+                "{\"size_bytes\":1,\"truncated\":false,\"base64_text\":\"!!!not-base64!!!\"}",
+                "request_body_ref",
+            ),
+            ("timing", "not json", "timing"),
+            ("timing", "{\"total_ms\":\"slow\"}", "timing"),
+            ("trailers", "[{\"name\":\"x-trailer\"}]", "trailers"),
+        ];
+
+        for (column, malformed, expected_field) in cases {
+            reset_detail_json_columns(&state, "json-decode-error");
+            set_detail_column(&state, "json-decode-error", column, malformed);
+
+            let error = get_session_detail_impl(
+                &state,
+                &GetSessionDetailInput {
+                    session_id: "json-decode-error".to_string(),
+                },
+            )
+            .expect_err("a corrupt JSON column must fail the detail read");
+            let payload = error_payload(&error);
+            assert_eq!(payload["code"], "INTERNAL_ERROR", "column {column}");
+            assert_ne!(payload["code"], "SESSION_NOT_FOUND", "column {column}");
+            let message = payload["message"].as_str().expect("error message string");
+            assert!(
+                message.contains(expected_field),
+                "column {column} error should name {expected_field}: {message}"
+            );
+        }
+
+        // The content command shares read_session_detail and must propagate the
+        // same decode failure instead of answering from a silently degraded row.
+        reset_detail_json_columns(&state, "json-decode-error");
+        set_detail_column(&state, "json-decode-error", "trailers", "not json");
+        let error = get_session_detail_content_impl(&state, &content_input("json-decode-error"))
+            .expect_err("a corrupt JSON column must fail the content read");
+        assert_eq!(error_payload(&error)["code"], "INTERNAL_ERROR");
     }
 }
 

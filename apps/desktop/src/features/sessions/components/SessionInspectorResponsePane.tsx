@@ -28,6 +28,7 @@ import {
 import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 
 import { useI18n } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import { SessionInspectorJsonTree } from "./SessionInspectorJsonTree";
 import { SessionInspectorAutomationPane } from "./SessionInspectorAutomationPane";
 import { SessionInspectorMessagesPane } from "./SessionInspectorMessagesPane";
@@ -162,7 +163,7 @@ export const SessionInspectorResponsePane = forwardRef<
 ) {
   const { t } = useI18n();
   const [isSearchOpen, setIsSearchOpen] = useState(false);
-  const [snackbarOpen, setSnackbarOpen] = useState(false);
+  const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
   const searchController = useSearchController();
   const visibleTabs = useMemo(() => getVisibleResponseTabs(detail, session), [detail, session]);
   const defaultTab = visibleTabs.includes("preview") ? "preview" : "overview";
@@ -171,7 +172,7 @@ export const SessionInspectorResponsePane = forwardRef<
 
   useEffect(() => {
     setIsSearchOpen(false);
-    setSnackbarOpen(false);
+    setSnackbarMessage(null);
   }, [session.id]);
 
   useEffect(() => {
@@ -251,9 +252,12 @@ export const SessionInspectorResponsePane = forwardRef<
 
   const handleCopy = useCallback(async () => {
     if (!copyValue) return;
-    await navigator.clipboard?.writeText(copyValue);
-    setSnackbarOpen(true);
-  }, [copyValue]);
+    await copyText(copyValue, {
+      successMessage: t("contextMenu.copiedToClipboard"),
+      failureMessage: t("contextMenu.copyFailed"),
+      notify: (message) => setSnackbarMessage(message),
+    });
+  }, [copyValue, t]);
 
   const closeSearch = useCallback(() => {
     setIsSearchOpen(false);
@@ -443,9 +447,9 @@ export const SessionInspectorResponsePane = forwardRef<
       ) : null}
       <Snackbar
         autoHideDuration={1800}
-        message={t("contextMenu.copiedToClipboard")}
-        onClose={() => setSnackbarOpen(false)}
-        open={snackbarOpen}
+        message={snackbarMessage}
+        onClose={() => setSnackbarMessage(null)}
+        open={snackbarMessage !== null}
       />
     </Stack>
   );
