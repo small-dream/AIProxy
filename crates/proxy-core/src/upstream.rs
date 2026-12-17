@@ -1995,6 +1995,7 @@ async fn create_response_spool_file(
     };
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
         let _ = tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await;
     }
 
