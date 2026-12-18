@@ -4,12 +4,10 @@ import { useNotificationStore } from "@/services/notification.store";
 export type CopyTextFailureReason = "empty" | "unavailable" | "rejected";
 
 export type CopyTextResult =
-  | { ok: true }
-  | { ok: false; reason: CopyTextFailureReason; error?: unknown };
+  { ok: true } | { ok: false; reason: CopyTextFailureReason; error?: unknown };
 
 export type ReadClipboardTextResult =
-  | { ok: true; text: string }
-  | { ok: false; reason: "unavailable" | "rejected"; error?: unknown };
+  { ok: true; text: string } | { ok: false; reason: "unavailable" | "rejected"; error?: unknown };
 
 export type CopyFeedbackSeverity = "success" | "error";
 

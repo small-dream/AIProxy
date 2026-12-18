@@ -5,13 +5,7 @@ import type { HeaderEntry } from "./sessions";
 export type AutomationScope = "workspace" | "global";
 export type AutomationLifecycle = "persistent" | "ephemeral";
 export type AutomationKind =
-  | "rewrite"
-  | "map"
-  | "dns"
-  | "script"
-  | "throttleProfile"
-  | "throttleRule"
-  | "breakpoint";
+  "rewrite" | "map" | "dns" | "script" | "throttleProfile" | "throttleRule" | "breakpoint";
 export type AutomationVerificationMode = "offline" | "proxy" | "external";
 export type AutomationVerificationStatus =
   | "passed"
@@ -198,12 +192,7 @@ export type AutomationAssertionSubject =
   | "durationMs";
 
 export type AutomationAssertionOperator =
-  | "equals"
-  | "contains"
-  | "exists"
-  | "notExists"
-  | "gte"
-  | "lte";
+  "equals" | "contains" | "exists" | "notExists" | "gte" | "lte";
 
 export type AutomationAssertion = {
   id: string;

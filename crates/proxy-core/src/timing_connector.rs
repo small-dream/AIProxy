@@ -412,9 +412,13 @@ mod tests {
         }
 
         Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(StaticResolver(certified_key))),
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                aiproxy_tls_manager::client::ring_crypto_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("safe default protocol versions should always be available")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(StaticResolver(certified_key))),
         )
     }
 

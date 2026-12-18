@@ -26,11 +26,7 @@ export const AGENT_PERMISSION_KEYS = [
 
 export type AgentPermissionKey = (typeof AGENT_PERMISSION_KEYS)[number];
 export type AgentPermissionGroupId =
-  | "readData"
-  | "controlDesktop"
-  | "modifyRequests"
-  | "agentAutomation"
-  | "dangerous";
+  "readData" | "controlDesktop" | "modifyRequests" | "agentAutomation" | "dangerous";
 export type AgentPermissionRisk = "read" | "sensitive" | "traffic" | "destructive";
 export type AgentPermissionSurface = "standard" | "advanced";
 

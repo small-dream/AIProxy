@@ -238,7 +238,7 @@ AIProxy 是跨平台桌面工具（Windows / macOS / Linux），所有代码必�
   - `pnpm --filter @aiproxy/desktop test`
 - ESLint 使用 flat config，配置文件位于 `apps/desktop/eslint.config.mjs`
 - 当前桌面端 lint 基线基于：
-  - `eslint@10.2.0`
+  - `eslint@10.17.0`
   - `@eslint/js@10.0.1`
   - `typescript-eslint`
   - `eslint-plugin-react-hooks`

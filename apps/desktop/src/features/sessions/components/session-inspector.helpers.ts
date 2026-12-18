@@ -151,12 +151,7 @@ export function clampInspectorSplitRatio(ratio: number): number {
 }
 
 export type JsonValue =
-  | null
-  | boolean
-  | number
-  | string
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+  null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
 const LARGE_JSON_SOFT_LIMIT = 256 * 1024;
 const LARGE_JSON_HARD_LIMIT = 2 * 1024 * 1024;

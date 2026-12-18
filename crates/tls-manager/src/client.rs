@@ -1,10 +1,21 @@
 use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring::default_provider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use tokio_rustls::TlsConnector;
+
+/// Return the ring-backed rustls crypto provider.
+///
+/// rustls 0.23.48 deprecated its ring provider because ring does not support
+/// post-quantum key exchange. AIProxy intentionally stays on ring (see
+/// `Cargo.toml`) to avoid adding a second crypto backend to the desktop
+/// bundle; centralizing the single `allow(deprecated)` here keeps builder
+/// call sites and clippy `-D warnings` clean.
+#[allow(deprecated)]
+pub fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
 
 /// A certificate verifier that accepts any server certificate.
 ///
@@ -51,7 +62,7 @@ impl ServerCertVerifier for NoOpVerifier {
         // overlap (ECDSA P-521 must sign with ECDSA_NISTP521_SHA512, for
         // example) fails the handshake — even though this verifier accepts
         // every certificate. Delegating keeps the list complete.
-        default_provider()
+        ring_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -62,7 +73,7 @@ pub fn build_dangerous_client_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
     Arc::clone(CONFIG.get_or_init(|| {
-        let provider = default_provider();
+        let provider = ring_crypto_provider();
         Arc::new(
             ClientConfig::builder_with_provider(Arc::new(provider))
                 .with_safe_default_protocol_versions()
@@ -78,7 +89,7 @@ pub fn build_dangerous_client_config() -> Arc<ClientConfig> {
 ///
 /// Not cached because the ALPN list may vary per call.
 pub fn build_dangerous_client_config_with_alpn(alpn_protocols: Vec<Vec<u8>>) -> Arc<ClientConfig> {
-    let provider = default_provider();
+    let provider = ring_crypto_provider();
     let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("safe default protocol versions should always be available")
@@ -116,7 +127,7 @@ pub fn build_dangerous_tls_connector_with_alpn(alpn_protocols: Vec<Vec<u8>>) -> 
 /// dangerous-with-alpn builder).
 pub fn build_verifying_client_config_with_alpn(alpn_protocols: Vec<Vec<u8>>) -> Arc<ClientConfig> {
     let root_store = load_native_root_store();
-    let provider = default_provider();
+    let provider = ring_crypto_provider();
     let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("safe default protocol versions should always be available")
@@ -217,7 +228,7 @@ mod tests {
     #[test]
     fn supported_verify_schemes_match_the_provider() {
         let schemes = NoOpVerifier.supported_verify_schemes();
-        let provider_schemes = default_provider()
+        let provider_schemes = ring_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes();
 

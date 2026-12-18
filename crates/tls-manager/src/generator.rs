@@ -163,9 +163,13 @@ impl RootCaPair {
             None => DynamicCertResolver::new(sign_data, storage.clone()),
         };
 
-        let mut config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(resolver));
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            crate::client::ring_crypto_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("safe default protocol versions should always be available")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(resolver));
         if let Some(protocols) = alpn_protocols {
             config.alpn_protocols = protocols;
         }

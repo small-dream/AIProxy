@@ -675,8 +675,7 @@ export function EllipsizedCell({
 }
 
 export type InspectorKeyValueItem =
-  | [string, string]
-  | { name: string; value: string; isPseudo?: boolean | undefined };
+  [string, string] | { name: string; value: string; isPseudo?: boolean | undefined };
 
 function isPseudoItem(
   item: InspectorKeyValueItem,

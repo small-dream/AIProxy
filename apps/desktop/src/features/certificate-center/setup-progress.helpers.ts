@@ -17,11 +17,7 @@ export {
 
 // Ordered setup checklist. The first incomplete step becomes `nextAction`.
 export type SetupStepKey =
-  | "certGenerated"
-  | "certTrusted"
-  | "proxyRunning"
-  | "sslDecryption"
-  | "systemProxyOrManual";
+  "certGenerated" | "certTrusted" | "proxyRunning" | "sslDecryption" | "systemProxyOrManual";
 
 // Persisted "user chose to configure the proxy manually" acknowledgement.
 // Bound to a port+workspace so it invalidates when either changes, preventing

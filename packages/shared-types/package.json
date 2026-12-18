@@ -10,8 +10,8 @@
     "typecheck": "tsc --project tsconfig.json --noEmit",
     "test": "vitest run --pool=threads",
     "lint": "eslint src --ext .ts",
-    "format": "prettier --write 'src/**/*.ts'",
-    "format:check": "prettier --check 'src/**/*.ts'"
+    "format": "prettier --write \"src/**/*.ts\"",
+    "format:check": "prettier --check \"src/**/*.ts\""
   },
   "lint-staged": {
     "src/**/*.ts": [
@@ -21,10 +21,12 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "eslint": "^9.39.4",
-    "prettier": "^3.8.4",
+    "@types/node": "^24.19.5",
+    "eslint": "^10.17.0",
+    "prettier": "^3.10.3",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.61.1",
-    "vitest": "^3.2.6"
+    "typescript-eslint": "^8.76.0",
+    "vite": "^8.4.4",
+    "vitest": "^4.1.12"
   }
 }
