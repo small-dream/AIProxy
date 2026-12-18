@@ -7662,24 +7662,48 @@ async fn connect_blind_tunnel_is_relayed_through_the_upstream_proxy() {
     );
     client.write_all(connect_request.as_bytes()).await.unwrap();
 
-    let mut buffer = vec![0u8; 256];
-    let read = timeout(Duration::from_secs(2), client.read(&mut buffer))
-        .await
-        .expect("timed out reading the CONNECT response")
-        .unwrap();
-    let response = String::from_utf8_lossy(&buffer[..read]).into_owned();
+    // Bound the read at the CONNECT head terminator: the origin greeting can
+    // arrive in the same TCP read as the 200 response, and discarding those
+    // bytes would race with the relay on fast loopback connections.
+    let mut raw = Vec::new();
+    let header_end = timeout(Duration::from_secs(2), async {
+        let mut chunk = [0u8; 256];
+        loop {
+            let read = client.read(&mut chunk).await?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connection closed before the CONNECT response head completed",
+                ));
+            }
+            raw.extend_from_slice(&chunk[..read]);
+            if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                return Ok(position + 4);
+            }
+        }
+    })
+    .await
+    .expect("timed out reading the CONNECT response")
+    .unwrap();
+    let response = String::from_utf8_lossy(&raw[..header_end]).into_owned();
     assert!(
         response.contains("200 Connection Established"),
         "the tunnel must be established through the chain, got: {response}"
     );
 
-    // Read the origin greeting that flowed back through both hops.
-    let mut greeting = vec![0u8; 12];
-    timeout(Duration::from_secs(2), client.read_exact(&mut greeting))
-        .await
-        .expect("timed out reading the origin greeting")
-        .unwrap();
-    assert_eq!(&greeting, b"ORIGIN-HELLO");
+    // Read the origin greeting that flowed back through both hops, reusing any
+    // bytes that were coalesced with the CONNECT response.
+    let mut greeting = raw[header_end..].to_vec();
+    if greeting.len() < 12 {
+        let missing = 12 - greeting.len();
+        let mut rest = vec![0u8; missing];
+        timeout(Duration::from_secs(2), client.read_exact(&mut rest))
+            .await
+            .expect("timed out reading the origin greeting")
+            .unwrap();
+        greeting.extend_from_slice(&rest);
+    }
+    assert_eq!(&greeting[..12], b"ORIGIN-HELLO");
 
     let authority = observed_authority.lock().unwrap().clone();
     assert_eq!(
