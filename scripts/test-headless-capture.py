@@ -193,7 +193,9 @@ def websocket_request(proxy_port, origin_port):
 def find_session(mcp, path):
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
-        rows = mcp.data("search_sessions", pathContains=path)["items"]
+        # Pending sessions are persisted with statusCode 0 before the response
+        # body is finalized; wait for a completed session before querying bodies.
+        rows = mcp.data("search_sessions", pathContains=path, statusMin=1)["items"]
         if rows:
             return rows[0]["sessionId"]
         time.sleep(0.1)
