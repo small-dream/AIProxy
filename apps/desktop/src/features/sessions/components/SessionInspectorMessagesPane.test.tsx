@@ -309,7 +309,7 @@ describe("SessionInspectorMessagesPane keyboard and row actions", () => {
     const view = renderPane();
 
     // Select a row near the top of the list.
-    const selectedRow = await screen.findByRole("option", { name: /payload-0\b/ });
+    const selectedRow = await screen.findByRole("option", { name: /payload-0/ });
     fireEvent.click(selectedRow);
     expect(selectedRow).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByText("Frame Details")).toBeInTheDocument();
@@ -323,7 +323,7 @@ describe("SessionInspectorMessagesPane keyboard and row actions", () => {
       </AppProviders>,
     );
 
-    expect(screen.queryByRole("option", { name: /payload-0\b/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /payload-0/ })).not.toBeInTheDocument();
     expect(screen.getAllByRole("option")).toHaveLength(3);
     // The detail pane still resolves the selected message from the filtered
     // list, independent of whether its row is currently mounted.
@@ -336,7 +336,7 @@ describe("SessionInspectorMessagesPane keyboard and row actions", () => {
       .filter((option) => option.getAttribute("tabindex") === "0");
     expect(tabbableOptions).toHaveLength(1);
     const fallbackOption = tabbableOptions[0]!;
-    expect(fallbackOption).toHaveAccessibleName(/payload-5\b/);
+    expect(fallbackOption).toHaveAccessibleName(/payload-5/);
     expect(fallbackOption).toHaveAttribute("aria-selected", "false");
 
     // Tab can enter the list again; Enter activates the mounted fallback row.
@@ -351,18 +351,18 @@ describe("SessionInspectorMessagesPane keyboard and row actions", () => {
     // Arrow movement still spans the filtered list and scrolls/focuses the next
     // mounted row.
     fireEvent.keyDown(fallbackOption, { key: "ArrowDown" });
-    const nextOption = screen.getByRole("option", { name: /payload-6\b/ });
+    const nextOption = screen.getByRole("option", { name: /payload-6/ });
     await waitFor(() => {
       expect(nextOption).toHaveAttribute("aria-selected", "true");
     });
     expect(nextOption).toHaveAttribute("tabindex", "0");
     expect(fallbackOption).toHaveAttribute("tabindex", "-1");
     expect(virtualListState.scrollToIndex).toHaveBeenCalledWith(6);
-    expect(screen.getByRole("option", { name: /payload-6\b/ })).toHaveFocus();
+    expect(screen.getByRole("option", { name: /payload-6/ })).toHaveFocus();
     expect(screen.getAllByText("payload-6").length).toBeGreaterThanOrEqual(2);
 
     // Space activates another focused mounted option.
-    const thirdOption = screen.getByRole("option", { name: /payload-7\b/ });
+    const thirdOption = screen.getByRole("option", { name: /payload-7/ });
     act(() => thirdOption.focus());
     fireEvent.keyDown(thirdOption, { key: " " });
     await waitFor(() => {
