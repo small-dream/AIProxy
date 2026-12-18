@@ -209,21 +209,12 @@ fn ca_cert_params(cert_der: &[u8]) -> Result<CertificateParams, TlsManagerError>
     })?;
 
     let mut params = CertificateParams::default();
+    // CertificateParams::default() seeds a placeholder CN; replace it with the
+    // exact subject DN from the persisted CA so leaf issuers match byte-for-byte.
+    params.distinguished_name = ca_distinguished_name(parsed.subject())?;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages.push(KeyUsagePurpose::KeyCertSign);
     params.key_usages.push(KeyUsagePurpose::CrlSign);
-    for attribute in parsed.subject().iter_attributes() {
-        let oid = attribute.attr_type().to_id_string();
-        let arcs = oid
-            .split('.')
-            .filter_map(|part| part.parse::<u64>().ok())
-            .collect::<Vec<_>>();
-        if let Ok(value) = attribute.as_str() {
-            params
-                .distinguished_name
-                .push(rcgen::DnType::from_oid(&arcs), value);
-        }
-    }
     params.key_identifier_method = parsed
         .extensions()
         .iter()
@@ -236,6 +227,70 @@ fn ca_cert_params(cert_der: &[u8]) -> Result<CertificateParams, TlsManagerError>
         .unwrap_or(rcgen::KeyIdMethod::Sha256);
 
     Ok(params)
+}
+
+/// Convert the persisted CA subject into an rcgen DistinguishedName while
+/// preserving each attribute's original ASN.1 string type.
+fn ca_distinguished_name(
+    subject: &x509_parser::x509::X509Name<'_>,
+) -> Result<rcgen::DistinguishedName, TlsManagerError> {
+    use rcgen::string::{BmpString, Ia5String, PrintableString, TeletexString, UniversalString};
+    use rcgen::{DnType, DnValue};
+    use x509_parser::der_parser::asn1_rs::Tag;
+
+    let invalid = |detail: &str| {
+        TlsManagerError::GenerationFailed(format!("parse CA certificate subject: {detail}"))
+    };
+    let mut dn = rcgen::DistinguishedName::new();
+    for rdn in subject.iter() {
+        let mut attributes = rdn.iter();
+        let attribute = attributes.next().ok_or_else(|| invalid("empty RDN"))?;
+        if attributes.next().is_some() {
+            return Err(invalid("multi-valued RDN is not supported"));
+        }
+        let oid = attribute.attr_type().to_id_string();
+        let arcs = oid
+            .split('.')
+            .map(|part| {
+                part.parse::<u64>()
+                    .map_err(|_| invalid("invalid attribute OID"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let data = attribute.attr_value().data;
+        let value = match attribute.attr_value().header.tag() {
+            Tag::BmpString => DnValue::BmpString(
+                BmpString::from_utf16be(data.to_vec())
+                    .map_err(|error| invalid(&error.to_string()))?,
+            ),
+            Tag::Ia5String => DnValue::Ia5String(
+                Ia5String::try_from(text_value(data, &invalid)?)
+                    .map_err(|error| invalid(&error.to_string()))?,
+            ),
+            Tag::PrintableString => DnValue::PrintableString(
+                PrintableString::try_from(text_value(data, &invalid)?)
+                    .map_err(|error| invalid(&error.to_string()))?,
+            ),
+            Tag::T61String => DnValue::TeletexString(
+                TeletexString::try_from(text_value(data, &invalid)?)
+                    .map_err(|error| invalid(&error.to_string()))?,
+            ),
+            Tag::UniversalString => DnValue::UniversalString(
+                UniversalString::from_utf32be(data.to_vec())
+                    .map_err(|error| invalid(&error.to_string()))?,
+            ),
+            Tag::Utf8String => DnValue::Utf8String(text_value(data, &invalid)?.to_owned()),
+            _ => return Err(invalid("unsupported string encoding")),
+        };
+        dn.push(DnType::from_oid(&arcs), value);
+    }
+    Ok(dn)
+}
+
+fn text_value<'a>(
+    data: &'a [u8],
+    invalid: &impl Fn(&str) -> TlsManagerError,
+) -> Result<&'a str, TlsManagerError> {
+    std::str::from_utf8(data).map_err(|_| invalid("non-UTF-8 string"))
 }
 
 /// Build a SAN DNS name, converting the hostname to Ia5String.
@@ -501,6 +556,21 @@ mod tests {
             authority_key_identifier(&loaded_der),
             Some(ca_ski),
             "signing with a CA reloaded from disk must reuse the persisted SKI"
+        );
+    }
+
+    #[test]
+    fn loaded_ca_leaf_issuer_matches_the_persisted_ca_subject() {
+        let root_ca = RootCaPair::generate().unwrap();
+        let loaded = RootCaPair::load_from_pem(root_ca.cert_pem(), root_ca.key_pem()).unwrap();
+        let (leaf_der, _host_key) = sign_host_certificate(&loaded, "example.com").unwrap();
+
+        let (_, ca_cert) = x509_parser::parse_x509_certificate(root_ca.cert_der()).unwrap();
+        let (_, leaf_cert) = x509_parser::parse_x509_certificate(&leaf_der).unwrap();
+        assert_eq!(
+            leaf_cert.issuer().as_raw(),
+            ca_cert.subject().as_raw(),
+            "a leaf signed after reload must reuse the CA subject DN unchanged"
         );
     }
 

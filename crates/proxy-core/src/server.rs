@@ -42,8 +42,7 @@ fn direct_http_client() -> Result<Client, String> {
     // override), so we only set connect_timeout here to keep the static client
     // reusable across runs.
     let connect_timeout = crate::timeout_for(crate::TimeoutKind::UpstreamRequest);
-    aiproxy_tls_manager::client::ensure_ring_crypto_provider_installed();
-    let client = Client::builder()
+    let client = crate::apply_default_reqwest_tls(Client::builder())
         .redirect(Policy::none())
         .no_proxy()
         .connect_timeout(connect_timeout)

@@ -26,7 +26,7 @@
 
 所有平台都需要：
 
-- Node.js
+- Node.js 22.13+
 - `pnpm`（通过 `corepack` 启用）
 - Rust stable toolchain
 - `cargo-tauri`

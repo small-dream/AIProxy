@@ -240,8 +240,7 @@ async fn call_chat_completion(
     user_prompt: &str,
     temperature: f64,
 ) -> Result<String, String> {
-    aiproxy_tls_manager::client::ensure_ring_crypto_provider_installed();
-    let client = reqwest::Client::builder()
+    let client = aiproxy_proxy_core::apply_default_reqwest_tls(reqwest::Client::builder())
         .no_proxy()
         .timeout(Duration::from_millis(settings.timeout_ms))
         .build()

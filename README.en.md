@@ -119,7 +119,7 @@ Pre-built installers are available on [GitHub Releases](https://github.com/small
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) 22+
+- [Node.js](https://nodejs.org/) 22.13+
 - [pnpm](https://pnpm.io/) 10+
 - [Rust](https://www.rust-lang.org/tools/install) (stable)
 

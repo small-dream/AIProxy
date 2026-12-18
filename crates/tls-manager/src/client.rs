@@ -25,7 +25,12 @@ pub fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
 pub fn ensure_ring_crypto_provider_installed() {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
-        let _ = ring_crypto_provider().install_default();
+        if ring_crypto_provider().install_default().is_err() {
+            tracing::warn!(
+                event = "rustls_provider_already_installed",
+                "rustls default crypto provider was already installed by another component"
+            );
+        }
     });
 }
 

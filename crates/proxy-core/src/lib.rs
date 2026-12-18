@@ -55,6 +55,30 @@ pub const AUTOMATION_VERIFICATION_HEADER: &str = "x-aiproxy-automation-verificat
 /// proxy strips the header before forwarding so it never reaches upstream.
 pub const AGENT_REQUEST_MARKER_HEADER: &str = "x-aiproxy-agent-request";
 
+/// Configure a reqwest client builder with AIProxy's shared rustls provider and
+/// bundled Mozilla root certificates.
+///
+/// reqwest 0.13 verifies HTTPS against the platform trust store by default.
+/// Merging the compiled-in Mozilla roots preserves HTTPS requests on Linux
+/// hosts without a system CA bundle, matching reqwest 0.12's `rustls-tls`.
+pub fn apply_default_reqwest_tls(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    aiproxy_tls_manager::client::ensure_ring_crypto_provider_installed();
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|der| match reqwest::Certificate::from_der(der.as_ref()) {
+            Ok(certificate) => Some(certificate),
+            Err(error) => {
+                tracing::error!(
+                    event = "bundled_root_cert_parse_failed",
+                    error = %error,
+                    "bundled_root_cert_parse_failed"
+                );
+                None
+            }
+        });
+    builder.tls_certs_merge(roots)
+}
+
 mod breakpoints;
 mod capture_budget;
 mod connect;

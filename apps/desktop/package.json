@@ -12,8 +12,8 @@
     "test": "vitest run --pool=threads",
     "lint": "eslint src --ext .ts,.tsx && node ../../scripts/run-depcruise.mjs src --config .dependency-cruiser.cjs",
     "lint:architecture": "node ../../scripts/run-depcruise.mjs src --config .dependency-cruiser.cjs",
-    "format": "prettier --write 'src/**/*.{ts,tsx}'",
-    "format:check": "prettier --check 'src/**/*.{ts,tsx}'"
+    "format": "prettier --write \"src/**/*.{ts,tsx}\"",
+    "format:check": "prettier --check \"src/**/*.{ts,tsx}\""
   },
   "lint-staged": {
     "src/**/*.{ts,tsx}": [

@@ -131,7 +131,7 @@ aiproxy-capture --data-dir DIR run --port 0
 
 ### 环境要求
 
-- [Node.js](https://nodejs.org/) 22+
+- [Node.js](https://nodejs.org/) 22.13+
 - [pnpm](https://pnpm.io/) 10+
 - [Rust](https://www.rust-lang.org/tools/install)（stable）
 

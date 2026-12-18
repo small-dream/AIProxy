@@ -469,8 +469,7 @@ fn build_proxied_client(
     // `no_proxy()` disables environment/system proxy detection; the explicit
     // local proxy below is the only route. This avoids a double hop or a loop
     // when AIProxy itself is the system proxy.
-    aiproxy_tls_manager::client::ensure_ring_crypto_provider_installed();
-    let mut builder = reqwest::Client::builder()
+    let mut builder = aiproxy_proxy_core::apply_default_reqwest_tls(reqwest::Client::builder())
         .no_proxy()
         .proxy(proxy)
         .redirect(reqwest::redirect::Policy::none())

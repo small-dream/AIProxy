@@ -49,6 +49,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 tower-service = "0.3"
 url = "2"
+webpki-root-certs = "1"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 [target.'cfg(unix)'.dependencies]
