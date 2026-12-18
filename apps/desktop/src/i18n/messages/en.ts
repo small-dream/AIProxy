@@ -682,7 +682,7 @@ export const enMessages = {
         "Read session metadata and redacted bodies. No control, replay, or automation permissions.",
       presetFullControl: "Full control",
       presetFullControlDescription:
-        "Enable every capability available in this release, including control, deletion, replay, and unredacted bodies. Saving still requires high-risk confirmation.",
+        "Enable every capability available in this release, including control, deletion, replay, and unredacted bodies. Saving still requires the high-risk confirmation.",
       grantActionLabel: "What the Agent wants to do",
       grantAllowFifteenMinutes: "Allow for 15 minutes",
       grantAllowOnce: "Allow once",
