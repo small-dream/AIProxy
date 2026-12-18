@@ -1,7 +1,8 @@
 import ErrorOutlineRoundedIcon from "@mui/icons-material/ErrorOutlineRounded";
-import { type RefObject, useState } from "react";
-import { Alert, AlertTitle, Box, Stack, Typography } from "@mui/material";
+import { type RefObject, useEffect, useState } from "react";
+import { Alert, AlertTitle, Box, CircularProgress, Stack, Typography } from "@mui/material";
 
+import { SectionCard } from "@/components/shared/SectionCard";
 import {
   computeMobilePreflight,
   type MobilePreflightGap,
@@ -10,22 +11,20 @@ import { resolveSelectedLocalIp } from "@/features/certificate-center/local-ip.h
 import { useLocalIp } from "@/features/certificate-center/use-mobile-setup";
 import { useI18n, type TranslationKey } from "@/i18n";
 
-import { AndroidQuickActionsPanel } from "./AndroidQuickActionsPanel";
-import { HarmonyQuickActionsPanel } from "./HarmonyQuickActionsPanel";
-import { IosQuickActionsPanel } from "./IosQuickActionsPanel";
+import { MobilePlatformSetupCard, type MobilePlatform } from "./MobilePlatformSetupCard";
+import { MobileTrafficCheckCard } from "./MobileTrafficCheckCard";
 import { NetworkInfoPanel } from "./NetworkInfoPanel";
 import { QrCodePanel } from "./QrCodePanel";
-import { MobileDeviceGuide } from "./MobileDeviceGuide";
-import { MobileTrafficCheckCard } from "./MobileTrafficCheckCard";
 
 type Props = {
   proxyPort: number;
   proxyRunning: boolean;
   sslEnabled: boolean;
   hasCert: boolean;
-  iosQuickActionsRef?: RefObject<HTMLDivElement | null> | undefined;
-  androidQuickActionsRef?: RefObject<HTMLDivElement | null> | undefined;
-  harmonyQuickActionsRef?: RefObject<HTMLDivElement | null> | undefined;
+  initialPanel?: MobilePlatform | null;
+  onPlatformChange?: (platform: MobilePlatform) => void;
+  platformSetupRef?: RefObject<HTMLDivElement | null>;
+  scrollRequestKey?: string;
 };
 
 const GAP_LABEL_KEYS: Record<MobilePreflightGap, TranslationKey> = {
@@ -87,15 +86,19 @@ export function MobileSetupTab({
   proxyRunning,
   sslEnabled,
   hasCert,
-  iosQuickActionsRef,
-  androidQuickActionsRef,
-  harmonyQuickActionsRef,
+  initialPanel,
+  onPlatformChange,
+  platformSetupRef,
+  scrollRequestKey,
 }: Props) {
   const { t } = useI18n();
   const { data: localIps, isLoading: ipsLoading } = useLocalIp();
   // Multi-adapter machines (VPN / virtual bridges) may rank an unreachable
   // address first; the user can switch to one the phone can actually reach.
   const [selectedIp, setSelectedIp] = useState<string | null>(null);
+  const [activePlatform, setActivePlatform] = useState<MobilePlatform>(
+    () => initialPanel ?? "android",
+  );
   const localIp = resolveSelectedLocalIp(localIps, selectedIp);
   const certDownloadUrl =
     localIp && proxyRunning ? `http://${localIp}:${proxyPort}/aiproxy-ca.crt` : null;
@@ -109,6 +112,51 @@ export function MobileSetupTab({
     proxyRunning,
     localIp: localIp ?? null,
   });
+
+  useEffect(() => {
+    if (initialPanel) {
+      setActivePlatform(initialPanel);
+    }
+  }, [initialPanel]);
+
+  // The platform card only mounts after local-IP detection and the preflight
+  // gate pass, so scrolling must wait for readiness instead of racing the
+  // first render from the route effect.
+  useEffect(() => {
+    if (!initialPanel || ipsLoading || !preflight.ready) {
+      return;
+    }
+    const target = platformSetupRef?.current;
+    if (!target) {
+      return;
+    }
+    const animationFrameId = window.requestAnimationFrame(() => {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    return () => window.cancelAnimationFrame(animationFrameId);
+  }, [initialPanel, ipsLoading, platformSetupRef, preflight.ready, scrollRequestKey]);
+
+  const handlePlatformChange = (platform: MobilePlatform) => {
+    setActivePlatform(platform);
+    onPlatformChange?.(platform);
+  };
+
+  if (ipsLoading) {
+    return (
+      <SectionCard
+        compact
+        title={t("mobilePreflight.detectingTitle")}
+        description={t("mobilePreflight.detectingBody")}
+      >
+        <Stack direction="row" spacing={1.25} sx={{ alignItems: "center" }}>
+          <CircularProgress size={18} />
+          <Typography variant="body2" sx={{ color: "text.secondary" }}>
+            {t("common.states.detecting")}
+          </Typography>
+        </Stack>
+      </SectionCard>
+    );
+  }
 
   // Preflight gate: until a cert exists, the proxy is running, and a local IP is
   // reachable, QR codes / ADB / Simulator panels would be useless or misleading.
@@ -137,35 +185,15 @@ export function MobileSetupTab({
           gap: 1.5,
           gridTemplateColumns: {
             xs: "minmax(0, 1fr)",
-            md: "minmax(0, 1.08fr) minmax(340px, 0.92fr)",
+            lg: "minmax(0, 1.12fr) minmax(340px, 0.88fr)",
+          },
+          gridTemplateAreas: {
+            xs: '"network" "certificate" "platform" "verify"',
+            lg: '"network certificate" "platform verify"',
           },
         }}
       >
-        <Stack spacing={1.5} sx={{ minWidth: 0 }}>
-          <Box ref={iosQuickActionsRef} sx={{ scrollMarginTop: 16 }}>
-            <IosQuickActionsPanel hasCert={hasCert} />
-          </Box>
-
-          <Box ref={androidQuickActionsRef} sx={{ scrollMarginTop: 16 }}>
-            <AndroidQuickActionsPanel
-              hasCert={hasCert}
-              localIp={localIp ?? null}
-              proxyPort={proxyPort}
-              proxyRunning={proxyRunning}
-            />
-          </Box>
-
-          <Box ref={harmonyQuickActionsRef} sx={{ scrollMarginTop: 16 }}>
-            <HarmonyQuickActionsPanel
-              hasCert={hasCert}
-              localIp={localIp ?? null}
-              proxyPort={proxyPort}
-              proxyRunning={proxyRunning}
-            />
-          </Box>
-        </Stack>
-
-        <Stack spacing={1.5} sx={{ minWidth: 0 }}>
+        <Box sx={{ gridArea: "network", minWidth: 0 }}>
           <NetworkInfoPanel
             localIp={localIp ?? null}
             ips={localIps}
@@ -174,20 +202,33 @@ export function MobileSetupTab({
             proxyPort={proxyPort}
             proxyAddress={proxyAddress}
           />
+        </Box>
 
-          {(showCertQr || showProxyQr) && (
+        {(showCertQr || showProxyQr) && (
+          <Box sx={{ gridArea: "certificate", minWidth: 0 }}>
             <QrCodePanel
               certDownloadUrl={certDownloadUrl}
               proxyAddress={proxyAddress}
               sslEnabled={sslEnabled}
               hasCert={hasCert}
             />
-          )}
+          </Box>
+        )}
 
+        <Box ref={platformSetupRef} sx={{ gridArea: "platform", minWidth: 0, scrollMarginTop: 16 }}>
+          <MobilePlatformSetupCard
+            activePlatform={activePlatform}
+            hasCert={hasCert}
+            localIp={localIp ?? null}
+            onPlatformChange={handlePlatformChange}
+            proxyPort={proxyPort}
+            proxyRunning={proxyRunning}
+          />
+        </Box>
+
+        <Box sx={{ gridArea: "verify", minWidth: 0 }}>
           <MobileTrafficCheckCard proxyRunning={proxyRunning} />
-
-          <MobileDeviceGuide />
-        </Stack>
+        </Box>
       </Box>
     </Stack>
   );

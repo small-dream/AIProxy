@@ -24,6 +24,7 @@ import {
 import { useI18n } from "@/i18n";
 
 type Props = {
+  embedded?: boolean;
   hasCert: boolean;
 };
 
@@ -31,7 +32,7 @@ function formatSimulatorLabel(simulator: { name: string; runtime: string; state:
   return `${simulator.name} · ${simulator.runtime} · ${simulator.state}`;
 }
 
-export function IosQuickActionsPanel({ hasCert }: Props) {
+export function IosQuickActionsPanel({ embedded = false, hasCert }: Props) {
   const { t, tList } = useI18n();
   const [selectedSimulatorUdid, setSelectedSimulatorUdid] = useState("");
   const [showInfo, setShowInfo] = useState(false);
@@ -83,227 +84,241 @@ export function IosQuickActionsPanel({ hasCert }: Props) {
     );
   }
 
-  return (
-    <SectionCard
-      title={t("certificatesPage.mobile.iosQuickActionsTitle")}
-      toolbar={
-        <Tooltip arrow title={t("certificatesPage.mobile.quickActionsInfoAction")}>
-          <IconButton
-            aria-label={t("certificatesPage.mobile.quickActionsInfoAction")}
-            onClick={() => setShowInfo((current) => !current)}
-            size="small"
-          >
-            <InfoOutlinedIcon fontSize="small" />
-          </IconButton>
-        </Tooltip>
-      }
-    >
-      <Stack spacing={1.5}>
-        {showInfo ? (
-          <Alert severity="info">
-            <AlertTitle>{t("certificatesPage.mobile.iosQuickActionsInfoTitle")}</AlertTitle>
-            <Stack spacing={0.5}>
-              <Typography variant="body2">
-                {t("certificatesPage.mobile.iosSimulatorInstallBody")}
-              </Typography>
-              <Typography variant="body2">
-                {t("certificatesPage.mobile.iosSimulatorInstallHint")}
-              </Typography>
-              <Typography variant="body2">
-                {t("certificatesPage.mobile.iosDeviceManualHint")}
-              </Typography>
-            </Stack>
-          </Alert>
-        ) : null}
+  const helpButton = (
+    <Tooltip arrow title={t("certificatesPage.mobile.quickActionsInfoAction")}>
+      <IconButton
+        aria-label={t("certificatesPage.mobile.quickActionsInfoAction")}
+        onClick={() => setShowInfo((current) => !current)}
+        size="small"
+      >
+        <InfoOutlinedIcon fontSize="small" />
+      </IconButton>
+    </Tooltip>
+  );
 
-        {userRefreshed && simulatorsQuery.isError ? (
-          <Alert severity="error">
-            <AlertTitle>{t("certificatesPage.mobile.iosSimulatorLoadErrorTitle")}</AlertTitle>
-            {simulatorsQuery.error.message}
-          </Alert>
-        ) : null}
+  const content = (
+    <Stack spacing={1.5}>
+      {embedded ? (
+        <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between" }}>
+          <Typography variant="subtitle2" sx={{ color: "text.secondary" }}>
+            {t("certificatesPage.mobile.platformQuickActionsLabel")}
+          </Typography>
+          {helpButton}
+        </Stack>
+      ) : null}
+      {showInfo ? (
+        <Alert severity="info">
+          <AlertTitle>{t("certificatesPage.mobile.iosQuickActionsInfoTitle")}</AlertTitle>
+          <Stack spacing={0.5}>
+            <Typography variant="body2">
+              {t("certificatesPage.mobile.iosSimulatorInstallBody")}
+            </Typography>
+            <Typography variant="body2">
+              {t("certificatesPage.mobile.iosSimulatorInstallHint")}
+            </Typography>
+            <Typography variant="body2">
+              {t("certificatesPage.mobile.iosDeviceManualHint")}
+            </Typography>
+          </Stack>
+        </Alert>
+      ) : null}
 
-        <Stack
-          direction={{ xs: "column", md: "row" }}
-          spacing={1.5}
+      {userRefreshed && simulatorsQuery.isError ? (
+        <Alert severity="error">
+          <AlertTitle>{t("certificatesPage.mobile.iosSimulatorLoadErrorTitle")}</AlertTitle>
+          {simulatorsQuery.error.message}
+        </Alert>
+      ) : null}
+
+      <Stack
+        direction={{ xs: "column", md: "row" }}
+        spacing={1.5}
+        sx={{
+          alignItems: { xs: "stretch", md: "center" },
+        }}
+      >
+        <FormControl
+          size="small"
+          disabled={simulatorsQuery.isLoading || (simulators?.length ?? 0) === 0}
           sx={{
-            alignItems: { xs: "stretch", md: "center" },
+            flex: { xs: 1, md: "1 1 0" },
+            minWidth: { xs: "100%", md: 240 },
+            maxWidth: { xs: "100%", md: 620 },
           }}
         >
-          <FormControl
-            size="small"
-            disabled={simulatorsQuery.isLoading || (simulators?.length ?? 0) === 0}
-            sx={{
-              flex: { xs: 1, md: "0 1 620px" },
-              minWidth: { xs: "100%", md: 360 },
-              maxWidth: { xs: "100%", md: 620 },
+          <InputLabel>{t("certificatesPage.mobile.iosSimulatorSelectorLabel")}</InputLabel>
+          <Select
+            value={effectiveSelectedSimulatorUdid}
+            label={t("certificatesPage.mobile.iosSimulatorSelectorLabel")}
+            onChange={(event) => setSelectedSimulatorUdid(event.target.value)}
+            renderValue={(value) => {
+              const simulator = simulators?.find((candidate) => candidate.udid === value);
+              return simulator
+                ? formatSimulatorLabel(simulator)
+                : t("certificatesPage.mobile.iosSimulatorPlaceholder");
             }}
           >
-            <InputLabel>{t("certificatesPage.mobile.iosSimulatorSelectorLabel")}</InputLabel>
-            <Select
-              value={effectiveSelectedSimulatorUdid}
-              label={t("certificatesPage.mobile.iosSimulatorSelectorLabel")}
-              onChange={(event) => setSelectedSimulatorUdid(event.target.value)}
-              renderValue={(value) => {
-                const simulator = simulators?.find((candidate) => candidate.udid === value);
-                return simulator
-                  ? formatSimulatorLabel(simulator)
-                  : t("certificatesPage.mobile.iosSimulatorPlaceholder");
-              }}
-            >
-              {(simulators ?? []).map((simulator) => (
-                <MenuItem key={simulator.udid} value={simulator.udid}>
-                  {formatSimulatorLabel(simulator)}
-                </MenuItem>
-              ))}
-            </Select>
-          </FormControl>
+            {(simulators ?? []).map((simulator) => (
+              <MenuItem key={simulator.udid} value={simulator.udid}>
+                {formatSimulatorLabel(simulator)}
+              </MenuItem>
+            ))}
+          </Select>
+        </FormControl>
 
-          <Button
-            variant="outlined"
-            size="small"
-            onClick={handleRefreshDevices}
-            disabled={simulatorsQuery.isFetching || installMutation.isPending}
-          >
-            {simulatorsQuery.isFetching
-              ? t("certificatesPage.mobile.iosSimulatorRefreshing")
-              : t("certificatesPage.mobile.iosSimulatorRefreshAction")}
-          </Button>
-        </Stack>
+        <Button
+          variant="outlined"
+          size="small"
+          onClick={handleRefreshDevices}
+          disabled={simulatorsQuery.isFetching || installMutation.isPending}
+          sx={{ flexShrink: 0, whiteSpace: "nowrap" }}
+        >
+          {simulatorsQuery.isFetching
+            ? t("certificatesPage.mobile.iosSimulatorRefreshing")
+            : t("certificatesPage.mobile.iosSimulatorRefreshAction")}
+        </Button>
+      </Stack>
 
-        <Stack direction={{ xs: "column", md: "row" }} spacing={1}>
-          <Button
-            variant="contained"
-            size="small"
-            onClick={handleInstall}
-            disabled={!canInstall}
-            startIcon={
-              installMutation.isPending ? <CircularProgress size={16} color="inherit" /> : undefined
-            }
-          >
-            {installMutation.isPending
-              ? t("certificatesPage.mobile.iosSimulatorInstalling")
-              : t("certificatesPage.mobile.iosSimulatorInstallAction")}
-          </Button>
-        </Stack>
+      <Stack direction={{ xs: "column", md: "row" }} spacing={1}>
+        <Button
+          variant="contained"
+          size="small"
+          onClick={handleInstall}
+          disabled={!canInstall}
+          startIcon={
+            installMutation.isPending ? <CircularProgress size={16} color="inherit" /> : undefined
+          }
+        >
+          {installMutation.isPending
+            ? t("certificatesPage.mobile.iosSimulatorInstalling")
+            : t("certificatesPage.mobile.iosSimulatorInstallAction")}
+        </Button>
+      </Stack>
 
-        {simulatorsQuery.isLoading ? (
-          <Typography
-            variant="body2"
-            sx={{
-              color: "text.secondary",
-            }}
-          >
-            {t("certificatesPage.mobile.iosSimulatorLoading")}
-          </Typography>
-        ) : null}
+      {simulatorsQuery.isLoading ? (
+        <Typography
+          variant="body2"
+          sx={{
+            color: "text.secondary",
+          }}
+        >
+          {t("certificatesPage.mobile.iosSimulatorLoading")}
+        </Typography>
+      ) : null}
 
-        {!simulatorsQuery.isLoading &&
-        !simulatorsQuery.isError &&
-        (simulators?.length ?? 0) === 0 ? (
-          <Typography
-            variant="body2"
-            sx={{
-              color: "text.secondary",
-            }}
-          >
-            {t("certificatesPage.mobile.iosSimulatorNoDevices")}
-          </Typography>
-        ) : null}
+      {!simulatorsQuery.isLoading && !simulatorsQuery.isError && (simulators?.length ?? 0) === 0 ? (
+        <Typography
+          variant="body2"
+          sx={{
+            color: "text.secondary",
+          }}
+        >
+          {t("certificatesPage.mobile.iosSimulatorNoDevices")}
+        </Typography>
+      ) : null}
 
-        {/* Silent probe failure (e.g. simctl unavailable / not on macOS): keep
+      {/* Silent probe failure (e.g. simctl unavailable / not on macOS): keep
             the panel quiet with a neutral prompt instead of a red error. A
             manual refresh surfaces the real error. */}
-        {simulatorsQuery.isError && !userRefreshed ? (
-          <Typography
-            variant="body2"
-            sx={{
-              color: "text.secondary",
-            }}
-          >
-            {t("certificatesPage.mobile.iosSimulatorScanHint")}
-          </Typography>
-        ) : null}
+      {simulatorsQuery.isError && !userRefreshed ? (
+        <Typography
+          variant="body2"
+          sx={{
+            color: "text.secondary",
+          }}
+        >
+          {t("certificatesPage.mobile.iosSimulatorScanHint")}
+        </Typography>
+      ) : null}
 
-        {!hasCert ? (
-          <Typography
-            variant="body2"
-            sx={{
-              color: "text.secondary",
-            }}
-          >
-            {t("certificatesPage.mobile.iosSimulatorInstallUnavailable")}
-          </Typography>
-        ) : null}
+      {!hasCert ? (
+        <Typography
+          variant="body2"
+          sx={{
+            color: "text.secondary",
+          }}
+        >
+          {t("certificatesPage.mobile.iosSimulatorInstallUnavailable")}
+        </Typography>
+      ) : null}
 
-        {installMutation.isSuccess ? (
-          <Stack spacing={1}>
-            <Alert severity="success">
-              <AlertTitle>{t("certificatesPage.mobile.iosSimulatorSuccessTitle")}</AlertTitle>
-              {t("certificatesPage.mobile.iosSimulatorSuccessBody", {
-                simulatorName: installMutation.data.simulatorName,
-              })}
-            </Alert>
-
-            <Alert
-              severity="warning"
-              action={
-                <Button
-                  color="inherit"
-                  onClick={() => setShowTrustSteps((current) => !current)}
-                  size="small"
-                >
-                  {showTrustSteps
-                    ? t("certificatesPage.mobile.iosTrustStepsHideAction")
-                    : t("certificatesPage.mobile.iosTrustStepsShowAction")}
-                </Button>
-              }
-            >
-              <AlertTitle>{t("certificatesPage.mobile.iosTrustStepsTitle")}</AlertTitle>
-              <Stack spacing={0.75}>
-                <Typography variant="body2">
-                  {t("certificatesPage.mobile.iosTrustStepsBody")}
-                </Typography>
-                <Typography variant="body2" sx={{ fontWeight: 600 }}>
-                  {t("certificatesPage.mobile.iosSimulatorProxyHint", {
-                    status: t("appShell.systemProxyOff"),
-                  })}
-                </Typography>
-
-                {showTrustSteps ? (
-                  <Box
-                    component="ol"
-                    sx={{
-                      m: 0,
-                      pl: 3,
-                      listStylePosition: "outside",
-                      "& > li": {
-                        mb: 0.75,
-                      },
-                      "& > li:last-child": {
-                        mb: 0,
-                      },
-                    }}
-                  >
-                    {tList("certificatesPage.mobile.iosSimulatorTrustSteps").map((step, index) => (
-                      <Typography component="li" key={index} variant="body2">
-                        {step}
-                      </Typography>
-                    ))}
-                  </Box>
-                ) : null}
-              </Stack>
-            </Alert>
-          </Stack>
-        ) : null}
-
-        {installMutation.isError ? (
-          <Alert severity="error">
-            <AlertTitle>{t("certificatesPage.mobile.iosSimulatorErrorTitle")}</AlertTitle>
-            {installMutation.error.message}
+      {installMutation.isSuccess ? (
+        <Stack spacing={1}>
+          <Alert severity="success">
+            <AlertTitle>{t("certificatesPage.mobile.iosSimulatorSuccessTitle")}</AlertTitle>
+            {t("certificatesPage.mobile.iosSimulatorSuccessBody", {
+              simulatorName: installMutation.data.simulatorName,
+            })}
           </Alert>
-        ) : null}
-      </Stack>
+
+          <Alert
+            severity="warning"
+            action={
+              <Button
+                color="inherit"
+                onClick={() => setShowTrustSteps((current) => !current)}
+                size="small"
+              >
+                {showTrustSteps
+                  ? t("certificatesPage.mobile.iosTrustStepsHideAction")
+                  : t("certificatesPage.mobile.iosTrustStepsShowAction")}
+              </Button>
+            }
+          >
+            <AlertTitle>{t("certificatesPage.mobile.iosTrustStepsTitle")}</AlertTitle>
+            <Stack spacing={0.75}>
+              <Typography variant="body2">
+                {t("certificatesPage.mobile.iosTrustStepsBody")}
+              </Typography>
+              <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                {t("certificatesPage.mobile.iosSimulatorProxyHint", {
+                  status: t("appShell.systemProxyOff"),
+                })}
+              </Typography>
+
+              {showTrustSteps ? (
+                <Box
+                  component="ol"
+                  sx={{
+                    m: 0,
+                    pl: 3,
+                    listStylePosition: "outside",
+                    "& > li": {
+                      mb: 0.75,
+                    },
+                    "& > li:last-child": {
+                      mb: 0,
+                    },
+                  }}
+                >
+                  {tList("certificatesPage.mobile.iosSimulatorTrustSteps").map((step, index) => (
+                    <Typography component="li" key={index} variant="body2">
+                      {step}
+                    </Typography>
+                  ))}
+                </Box>
+              ) : null}
+            </Stack>
+          </Alert>
+        </Stack>
+      ) : null}
+
+      {installMutation.isError ? (
+        <Alert severity="error">
+          <AlertTitle>{t("certificatesPage.mobile.iosSimulatorErrorTitle")}</AlertTitle>
+          {installMutation.error.message}
+        </Alert>
+      ) : null}
+    </Stack>
+  );
+
+  if (embedded) {
+    return content;
+  }
+
+  return (
+    <SectionCard title={t("certificatesPage.mobile.iosQuickActionsTitle")} toolbar={helpButton}>
+      {content}
     </SectionCard>
   );
 }

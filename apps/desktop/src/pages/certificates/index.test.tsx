@@ -42,10 +42,18 @@ vi.mock("@/features/proxy-status/use-proxy-status", () => ({
 
 vi.mock("./DesktopCertificateTab", () => ({
   DesktopCertificateTab: () => <div data-testid="desktop-panel">desktop panel</div>,
+  DiagnosticsCard: () => <div data-testid="diagnostics-card" />,
 }));
 
 vi.mock("./MobileSetupTab", () => ({
-  MobileSetupTab: () => <div data-testid="mobile-panel">mobile panel</div>,
+  MobileSetupTab: ({ onPlatformChange }: { onPlatformChange?: () => void }) => (
+    <div data-testid="mobile-panel">
+      mobile panel
+      <button type="button" onClick={() => onPlatformChange?.()}>
+        platform change
+      </button>
+    </div>
+  ),
 }));
 
 vi.mock("./PlatformTrustGuide", () => ({
@@ -132,6 +140,14 @@ describe("CertificatesPage capture target selector", () => {
 
     expect(screen.getByTestId("desktop-panel")).toBeInTheDocument();
     expect(screen.getByTestId("location")).toHaveTextContent(/^\/certificates$/);
+  });
+
+  it("clears the deep-link panel after the user picks a platform tab", () => {
+    renderAt("/certificates?tab=mobile&panel=android");
+
+    fireEvent.click(screen.getByRole("button", { name: "platform change" }));
+
+    expect(screen.getByTestId("location")).toHaveTextContent("/certificates?tab=mobile");
   });
 
   it("shows the ready status and the mobile callout once the computer certificate is trusted", () => {

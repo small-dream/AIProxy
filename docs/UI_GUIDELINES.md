@@ -938,30 +938,33 @@ Certificates Page
 │  ├─ 本机抓包卡片（ComputerRounded 图标 + 一句说明 + 证书状态 Chip + 选中勾）
 │  └─ 手机抓包卡片（PhoneIphoneRounded 图标 + 一句说明 + 选中勾）
 ├─ 本机抓包面板（默认）
-│  ├─ Certificate Status Card
-│  │  ├─ Root Certificate Presence
-│  │  ├─ Trust Status
-│  │  ├─ Fingerprint
-│  │  └─ Generate / Install / Refresh Actions
+│  ├─ Step 1 Certificate Status Card
+│  │  ├─ 进度概览三格（生成证书 / 信任证书 / 就绪）
+│  │  ├─ 平台 / 指纹（可复制） / 证书路径（可复制）
+│  │  └─ Generate / Install / Refresh / Remove Actions
 │  ├─ RemoveFeedbackAlert
 │  ├─ MobileCaptureCallout（证书已信任后出现，点击切到手机抓包）
-│  ├─ Installation Guide Section
+│  ├─ Step 2 Install & Trust Guide
 │  │  ├─ Windows Steps
 │  │  ├─ macOS Steps
-│  │  └─ Linux Steps
+│  │  └─ Linux Steps（其他平台可展开）
+│  ├─ DiagnosticsCard（按需运行）
 │  └─ Risk / FAQ Section
 └─ 手机抓包面板（`?tab=mobile`）
-   ├─ Mobile Setup Card
-   │  ├─ Network Information (Local IP / Proxy Port / Wi-Fi Proxy Address)
-   │  ├─ QR Code (编码证书下载 URL)
-   │  ├─ Certificate Download URL (可复制)
-   │  ├─ iOS / Android / HarmonyOS Quick Actions
-   │  └─ iOS / Android / HarmonyOS Setup Guide
-   └─ Mobile Traffic Check
+   ├─ Step 1 连接代理（Wi-Fi 代理地址突出展示 + 复制；本机 IP / 端口）
+   ├─ Step 2 安装根证书（二维码 + 证书下载地址复制）
+   ├─ Step 3 按设备完成配置（单一平台 Tabs）
+   │  ├─ iOS / Android / HarmonyOS Quick Actions（嵌入式，不嵌套卡片）
+   │  └─ 当前平台手动配置步骤
+   └─ Step 4 验证抓包链路（Mobile Traffic Check）
 ```
 
 ### 交互要点
 
+- 手机抓包使用四步主线：连接代理 → 安装根证书 → 按设备完成配置 → 验证抓包链路；桌面端两列按 1/2、3/4 排列，窄屏按编号纵向堆叠。
+- 本机抓包使用两步主线：Step 1 证书状态与操作 → Step 2 安装与信任指南；诊断作为按需辅助区放在指南之后，风险说明收尾。
+- 本机状态卡用三格进度概览替代纵向表单：下一步操作（生成 / 安装证书）为主按钮，重新生成为次按钮，证书被信任时禁用重新生成；指纹与证书路径提供复制操作。
+- 三个平台的快捷操作与手动步骤合并为单一平台工作区，只展示当前选中的平台，避免三张同权重卡片纵向堆叠。
 - 手机抓包是一级场景：证书页顶部固定展示两个大号选择卡片，直接选择「本机抓包」或「手机抓包」，不复用低对比度的小号文字标签页。
 - 卡片整卡可点，包含图标、标题与一句说明（本机：浏览器与桌面应用；手机：真机与模拟器 · 扫码 / USB）；选中态同时使用 `primary.main` 描边、浅色底与勾选图标，悬停与键盘焦点可见，不以颜色作为唯一区分。
 - 本机卡片显示证书状态 Chip：检查中 / 已就绪 / 待信任 / 未生成。

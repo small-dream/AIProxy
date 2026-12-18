@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
 import PhoneIphoneRoundedIcon from "@mui/icons-material/PhoneIphoneRounded";
 import { Alert, AlertTitle, Box, Button, Paper, Stack, Typography } from "@mui/material";
@@ -29,11 +29,10 @@ import {
   captureTargetTabId,
   type CaptureTarget,
 } from "./CaptureTargetSelector";
-import { DesktopCertificateTab } from "./DesktopCertificateTab";
+import { DesktopCertificateTab, DiagnosticsCard } from "./DesktopCertificateTab";
 import { PlatformTrustGuide } from "./PlatformTrustGuide";
 import { MobileSetupTab } from "./MobileSetupTab";
-
-type MobileQuickActionsPanel = "ios" | "android" | "harmony";
+import type { MobilePlatform } from "./MobilePlatformSetupCard";
 
 // Outcome of a completed (or failed) removal, rendered under the status card.
 type RemoveFeedback =
@@ -199,14 +198,12 @@ export function CertificatesPage() {
   const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
   const [removeFeedback, setRemoveFeedback] = useState<RemoveFeedback | null>(null);
   const { data: proxyStatus } = useProxyStatus();
-  const iosQuickActionsRef = useRef<HTMLDivElement | null>(null);
-  const androidQuickActionsRef = useRef<HTMLDivElement | null>(null);
-  const harmonyQuickActionsRef = useRef<HTMLDivElement | null>(null);
+  const mobilePlatformRef = useRef<HTMLDivElement | null>(null);
 
   const requestedTab = searchParams.get("tab");
   const tab: CaptureTarget = requestedTab === "mobile" ? "mobile" : "desktop";
   const requestedPanel = searchParams.get("panel");
-  const initialPanel: MobileQuickActionsPanel | null =
+  const initialPanel: MobilePlatform | null =
     requestedPanel === "ios" || requestedPanel === "android" || requestedPanel === "harmony"
       ? requestedPanel
       : null;
@@ -224,30 +221,6 @@ export function CertificatesPage() {
     nextParams.delete("panel");
     setSearchParams(nextParams, { replace: true });
   };
-
-  useEffect(() => {
-    if (tab !== "mobile" || !initialPanel) {
-      return;
-    }
-
-    const target =
-      initialPanel === "ios"
-        ? iosQuickActionsRef.current
-        : initialPanel === "android"
-          ? androidQuickActionsRef.current
-          : harmonyQuickActionsRef.current;
-    if (!target) {
-      return;
-    }
-
-    const animationFrameId = window.requestAnimationFrame(() => {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
-
-    return () => {
-      window.cancelAnimationFrame(animationFrameId);
-    };
-  }, [initialPanel, location.key, tab]);
 
   const handleGenerate = () => {
     setRemoveFeedback(null);
@@ -280,6 +253,17 @@ export function CertificatesPage() {
 
   const handleRefresh = () => {
     refetch();
+  };
+
+  // A platform deep link is consumed once the user picks a platform in the
+  // unified device setup card; drop `panel` so a reload no longer forces it.
+  const handleMobilePlatformChange = () => {
+    if (!searchParams.has("panel")) {
+      return;
+    }
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete("panel");
+    setSearchParams(nextParams, { replace: true });
   };
 
   const handleRequestRemove = () => {
@@ -386,6 +370,7 @@ export function CertificatesPage() {
                 generating={generateMutation.isPending}
                 installing={installMutation.isPending}
                 removing={removeMutation.isPending}
+                showDiagnostics={false}
                 onGenerate={handleGenerate}
                 onInstall={handleInstall}
                 onRefresh={handleRefresh}
@@ -401,19 +386,21 @@ export function CertificatesPage() {
                 <MobileCaptureCallout onOpen={() => handleTabChange("mobile")} />
               )}
               <PlatformTrustGuide currentPlatform={status?.platform ?? "windows"} />
+              <DiagnosticsCard />
               <CertificateRiskNotes />
             </Stack>
           )}
 
           {tab === "mobile" && (
             <MobileSetupTab
-              androidQuickActionsRef={androidQuickActionsRef}
-              harmonyQuickActionsRef={harmonyQuickActionsRef}
+              initialPanel={initialPanel}
+              onPlatformChange={handleMobilePlatformChange}
+              platformSetupRef={mobilePlatformRef}
+              scrollRequestKey={location.key}
               proxyPort={proxyStatus?.port ?? DEFAULT_PROXY_PORT}
               proxyRunning={proxyStatus?.running ?? false}
               sslEnabled={proxyStatus?.sslEnabled ?? false}
               hasCert={!!status?.certPath}
-              iosQuickActionsRef={iosQuickActionsRef}
             />
           )}
         </Box>

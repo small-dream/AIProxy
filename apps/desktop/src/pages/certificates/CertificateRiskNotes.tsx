@@ -7,6 +7,7 @@ export function CertificateRiskNotes() {
 
   return (
     <SectionCard
+      compact
       title={t("certificatesPage.risks.sectionTitle")}
       description={t("certificatesPage.risks.sectionDescription")}
     >

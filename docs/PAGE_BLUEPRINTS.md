@@ -1047,28 +1047,28 @@ User clicks Export in Sessions header
 │ └───────────────────────────────┘ └────────────────────────────────────────┘ │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ (本机抓包面板，默认)                                                          │
-│ [Certificate Status Card]                                                   │
-│ Root Certificate: Present / Missing                                         │
-│ Trusted: Yes / No                                                           │
-│ Fingerprint: ...                                                            │
-│ (Generate) (Install Certificate) (Refresh Status) (Remove Certificate)      │
+│ [Step 1 Certificate Status Card]                                             │
+│ [生成证书 已完成] [信任证书 已完成] [就绪 HTTPS 解密可用]                      │
+│ [安装证书] [重新生成根证书] [刷新状态] [移除证书]                              │
+│ 平台 / 指纹（可复制） / 证书路径（可复制）                                     │
 │ ── Remove Confirm Dialog；结果 Alert（success / partial+手动命令 / error）    │
 │ [MobileCaptureCallout]（证书已信任后）还要抓手机或模拟器？ [配置手机抓包 →]     │
-│ [Installation Guide]                                                        │
-│ Windows Steps | macOS Steps | Linux Steps（Linux 含 Debian 与 Fedora 两套）   │
+│ [Step 2 Install & Trust Guide]                                              │
+│ 当前平台（Windows / macOS / Linux）+ 步骤；其他平台可展开                      │
+│ [Diagnostics]（按需检查证书、adb、hdc 与模拟器环境）                           │
 │ [Risk / FAQ]（MITM 设计说明 / 如何恢复 / 证书锁定）                           │
 └──────────────────────────────────────────────────────────────────────────────┘
 
 (手机抓包面板，?tab=mobile)
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ [Mobile Setup Card]                                                         │
-│ Local IP: [192.168.x.x ▾]     Proxy Port: 8888   （多地址时下拉可切换）        │
-│ Wi-Fi Proxy: 192.168.x.x:8888                                              │
-│ ┌──────────────────┐  Cert URL: http://192.168.x.x:8888/aiproxy-ca.crt     │
-│ │   [QR Code]      │  (Copy Proxy Address)                                 │
-│ └──────────────────┘                                                        │
-│ [Verify Phone Traffic Card]（基线快照 + 实时检测新会话）                      │
-│ iOS Guide | Android Guide | HarmonyOS Guide                                 │
+│ [Step 1: Connect Proxy]              [Step 2: Install Root Certificate]      │
+│ Wi-Fi Proxy: 192.168.x.x:8888 [Copy] [QR Code]  Cert URL [Copy]              │
+│ Local IP: [192.168.x.x ▾]  Port: 8888                                       │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ [Step 3: Finish Setup for Device]     [Step 4: Verify Traffic Capture]       │
+│ iOS | Android | HarmonyOS tabs        Baseline snapshot + live new sessions  │
+│ ┌ Desktop quick actions (active OS)                                        │
+│ ├ Manual setup steps (active OS)                                           │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -1080,26 +1080,28 @@ CertificatesPage
 │  ├─ 本机抓包卡片（ComputerRounded + 说明 + 证书状态 Chip + 选中勾）
 │  └─ 手机抓包卡片（PhoneIphoneRounded + 说明 + 选中勾）
 ├─ 本机抓包面板（role=tabpanel，默认）
-│  ├─ DesktopCertificateTab（status card + generate/install/refresh/remove）
-│  │  ├─ DiagnosticsCard
+│  ├─ DesktopCertificateTab（Step 1 状态卡 + generate/install/refresh/remove）
+│  │  ├─ 进度概览三格（生成证书 / 信任证书 / 就绪）
+│  │  ├─ 证书详情（平台 / 指纹复制 / 证书路径复制）
 │  │  ├─ ConfirmDialog（移除确认，不可逆 → 不提供「不再确认」）
 │  │  └─ RemoveFeedbackAlert（success / partial+manualCommands / error）
 │  ├─ MobileCaptureCallout（status.trusted 后出现；点击写入 ?tab=mobile）
-│  ├─ PlatformTrustGuide（当前平台步骤 + 展开“其他平台”）
+│  ├─ PlatformTrustGuide（Step 2；当前平台步骤 + 展开“其他平台”）
+│  ├─ DiagnosticsCard（按需运行，位于安装指南之后）
 │  └─ CertificateRiskNotes
 ├─ 手机抓包面板（role=tabpanel，?tab=mobile）
 │  └─ MobileSetupTab
-│     ├─ IosQuickActionsPanel
-│     ├─ AndroidQuickActionsPanel
-│     ├─ HarmonyQuickActionsPanel
-│     ├─ NetworkInfoPanel（Local IP 行内 Select，多地址时可切换）
-│     ├─ QrCodePanel
-│     ├─ MobileTrafficCheckCard（验证手机流量闭环）
-│     └─ MobileDeviceGuide
+│     ├─ Step 1 NetworkInfoPanel（连接代理；Wi-Fi 代理地址主操作 + 复制）
+│     ├─ Step 2 QrCodePanel（安装证书；扫码 + 证书地址复制）
+│     ├─ Step 3 MobilePlatformSetupCard（单一平台工作区）
+│     │  ├─ iOS / Android / HarmonyOS 平台 Tabs（与下方内容联动）
+│     │  ├─ 当前平台 QuickActionsPanel（embedded 模式，不嵌套卡片）
+│     │  └─ 当前平台手动配置步骤
+│     └─ Step 4 MobileTrafficCheckCard（验证抓包链路）
 └─ BottomStatusStrip
 ```
 
-> 抓包对象是页面级一级选择，不再使用小号文字标签页：选中卡片同时具备 `primary.main` 描边、浅色底与勾选图标；切换用 `replace` 写回 URL（手机为 `?tab=mobile`，本机省略 `tab`）并清除 `?panel=`。`?tab=mobile&panel=ios|android|harmony` 深链保持可用，用户切换后清除 `panel`。本机证书已信任时，本机面板显示 `MobileCaptureCallout` 引导到手机抓包。
+> 抓包对象是页面级一级选择，不再使用小号文字标签页：选中卡片同时具备 `primary.main` 描边、浅色底与勾选图标；切换用 `replace` 写回 URL（手机为 `?tab=mobile`，本机省略 `tab`）并清除 `?panel=`。`?tab=mobile&panel=ios|android|harmony` 深链保持可用：进入手机面板时选中对应平台并滚动到统一的平台配置卡，用户切换平台后清除 `panel`；未指定 `panel` 时默认选中 Android。本机证书已信任时，本机面板显示 `MobileCaptureCallout` 引导到手机抓包。
 
 > 移动端设备扫描（`IosQuickActionsPanel` / `AndroidQuickActionsPanel` / `HarmonyQuickActionsPanel`）为**静默自动探测**：进入面板时立即自动发起设备/模拟器查询。各面板用 `userRefreshed` 标志区分「自动/后台探测」与「用户主动刷新」：探测失败（未安装对应工具链 Xcode simctl / adb / hdc 等）时**静默降级**——只显示中性「点击刷新设备」提示，不弹红色「设备检测失败」，避免打扰未安装工具链或无该平台抓包需求（如纯网页抓包）的用户；只有用户主动点击「刷新」后查询仍失败，才在面板内显示错误。
 

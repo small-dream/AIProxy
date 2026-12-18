@@ -1549,7 +1549,9 @@ export const enMessages = {
       "Prepare HTTPS decryption and platform trust flows before capturing secure traffic.",
     trustCheckFailedDetail:
       "Could not verify certificate trust status: {{error}}. Retry the check; do not reinstall the certificate based on this failure alone.",
-    guideTitle: "Installation Guide",
+    guideDescription:
+      "Install and trust the certificate on this platform; expand to view other platforms.",
+    guideTitle: "Install & Trust Guide",
     mobile: {
       adbClearProxyAction: "Clear Proxy via ADB",
       adbClearProxyErrorTitle: "ADB Proxy Clear Failed",
@@ -1609,11 +1611,19 @@ export const enMessages = {
       adbSuccessTitle: "Certificate Pushed, Settings Opened",
       android: "Android",
       androidEmulatorProxyHint:
-        'For Android Emulator capture, use "{{action}}" in Android Quick Actions without enabling the macOS system proxy.',
+        'For Android Emulator capture, use "{{action}}" in Desktop quick actions without enabling the macOS system proxy.',
       certQrHint:
         "Scan the QR code on your phone to download the root CA certificate, then follow the guide below to install it.",
+      certificateQrDescription:
+        "Scan the QR code on your phone to download the root certificate, then follow the platform steps below to install and trust it.",
+      certificateQrScanLabel: "Scan to download the root certificate",
+      certificateQrTitle: "Install root certificate",
+      connectProxyDescription:
+        "Put the phone and computer on the same Wi-Fi, then enter the address below in the phone's Wi-Fi proxy settings.",
+      connectProxyTitle: "Connect the proxy",
+      copyAction: "Copy",
+      copyCertificateUrl: "Copy Certificate URL",
       copyProxyAddress: "Copy Proxy Address",
-      downloadCertificate: "Download Certificate",
       httpOnlyBody:
         "SSL is disabled. Only plain HTTP traffic will be captured. Enable SSL to capture HTTPS traffic.",
       httpOnlyTitle: "HTTP Only",
@@ -1622,9 +1632,9 @@ export const enMessages = {
       interfaceLabel:
         "Multiple network addresses detected — switch to the one your phone can reach",
       verify: {
-        title: "Verify phone traffic",
+        title: "Verify traffic capture",
         description:
-          "After installing the certificate and setting the proxy, confirm the phone's traffic reaches AIProxy here.",
+          "After setup, open a web page on your phone to confirm its traffic reaches AIProxy.",
         idleBody:
           'Click "Start checking", then open any website on the phone — a new captured request means success.',
         proxyNotRunningHint: "The proxy is not running. Start it before verifying phone traffic.",
@@ -1641,20 +1651,25 @@ export const enMessages = {
           "Check whether the computer's firewall allows the proxy port.",
         ],
       },
-      networkInfo: "Network Information",
       noCertQr: "Start the proxy to generate the certificate download QR code.",
+      platformManualStepsLabel: "Manual setup steps",
+      platformQuickActionsLabel: "Desktop quick actions",
+      platformSetupDescription:
+        "Select your phone OS first. Use the desktop quick actions, or follow the manual steps.",
+      platformSetupTitle: "Finish setup for your device",
+      platformTabsLabel: "Choose device platform",
       proxyConfiguration: "Proxy Configuration",
       proxyNotRunningBody: "Start the proxy first, then configure your phone to connect to it.",
       proxyNotRunningTitle: "Proxy Not Running",
       proxyPort: "Proxy Port:",
+      proxyQrDescription: "Scan the QR code on your phone to configure the proxy address.",
+      proxyQrScanLabel: "Scan to configure proxy",
+      proxyQrTitle: "Configure proxy",
       quickActionsInfoAction: "Show quick action help",
       quickActionsInfoTitle: "Android Quick Action Notes",
       quickActionsDescription:
         "When an Android device is connected, use this area to set the proxy, clear it, and open the system certificate install flow through ADB.",
       quickActionsTitle: "Android Quick Actions",
-      sectionDescription: "Configure your phone to capture traffic through AIProxy.",
-      sectionTitle: "Mobile Capture Setup",
-      setupGuide: "Setup Guide",
       iosDeviceManualHint:
         "For physical iPhones, certificate install and proxy setup should still be done through Safari/profiles, Apple Configurator, or MDM rather than a local one-click command.",
       iosDeviceStepsTitle: "Physical iPhone or iPad",
@@ -1752,7 +1767,7 @@ export const enMessages = {
         "Restart the browser or target app on the device for the change to take effect.",
       ],
       hdcManualProxyBody:
-        "HarmonyOS NEXT does not provide an official hdc command for setting the global HTTP proxy. Configure the Wi-Fi proxy manually on a physical device, or configure the emulator's system network proxy, using the address below.",
+        "HarmonyOS NEXT does not provide an official hdc command for setting the global HTTP proxy. Configure the Wi-Fi proxy manually on a physical device, or configure the emulator's system network proxy, using the address shown above.",
       hdcManualProxyTitle: "Wi-Fi Proxy (manual)",
       hdcNoDevices:
         "No hdc devices found yet. Connect a HarmonyOS NEXT device, enable HDC debugging in Developer options, then refresh.",
@@ -1809,7 +1824,10 @@ export const enMessages = {
     },
     status: {
       certificatePath: "Certificate Path:",
-      description: "Root CA certificate state and trust status.",
+      copyCertificatePath: "Copy Certificate Path",
+      copyFingerprint: "Copy Fingerprint",
+      description:
+        "The root certificate enables HTTPS decryption; generate it and trust it on this machine to capture.",
       fingerprint: "Fingerprint:",
       platform: "Platform:",
       rootCertificate: "Root Certificate:",
@@ -1863,7 +1881,10 @@ export const enMessages = {
       generate: "Generate",
       trust: "Trust",
       ready: "Ready",
+      readyDetail: "HTTPS decryption available",
       readyHint: "Your certificate is generated and trusted. You can now capture HTTPS traffic.",
+      trustPending: "Confirm certificate trust first",
+      waitingTrust: "Complete the first two steps",
     },
     showOtherPlatforms: "Show other platforms",
     hideOtherPlatforms: "Hide other platforms",
@@ -2960,6 +2981,9 @@ export const enMessages = {
     changePort: "Change port",
   },
   mobilePreflight: {
+    detectingBody:
+      "The proxy address, QR code, and platform setup will appear once detection completes.",
+    detectingTitle: "Detecting local network addresses",
     title: "Finish these before capturing from a phone or emulator",
     gaps: {
       certGenerated: "Generate the root certificate",

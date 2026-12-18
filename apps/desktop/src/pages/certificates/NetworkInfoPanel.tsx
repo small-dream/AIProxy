@@ -1,9 +1,13 @@
-import { Chip, IconButton, MenuItem, Select, Stack, Typography } from "@mui/material";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import { Box, Button, Chip, MenuItem, Select, Stack, Typography } from "@mui/material";
+import { alpha } from "@mui/material/styles";
+
 import { SectionCard } from "@/components/shared/SectionCard";
 import { useI18n } from "@/i18n";
 import { copyText } from "@/lib/clipboard";
 import { fontFamilies } from "@/themes/fonts";
+
+import { StepBadge } from "./StepBadge";
 
 type Props = {
   localIp: string | null;
@@ -38,105 +42,122 @@ export function NetworkInfoPanel({
   return (
     <SectionCard
       compact
-      title={t("certificatesPage.mobile.networkInfo")}
-      description={t("certificatesPage.mobile.sectionDescription")}
+      title={t("certificatesPage.mobile.connectProxyTitle")}
+      description={t("certificatesPage.mobile.connectProxyDescription")}
+      leading={<StepBadge step={1} />}
     >
-      <Stack spacing={1.1}>
-        <Stack
-          direction="row"
-          spacing={2}
-          sx={{
-            alignItems: "center",
-          }}
+      <Stack spacing={1.5}>
+        <Box
+          sx={(theme) => ({
+            alignItems: { xs: "stretch", sm: "center" },
+            bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.12 : 0.05),
+            border: "1px solid",
+            borderColor: alpha(
+              theme.palette.primary.main,
+              theme.palette.mode === "dark" ? 0.35 : 0.22,
+            ),
+            borderRadius: 1.25,
+            display: "flex",
+            flexDirection: { xs: "column", sm: "row" },
+            gap: 1.25,
+            justifyContent: "space-between",
+            p: 1.5,
+          })}
         >
-          <Typography variant="body2" sx={{ minWidth: 120 }}>
-            {t("certificatesPage.mobile.localIp")}
-          </Typography>
-          {ipsLoading ? (
-            <Chip label={t("common.states.detecting")} size="small" />
-          ) : canSwitchIp ? (
-            <Select
-              size="small"
-              value={localIp}
-              onChange={(event) => onSelectIp(event.target.value)}
-              title={t("certificatesPage.mobile.interfaceLabel")}
-              sx={{
-                fontFamily: fontFamilies.mono,
-                fontWeight: 600,
-                minWidth: 180,
-                "& .MuiSelect-select": {
-                  fontFamily: fontFamilies.mono,
-                  fontWeight: 600,
-                },
-              }}
-            >
-              {ips.map((ip) => (
-                <MenuItem key={ip} value={ip} sx={{ fontFamily: fontFamilies.mono }}>
-                  {ip}
-                </MenuItem>
-              ))}
-            </Select>
-          ) : localIp ? (
-            <Typography variant="body2" sx={{ fontFamily: fontFamilies.mono, fontWeight: 600 }}>
-              {localIp}
+          <Box sx={{ minWidth: 0 }}>
+            <Typography variant="caption" sx={{ color: "text.secondary", display: "block" }}>
+              {t("certificatesPage.mobile.wifiProxy")}
             </Typography>
-          ) : (
-            <Chip label={t("common.states.notDetected")} color="error" size="small" />
-          )}
-        </Stack>
-
-        <Stack
-          direction="row"
-          spacing={2}
-          sx={{
-            alignItems: "center",
-          }}
-        >
-          <Typography variant="body2" sx={{ minWidth: 120 }}>
-            {t("certificatesPage.mobile.proxyPort")}
-          </Typography>
-          <Typography variant="body2" sx={{ fontFamily: fontFamilies.mono, fontWeight: 600 }}>
-            {proxyPort}
-          </Typography>
-        </Stack>
-
-        <Stack
-          direction="row"
-          spacing={2}
-          sx={{
-            alignItems: "center",
-          }}
-        >
-          <Typography variant="body2" sx={{ minWidth: 120 }}>
-            {t("certificatesPage.mobile.wifiProxy")}
-          </Typography>
-          {proxyAddress ? (
-            <Stack
-              direction="row"
-              spacing={1}
-              sx={{
-                alignItems: "center",
-              }}
-            >
+            {proxyAddress ? (
               <Typography
-                variant="body2"
-                sx={{ fontFamily: fontFamilies.mono, fontWeight: 600, color: "primary.main" }}
+                sx={{
+                  color: "primary.main",
+                  fontFamily: fontFamilies.mono,
+                  fontSize: 18,
+                  fontWeight: 700,
+                  lineHeight: 1.4,
+                  wordBreak: "break-all",
+                }}
               >
                 {proxyAddress}
               </Typography>
-              <IconButton
-                aria-label={t("certificatesPage.mobile.copyProxyAddress")}
+            ) : (
+              <Chip label={t("common.states.na")} size="small" />
+            )}
+          </Box>
+          {proxyAddress ? (
+            <Button
+              aria-label={t("certificatesPage.mobile.copyProxyAddress")}
+              variant="contained"
+              size="small"
+              startIcon={<ContentCopyRoundedIcon fontSize="small" />}
+              onClick={handleCopyProxy}
+              sx={{ alignSelf: { xs: "flex-start", sm: "center" }, flexShrink: 0 }}
+            >
+              {t("certificatesPage.mobile.copyAction")}
+            </Button>
+          ) : null}
+        </Box>
+
+        <Stack
+          direction={{ xs: "column", sm: "row" }}
+          spacing={{ xs: 1, sm: 2 }}
+          sx={{ alignItems: { xs: "stretch", sm: "center" } }}
+        >
+          <Stack direction="row" spacing={1} sx={{ alignItems: "center", flex: 1, minWidth: 0 }}>
+            <Typography variant="body2" sx={{ color: "text.secondary", flexShrink: 0 }}>
+              {t("certificatesPage.mobile.localIp")}
+            </Typography>
+            {ipsLoading ? (
+              <Chip label={t("common.states.detecting")} size="small" />
+            ) : canSwitchIp ? (
+              <Select
                 size="small"
-                onClick={handleCopyProxy}
-                title={t("certificatesPage.mobile.copyProxyAddress")}
+                value={localIp}
+                onChange={(event) => onSelectIp(event.target.value)}
+                title={t("certificatesPage.mobile.interfaceLabel")}
+                sx={{
+                  flex: 1,
+                  fontFamily: fontFamilies.mono,
+                  fontWeight: 600,
+                  maxWidth: 240,
+                  minWidth: 160,
+                  "& .MuiSelect-select": {
+                    fontFamily: fontFamilies.mono,
+                    fontWeight: 600,
+                  },
+                }}
               >
-                <ContentCopyRoundedIcon fontSize="inherit" />
-              </IconButton>
-            </Stack>
-          ) : (
-            <Chip label={t("common.states.na")} size="small" />
-          )}
+                {ips.map((ip) => (
+                  <MenuItem key={ip} value={ip} sx={{ fontFamily: fontFamilies.mono }}>
+                    {ip}
+                  </MenuItem>
+                ))}
+              </Select>
+            ) : localIp ? (
+              <Typography variant="body2" sx={{ fontFamily: fontFamilies.mono, fontWeight: 600 }}>
+                {localIp}
+              </Typography>
+            ) : (
+              <Chip label={t("common.states.notDetected")} color="error" size="small" />
+            )}
+          </Stack>
+
+          <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexShrink: 0 }}>
+            <Typography variant="body2" sx={{ color: "text.secondary" }}>
+              {t("certificatesPage.mobile.proxyPort")}
+            </Typography>
+            <Typography variant="body2" sx={{ fontFamily: fontFamilies.mono, fontWeight: 600 }}>
+              {proxyPort}
+            </Typography>
+          </Stack>
         </Stack>
+
+        {canSwitchIp ? (
+          <Typography variant="caption" sx={{ color: "text.secondary" }}>
+            {t("certificatesPage.mobile.interfaceLabel")}
+          </Typography>
+        ) : null}
       </Stack>
     </SectionCard>
   );

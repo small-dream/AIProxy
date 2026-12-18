@@ -7,6 +7,8 @@ import { useSessions } from "@/features/sessions/use-sessions";
 import { SectionCard } from "@/components/shared/SectionCard";
 import { useI18n } from "@/i18n";
 
+import { StepBadge } from "./StepBadge";
+
 const VERIFY_TIMEOUT_MS = 120_000;
 // Drives the timeout check; sessions themselves arrive live via
 // use-session-events, but the clock needs a tick to notice the deadline.
@@ -63,6 +65,7 @@ export function MobileTrafficCheckCard({ proxyRunning }: Props) {
       compact
       title={t("certificatesPage.mobile.verify.title")}
       description={t("certificatesPage.mobile.verify.description")}
+      leading={<StepBadge step={4} />}
     >
       <Stack spacing={1.25}>
         {state === "idle" && (

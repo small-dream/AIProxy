@@ -8,6 +8,7 @@ type SectionCardProps = PropsWithChildren<{
   allowStickyFooter?: boolean;
   compact?: boolean;
   description?: string;
+  leading?: ReactNode;
   title: string;
   toolbar?: ReactNode;
 }>;
@@ -17,6 +18,7 @@ export function SectionCard({
   children,
   compact = false,
   description,
+  leading,
   title,
   toolbar,
 }: SectionCardProps) {
@@ -52,10 +54,16 @@ export function SectionCard({
             justifyContent: "space-between",
           }}
         >
-          <Stack spacing={compact ? 0.25 : 0.5}>
-            <Typography variant="h6" sx={compact ? { fontSize: 17, lineHeight: 1.25 } : undefined}>
-              {title}
-            </Typography>
+          <Stack spacing={compact ? 0.25 : 0.5} sx={{ minWidth: 0 }}>
+            <Stack direction="row" spacing={1} sx={{ alignItems: "center", minWidth: 0 }}>
+              {leading}
+              <Typography
+                variant="h6"
+                sx={compact ? { fontSize: 17, lineHeight: 1.25 } : undefined}
+              >
+                {title}
+              </Typography>
+            </Stack>
             {description ? (
               <Typography
                 variant="body2"
