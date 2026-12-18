@@ -1116,7 +1116,11 @@ fn validate_file(store: &BodyStore, path: &str) -> Result<String, ToolError> {
     if !pending.is_empty() {
         return Err(invalid_utf8_error());
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn validate_bytes(bytes: &[u8]) -> Result<String, ToolError> {

@@ -11,17 +11,17 @@ path = "src/bin/aiproxy-mcp.rs"
 [dependencies]
 aiproxy-agent-control = { version = "0.15.0", path = "../agent-control" }
 aiproxy-db = { path = "../db" }
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4", features = ["derive"] }
-hmac = "0.12"
-interprocess = "2.4.7"
+hmac = "0.13"
+interprocess = "2.4.11"
 regex = "1"
-rmcp = { version = "3.5.1", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.16.0", features = ["server", "macros", "transport-io"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "sync", "time", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

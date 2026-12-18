@@ -11,9 +11,9 @@ path = "src/lib.rs"
 aiproxy-rule-engine = { path = "../rule-engine" }
 aiproxy-sys-util = { path = "../sys-util" }
 aiproxy-tls-manager = { path = "../tls-manager" }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
-brotli = "8"
+brotli = "9"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 flate2 = "1"
 # M3: Stream trait + TryStreamExt::map_ok to adapt tokio_util's ReaderStream
@@ -30,7 +30,7 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "server", "tokio"] }
 rand = "0.10"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

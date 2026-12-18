@@ -3413,6 +3413,7 @@ impl AppState {
                 format!("Configure the local AIProxy proxy: {error}"),
             )
         })?;
+        aiproxy_tls_manager::client::ensure_ring_crypto_provider_installed();
         let mut builder = reqwest::Client::builder()
             .proxy(proxy)
             .redirect(reqwest::redirect::Policy::none())

@@ -1,10 +1,8 @@
 use std::sync::Arc;
 
 use chrono::Datelike;
-use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DnType, Ia5String, IsCa, KeyPair,
-    KeyUsagePurpose, SanType,
-};
+use rcgen::string::Ia5String;
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
 
@@ -17,7 +15,6 @@ const ROOT_CA_CN: &str = "AIProxy Root CA";
 pub struct RootCaPair {
     cert_params: CertificateParams,
     key_pair: Arc<KeyPair>,
-    issuer_cert: Arc<Certificate>,
     cert_pem: String,
     key_pem: String,
     cert_der: Vec<u8>,
@@ -49,12 +46,11 @@ impl RootCaPair {
         params.not_after = rcgen::date_time_ymd(na_year, na_month, na_day);
 
         let key_pair = Arc::new(KeyPair::generate()?);
-        let cert = params.clone().self_signed(&key_pair)?;
+        let cert = params.clone().self_signed(key_pair.as_ref())?;
         let cert_pem = cert.pem();
         let key_pem = key_pair.serialize_pem();
         let cert_der = cert.der().to_vec();
         let key_der = key_pair.serialize_der();
-        let issuer_cert = Arc::new(cert);
 
         let fingerprint = compute_fingerprint(&cert_der);
 
@@ -67,7 +63,6 @@ impl RootCaPair {
         Ok(Self {
             cert_params: params,
             key_pair,
-            issuer_cert,
             cert_pem,
             key_pem,
             cert_der,
@@ -79,26 +74,21 @@ impl RootCaPair {
     /// Load from existing PEM strings on disk.
     pub fn load_from_pem(cert_pem: &str, key_pem: &str) -> Result<Self, TlsManagerError> {
         let key_pair = Arc::new(KeyPair::from_pem(key_pem)?);
-        let params = CertificateParams::from_ca_cert_pem(cert_pem)?;
-        // P1-9: `params.self_signed(&key_pair)` re-signs the CA, producing a
-        // NEW certificate (fresh serial + signature) whose DER drifts from the
-        // PEM actually stored on disk — so the fingerprint surfaced to the UI
-        // and compared against the OS trust store never matched the real
-        // cert. Parse the on-disk PEM back to its raw DER instead; only
-        // `issuer_cert` (the rcgen handle used to sign leaf certificates)
-        // keeps the re-signed representation.
+        // P1-9: fingerprint the DER encoded in the on-disk PEM, not a
+        // re-signed replica. Reconstruct the issuer parameters from that DER
+        // and sign leaves from them directly, so loading never mints a new CA
+        // certificate whose serial or signature could drift from the file.
         let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).map_err(|error| {
             TlsManagerError::GenerationFailed(format!("parse CA cert PEM: {error}"))
         })?;
         let cert_der = pem.contents;
+        let params = ca_cert_params(&cert_der)?;
         let key_der = key_pair.serialize_der();
         let fingerprint = compute_fingerprint(&cert_der);
-        let issuer_cert = Arc::new(params.clone().self_signed(&key_pair)?);
 
         Ok(Self {
             cert_params: params,
             key_pair,
-            issuer_cert,
             cert_pem: cert_pem.to_string(),
             key_pem: key_pem.to_string(),
             cert_der,
@@ -182,7 +172,6 @@ impl RootCaPair {
         RootCaSignData {
             cert_params: self.cert_params.clone(),
             key_pair: Arc::clone(&self.key_pair),
-            issuer_cert: Arc::clone(&self.issuer_cert),
         }
     }
 
@@ -211,7 +200,42 @@ impl RootCaPair {
 pub struct RootCaSignData {
     pub cert_params: CertificateParams,
     pub key_pair: Arc<KeyPair>,
-    pub issuer_cert: Arc<Certificate>,
+}
+
+/// Rebuild the CA issuer parameters from the persisted certificate DER.
+fn ca_cert_params(cert_der: &[u8]) -> Result<CertificateParams, TlsManagerError> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert_der).map_err(|error| {
+        TlsManagerError::GenerationFailed(format!("parse CA certificate: {error}"))
+    })?;
+
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    params.key_usages.push(KeyUsagePurpose::CrlSign);
+    for attribute in parsed.subject().iter_attributes() {
+        let oid = attribute.attr_type().to_id_string();
+        let arcs = oid
+            .split('.')
+            .filter_map(|part| part.parse::<u64>().ok())
+            .collect::<Vec<_>>();
+        if let Ok(value) = attribute.as_str() {
+            params
+                .distinguished_name
+                .push(rcgen::DnType::from_oid(&arcs), value);
+        }
+    }
+    params.key_identifier_method = parsed
+        .extensions()
+        .iter()
+        .find_map(|extension| match extension.parsed_extension() {
+            x509_parser::extensions::ParsedExtension::SubjectKeyIdentifier(key_id) => {
+                Some(rcgen::KeyIdMethod::PreSpecified(key_id.0.to_vec()))
+            }
+            _ => None,
+        })
+        .unwrap_or(rcgen::KeyIdMethod::Sha256);
+
+    Ok(params)
 }
 
 /// Build a SAN DNS name, converting the hostname to Ia5String.
@@ -303,7 +327,8 @@ pub fn sign_host_certificate(
     params.not_after = rcgen::date_time_ymd(na_year, na_month, na_day);
 
     let host_key_pair = KeyPair::generate()?;
-    let cert = params.signed_by(&host_key_pair, &root_ca.issuer_cert, &root_ca.key_pair)?;
+    let issuer = rcgen::Issuer::from_params(&root_ca.cert_params, root_ca.key_pair.as_ref());
+    let cert = params.signed_by(&host_key_pair, &issuer)?;
 
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(host_key_pair.serialize_der()));
@@ -334,7 +359,8 @@ pub fn sign_host_certificate_from_data(
     params.not_after = rcgen::date_time_ymd(na_year, na_month, na_day);
 
     let host_key_pair = KeyPair::generate()?;
-    let cert = params.signed_by(&host_key_pair, &sign_data.issuer_cert, &sign_data.key_pair)?;
+    let issuer = rcgen::Issuer::from_params(&sign_data.cert_params, sign_data.key_pair.as_ref());
+    let cert = params.signed_by(&host_key_pair, &issuer)?;
 
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(host_key_pair.serialize_der()));

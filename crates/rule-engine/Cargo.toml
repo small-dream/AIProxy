@@ -8,10 +8,10 @@ version.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-base64 = "0.22"
-deno_ast = { version = "0.53", features = ["transpiling"] }
+base64 = "0.23"
+deno_ast = { version = "0.54", features = ["transpiling"] }
 regex = "1"
-rquickjs = { version = "0.12", features = [
+rquickjs = { version = "0.15", features = [
   "chrono", "loader", "dyn-load", "either", "indexmap",
   "classes", "properties", "array-buffer", "macro", "phf"
 ] }

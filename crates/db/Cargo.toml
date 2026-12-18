@@ -5,11 +5,11 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-base64 = "0.22"
-rusqlite = { version = "0.41", features = ["bundled"] }
+base64 = "0.23"
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-dirs = "6"
+dirs = "7"
 thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]

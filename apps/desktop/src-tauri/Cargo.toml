@@ -25,17 +25,17 @@ aiproxy-tls-manager = { path = "../../../crates/tls-manager" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml_ng = "0.10"
-sha2 = "0.10"
-toml_edit = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+sha2 = "0.11"
+toml_edit = "0.25"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "stream"] }
 tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2.7.0"
+tauri-plugin-dialog = "2.9.0"
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-process = "2"
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", features = ["sync"] }
-dirs = "6"
+dirs = "7"
 mime_guess = "2"
 percent-encoding = "2"
 url = "2"
@@ -45,8 +45,8 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "json"]
 tracing-appender = "0.2"
 rust-i18n = "4"
 sys-locale = "0.3"
-base64 = "0.22"
-interprocess = { version = "2.4.7", features = ["tokio"] }
+base64 = "0.23"
+interprocess = { version = "2.4.11", features = ["tokio"] }
 aiproxy-agent-control = { version = "0.15.0", path = "../../../crates/agent-control" }
 tauri-plugin-single-instance = "2"
 
@@ -61,7 +61,7 @@ tokio = { version = "1", features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinInet", "Win32_Globalization"] }
+windows-sys = { version = "0.101", features = ["Win32_Networking_WinInet", "Win32_Globalization"] }
 winreg = "0.56"
 
 [features]

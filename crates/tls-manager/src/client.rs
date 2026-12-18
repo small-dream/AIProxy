@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -15,6 +15,18 @@ use tokio_rustls::TlsConnector;
 #[allow(deprecated)]
 pub fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
+}
+
+/// Install the ring-backed provider as rustls's process-wide default.
+///
+/// `reqwest` is built with `rustls-no-provider` so the whole binary shares the
+/// ring backend instead of pulling in a second crypto provider. Call this
+/// before constructing any `reqwest::Client`.
+pub fn ensure_ring_crypto_provider_installed() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let _ = ring_crypto_provider().install_default();
+    });
 }
 
 /// A certificate verifier that accepts any server certificate.

@@ -8,10 +8,10 @@ version.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-dirs = "6"
-rcgen = { version = "0.13", features = ["x509-parser"] }
+dirs = "7"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # Used by H3 to load the OS native root certificates so upstream TLS
 # verification behaves like a normal client (verifies against the platform
@@ -26,7 +26,7 @@ sha2 = "0.11"
 thiserror = "2"
 x509-parser = "0.18"
 tracing = "0.1"
-lru = "0.18"
+lru = "0.19"
 
 [dev-dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
