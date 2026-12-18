@@ -27,7 +27,7 @@ import { useI18n, type TranslationKey } from "@/i18n";
 import { copyText } from "@/lib/clipboard";
 import { fontFamilies } from "@/themes/fonts";
 
-import { StepBadge } from "./StepBadge";
+import { StepBadge } from "@/components/shared/StepBadge";
 
 type Props = {
   status: CertificateStatus | undefined;

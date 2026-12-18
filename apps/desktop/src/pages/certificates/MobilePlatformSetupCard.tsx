@@ -6,7 +6,7 @@ import { useI18n } from "@/i18n";
 import { AndroidQuickActionsPanel } from "./AndroidQuickActionsPanel";
 import { HarmonyQuickActionsPanel } from "./HarmonyQuickActionsPanel";
 import { IosQuickActionsPanel } from "./IosQuickActionsPanel";
-import { StepBadge } from "./StepBadge";
+import { StepBadge } from "@/components/shared/StepBadge";
 
 export type MobilePlatform = "ios" | "android" | "harmony";
 

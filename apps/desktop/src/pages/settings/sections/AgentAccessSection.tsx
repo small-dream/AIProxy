@@ -3,10 +3,15 @@ import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import ErrorOutlineRoundedIcon from "@mui/icons-material/ErrorOutlineRounded";
 import FiberManualRecordRoundedIcon from "@mui/icons-material/FiberManualRecordRounded";
+import LockOpenRoundedIcon from "@mui/icons-material/LockOpenRounded";
 import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
+import SettingsRoundedIcon from "@mui/icons-material/SettingsRounded";
+import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
+import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
 import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
 import {
   Alert,
+  AlertTitle,
   Autocomplete,
   Box,
   Button,
@@ -24,8 +29,9 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
+import { alpha } from "@mui/material/styles";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import {
@@ -40,12 +46,14 @@ import {
   type AgentGrant,
   type InstallAgentClientConfigResult,
   type InstallAgentSkillResult,
+  type RemoveAgentClientConfigResult,
   type RevokeAgentControlResult,
   type UpdateAgentAccessSettingsInput,
 } from "@aiproxy/shared-types";
 
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { SectionCard } from "@/components/shared/SectionCard";
+import { StepBadge } from "@/components/shared/StepBadge";
 import { AgentAuditTable } from "@/features/agent-access/AgentAuditTable";
 import { AgentCapabilityModeSelect } from "@/features/agent-access/AgentCapabilityModeSelect";
 import { AgentConnectDialog } from "@/features/agent-access/AgentConnectDialog";
@@ -64,6 +72,7 @@ import {
   AGENT_PERMISSION_PRESETS,
   accessForConnectPreset,
   accessForPreset,
+  getAgentClientConnectionState,
   grantRequestPoliciesEqual,
   permissionsEqual,
   permissionsForPreset,
@@ -204,6 +213,32 @@ type ConnectOutcome =
       skill: InstallAgentSkillResult;
     };
 
+type BatchUpdateItem =
+  | { client: AgentClientInfo["client"]; kind: "updated" }
+  | { client: AgentClientInfo["client"]; kind: "upToDate" }
+  | { client: AgentClientInfo["client"]; kind: "skillSkipped" }
+  | { client: AgentClientInfo["client"]; kind: "skillFailed"; message: string }
+  | { client: AgentClientInfo["client"]; kind: "failed"; message: string };
+
+type BatchUpdateResult = {
+  items: BatchUpdateItem[];
+  updatedCount: number;
+  unfinishedCount: number;
+};
+
+type BatchDisconnectItem =
+  | { client: AgentClientInfo["client"]; kind: "disconnected" }
+  | { client: AgentClientInfo["client"]; kind: "notInstalled" }
+  | { client: AgentClientInfo["client"]; kind: "skillSkipped" }
+  | { client: AgentClientInfo["client"]; kind: "skillFailed"; message: string }
+  | { client: AgentClientInfo["client"]; kind: "failed"; message: string };
+
+type BatchDisconnectResult = {
+  items: BatchDisconnectItem[];
+  processedCount: number;
+  unfinishedCount: number;
+};
+
 export function AgentAccessSection({
   highlightedItemId = null,
 }: {
@@ -237,6 +272,22 @@ export function AgentAccessSection({
   const [revokeControlOpen, setRevokeControlOpen] = useState(false);
   const [revokeResult, setRevokeResult] = useState<RevokeAgentControlResult | null>(null);
   const [pendingRevokeGrant, setPendingRevokeGrant] = useState<AgentGrant | null>(null);
+  const [batchUpdateConfirmOpen, setBatchUpdateConfirmOpen] = useState(false);
+  const [batchUpdateClients, setBatchUpdateClients] = useState<AgentClientInfo[]>([]);
+  const [batchUpdateResult, setBatchUpdateResult] = useState<BatchUpdateResult | null>(null);
+  const [batchUpdateProgress, setBatchUpdateProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const [batchDisconnectConfirmOpen, setBatchDisconnectConfirmOpen] = useState(false);
+  const [batchDisconnectClients, setBatchDisconnectClients] = useState<AgentClientInfo[]>([]);
+  const [batchDisconnectResult, setBatchDisconnectResult] = useState<BatchDisconnectResult | null>(
+    null,
+  );
+  const [batchDisconnectProgress, setBatchDisconnectProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const throttleEndpointCount = useAgentThrottleEndpointCount(revokeResult !== null);
   const stopThrottleEndpoints = useStopAgentThrottleEndpoints();
 
@@ -335,6 +386,16 @@ export function AgentAccessSection({
     }));
   }
 
+  function applyRemoveResult(info: AgentClientInfo, result: RemoveAgentClientConfigResult) {
+    updateClientCache(info.client, (current) => ({
+      ...current,
+      configInstalled: false,
+      skillInstalled: false,
+      skillManaged: result.skillRemoved ? false : current.skillManaged,
+      skillVersion: result.skillRemoved ? null : (current.skillVersion ?? null),
+    }));
+  }
+
   const saveMutation = useMutation({
     mutationFn: (input: SaveInput) => updateAgentAccessSettings(input.draft),
     onSuccess: (settings, input) => {
@@ -380,13 +441,7 @@ export function AgentAccessSection({
       removeAgentClientConfig({ client: info.client, removeSkill: true }),
     onSuccess: (result, info) => {
       setPendingRemove(null);
-      updateClientCache(info.client, (current) => ({
-        ...current,
-        configInstalled: false,
-        skillInstalled: false,
-        skillManaged: result.skillRemoved ? false : current.skillManaged,
-        skillVersion: result.skillRemoved ? null : (current.skillVersion ?? null),
-      }));
+      applyRemoveResult(info, result);
       const label = clientName(info.client, t);
       if (result.status === "notInstalled") {
         setFeedback({
@@ -730,6 +785,132 @@ export function AgentAccessSection({
     meta: { suppressGlobalErrorNotification: true },
   });
 
+  const batchUpdateMutation = useMutation({
+    mutationFn: async (clients: AgentClientInfo[]): Promise<BatchUpdateResult> => {
+      const items: BatchUpdateItem[] = [];
+      setBatchUpdateProgress({ done: 0, total: clients.length });
+      for (const [index, info] of clients.entries()) {
+        try {
+          const config = await installAgentClientConfig({ client: info.client });
+          applyConfigResult(config);
+
+          let skill: InstallAgentSkillResult;
+          try {
+            skill = await installAgentSkill({ client: info.client, overwrite: false });
+          } catch (error) {
+            items.push({
+              client: info.client,
+              kind: "skillFailed",
+              message: coerceAppError(error).message || t("common.errors.generic"),
+            });
+            setBatchUpdateProgress({ done: index + 1, total: clients.length });
+            continue;
+          }
+
+          if (skill.status === "overwriteRequired") {
+            items.push({ client: info.client, kind: "skillSkipped" });
+            setBatchUpdateProgress({ done: index + 1, total: clients.length });
+            continue;
+          }
+
+          applySkillResult(skill);
+          items.push({
+            client: info.client,
+            kind:
+              config.status === "upToDate" && skill.status === "upToDate" ? "upToDate" : "updated",
+          });
+        } catch (error) {
+          items.push({
+            client: info.client,
+            kind: "failed",
+            message: coerceAppError(error).message || t("common.errors.generic"),
+          });
+        }
+        setBatchUpdateProgress({ done: index + 1, total: clients.length });
+      }
+
+      const updatedCount = items.filter(
+        (item) => item.kind === "updated" || item.kind === "upToDate",
+      ).length;
+      return {
+        items,
+        updatedCount,
+        unfinishedCount: items.length - updatedCount,
+      };
+    },
+    onSuccess: (result) => {
+      setBatchUpdateProgress(null);
+      setBatchUpdateResult(result);
+    },
+    onError: (error) => {
+      setBatchUpdateProgress(null);
+      setFeedback({
+        area: "client",
+        severity: "error",
+        message: coerceAppError(error).message || t("common.errors.generic"),
+      });
+    },
+    meta: { suppressGlobalErrorNotification: true },
+  });
+
+  const batchDisconnectMutation = useMutation({
+    mutationFn: async (clients: AgentClientInfo[]): Promise<BatchDisconnectResult> => {
+      const items: BatchDisconnectItem[] = [];
+      setBatchDisconnectProgress({ done: 0, total: clients.length });
+      for (const [index, info] of clients.entries()) {
+        try {
+          const result = await removeAgentClientConfig({
+            client: info.client,
+            removeSkill: true,
+          });
+          applyRemoveResult(info, result);
+          if (result.status === "notInstalled") {
+            items.push({ client: info.client, kind: "notInstalled" });
+          } else if (result.skillError) {
+            items.push({
+              client: info.client,
+              kind: "skillFailed",
+              message: result.skillError,
+            });
+          } else if (result.skillSkipped) {
+            items.push({ client: info.client, kind: "skillSkipped" });
+          } else {
+            items.push({ client: info.client, kind: "disconnected" });
+          }
+        } catch (error) {
+          items.push({
+            client: info.client,
+            kind: "failed",
+            message: coerceAppError(error).message || t("common.errors.generic"),
+          });
+        }
+        setBatchDisconnectProgress({ done: index + 1, total: clients.length });
+      }
+
+      const processedCount = items.filter(
+        (item) => item.kind === "disconnected" || item.kind === "notInstalled",
+      ).length;
+      return {
+        items,
+        processedCount,
+        unfinishedCount: items.length - processedCount,
+      };
+    },
+    onSuccess: (result) => {
+      setBatchDisconnectProgress(null);
+      setBatchDisconnectResult(result);
+    },
+    onError: (error) => {
+      setBatchDisconnectProgress(null);
+      setFeedback({
+        area: "client",
+        severity: "error",
+        message: coerceAppError(error).message || t("common.errors.generic"),
+      });
+    },
+    meta: { suppressGlobalErrorNotification: true },
+  });
+
   if (settingsQuery.isLoading || !draft) {
     return (
       <SectionCard compact title={t("settingsPage.agentAccess.title")}>
@@ -753,6 +934,12 @@ export function AgentAccessSection({
   const settings = settingsQuery.data;
   const savedDraft = draftFromSettings(settings);
   const connectedClientCount = settings.clients.filter((client) => client.configInstalled).length;
+  const updatableClients = settings.clients.filter(
+    (client) => getAgentClientConnectionState(client) === "needsUpdate",
+  );
+  const disconnectableClients = settings.clients.filter(
+    (client) => client.configInstalled || client.skillInstalled,
+  );
   const bodyDisabled = !settings.permissions.readBodies;
   const rawBodiesBlocked = hasUnmetPermissionDependencies(draft.permissions, "readRawBodies");
   const allGrants = grantsQuery.data?.grants ?? [];
@@ -772,7 +959,9 @@ export function AgentAccessSection({
     connectMutation.isPending ||
     configMutation.isPending ||
     skillMutation.isPending ||
-    removeMutation.isPending;
+    removeMutation.isPending ||
+    batchUpdateMutation.isPending ||
+    batchDisconnectMutation.isPending;
   const activeClient = activeMutationClient(
     connectMutation,
     configMutation,
@@ -785,6 +974,12 @@ export function AgentAccessSection({
     skillMutation,
     removeMutation,
   );
+  const batchUpdateHasProgress =
+    batchUpdateResult?.items.some((item) => item.kind !== "failed") ?? false;
+  const batchDisconnectHasProgress =
+    batchDisconnectResult?.items.some(
+      (item) => item.kind !== "failed" && item.kind !== "notInstalled",
+    ) ?? false;
 
   function updateCapabilityMode(key: keyof AgentAccessPermissions, mode: AgentCapabilityMode) {
     setPresetSelection("custom");
@@ -1013,6 +1208,7 @@ export function AgentAccessSection({
       >
         <SectionCard
           compact
+          leading={<StepBadge step={1} />}
           title={t("settingsPage.agentAccess.title")}
           description={t("settingsPage.agentAccess.description")}
           toolbar={
@@ -1026,6 +1222,17 @@ export function AgentAccessSection({
                   sx={{ height: 24 }}
                 />
               ) : null}
+              <Typography
+                variant="caption"
+                sx={{
+                  color: draft.enabled ? "success.main" : "text.secondary",
+                  fontWeight: 600,
+                }}
+              >
+                {draft.enabled
+                  ? t("settingsPage.agentAccess.enabledStatusOn")
+                  : t("settingsPage.agentAccess.enabledStatusOff")}
+              </Typography>
               <Switch
                 size="small"
                 checked={draft.enabled}
@@ -1042,7 +1249,12 @@ export function AgentAccessSection({
           }
         >
           <Stack spacing={1.5}>
-            <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+            <Stack
+              direction="row"
+              spacing={1}
+              useFlexGap
+              sx={{ alignItems: "center", flexWrap: "wrap" }}
+            >
               <FiberManualRecordRoundedIcon
                 sx={{
                   color: settings.sidecarAvailable ? "success.main" : "error.main",
@@ -1051,12 +1263,21 @@ export function AgentAccessSection({
               />
               <Typography variant="body2" sx={{ color: "text.secondary" }}>
                 {settings.sidecarAvailable
-                  ? t("settingsPage.agentAccess.sidecarSummary", {
-                      version:
-                        settings.sidecarVersion ?? t("settingsPage.agentAccess.versionUnknown"),
-                    })
+                  ? t("settingsPage.agentAccess.sidecarReady")
                   : t("settingsPage.agentAccess.sidecarUnavailableSummary")}
               </Typography>
+              {settings.sidecarAvailable ? (
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  label={settings.sidecarVersion ?? t("settingsPage.agentAccess.versionUnknown")}
+                  sx={{
+                    height: 22,
+                    fontFamily: "monospace",
+                    "& .MuiChip-label": { px: 0.75, fontSize: 11.5 },
+                  }}
+                />
+              ) : null}
             </Stack>
 
             <CapabilitySummary
@@ -1289,8 +1510,55 @@ export function AgentAccessSection({
 
       <SectionCard
         compact
+        leading={<StepBadge step={2} />}
         title={t("settingsPage.agentAccess.clientsTitle")}
         description={t("settingsPage.agentAccess.clientsDescription")}
+        toolbar={
+          updatableClients.length > 0 ||
+          disconnectableClients.length > 0 ||
+          batchUpdateMutation.isPending ||
+          batchDisconnectMutation.isPending ? (
+            <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap" }}>
+              {updatableClients.length > 0 || batchUpdateMutation.isPending ? (
+                <Button
+                  size="small"
+                  variant="contained"
+                  disabled={busy}
+                  onClick={() => {
+                    setBatchUpdateClients(updatableClients);
+                    setBatchUpdateResult(null);
+                    setBatchUpdateConfirmOpen(true);
+                  }}
+                >
+                  {batchUpdateMutation.isPending && batchUpdateProgress
+                    ? t("settingsPage.agentAccess.updateAllProgress", batchUpdateProgress)
+                    : t("settingsPage.agentAccess.updateAllAction", {
+                        count: updatableClients.length,
+                      })}
+                </Button>
+              ) : null}
+              {disconnectableClients.length > 0 || batchDisconnectMutation.isPending ? (
+                <Button
+                  size="small"
+                  variant="outlined"
+                  color="error"
+                  disabled={busy}
+                  onClick={() => {
+                    setBatchDisconnectClients(disconnectableClients);
+                    setBatchDisconnectResult(null);
+                    setBatchDisconnectConfirmOpen(true);
+                  }}
+                >
+                  {batchDisconnectMutation.isPending && batchDisconnectProgress
+                    ? t("settingsPage.agentAccess.batchDisconnectProgress", batchDisconnectProgress)
+                    : t("settingsPage.agentAccess.batchDisconnectAction", {
+                        count: disconnectableClients.length,
+                      })}
+                </Button>
+              ) : null}
+            </Stack>
+          ) : undefined
+        }
       >
         <Alert severity="info" variant="outlined" sx={{ ...compactAlertSx, mb: 1.5 }}>
           {t("settingsPage.agentAccess.dataFlowNote")}
@@ -1298,6 +1566,76 @@ export function AgentAccessSection({
         {connectedClientCount > 0 && bodyDisabled ? (
           <Alert severity="warning" variant="outlined" sx={{ ...compactAlertSx, mb: 1.5 }}>
             {t("settingsPage.agentAccess.bodyDisabledAfterConnect")}
+          </Alert>
+        ) : null}
+        {batchUpdateResult ? (
+          <Alert
+            severity={
+              batchUpdateResult.unfinishedCount === 0
+                ? "success"
+                : batchUpdateHasProgress
+                  ? "warning"
+                  : "error"
+            }
+            variant="outlined"
+            onClose={() => setBatchUpdateResult(null)}
+            sx={{ ...compactAlertSx, mb: 1.5, alignItems: "flex-start" }}
+          >
+            <AlertTitle sx={{ mb: 0.5 }}>
+              {batchUpdateResult.unfinishedCount === 0
+                ? t("settingsPage.agentAccess.batchUpdateResultSuccessTitle")
+                : batchUpdateHasProgress
+                  ? t("settingsPage.agentAccess.batchUpdateResultPartialTitle")
+                  : t("settingsPage.agentAccess.batchUpdateResultFailedTitle")}
+            </AlertTitle>
+            <Stack spacing={0.5}>
+              <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                {t("settingsPage.agentAccess.batchUpdateResultSummary", {
+                  updated: batchUpdateResult.updatedCount,
+                  unfinished: batchUpdateResult.unfinishedCount,
+                })}
+              </Typography>
+              {batchUpdateResult.items.map((item) => (
+                <Typography key={item.client} variant="body2">
+                  {batchUpdateItemText(item, t)}
+                </Typography>
+              ))}
+            </Stack>
+          </Alert>
+        ) : null}
+        {batchDisconnectResult ? (
+          <Alert
+            severity={
+              batchDisconnectResult.unfinishedCount === 0
+                ? "success"
+                : batchDisconnectHasProgress
+                  ? "warning"
+                  : "error"
+            }
+            variant="outlined"
+            onClose={() => setBatchDisconnectResult(null)}
+            sx={{ ...compactAlertSx, mb: 1.5, alignItems: "flex-start" }}
+          >
+            <AlertTitle sx={{ mb: 0.5 }}>
+              {batchDisconnectResult.unfinishedCount === 0
+                ? t("settingsPage.agentAccess.batchDisconnectResultSuccessTitle")
+                : batchDisconnectHasProgress
+                  ? t("settingsPage.agentAccess.batchDisconnectResultPartialTitle")
+                  : t("settingsPage.agentAccess.batchDisconnectResultFailedTitle")}
+            </AlertTitle>
+            <Stack spacing={0.5}>
+              <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                {t("settingsPage.agentAccess.batchDisconnectResultSummary", {
+                  processed: batchDisconnectResult.processedCount,
+                  unfinished: batchDisconnectResult.unfinishedCount,
+                })}
+              </Typography>
+              {batchDisconnectResult.items.map((item) => (
+                <Typography key={item.client} variant="body2">
+                  {batchDisconnectItemText(item, t)}
+                </Typography>
+              ))}
+            </Stack>
           </Alert>
         ) : null}
         <Stack divider={<Divider flexItem />} spacing={0}>
@@ -1341,6 +1679,7 @@ export function AgentAccessSection({
         <SectionCard
           allowStickyFooter
           compact
+          leading={<StepBadge step={3} />}
           title={t("settingsPage.agentAccess.permissionsTitle")}
           description={t("settingsPage.agentAccess.permissionsDescription")}
         >
@@ -1412,15 +1751,17 @@ export function AgentAccessSection({
               </Typography>
             </Box>
             <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap", rowGap: 1 }}>
-              <Button
-                size="small"
-                color="warning"
-                variant="outlined"
-                disabled={busy}
-                onClick={() => setBulkGrantOpen(true)}
-              >
-                {t("settingsPage.agentAccess.bulkGrantAction")}
-              </Button>
+              {permissionsOpen ? (
+                <Button
+                  size="small"
+                  color="warning"
+                  variant="outlined"
+                  disabled={busy}
+                  onClick={() => setBulkGrantOpen(true)}
+                >
+                  {t("settingsPage.agentAccess.bulkGrantAction")}
+                </Button>
+              ) : null}
               <Button
                 size="small"
                 variant="outlined"
@@ -2047,6 +2388,48 @@ export function AgentAccessSection({
       </Alert>
 
       <ConfirmDialog
+        confirmColor="primary"
+        confirmLabel={t("settingsPage.agentAccess.batchUpdateConfirmAction")}
+        message={t("settingsPage.agentAccess.batchUpdateConfirmMessage", {
+          clients: batchUpdateClients.map((info) => clientName(info.client, t)).join(" · "),
+        })}
+        onCancel={() => setBatchUpdateConfirmOpen(false)}
+        onConfirm={() => {
+          if (batchUpdateClients.length === 0) return;
+          const clients = batchUpdateClients;
+          setBatchUpdateConfirmOpen(false);
+          setBatchUpdateResult(null);
+          setBatchUpdateProgress({ done: 0, total: clients.length });
+          batchUpdateMutation.mutate(clients);
+        }}
+        open={batchUpdateConfirmOpen}
+        title={t("settingsPage.agentAccess.batchUpdateConfirmTitle", {
+          count: batchUpdateClients.length,
+        })}
+      />
+
+      <ConfirmDialog
+        confirmColor="error"
+        confirmLabel={t("settingsPage.agentAccess.batchDisconnectConfirmAction")}
+        message={t("settingsPage.agentAccess.batchDisconnectConfirmMessage", {
+          clients: batchDisconnectClients.map((info) => clientName(info.client, t)).join(" · "),
+        })}
+        onCancel={() => setBatchDisconnectConfirmOpen(false)}
+        onConfirm={() => {
+          if (batchDisconnectClients.length === 0) return;
+          const clients = batchDisconnectClients;
+          setBatchDisconnectConfirmOpen(false);
+          setBatchDisconnectResult(null);
+          setBatchDisconnectProgress({ done: 0, total: clients.length });
+          batchDisconnectMutation.mutate(clients);
+        }}
+        open={batchDisconnectConfirmOpen}
+        title={t("settingsPage.agentAccess.batchDisconnectConfirmTitle", {
+          count: batchDisconnectClients.length,
+        })}
+      />
+
+      <ConfirmDialog
         open={pendingConfigInstall !== null}
         title={t("settingsPage.agentAccess.configInstallTitle")}
         message={t("settingsPage.agentAccess.configInstallMessage", {
@@ -2465,61 +2848,101 @@ function CapabilitySummary({
   const requestDefinitions = availablePermissionDefinitions().filter(
     (definition) => !permissions[definition.key] && grantRequestPolicy[definition.key] === "ask",
   );
+  const controlRequestDefinitions = requestDefinitions.filter(
+    (definition) => definition.group !== "readData",
+  );
+  const preset = presetForPermissions(permissions);
+  const showRevoke = controlDefinitions.length > 0 || controlRequestDefinitions.length > 0;
 
   return (
     <Box
-      sx={{
+      sx={(theme) => ({
+        bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.05 : 0.02),
         border: 1,
         borderColor: "divider",
         borderRadius: 1.5,
         p: 1.5,
-      }}
+      })}
     >
       <Stack
         direction={{ sm: "row", xs: "column" }}
         spacing={1}
         sx={{ alignItems: { sm: "center", xs: "stretch" }, justifyContent: "space-between" }}
       >
-        <Typography variant="subtitle2">
-          {t("settingsPage.agentAccess.capabilitySummaryTitle")}
-        </Typography>
+        <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap" }}>
+          <Typography variant="subtitle2">
+            {t("settingsPage.agentAccess.capabilitySummaryTitle")}
+          </Typography>
+          {enabled ? (
+            <Chip
+              size="small"
+              variant="outlined"
+              color={preset === "fullControl" ? "warning" : "default"}
+              label={t(presetLabelKey(preset))}
+              sx={{ height: 22, "& .MuiChip-label": { px: 0.75, fontSize: 11.5 } }}
+            />
+          ) : null}
+        </Stack>
         <Stack direction="row" spacing={0.75} useFlexGap sx={{ flexWrap: "wrap" }}>
-          <Button size="small" variant="outlined" onClick={onAdjust}>
-            {t("settingsPage.agentAccess.adjustPermissions")}
-          </Button>
           <Button
             size="small"
-            color="error"
             variant="outlined"
-            disabled={revokeBusy}
-            onClick={onRevokeControl}
+            startIcon={<TuneRoundedIcon fontSize="small" />}
+            onClick={onAdjust}
           >
-            {revokeBusy
-              ? t("settingsPage.agentAccess.saving")
-              : t("settingsPage.agentAccess.immediateRevoke")}
+            {t("settingsPage.agentAccess.adjustPermissions")}
           </Button>
+          {showRevoke ? (
+            <Button
+              size="small"
+              color="error"
+              variant="text"
+              disabled={revokeBusy}
+              onClick={onRevokeControl}
+            >
+              {revokeBusy
+                ? t("settingsPage.agentAccess.saving")
+                : t("settingsPage.agentAccess.immediateRevoke")}
+            </Button>
+          ) : null}
         </Stack>
       </Stack>
       {enabled ? (
-        <Stack spacing={0.75} sx={{ mt: 1 }}>
-          <CapabilitySummaryLine
+        <Box
+          sx={{
+            display: "grid",
+            gap: 1,
+            gridTemplateColumns: {
+              xs: "minmax(0, 1fr)",
+              md: "repeat(3, minmax(0, 1fr))",
+            },
+            mt: 1.5,
+          }}
+        >
+          <CapabilitySummaryTile
+            active={readDefinitions.length > 0}
             emptyLabel={t("settingsPage.agentAccess.capabilitySummaryNoRead")}
+            icon={<VisibilityRoundedIcon fontSize="small" />}
             label={t("settingsPage.agentAccess.capabilitySummaryReadLabel")}
             values={permissionLabels(readDefinitions, t)}
           />
-          <CapabilitySummaryLine
+          <CapabilitySummaryTile
+            active={controlDefinitions.length > 0}
             emptyLabel={t("settingsPage.agentAccess.capabilitySummaryNoControl")}
+            icon={<SettingsRoundedIcon fontSize="small" />}
             label={t("settingsPage.agentAccess.capabilitySummaryControlLabel")}
             values={permissionLabels(controlDefinitions, t)}
           />
-          <CapabilitySummaryLine
+          <CapabilitySummaryTile
+            active={requestDefinitions.length > 0}
             emptyLabel={t("settingsPage.agentAccess.capabilitySummaryNoRequest")}
+            icon={<LockOpenRoundedIcon fontSize="small" />}
             label={t("settingsPage.agentAccess.capabilitySummaryRequestLabel")}
             values={permissionLabels(requestDefinitions, t)}
           />
-        </Stack>
+        </Box>
       ) : (
-        <Typography variant="body2" sx={{ color: "text.secondary", mt: 1 }}>
+        <Typography variant="body2" sx={{ color: "text.secondary", mt: 1.25 }}>
           {t("settingsPage.agentAccess.capabilitySummaryDisabled")}
         </Typography>
       )}
@@ -2532,24 +2955,53 @@ function CapabilitySummary({
   );
 }
 
-function CapabilitySummaryLine({
+function CapabilitySummaryTile({
+  active,
   emptyLabel,
+  icon,
   label,
   values,
 }: {
+  active: boolean;
   emptyLabel: string;
+  icon: ReactNode;
   label: string;
   values: string;
 }) {
   return (
-    <Stack direction="row" spacing={1} sx={{ alignItems: "baseline" }}>
-      <Typography variant="caption" sx={{ color: "text.secondary", flexShrink: 0 }}>
-        {label}
-      </Typography>
-      <Typography variant="body2" sx={{ minWidth: 0, overflowWrap: "anywhere" }}>
+    <Box
+      sx={(theme) => ({
+        bgcolor: active
+          ? alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.1 : 0.04)
+          : "transparent",
+        border: 1,
+        borderColor: active
+          ? alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.35 : 0.2)
+          : "divider",
+        borderRadius: 1.25,
+        minWidth: 0,
+        p: 1.25,
+      })}
+    >
+      <Stack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
+        <Box sx={{ color: active ? "primary.main" : "text.disabled", display: "flex" }}>{icon}</Box>
+        <Typography variant="caption" sx={{ color: "text.secondary", fontWeight: 600 }}>
+          {label}
+        </Typography>
+      </Stack>
+      <Typography
+        variant="body2"
+        sx={{
+          color: active ? "text.primary" : "text.secondary",
+          fontWeight: active ? 500 : 400,
+          lineHeight: 1.45,
+          mt: 0.75,
+          overflowWrap: "anywhere",
+        }}
+      >
         {values || emptyLabel}
       </Typography>
-    </Stack>
+    </Box>
   );
 }
 
@@ -2557,7 +3009,7 @@ function permissionLabels(
   definitions: readonly { labelKey: ReturnType<typeof permissionDefinition>["labelKey"] }[],
   t: ReturnType<typeof useI18n>["t"],
 ) {
-  const visible = definitions.slice(0, 4).map((definition) => t(definition.labelKey));
+  const visible = definitions.slice(0, 2).map((definition) => t(definition.labelKey));
   if (definitions.length > visible.length) {
     visible.push(
       t("settingsPage.agentAccess.capabilitySummaryMore", {
@@ -2734,6 +3186,50 @@ function clientName(client: AgentClientInfo["client"], t: ReturnType<typeof useI
       return t("settingsPage.agentAccess.clientAntigravity");
     case "deepseekHarness":
       return t("settingsPage.agentAccess.clientDeepSeekHarness");
+  }
+}
+
+function batchUpdateItemText(item: BatchUpdateItem, t: ReturnType<typeof useI18n>["t"]) {
+  const client = clientName(item.client, t);
+  switch (item.kind) {
+    case "updated":
+      return t("settingsPage.agentAccess.batchUpdateItemUpdated", { client });
+    case "upToDate":
+      return t("settingsPage.agentAccess.batchUpdateItemUpToDate", { client });
+    case "skillSkipped":
+      return t("settingsPage.agentAccess.batchUpdateItemSkillSkipped", { client });
+    case "skillFailed":
+      return t("settingsPage.agentAccess.batchUpdateItemSkillFailed", {
+        client,
+        message: item.message,
+      });
+    case "failed":
+      return t("settingsPage.agentAccess.batchUpdateItemFailed", {
+        client,
+        message: item.message,
+      });
+  }
+}
+
+function batchDisconnectItemText(item: BatchDisconnectItem, t: ReturnType<typeof useI18n>["t"]) {
+  const client = clientName(item.client, t);
+  switch (item.kind) {
+    case "disconnected":
+      return t("settingsPage.agentAccess.batchDisconnectItemDisconnected", { client });
+    case "notInstalled":
+      return t("settingsPage.agentAccess.batchDisconnectItemNotInstalled", { client });
+    case "skillSkipped":
+      return t("settingsPage.agentAccess.batchDisconnectItemSkillSkipped", { client });
+    case "skillFailed":
+      return t("settingsPage.agentAccess.batchDisconnectItemSkillFailed", {
+        client,
+        message: item.message,
+      });
+    case "failed":
+      return t("settingsPage.agentAccess.batchDisconnectItemFailed", {
+        client,
+        message: item.message,
+      });
   }
 }
 

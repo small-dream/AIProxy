@@ -1239,9 +1239,9 @@ type SettingsPageState = {
 
 ```text
 AgentAccessSection
-├─ StatusCard
-│  ├─ Enable Switch + one-line service summary
-│  ├─ CapabilitySummary (current saved read / control capabilities)
+├─ Step 1 StatusCard
+│  ├─ Enable Switch + status label + one-line service summary + version chip
+│  ├─ CapabilitySummary (preset chip + read / control / temporary-access tiles)
 │  ├─ UnsavedChangesAlert (change count + high-risk count / Review / Discard / Save)
 │  └─ Diagnostics (collapsed)
 │     ├─ PathValue x5 (sidecar / headless CLI / data directory / config / audit; single-line + tooltip + copy, headless CLI hidden when unavailable)
@@ -1249,8 +1249,11 @@ AgentAccessSection
 │     ├─ Diagnostic hint (diagnose_ai_proxy_issue)
 │     ├─ Verify connection
 │     └─ CheckList (sidecar / doctor / database / schema / enabled / body / handshake / tools / sessions / clients / controlChannel / controlPermissions)
-├─ ClientList
+├─ Step 2 ClientList
+│  ├─ BatchUpdateButton（存在“需更新”客户端时显示“一键更新 (N)”）
+│  ├─ BatchDisconnectButton（存在已配置或已安装 Skill 的客户端时显示“一键断开 (N)”）
 │  ├─ DataFlowNotice
+│  ├─ BatchUpdateResult / BatchDisconnectResult（逐客户端结果）
 │  ├─ BodyDisabledNotice (已连接且 readBodies 关闭时)
 │  ├─ AgentClientRow Codex
 │  ├─ AgentClientRow Claude Code
@@ -1259,10 +1262,10 @@ AgentAccessSection
 │  └─ AgentClientRow DeepSeek Harness
 │     ├─ primary Connect / Update / Reconnect
 │     └─ overflow menu (config only / Skill only / manual setup / disconnect)
-├─ PermissionsCard
+├─ Step 3 PermissionsCard（权限设置）
 │  ├─ Permission preset select (readOnly / fullControl / custom)
-│  ├─ Batch grant action + confirmation list
 │  ├─ Permission matrix (collapsed by default)
+│  │  ├─ Batch grant action + confirmation list（展开后显示）
 │  │  ├─ Read data (metadata / bodies / WebSocket)
 │  │  ├─ Control the desktop (capture / system proxy / certificate)
 │  │  ├─ Dangerous operations (delete sessions)
@@ -1315,7 +1318,9 @@ AppShell
 8. 客户端状态基于“aiproxy 条目是否存在 + Skill 内容是否为当前版本”，不使用“配置文件是否存在”判断；状态文案为 `已配置` / `需更新` / `未配置`。手动配置区展示已安装 Skill 版本与内置版本。桌面端启动时自动升级带 AIProxy 管理标记的 Skill，缺失文件不创建、自定义 Skill 不覆盖、安装版本高于内置版本时不降级；升级后由客户端重新加载或重启读取。
 9. 断开连接需二次确认：说明将移除的配置路径、将删除的受管 Skill 路径与备份行为；自定义 Skill 保留并提示。移除后状态回到 `未配置`。
 10. 客户端列表顶部固定展示数据流向说明：AIProxy 不上传抓包，但 Agent 读取后会把内容发送给对应模型服务商；读取默认保守，控制权限默认关闭。已连接且 Body 关闭时追加 `BodyDisabledNotice`，说明 Agent 无法分析响应体。
-11. 权限矩阵默认折叠，首屏只展示能力摘要和“查看权限分组”。展开后仅渲染本版可用能力，并按读取数据、控制桌面、危险操作、修改请求、Agent 自动化分组；每组显示风险标签与“已启用/可用总数”。`manageThrottling` 位于控制桌面分组，默认禁止，可通过弱网、限速、丢包等设置关键词定位。`sendRequests` 明确说明会发出真实外部请求，`composeRequests` 明确说明会构造请求并经本地代理发送、可访问任意主机，二者独立授权；`manageRules` 明确说明只创建内存临时规则但仍会影响经过代理的匹配流量；`manageUserAutomation` 使用 error 色并说明可修改用户资源；`manageProxiedVerification` 说明会通过本地代理发出受控请求。预留能力 `exportSnapshots`、`manageScripts`、`manageCrossHostMappings`、`manageGlobalAutomation` 不渲染选择器，也不出现在设置搜索中。开启高风险能力的询问或始终允许状态都必须二次确认；删除类操作、撤销证书信任、非幂等重放、用户资源修改/删除和规则提升仍由 Agent Skill 要求当前对话的明确用户请求。
+10.1 当存在处于 `需更新` 状态的客户端时，客户端卡片头部提供 `一键更新 (N)`。点击后先经过一次批量确认，说明将更新的客户端、配置备份与自定义 Skill 不覆盖；确认后依次写入 MCP 配置并安装或更新受管 Skill，不修改权限设置。完成后逐项展示已更新、已是最新、配置已更新但 Skill 未覆盖/失败、更新失败，并保持自定义 Skill 不被覆盖。
+10.2 当存在已写入配置或已安装 Skill 的客户端时，客户端卡片头部提供 `一键断开 (N)`。点击后必须经过确认，说明将移除 aiproxy MCP 配置并删除 AIProxy 管理的 Skill、原配置先备份、自定义 Skill 保留；确认后依次执行并逐项展示已断开、无配置可移除、配置已移除但自定义 Skill 保留/删除失败、断开失败。批量断开不修改其他权限或控制状态。
+11. 权限矩阵默认折叠，首屏只展示能力摘要和“查看权限分组”。展开后仅渲染本版可用能力，并按读取数据、控制桌面、危险操作、修改请求、Agent 自动化分组；每组显示风险标签与“已启用/可用总数”；“批量授权…”入口仅在展开权限矩阵后显示。`manageThrottling` 位于控制桌面分组，默认禁止，可通过弱网、限速、丢包等设置关键词定位。`sendRequests` 明确说明会发出真实外部请求，`composeRequests` 明确说明会构造请求并经本地代理发送、可访问任意主机，二者独立授权；`manageRules` 明确说明只创建内存临时规则但仍会影响经过代理的匹配流量；`manageUserAutomation` 使用 error 色并说明可修改用户资源；`manageProxiedVerification` 说明会通过本地代理发出受控请求。预留能力 `exportSnapshots`、`manageScripts`、`manageCrossHostMappings`、`manageGlobalAutomation` 不渲染选择器，也不出现在设置搜索中。开启高风险能力的询问或始终允许状态都必须二次确认；删除类操作、撤销证书信任、非幂等重放、用户资源修改/删除和规则提升仍由 Agent Skill 要求当前对话的明确用户请求。
 11.1 新增权限迁移提示必须常驻：升级不会把 `manageRules` 迁移为任何自动化权限，也不会自动勾选新字段。用户必须显式开启并保存 `manageAutomation` 才能使用 8 个自动化工具。
 11.2 Map Local 批准根目录最多 10 个，只能通过系统文件夹选择器添加，并且只在 `manageAutomation` 开启时展示；每一项显示单行路径与移除按钮，路径不存在或不是目录时显示 warning，且不会自动删除。代理验证 origin 白名单只在 `manageProxiedVerification` 开启时展示，只接受规范化后的精确 `http` / `https` origin，不支持通配 host。代理验证还需要 `manageAutomation`；缺少时在权限矩阵内显示依赖 warning。
 11.3 自动化边界区必须说明首版仅开放 Rewrite 与 Map Local；`offline` / `proxy` / `external` 证据的差异由 Rules 页 Agent 实验展示，Settings 不重复渲染验证结果。

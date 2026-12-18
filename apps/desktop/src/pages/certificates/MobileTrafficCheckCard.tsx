@@ -7,7 +7,7 @@ import { useSessions } from "@/features/sessions/use-sessions";
 import { SectionCard } from "@/components/shared/SectionCard";
 import { useI18n } from "@/i18n";
 
-import { StepBadge } from "./StepBadge";
+import { StepBadge } from "@/components/shared/StepBadge";
 
 const VERIFY_TIMEOUT_MS = 120_000;
 // Drives the timeout check; sessions themselves arrive live via

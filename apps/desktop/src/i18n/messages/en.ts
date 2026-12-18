@@ -341,6 +341,39 @@ export const enMessages = {
       bulkGrantMessage:
         "This sets {{count}} currently available capabilities to Always allow: {{permissions}}. It only fills the draft; you must still save, and the high-risk confirmation appears again when you do.",
       bulkGrantTitle: "Enable all available capabilities?",
+      batchUpdateConfirmAction: "Update all",
+      batchUpdateConfirmMessage:
+        "AIProxy will update the MCP config and install or update the managed Skill for: {{clients}}. Existing config files are backed up first, custom Skills are not overwritten, and permissions stay unchanged.",
+      batchUpdateConfirmTitle: "Update {{count}} clients?",
+      batchUpdateItemFailed: "{{client}}: update failed: {{message}}",
+      batchUpdateItemSkillFailed:
+        "{{client}}: config updated, but Skill update failed: {{message}}",
+      batchUpdateItemSkillSkipped:
+        "{{client}}: config updated, but the custom Skill was not overwritten — reconnect and confirm the overwrite",
+      batchUpdateItemUpdated: "{{client}}: updated",
+      batchUpdateItemUpToDate: "{{client}}: already up to date",
+      batchUpdateResultFailedTitle: "Batch update did not complete",
+      batchUpdateResultPartialTitle: "Update finished with items needing attention",
+      batchUpdateResultSuccessTitle: "All clients updated",
+      batchUpdateResultSummary: "{{updated}} updated, {{unfinished}} unfinished",
+      batchDisconnectAction: "Disconnect all ({{count}})",
+      batchDisconnectConfirmAction: "Disconnect all",
+      batchDisconnectConfirmMessage:
+        "AIProxy will remove the aiproxy MCP entry and delete the AIProxy-managed Skill for: {{clients}}. Existing config files are backed up first, and custom Skills are preserved.",
+      batchDisconnectConfirmTitle: "Disconnect {{count}} clients?",
+      batchDisconnectItemDisconnected: "{{client}}: disconnected",
+      batchDisconnectItemFailed: "{{client}}: disconnect failed: {{message}}",
+      batchDisconnectItemNotInstalled: "{{client}}: nothing to remove",
+      batchDisconnectItemSkillFailed:
+        "{{client}}: config removed, but Skill deletion failed: {{message}}",
+      batchDisconnectItemSkillSkipped: "{{client}}: config removed, custom Skill kept",
+      batchDisconnectProgress: "Disconnecting {{done}}/{{total}}...",
+      batchDisconnectResultFailedTitle: "Batch disconnect did not complete",
+      batchDisconnectResultPartialTitle: "Disconnect finished with items needing attention",
+      batchDisconnectResultSuccessTitle: "Selected clients disconnected",
+      batchDisconnectResultSummary: "{{processed}} processed, {{unfinished}} need attention",
+      updateAllAction: "Update all ({{count}})",
+      updateAllProgress: "Updating {{done}}/{{total}}...",
       advancedPermissions: "Advanced permissions",
       advancedPermissionsDescription: "Unredacted body access, redaction policy, and query limits",
       adjustPermissions: "Adjust permissions",
@@ -349,10 +382,10 @@ export const enMessages = {
         "Local Agent access is off, so the Agent cannot read or control traffic.",
       capabilitySummaryMore: "+{{count}} more",
       capabilitySummaryNoControl: "No control or automation capabilities",
-      capabilitySummaryNoRequest: "No temporary approval prompts",
+      capabilitySummaryNoRequest: "No temporary approval requests",
       capabilitySummaryNoRead: "No traffic data",
       capabilitySummaryReadLabel: "Can read",
-      capabilitySummaryRequestLabel: "Can request temporary access",
+      capabilitySummaryRequestLabel: "Temporary access",
       capabilitySummarySavedOnly:
         "This summary reflects saved settings. Unsaved changes are not active.",
       capabilitySummaryTitle: "Current Agent capabilities",
@@ -513,7 +546,7 @@ export const enMessages = {
       clientDescription:
         "Write the MCP configuration automatically, then install the shared AIProxy Skill.",
       clientsDescription:
-        "Each connection writes the MCP configuration and installs the shared Skill. Existing files are backed up first, and you can disconnect from the more menu later.",
+        "Choose a client to write the MCP config and install the Skill in one step; existing files are backed up.",
       clientsTitle: "Connect an Agent client",
       configWrittenSkillFailed:
         "MCP configuration was written to {{path}}, but the Skill could not be installed: {{message}}",
@@ -566,13 +599,15 @@ export const enMessages = {
       cursorHint:
         "Cursor reads user-level MCP servers from ~/.cursor/mcp.json. One-click setup merges the aiproxy entry for you; reload the Cursor window afterwards.",
       dataFlowNote:
-        "AIProxy never uploads captured traffic. Once an Agent reads it, that content is sent to the model provider you connected. Read access is conservative by default and control permissions start off. Enable only the permissions this task needs.",
+        "AIProxy never uploads captured traffic; once an Agent reads it, that content is sent to the model provider you connected. Enable only the permissions this task needs.",
       dataDirLabel: "Data directory",
       detectSensitiveValuesDescription:
         "Detect JWTs, emails, phone numbers, device IDs, addresses, and sensitive values even when the field name is unfamiliar.",
       detectSensitiveValuesLabel: "Detect sensitive values by format",
       description:
-        "Let local coding agents inspect captured traffic through MCP and grant permission-gated desktop control when needed.",
+        "Let local coding agents inspect captured traffic through MCP and assist debugging within the limits you allow.",
+      enabledStatusOff: "Off",
+      enabledStatusOn: "On",
       diagnostics: "Diagnostics",
       diagnosticsHint:
         "Ask your Agent to call diagnose_ai_proxy_issue to collect a bounded, redacted status and log summary with likely causes and fixes.",
@@ -622,14 +657,15 @@ export const enMessages = {
       overwriteMessage:
         "The file at {{path}} was not installed by AIProxy. Replacing it may discard custom instructions. Overwrite only if you reviewed the existing content.",
       overwriteTitle: "Overwrite custom Skill?",
-      permissionsDescription: "Control what the Agent can read. Changes take effect after saving.",
-      permissionsTitle: "Read permissions",
+      permissionsDescription:
+        "Control what the Agent can read and do. Changes take effect after saving.",
+      permissionsTitle: "Permission settings",
       capabilityModeAria: "{{capability}} permission policy",
       capabilityModeAlways: "Always allow",
       capabilityModeAsk: "Ask when requested",
       capabilityModeDeny: "Blocked",
       capabilityModeDescription:
-        "Every capability uses the same three states: Always allow runs without a prompt; Ask when requested shows a time-limited approval for a concrete action; Blocked rejects it outright.",
+        "Always allow runs immediately; Ask when requested shows a time-limited approval for a concrete action; Blocked rejects it outright.",
       rawBodiesWarning:
         "Raw body access exposes unredacted credentials and personal data to the Agent. Keep it off unless the task explicitly requires it.",
       rawBodiesEnabled: "Unredacted access on",
@@ -637,16 +673,16 @@ export const enMessages = {
       reconnect: "Reconnect",
       presetTitle: "Permission preset",
       presetDescription:
-        "Presets only fill the permission draft and do not save automatically. The first Custom selection copies Read-only analysis; manual changes then switch to Custom and preserve the latest combination.",
+        "Presets only update the draft and take effect after saving. Editing any permission switches to Custom.",
       presetCustom: "Custom",
       presetCustomDescription:
         "Adjust capabilities as needed. The first selection starts from Read-only analysis; later selections restore your latest custom combination.",
       presetReadOnly: "Read-only analysis (default)",
       presetReadOnlyDescription:
-        'Read session metadata and redacted bodies. Control, replay, and automation permissions stay off; reconnecting keeps existing "ask when requested" policies.',
+        "Read session metadata and redacted bodies. No control, replay, or automation permissions.",
       presetFullControl: "Full control",
       presetFullControlDescription:
-        "Enable every capability available in this release, including control, deletion, replay, automation, and unredacted bodies. Saving still requires the high-risk confirmation.",
+        "Enable every capability available in this release, including control, deletion, replay, and unredacted bodies. Saving still requires high-risk confirmation.",
       grantActionLabel: "What the Agent wants to do",
       grantAllowFifteenMinutes: "Allow for 15 minutes",
       grantAllowOnce: "Allow once",

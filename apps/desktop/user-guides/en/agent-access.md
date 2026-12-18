@@ -93,7 +93,7 @@ All three options are always selectable. When reconnecting, **Custom** preserves
 
 In Settings, **Permission preset** is a dropdown that shows the current preset or **Custom**. The first **Custom** selection copies **Read-only analysis**; changing any permission switches to **Custom**; after selecting another preset, choose **Custom** again to restore the latest custom switches and request policies from this editing session. A preset only fills the local draft and still requires **Save changes**.
 
-To grant many capabilities at once, choose **Batch grant...** beside the permission groups. The confirmation lists every capability available in this release, including high-risk items such as unredacted bodies, the system proxy, certificates, and session deletion. Confirming only fills the draft; nothing takes effect until you save, and the separate high-risk confirmation still appears at that point. Capabilities reserved for later releases are never included.
+To grant many capabilities at once, expand the permission groups first, then choose **Batch grant...**. The confirmation lists every capability available in this release, including high-risk items such as unredacted bodies, the system proxy, certificates, and session deletion. Confirming only fills the draft; nothing takes effect until you save, and the separate high-risk confirmation still appears at that point. Capabilities reserved for later releases are never included.
 
 ## First-time setup and full flow
 
@@ -331,6 +331,10 @@ Open **Rules → Agent Experiments** to review recent change sets, resource chan
 
 ## Client states and management
 
+When any client is in the **Update needed** state, the **Connect an Agent client** card shows **Update all (N)** in its top-right corner. Confirming updates the clients' MCP configurations and installs or updates the managed Skill one by one: existing config files are backed up first, custom Skills are not overwritten, and permission settings stay unchanged. Each client's result is listed afterwards; if a custom Skill was skipped, reconnect that client separately and confirm the overwrite as prompted.
+
+When any client has an installed config or Skill, the same card shows **Disconnect all (N)**. Confirming removes each aiproxy MCP entry and deletes the AIProxy-managed Skill one by one: existing config files are backed up first, custom Skills are preserved, and other permission settings stay unchanged. Each client's result is listed afterwards.
+
 Each client uses one of three states:
 
 | State | Meaning |
@@ -378,7 +382,7 @@ After connecting, describe the debugging goal directly, for example:
 - "Create three mutually exclusive Map Local responses for `/api/items` that return normal data, empty data, and a business error. Verify status codes and JSON fields through the controlled proxy, and report the evidence level and limitations."
 - "Turn the previous Rewrite experiment into a persistent rule, verify it, then roll it back and confirm that Rules → Agent Experiments has no residual resources."
 
-If the Agent says it cannot see response bodies, confirm that you connected with **Read-only analysis (default)**, or set **Read bodies** to **Always allow** under **Read permissions** and save. With **Ask**, the Agent requests approval for the specific session.
+If the Agent says it cannot see response bodies, confirm that you connected with **Read-only analysis (default)**, or set **Read bodies** to **Always allow** under **Permission settings** and save. With **Ask**, the Agent requests approval for the specific session.
 
 ## Common error codes
 
@@ -434,7 +438,7 @@ Restart or reload the client first, then run **Verify connection**. If the hands
 
 ### Q: The Agent sees status codes but no response content.
 
-Body access is probably off. Set **Read bodies** to **Always allow** under **Settings → Agent Access → Read permissions** and save, or reconnect with **Read-only analysis (default)**. With **Ask**, approve the specific session when prompted.
+Body access is probably off. Set **Read bodies** to **Always allow** under **Settings → Agent Access → Permission settings** and save, or reconnect with **Read-only analysis (default)**. With **Ask**, approve the specific session when prompted.
 
 ### Q: Why does the Skill say "Update needed"?
 

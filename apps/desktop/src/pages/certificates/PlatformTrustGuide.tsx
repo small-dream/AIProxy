@@ -5,7 +5,7 @@ import { Box, Button, Chip, Collapse, Tab, Tabs, Typography } from "@mui/materia
 import { SectionCard } from "@/components/shared/SectionCard";
 import { useI18n } from "@/i18n";
 
-import { StepBadge } from "./StepBadge";
+import { StepBadge } from "@/components/shared/StepBadge";
 
 type Step = { order: number; description: string };
 
