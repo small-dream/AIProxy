@@ -262,11 +262,10 @@ fn restore_gnome(snapshot: Option<&GnomeProxySnapshot>) -> Result<(), String> {
     if let Err(e) = gsettings_set("socks", "port", &restore_port(snapshot.socks_port)) {
         errors.push(format!("restore socks port: {e}"));
     }
-    if let Some(value) = snapshot.use_same_proxy {
-        if let Err(e) = gsettings_set_value("use-same-proxy", if value { "true" } else { "false" })
-        {
-            errors.push(format!("restore use-same-proxy: {e}"));
-        }
+    if let Some(value) = snapshot.use_same_proxy
+        && let Err(e) = gsettings_set_value("use-same-proxy", if value { "true" } else { "false" })
+    {
+        errors.push(format!("restore use-same-proxy: {e}"));
     }
 
     if !errors.is_empty() {

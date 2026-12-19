@@ -1949,19 +1949,17 @@ async fn create_response_spool_file(
     {
         // Tighten the directory even when it pre-existed with broader modes.
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = tokio::fs::metadata(&dir).await {
-            if metadata.permissions().mode() & 0o777 != 0o700 {
-                if let Err(error) =
-                    tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await
-                {
-                    tracing::warn!(
-                        event = "response_spool_dir_chmod_failed",
-                        dir = %dir.display(),
-                        error = %error,
-                        "response_spool_dir_chmod_failed"
-                    );
-                }
-            }
+        if let Ok(metadata) = tokio::fs::metadata(&dir).await
+            && metadata.permissions().mode() & 0o777 != 0o700
+            && let Err(error) =
+                tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await
+        {
+            tracing::warn!(
+                event = "response_spool_dir_chmod_failed",
+                dir = %dir.display(),
+                error = %error,
+                "response_spool_dir_chmod_failed"
+            );
         }
     }
 

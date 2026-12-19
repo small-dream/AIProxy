@@ -639,15 +639,15 @@ pub(crate) async fn generate_root_certificate_impl(
     let status = get_certificate_status_impl(state)?;
 
     #[cfg(target_os = "macos")]
-    if let Some(cert_path) = status.cert_path.as_deref() {
-        if let Err(error) = open_certificate_file(cert_path) {
-            tracing::warn!(
-                component = "desktop.commands",
-                event = "generate_root_certificate_auto_open_failed",
-                error = %error,
-                "generate_root_certificate_auto_open_failed"
-            );
-        }
+    if let Some(cert_path) = status.cert_path.as_deref()
+        && let Err(error) = open_certificate_file(cert_path)
+    {
+        tracing::warn!(
+            component = "desktop.commands",
+            event = "generate_root_certificate_auto_open_failed",
+            error = %error,
+            "generate_root_certificate_auto_open_failed"
+        );
     }
 
     Ok(status)
