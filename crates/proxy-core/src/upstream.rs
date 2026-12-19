@@ -1024,10 +1024,8 @@ async fn forward_h1_request(
                 error = %error,
                 "upstream_request_send_failed"
             );
-            if was_pooled {
-                if let Some(ref mut guard) = pooled_guard {
-                    guard.evict().await;
-                }
+            if was_pooled && let Some(ref mut guard) = pooled_guard {
+                guard.evict().await;
             }
             return Err(ProxyError::upstream_from_hyper(
                 "failed to send upstream request",
@@ -1035,18 +1033,14 @@ async fn forward_h1_request(
             ));
         }
         Err(error @ ProxyError::UpstreamTimeout { .. }) => {
-            if was_pooled {
-                if let Some(ref mut guard) = pooled_guard {
-                    guard.evict().await;
-                }
+            if was_pooled && let Some(ref mut guard) = pooled_guard {
+                guard.evict().await;
             }
             return Err(error);
         }
         Err(other) => {
-            if was_pooled {
-                if let Some(ref mut guard) = pooled_guard {
-                    guard.evict().await;
-                }
+            if was_pooled && let Some(ref mut guard) = pooled_guard {
+                guard.evict().await;
             }
             return Err(other);
         }
@@ -1097,10 +1091,11 @@ async fn forward_h1_request(
     )
     .await
     .map(ForwardedResponse::Buffered);
-    if was_pooled && (!reusable || result.is_err()) {
-        if let Some(ref mut guard) = pooled_guard {
-            guard.evict().await;
-        }
+    if was_pooled
+        && (!reusable || result.is_err())
+        && let Some(ref mut guard) = pooled_guard
+    {
+        guard.evict().await;
     }
     if result.is_ok() {
         if let Some(ref mut guard) = pooled_guard {
@@ -1155,21 +1150,21 @@ async fn build_upstream_response_from_hyper(
     // P0-4: an SSE response is only buffered here when the response-stage gate
     // required the full response body (rewrite/script/breakpoint/throttle).
     // Record the skip reason so the passthrough decision is diagnosable.
-    if let ResponseMode::BufferForMutation(reason) = response_mode {
-        if crate::streaming::is_streamable_sse_response(
+    if let ResponseMode::BufferForMutation(reason) = response_mode
+        && crate::streaming::is_streamable_sse_response(
             &request.method,
             status_code,
             &response_headers,
-        ) {
-            tracing::info!(
-                event = "response_streaming_skipped",
-                request_id = %request.request_id,
-                url = %request.url,
-                status_code = status_code.as_u16(),
-                reason = reason,
-                "response_streaming_skipped"
-            );
-        }
+        )
+    {
+        tracing::info!(
+            event = "response_streaming_skipped",
+            request_id = %request.request_id,
+            url = %request.url,
+            status_code = status_code.as_u16(),
+            reason = reason,
+            "response_streaming_skipped"
+        );
     }
 
     // Read full response body.

@@ -409,10 +409,10 @@ impl<T> CaptureReceiver<T> {
     fn release(&self, message: &T) {
         if let Some(budget) = &self.budget {
             budget.release((self.cost)(message));
-            if self.releases_session_slot {
-                if let Some(queue) = &budget.session_queue {
-                    queue.slots.add_permits(1);
-                }
+            if self.releases_session_slot
+                && let Some(queue) = &budget.session_queue
+            {
+                queue.slots.add_permits(1);
             }
         }
     }

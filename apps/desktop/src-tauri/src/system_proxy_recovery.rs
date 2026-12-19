@@ -428,15 +428,15 @@ pub fn restore_pending_snapshot_on_startup(app: &AppHandle, state: &Arc<AppState
         restore_system_proxy,
     );
 
-    if matches!(outcome, PendingRecoveryOutcome::Restored { .. }) {
-        if let Err(error) = clear_pending_snapshot(app) {
-            tracing::warn!(
-                component = "desktop.system_proxy_recovery",
-                event = "pending_snapshot_clear_failed",
-                error = %error,
-                "pending_snapshot_clear_failed"
-            );
-        }
+    if matches!(outcome, PendingRecoveryOutcome::Restored { .. })
+        && let Err(error) = clear_pending_snapshot(app)
+    {
+        tracing::warn!(
+            component = "desktop.system_proxy_recovery",
+            event = "pending_snapshot_clear_failed",
+            error = %error,
+            "pending_snapshot_clear_failed"
+        );
     }
 }
 

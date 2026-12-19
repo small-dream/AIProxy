@@ -310,16 +310,16 @@ pub(crate) async fn update_workspace_impl(
             // workspace that had never configured an upstream proxy / SSL
             // policy snapshots those as `None`, and the patch API would read
             // that as "leave unchanged", keeping the never-persisted edit.
-            if let Some(previous) = before.as_ref() {
-                if let Err(restore_error) = manager.restore(previous) {
-                    tracing::error!(
-                        component = "desktop.commands",
-                        event = "update_workspace_rollback_failed",
-                        workspace_id = %previous.id,
-                        error = %restore_error,
-                        "update_workspace_rollback_failed"
-                    );
-                }
+            if let Some(previous) = before.as_ref()
+                && let Err(restore_error) = manager.restore(previous)
+            {
+                tracing::error!(
+                    component = "desktop.commands",
+                    event = "update_workspace_rollback_failed",
+                    workspace_id = %previous.id,
+                    error = %restore_error,
+                    "update_workspace_rollback_failed"
+                );
             }
             Err(error)
         }

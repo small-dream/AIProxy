@@ -551,10 +551,8 @@ fn apply_body_field_rewrite(
         return Ok((decoded, entries));
     }
 
-    if can_patch {
-        if let Some(patched) = patch_json_field_values(body_text, &patches) {
-            return Ok((patched.into_bytes(), entries));
-        }
+    if can_patch && let Some(patched) = patch_json_field_values(body_text, &patches) {
+        return Ok((patched.into_bytes(), entries));
     }
 
     let rewritten = serde_json::to_vec(&json_body)
@@ -581,19 +579,19 @@ fn parse_payload<T: DeserializeOwned>(
 /// vec is never empty for a deserialized rule (the legacy shape always has a
 /// rewrite_type; a malformed new-format array falls back to the legacy shape).
 pub(crate) fn rewrite_actions(rule: &RewriteRule) -> Vec<(String, Value)> {
-    if let Some(actions) = rule.actions.as_ref() {
-        if !actions.is_empty() {
-            let expanded: Vec<(String, Value)> = actions
-                .iter()
-                .filter_map(|action| {
-                    let rewrite_type = action.get("rewriteType")?.as_str()?.to_string();
-                    let payload = action.get("payload")?.clone();
-                    Some((rewrite_type, payload))
-                })
-                .collect();
-            if !expanded.is_empty() {
-                return expanded;
-            }
+    if let Some(actions) = rule.actions.as_ref()
+        && !actions.is_empty()
+    {
+        let expanded: Vec<(String, Value)> = actions
+            .iter()
+            .filter_map(|action| {
+                let rewrite_type = action.get("rewriteType")?.as_str()?.to_string();
+                let payload = action.get("payload")?.clone();
+                Some((rewrite_type, payload))
+            })
+            .collect();
+        if !expanded.is_empty() {
+            return expanded;
         }
     }
     vec![(rule.rewrite_type.clone(), rule.payload.clone())]
@@ -1140,10 +1138,10 @@ fn apply_response_action(
             // M3: only override content-type and strip integrity headers when the
             // body was actually rewritten.
             if response.response_body != body_before {
-                if !existing_only {
-                    if let Ok(content_type) = HeaderValue::from_str(&payload.content_type) {
-                        response.response_headers.insert(CONTENT_TYPE, content_type);
-                    }
+                if !existing_only
+                    && let Ok(content_type) = HeaderValue::from_str(&payload.content_type)
+                {
+                    response.response_headers.insert(CONTENT_TYPE, content_type);
                 }
                 strip_plain_body_edit_headers(&mut response.response_headers);
             }

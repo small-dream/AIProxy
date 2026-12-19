@@ -18,6 +18,7 @@ const RELEASE_LOG_FILE_NAME: &str = "aiproxy-desktop.log";
 const RETAINED_LOG_FILE_COUNT: usize = 15;
 
 static GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
+static RESOLVED_LOG_FILE_BASE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn initialize() -> Result<PathBuf, String> {
     let log_file_base_path = resolve_log_file_base_path();
@@ -32,7 +33,7 @@ pub fn initialize() -> Result<PathBuf, String> {
         })?;
     }
 
-    env::set_var(DEV_LOG_ENV_VAR, &log_file_base_path);
+    let _ = RESOLVED_LOG_FILE_BASE_PATH.set(log_file_base_path.clone());
 
     let file_appender = build_file_appender(&log_file_base_path)?;
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
@@ -67,9 +68,12 @@ pub fn current_log_file_path() -> PathBuf {
 /// channel only reads paths from this allowlist; it never accepts a path from
 /// the Agent.
 pub fn diagnostic_log_files() -> Vec<PathBuf> {
-    let base = resolve_log_file_base_path();
+    diagnostic_log_files_for_base_path(&resolve_log_file_base_path())
+}
+
+pub(crate) fn diagnostic_log_files_for_base_path(base: &Path) -> Vec<PathBuf> {
     let directory = base.parent().unwrap_or_else(|| Path::new("."));
-    let (prefix, suffix) = rolling_filename_parts(&base);
+    let (prefix, suffix) = rolling_filename_parts(base);
     let Ok(entries) = fs::read_dir(directory) else {
         return Vec::new();
     };
@@ -105,7 +109,7 @@ pub fn diagnostic_log_files() -> Vec<PathBuf> {
     files.reverse();
     files.truncate(RETAINED_LOG_FILE_COUNT);
     if files.is_empty() {
-        files.push(current_log_file_path());
+        files.push(current_rolling_log_file_path(base));
     }
     files
 }
@@ -200,10 +204,18 @@ fn rolling_filename_parts(log_file_base_path: &Path) -> (String, String) {
 }
 
 fn resolve_log_file_base_path() -> PathBuf {
-    if let Ok(log_file) = env::var(DEV_LOG_ENV_VAR) {
-        if !log_file.trim().is_empty() {
-            return PathBuf::from(log_file);
-        }
+    if let Some(resolved) = RESOLVED_LOG_FILE_BASE_PATH.get() {
+        return resolved.clone();
+    }
+
+    resolve_configured_log_file_base_path()
+}
+
+fn resolve_configured_log_file_base_path() -> PathBuf {
+    if let Ok(log_file) = env::var(DEV_LOG_ENV_VAR)
+        && !log_file.trim().is_empty()
+    {
+        return PathBuf::from(log_file);
     }
 
     if let Some(workspace_root) = discover_workspace_root_from_current_exe() {

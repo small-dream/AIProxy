@@ -882,7 +882,7 @@ pub(crate) fn emit_ws_connection_status(
     session_id: &str,
     status: WsConnectionStatus,
 ) {
-    let Some(ref emit) = emitter else {
+    let Some(emit) = emitter else {
         return;
     };
     let payload = serde_json::to_value(WsConnectionStatusPayload {

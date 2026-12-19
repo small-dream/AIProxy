@@ -94,13 +94,12 @@ impl SearchVisitor<'_> {
     }
 
     fn record(&mut self, value_type: &str, value: Option<Value>) {
-        if let FieldCondition::Equals(expected) = self.condition {
-            if !value
+        if let FieldCondition::Equals(expected) = self.condition
+            && !value
                 .as_ref()
                 .is_some_and(|value| scalar_eq(expected, value))
-            {
-                return;
-            }
+        {
+            return;
         }
 
         let path = render_json_path(self.path);

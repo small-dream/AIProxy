@@ -624,16 +624,16 @@ pub(crate) async fn generate_root_certificate_impl(
 
     state.set_tls_manager(tls_manager);
 
-    if state.read_status().running {
-        if let Err(error) = super::proxy::restart_proxy_if_running(Arc::clone(&state)).await {
-            tracing::error!(
-                component = "desktop.commands",
-                event = "restart_proxy_after_root_rotation_failed",
-                error = %error,
-                "restart_proxy_after_root_rotation_failed"
-            );
-            return Err(error);
-        }
+    if state.read_status().running
+        && let Err(error) = super::proxy::restart_proxy_if_running(Arc::clone(&state)).await
+    {
+        tracing::error!(
+            component = "desktop.commands",
+            event = "restart_proxy_after_root_rotation_failed",
+            error = %error,
+            "restart_proxy_after_root_rotation_failed"
+        );
+        return Err(error);
     }
 
     let status = get_certificate_status_impl(state)?;
@@ -792,18 +792,17 @@ pub(crate) async fn remove_certificate_trust_impl(
 
     // (5) Restart a running proxy HTTP-only — it holds an Arc to the deleted
     // TLS manager and cannot serve interception without the root CA anyway.
-    if state.read_status().running {
-        if let Err(error) =
+    if state.read_status().running
+        && let Err(error) =
             super::proxy::restart_proxy_with_ssl_override(Arc::clone(&state), Some(false)).await
-        {
-            tracing::error!(
-                component = "desktop.commands",
-                event = "restart_proxy_after_cert_removal_failed",
-                error = %error,
-                "restart_proxy_after_cert_removal_failed"
-            );
-            return Err(error);
-        }
+    {
+        tracing::error!(
+            component = "desktop.commands",
+            event = "restart_proxy_after_cert_removal_failed",
+            error = %error,
+            "restart_proxy_after_cert_removal_failed"
+        );
+        return Err(error);
     }
 
     let status = get_certificate_status_impl(state)?;
@@ -1237,16 +1236,16 @@ fn install_harmony_certificate_via_hdc_impl(
         .no_window()
         .output();
 
-    if let Ok(output) = &launch_output {
-        if !output.status.success() {
-            tracing::warn!(
-                component = "desktop.commands",
-                event = "install_harmony_open_settings_failed",
-                device_serial = %device_serial,
-                output = %format_command_output(output),
-                "opening HarmonyOS settings failed; user must open it manually"
-            );
-        }
+    if let Ok(output) = &launch_output
+        && !output.status.success()
+    {
+        tracing::warn!(
+            component = "desktop.commands",
+            event = "install_harmony_open_settings_failed",
+            device_serial = %device_serial,
+            output = %format_command_output(output),
+            "opening HarmonyOS settings failed; user must open it manually"
+        );
     }
 
     tracing::info!(
@@ -1826,10 +1825,9 @@ fn resolve_adb_path() -> Result<std::path::PathBuf, String> {
         .arg("--version")
         .no_window()
         .output()
+        && output.status.success()
     {
-        if output.status.success() {
-            return Ok(std::path::PathBuf::from("adb"));
-        }
+        return Ok(std::path::PathBuf::from("adb"));
     }
 
     // 2. Check ANDROID_HOME / ANDROID_SDK_ROOT
@@ -1894,10 +1892,9 @@ fn resolve_hdc_path() -> Result<std::path::PathBuf, String> {
         .arg("-v")
         .no_window()
         .output()
+        && output.status.success()
     {
-        if output.status.success() {
-            return Ok(std::path::PathBuf::from("hdc"));
-        }
+        return Ok(std::path::PathBuf::from("hdc"));
     }
 
     // 2. Check HDC_PATH. On Windows, also read persisted User/Machine

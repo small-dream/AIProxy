@@ -686,93 +686,93 @@ pub async fn get_session(
                     summary_to_json(&summary, &redactor, raw, false, &[]),
                 );
             }
-            if include.contains(&SessionInclude::Headers) {
-                if let Some(detail) = &detail {
-                    let request_headers = header_entries(&redactor, &detail.request_headers, raw);
-                    let response_headers = header_entries(&redactor, &detail.response_headers, raw);
-                    redacted_fields.extend(request_headers.fields);
-                    redacted_fields.extend(response_headers.fields);
-                    output.insert(
-                        "requestHeaders".to_string(),
-                        serde_json::to_value(request_headers.value).unwrap_or(Value::Null),
-                    );
-                    output.insert(
-                        "responseHeaders".to_string(),
-                        serde_json::to_value(response_headers.value).unwrap_or(Value::Null),
-                    );
-                }
+            if include.contains(&SessionInclude::Headers)
+                && let Some(detail) = &detail
+            {
+                let request_headers = header_entries(&redactor, &detail.request_headers, raw);
+                let response_headers = header_entries(&redactor, &detail.response_headers, raw);
+                redacted_fields.extend(request_headers.fields);
+                redacted_fields.extend(response_headers.fields);
+                output.insert(
+                    "requestHeaders".to_string(),
+                    serde_json::to_value(request_headers.value).unwrap_or(Value::Null),
+                );
+                output.insert(
+                    "responseHeaders".to_string(),
+                    serde_json::to_value(response_headers.value).unwrap_or(Value::Null),
+                );
             }
-            if include.contains(&SessionInclude::Query) {
-                if let Some(detail) = &detail {
-                    let query = if raw {
-                        parse_entries(&detail.query_params)
-                    } else {
-                        redactor.redact_key_value_json(&detail.query_params)
-                    };
-                    redacted_fields.extend(query.fields);
-                    output.insert(
-                        "queryParams".to_string(),
-                        serde_json::to_value(query.value).unwrap_or(Value::Null),
-                    );
-                }
+            if include.contains(&SessionInclude::Query)
+                && let Some(detail) = &detail
+            {
+                let query = if raw {
+                    parse_entries(&detail.query_params)
+                } else {
+                    redactor.redact_key_value_json(&detail.query_params)
+                };
+                redacted_fields.extend(query.fields);
+                output.insert(
+                    "queryParams".to_string(),
+                    serde_json::to_value(query.value).unwrap_or(Value::Null),
+                );
             }
-            if include.contains(&SessionInclude::Cookies) {
-                if let Some(detail) = &detail {
-                    let cookies = if raw {
-                        parse_entries(&detail.cookies)
-                    } else {
-                        redactor.redact_cookie_headers(parse_entries(&detail.cookies).value)
-                    };
-                    redacted_fields.extend(cookies.fields);
-                    output.insert(
-                        "cookies".to_string(),
-                        serde_json::to_value(cookies.value).unwrap_or(Value::Null),
-                    );
-                }
+            if include.contains(&SessionInclude::Cookies)
+                && let Some(detail) = &detail
+            {
+                let cookies = if raw {
+                    parse_entries(&detail.cookies)
+                } else {
+                    redactor.redact_cookie_headers(parse_entries(&detail.cookies).value)
+                };
+                redacted_fields.extend(cookies.fields);
+                output.insert(
+                    "cookies".to_string(),
+                    serde_json::to_value(cookies.value).unwrap_or(Value::Null),
+                );
             }
-            if include.contains(&SessionInclude::Timing) {
-                if let Some(detail) = &detail {
-                    output.insert(
-                        "timing".to_string(),
-                        detail
-                            .timing
-                            .as_deref()
-                            .and_then(parse_timing_json)
-                            .unwrap_or(Value::Null),
-                    );
-                }
-            }
-            if include.contains(&SessionInclude::Tls) {
-                if let Some(detail) = &detail {
-                    output.insert(
-                        "tls".to_string(),
-                        json!({
-                            "protocol": detail.tls_protocol,
-                            "cipherSuite": detail.tls_cipher_suite,
-                            "serverIp": detail.server_ip,
-                            "clientAddress": detail.client_address,
-                            "viaUpstreamProxy": detail.via_upstream_proxy,
-                        }),
-                    );
-                }
-            }
-            if include.contains(&SessionInclude::Http2) {
-                if let Some(detail) = &detail {
-                    let trailers = detail
-                        .trailers
+            if include.contains(&SessionInclude::Timing)
+                && let Some(detail) = &detail
+            {
+                output.insert(
+                    "timing".to_string(),
+                    detail
+                        .timing
                         .as_deref()
-                        .map(|value| header_entries(&redactor, value, raw));
-                    if let Some(trailers) = &trailers {
-                        redacted_fields.extend(trailers.fields.clone());
-                    }
-                    output.insert(
-                        "http2".to_string(),
-                        json!({
-                            "streamId": detail.h2_stream_id,
-                            "trailers": trailers.map(|value| value.value),
-                        }),
-                    );
+                        .and_then(parse_timing_json)
+                        .unwrap_or(Value::Null),
+                );
+            }
+            if include.contains(&SessionInclude::Tls)
+                && let Some(detail) = &detail
+            {
+                output.insert(
+                    "tls".to_string(),
+                    json!({
+                        "protocol": detail.tls_protocol,
+                        "cipherSuite": detail.tls_cipher_suite,
+                        "serverIp": detail.server_ip,
+                        "clientAddress": detail.client_address,
+                        "viaUpstreamProxy": detail.via_upstream_proxy,
+                    }),
+                );
+            }
+            if include.contains(&SessionInclude::Http2)
+                && let Some(detail) = &detail
+            {
+                let trailers = detail
+                    .trailers
+                    .as_deref()
+                    .map(|value| header_entries(&redactor, value, raw));
+                if let Some(trailers) = &trailers {
+                    redacted_fields.extend(trailers.fields.clone());
                 }
+                output.insert(
+                    "http2".to_string(),
+                    json!({
+                        "streamId": detail.h2_stream_id,
+                        "trailers": trailers.map(|value| value.value),
+                    }),
+                );
             }
             if include.contains(&SessionInclude::RuleTraces) && rule_traces_available {
                 let (traces, trace_fields) =
@@ -860,10 +860,10 @@ pub(crate) fn summary_to_json(
         "url": if raw { summary.url.clone() } else { redactor.redact_url(&summary.url) },
         "responseMimeType": summary.response_mime_type,
     });
-    if let Some(failure) = failure_to_json(summary, redactor, raw) {
-        if let Some(object) = full.as_object_mut() {
-            object.insert("failure".to_string(), failure);
-        }
+    if let Some(failure) = failure_to_json(summary, redactor, raw)
+        && let Some(object) = full.as_object_mut()
+    {
+        object.insert("failure".to_string(), failure);
     }
 
     let fields = if !fields.is_empty() {

@@ -255,7 +255,7 @@ scripts/           初始化、构建与发布脚本
 | UI | MUI 9（Material UI）、Emotion |
 | 状态 | Zustand、TanStack Query |
 | 路由 | React Router 7 |
-| 核心 | Rust 2021 |
+| 核心 | Rust 2024 |
 | i18n | 自定义类型安全方案（前端）、rust-i18n（Rust） |
 
 ## 许可证

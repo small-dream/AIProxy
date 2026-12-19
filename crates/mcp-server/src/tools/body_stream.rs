@@ -876,10 +876,10 @@ fn bounded_summary(mut summary: Value) -> Value {
             summary["returnedKeys"] = json!(remaining_keys);
             continue;
         }
-        if let Some(items) = summary.get_mut("items").and_then(Value::as_array_mut) {
-            if items.pop().is_some() {
-                continue;
-            }
+        if let Some(items) = summary.get_mut("items").and_then(Value::as_array_mut)
+            && items.pop().is_some()
+        {
+            continue;
         }
         return summary;
     }

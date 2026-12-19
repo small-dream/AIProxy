@@ -198,10 +198,10 @@ fn script_body_update(
 fn header_map_from_script_headers(headers: &[ScriptHeader]) -> HeaderMap {
     let mut header_map = HeaderMap::new();
     for header in headers {
-        if let Ok(name) = HeaderName::from_bytes(header.name.as_bytes()) {
-            if let Ok(value) = HeaderValue::from_str(&header.value) {
-                header_map.append(name, value);
-            }
+        if let Ok(name) = HeaderName::from_bytes(header.name.as_bytes())
+            && let Ok(value) = HeaderValue::from_str(&header.value)
+        {
+            header_map.append(name, value);
         }
     }
     header_map

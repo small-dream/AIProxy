@@ -127,19 +127,19 @@ pub(crate) fn request_body_mode_for_request(
     if crate::response_script_rules_match(script_manager, workspace_id, request) {
         return RequestBodyMode::BufferForFullBody("a matching response script rule");
     }
-    if let Some(manager) = breakpoint_manager {
-        if manager.should_break(
+    if let Some(manager) = breakpoint_manager
+        && manager.should_break(
             &BreakpointStage::Request,
             request.method.as_str(),
             request.url.as_str(),
-        ) {
-            return RequestBodyMode::BufferForFullBody("a matching request breakpoint rule");
-        }
+        )
+    {
+        return RequestBodyMode::BufferForFullBody("a matching request breakpoint rule");
     }
-    if let Some(selection) = throttle_selection {
-        if throttle_selection_matches_stage(selection, "request") {
-            return RequestBodyMode::BufferForFullBody("a matching request throttle rule");
-        }
+    if let Some(selection) = throttle_selection
+        && throttle_selection_matches_stage(selection, "request")
+    {
+        return RequestBodyMode::BufferForFullBody("a matching request throttle rule");
     }
     RequestBodyMode::StreamTee
 }
@@ -403,10 +403,10 @@ where
         }
         // 2. Remainder of the frame that crossed the capture limit (also
         //    already read and counted during prefetch).
-        if let Some(leftover) = this.leftover.take() {
-            if !leftover.is_empty() {
-                return Poll::Ready(Some(Ok(Frame::data(leftover))));
-            }
+        if let Some(leftover) = this.leftover.take()
+            && !leftover.is_empty()
+        {
+            return Poll::Ready(Some(Ok(Frame::data(leftover))));
         }
 
         // 3. Lazy ClientBodyRead deadline, armed on the first poll so upstream
@@ -414,16 +414,16 @@ where
         if this.deadline.is_none() {
             this.deadline = Some(Box::pin(tokio::time::sleep(this.body_budget)));
         }
-        if let Some(deadline) = this.deadline.as_mut() {
-            if deadline.as_mut().poll(cx).is_ready() {
-                this.done = true;
-                this.state
-                    .finish_error(RequestBodyCaptureFailure::ClientBodyTimeout);
-                let secs = this.body_budget.as_secs();
-                return Poll::Ready(Some(Err(format!(
-                    "client request body read timed out after {secs}s"
-                ))));
-            }
+        if let Some(deadline) = this.deadline.as_mut()
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            this.done = true;
+            this.state
+                .finish_error(RequestBodyCaptureFailure::ClientBodyTimeout);
+            let secs = this.body_budget.as_secs();
+            return Poll::Ready(Some(Err(format!(
+                "client request body read timed out after {secs}s"
+            ))));
         }
 
         // 4. Stream the rest of the client body.

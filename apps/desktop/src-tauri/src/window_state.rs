@@ -362,10 +362,10 @@ fn schedule_debounced_persist(
 }
 
 fn cancel_pending_save(pending_save: &Arc<Mutex<Option<JoinHandle<()>>>>) {
-    if let Ok(mut pending_task) = pending_save.lock() {
-        if let Some(task) = pending_task.take() {
-            task.abort();
-        }
+    if let Ok(mut pending_task) = pending_save.lock()
+        && let Some(task) = pending_task.take()
+    {
+        task.abort();
     }
 }
 

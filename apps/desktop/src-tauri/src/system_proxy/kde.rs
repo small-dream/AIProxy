@@ -496,9 +496,14 @@ mod linux_command_tests {
 
     impl Drop for FakeKdePath {
         fn drop(&mut self) {
-            match &self.original_path {
-                Some(path) => std::env::set_var("PATH", path),
-                None => std::env::remove_var("PATH"),
+            // SAFETY: `FAKE_KDE_PATH_LOCK` is held by `_lock` until after this
+            // drop glue runs, so the PATH mutation is serialized among the
+            // tests in this module and restored before the lock is released.
+            unsafe {
+                match &self.original_path {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
             }
         }
     }
@@ -519,7 +524,11 @@ mod linux_command_tests {
             paths.extend(std::env::split_paths(existing));
         }
         let joined = std::env::join_paths(paths).expect("join PATH");
-        std::env::set_var("PATH", joined);
+        // SAFETY: `FAKE_KDE_PATH_LOCK` is held for the lifetime of the
+        // returned guard, and the previous PATH value is restored on drop.
+        unsafe {
+            std::env::set_var("PATH", joined);
+        }
         (
             dir,
             FakeKdePath {

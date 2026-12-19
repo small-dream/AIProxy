@@ -243,7 +243,7 @@ Contributions are welcome! 🎉
 | UI | MUI 9 (Material UI), Emotion |
 | State | Zustand, TanStack Query |
 | Routing | React Router 7 |
-| Core | Rust 2021 |
+| Core | Rust 2024 |
 | i18n | Custom type-safe frontend, rust-i18n for Rust |
 
 ## License

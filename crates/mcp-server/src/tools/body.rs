@@ -1184,21 +1184,20 @@ pub async fn get_session_fields(
                 // response budget could not hold even one value, do not emit a
                 // hollow item: stop the page here so the caller can resume with
                 // the remaining session ids and a fresh budget.
-                if let Ok((values, _)) = &extracted {
-                    if !values.is_empty()
-                        && values.iter().all(|value| {
-                            value.get("omittedByResultLimit").and_then(Value::as_bool) == Some(true)
-                        })
-                    {
-                        required_bytes_hint = ITEMS_WRAPPER_BYTES
-                            .saturating_add(used_bytes)
-                            .saturating_add(comma)
-                            .saturating_add(placeholder_bytes)
-                            .saturating_add(MIN_EXTRACTION_HEADROOM_BYTES)
-                            .saturating_add(TRUNCATION_METADATA_RESERVE_BYTES);
-                        next_session_index = Some(index);
-                        break;
-                    }
+                if let Ok((values, _)) = &extracted
+                    && !values.is_empty()
+                    && values.iter().all(|value| {
+                        value.get("omittedByResultLimit").and_then(Value::as_bool) == Some(true)
+                    })
+                {
+                    required_bytes_hint = ITEMS_WRAPPER_BYTES
+                        .saturating_add(used_bytes)
+                        .saturating_add(comma)
+                        .saturating_add(placeholder_bytes)
+                        .saturating_add(MIN_EXTRACTION_HEADROOM_BYTES)
+                        .saturating_add(TRUNCATION_METADATA_RESERVE_BYTES);
+                    next_session_index = Some(index);
+                    break;
                 }
                 let (item, truncated) = match extracted {
                     Ok((values, truncated)) => (

@@ -223,19 +223,19 @@ fn query_sessions(
     cursor: Option<&str>,
     completion_range: Option<CompletionRange>,
 ) -> Result<SessionQueryRows, DbError> {
-    if let (Some(min), Some(max)) = (filter.status_min, filter.status_max) {
-        if min > max {
-            return Err(DbError::Validation(
-                "statusMin must not be greater than statusMax".to_string(),
-            ));
-        }
+    if let (Some(min), Some(max)) = (filter.status_min, filter.status_max)
+        && min > max
+    {
+        return Err(DbError::Validation(
+            "statusMin must not be greater than statusMax".to_string(),
+        ));
     }
-    if let (Some(min), Some(max)) = (filter.min_duration_ms, filter.max_duration_ms) {
-        if min > max {
-            return Err(DbError::Validation(
-                "minDurationMs must not be greater than maxDurationMs".to_string(),
-            ));
-        }
+    if let (Some(min), Some(max)) = (filter.min_duration_ms, filter.max_duration_ms)
+        && min > max
+    {
+        return Err(DbError::Validation(
+            "minDurationMs must not be greater than maxDurationMs".to_string(),
+        ));
     }
 
     let limit = limit.clamp(1, MAX_SESSION_SEARCH_LIMIT);

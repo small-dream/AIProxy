@@ -617,7 +617,7 @@ fn build_response_stage_hit(
 
 /// Emit a breakpoint-hit event through the event emitter callback.
 fn emit_breakpoint_event(emitter: &Option<BreakpointEventEmitter>, hit: &BreakpointHit) {
-    if let Some(ref emit) = emitter {
+    if let Some(emit) = emitter {
         let payload = serde_json::to_value(hit).unwrap_or_else(|e| {
             tracing::error!(
                 event = "breakpoint_hit_serialize_failed",
@@ -638,7 +638,7 @@ fn emit_breakpoint_released(
     stage: BreakpointStage,
     reason: BreakpointReleaseReason,
 ) {
-    if let Some(ref emit) = emitter {
+    if let Some(emit) = emitter {
         let released = BreakpointReleased {
             session_id: session_id.to_string(),
             stage,
@@ -822,10 +822,10 @@ pub(crate) fn apply_response_resolution(
     resolution: &BreakpointResolution,
     upstream_response: &mut UpstreamResponse,
 ) {
-    if let Some(status_code) = resolution.modified_response_status_code {
-        if let Ok(status_code) = StatusCode::from_u16(status_code) {
-            upstream_response.status_code = status_code;
-        }
+    if let Some(status_code) = resolution.modified_response_status_code
+        && let Ok(status_code) = StatusCode::from_u16(status_code)
+    {
+        upstream_response.status_code = status_code;
     }
     if let Some(ref headers) = resolution.modified_response_headers {
         let mut new_headers = HeaderMap::new();

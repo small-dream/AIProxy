@@ -68,12 +68,12 @@ pub fn get_local_ip_addresses() -> Vec<String> {
     // Use a UDP socket trick to find the preferred outbound local IP.
     if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
         // connect() doesn't actually send data, it just selects the route
-        if socket.connect(UDP_ROUTE_PROBE_ADDRESS).is_ok() {
-            if let Ok(local_addr) = socket.local_addr() {
-                let ip = local_addr.ip().to_string();
-                if ip != "0.0.0.0" && !ips.iter().any(|candidate| candidate == &ip) {
-                    ips.push(ip);
-                }
+        if socket.connect(UDP_ROUTE_PROBE_ADDRESS).is_ok()
+            && let Ok(local_addr) = socket.local_addr()
+        {
+            let ip = local_addr.ip().to_string();
+            if ip != "0.0.0.0" && !ips.iter().any(|candidate| candidate == &ip) {
+                ips.push(ip);
             }
         }
     }

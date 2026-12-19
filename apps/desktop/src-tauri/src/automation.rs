@@ -557,21 +557,21 @@ impl AppState {
             }
         };
         let kind = params.kind.as_deref();
-        if let Some(kind) = kind {
-            if !matches!(kind, "rewrite" | "map") {
-                return Err(AutomationError::new(
-                    "FEATURE_NOT_AVAILABLE",
-                    "only rewrite and map resources are available in this release",
-                ));
-            }
+        if let Some(kind) = kind
+            && !matches!(kind, "rewrite" | "map")
+        {
+            return Err(AutomationError::new(
+                "FEATURE_NOT_AVAILABLE",
+                "only rewrite and map resources are available in this release",
+            ));
         }
-        if let Some(lifecycle) = params.lifecycle.as_deref() {
-            if !matches!(lifecycle, "persistent" | "ephemeral") {
-                return Err(AutomationError::new(
-                    "INVALID_ARGUMENT",
-                    "lifecycle must be persistent or ephemeral",
-                ));
-            }
+        if let Some(lifecycle) = params.lifecycle.as_deref()
+            && !matches!(lifecycle, "persistent" | "ephemeral")
+        {
+            return Err(AutomationError::new(
+                "INVALID_ARGUMENT",
+                "lifecycle must be persistent or ephemeral",
+            ));
         }
 
         let metadata = {
@@ -599,10 +599,10 @@ impl AppState {
         let mut summaries = Vec::new();
         if kind.is_none() || kind == Some("rewrite") {
             for rule in self.read_rewrite_manager().list_rules() {
-                if let Some(scope_key) = scope_key.as_deref() {
-                    if scope_key != format!("workspace:{}", rule.workspace_id) {
-                        continue;
-                    }
+                if let Some(scope_key) = scope_key.as_deref()
+                    && scope_key != format!("workspace:{}", rule.workspace_id)
+                {
+                    continue;
                 }
                 let metadata = metadata_by_id.get(&("rewrite".to_string(), rule.id.clone()));
                 let summary = resource_summary_for_rewrite(
@@ -622,10 +622,10 @@ impl AppState {
         }
         if kind.is_none() || kind == Some("map") {
             for rule in self.read_map_manager().list_rules() {
-                if let Some(scope_key) = scope_key.as_deref() {
-                    if scope_key != format!("workspace:{}", rule.workspace_id) {
-                        continue;
-                    }
+                if let Some(scope_key) = scope_key.as_deref()
+                    && scope_key != format!("workspace:{}", rule.workspace_id)
+                {
+                    continue;
                 }
                 let metadata = metadata_by_id.get(&("map".to_string(), rule.id.clone()));
                 let summary = resource_summary_for_map(
@@ -1347,15 +1347,15 @@ impl AppState {
                 self.read_rewrite_manager().runtime_generation(),
             ));
         }
-        if let Some(expires_at) = change.expires_at.as_deref() {
-            if expires_at <= chrono::Utc::now().to_rfc3339().as_str() {
-                return Ok(expired_verification(
-                    &change,
-                    &params,
-                    "change has expired",
-                    self.read_rewrite_manager().runtime_generation(),
-                ));
-            }
+        if let Some(expires_at) = change.expires_at.as_deref()
+            && expires_at <= chrono::Utc::now().to_rfc3339().as_str()
+        {
+            return Ok(expired_verification(
+                &change,
+                &params,
+                "change has expired",
+                self.read_rewrite_manager().runtime_generation(),
+            ));
         }
         self.ensure_verification_targets_current(&change)?;
 
@@ -2349,26 +2349,23 @@ impl AppState {
                 })?,
             )
         };
-        if let Some(change_id) = pending_ephemeral_change {
-            if !ephemeral_changes
+        if let Some(change_id) = pending_ephemeral_change
+            && !ephemeral_changes
                 .iter()
                 .any(|change| change.id == change_id)
+        {
+            let conn = self.lock_db_for_ipc().map_err(AutomationError::internal)?;
+            if let Some(change) =
+                automation::load_automation_change_set(&conn, change_id).map_err(|error| {
+                    AutomationError::internal(format!("load pending ephemeral change: {error}"))
+                })?
+                && change.lifecycle == "ephemeral"
+                && matches!(
+                    change.status.as_str(),
+                    "committed" | "publish_failed" | "active"
+                )
             {
-                let conn = self.lock_db_for_ipc().map_err(AutomationError::internal)?;
-                if let Some(change) = automation::load_automation_change_set(&conn, change_id)
-                    .map_err(|error| {
-                        AutomationError::internal(format!("load pending ephemeral change: {error}"))
-                    })?
-                {
-                    if change.lifecycle == "ephemeral"
-                        && matches!(
-                            change.status.as_str(),
-                            "committed" | "publish_failed" | "active"
-                        )
-                    {
-                        ephemeral_changes.push(change);
-                    }
-                }
+                ephemeral_changes.push(change);
             }
         }
         let metadata_by_id = metadata

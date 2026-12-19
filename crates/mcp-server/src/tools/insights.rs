@@ -217,29 +217,26 @@ pub async fn get_insights(
             }
         }
     }
-    if sections.contains(&InsightSection::Groups) {
-        if let Some(groups) = data.get_mut("groups").and_then(Value::as_array_mut) {
-            if groups.len() > max_groups {
-                groups.truncate(max_groups);
-                truncated_reasons.push(format!("groups limited to maxGroups={max_groups}"));
-            }
-        }
+    if sections.contains(&InsightSection::Groups)
+        && let Some(groups) = data.get_mut("groups").and_then(Value::as_array_mut)
+        && groups.len() > max_groups
+    {
+        groups.truncate(max_groups);
+        truncated_reasons.push(format!("groups limited to maxGroups={max_groups}"));
     }
-    if sections.contains(&InsightSection::ByHost) {
-        if let Some(hosts) = data.get_mut("byHost").and_then(Value::as_array_mut) {
-            if hosts.len() > top_n {
-                hosts.truncate(top_n);
-                truncated_reasons.push(format!("byHost limited to topN={top_n}"));
-            }
-        }
+    if sections.contains(&InsightSection::ByHost)
+        && let Some(hosts) = data.get_mut("byHost").and_then(Value::as_array_mut)
+        && hosts.len() > top_n
+    {
+        hosts.truncate(top_n);
+        truncated_reasons.push(format!("byHost limited to topN={top_n}"));
     }
-    if sections.contains(&InsightSection::ByFailureKind) {
-        if let Some(kinds) = data.get_mut("byFailureKind").and_then(Value::as_array_mut) {
-            if kinds.len() > top_n {
-                kinds.truncate(top_n);
-                truncated_reasons.push(format!("byFailureKind limited to topN={top_n}"));
-            }
-        }
+    if sections.contains(&InsightSection::ByFailureKind)
+        && let Some(kinds) = data.get_mut("byFailureKind").and_then(Value::as_array_mut)
+        && kinds.len() > top_n
+    {
+        kinds.truncate(top_n);
+        truncated_reasons.push(format!("byFailureKind limited to topN={top_n}"));
     }
     if request.group_by == GroupBy::Host
         && sections.contains(&InsightSection::ByHost)
@@ -248,13 +245,13 @@ pub async fn get_insights(
         notes.push("byHost omitted because groups already covers hosts.".to_string());
     }
 
-    if let Some(groups) = data.get_mut("groups").and_then(Value::as_array_mut) {
-        if !group_name.is_empty() {
-            for group in groups {
-                if let Some(key) = group.get("key").and_then(Value::as_str) {
-                    let redacted = redactor.redact_named_value(&group_name, key);
-                    group["key"] = Value::String(redacted.value);
-                }
+    if let Some(groups) = data.get_mut("groups").and_then(Value::as_array_mut)
+        && !group_name.is_empty()
+    {
+        for group in groups {
+            if let Some(key) = group.get("key").and_then(Value::as_str) {
+                let redacted = redactor.redact_named_value(&group_name, key);
+                group["key"] = Value::String(redacted.value);
             }
         }
     }

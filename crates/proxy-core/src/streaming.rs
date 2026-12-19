@@ -97,19 +97,19 @@ pub(crate) fn response_mode_for_request(
     if response_script_matches(script_manager, workspace_id, request) {
         return ResponseMode::BufferForMutation("response_script_rule");
     }
-    if let Some(manager) = breakpoint_manager {
-        if manager.should_break(
+    if let Some(manager) = breakpoint_manager
+        && manager.should_break(
             &BreakpointStage::Response,
             request.method.as_str(),
             request.url.as_str(),
-        ) {
-            return ResponseMode::BufferForMutation("response_breakpoint_rule");
-        }
+        )
+    {
+        return ResponseMode::BufferForMutation("response_breakpoint_rule");
     }
-    if let Some(selection) = throttle_selection {
-        if throttle_selection_matches_stage(selection, "response") {
-            return ResponseMode::BufferForMutation("response_throttle");
-        }
+    if let Some(selection) = throttle_selection
+        && throttle_selection_matches_stage(selection, "response")
+    {
+        return ResponseMode::BufferForMutation("response_throttle");
     }
     ResponseMode::Passthrough
 }

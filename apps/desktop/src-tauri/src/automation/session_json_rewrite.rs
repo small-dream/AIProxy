@@ -512,14 +512,13 @@ fn resolve_query_keys(
     for key in keys {
         let mut values = pairs.iter().filter(|(name, _)| name == key);
         let value = values.next().filter(|(_, value)| value.len() <= 1024);
-        if let Some((_, value)) = value {
-            if !key.is_empty()
-                && key.len() <= 128
-                && values.next().is_none()
-                && query.insert(key.clone(), value.to_string()).is_none()
-            {
-                continue;
-            }
+        if let Some((_, value)) = value
+            && !key.is_empty()
+            && key.len() <= 128
+            && values.next().is_none()
+            && query.insert(key.clone(), value.to_string()).is_none()
+        {
+            continue;
         }
         return Err(AutomationError::new(
             "QUERY_PARAM_INVALID",

@@ -1087,27 +1087,26 @@ mod tests {
                             return;
                         }
                         request.extend_from_slice(&chunk[..read]);
-                        if header_end.is_none() {
-                            if let Some(position) =
+                        if header_end.is_none()
+                            && let Some(position) =
                                 request.windows(4).position(|window| window == b"\r\n\r\n")
-                            {
-                                header_end = Some(position + 4);
-                                let head = String::from_utf8_lossy(&request[..position]);
-                                content_length = head
-                                    .lines()
-                                    .find_map(|line| {
-                                        let (name, value) = line.split_once(':')?;
-                                        name.eq_ignore_ascii_case("content-length")
-                                            .then(|| value.trim().parse::<usize>().ok())
-                                            .flatten()
-                                    })
-                                    .unwrap_or(0);
-                            }
+                        {
+                            header_end = Some(position + 4);
+                            let head = String::from_utf8_lossy(&request[..position]);
+                            content_length = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
                         }
-                        if let Some(end) = header_end {
-                            if request.len() >= end + content_length {
-                                break;
-                            }
+                        if let Some(end) = header_end
+                            && request.len() >= end + content_length
+                        {
+                            break;
                         }
                     }
                     let _ = stream

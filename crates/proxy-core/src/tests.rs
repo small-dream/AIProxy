@@ -5701,10 +5701,10 @@ async fn ws_upgrade_non_101_forwards_full_body_beyond_leftover() {
         response_buf.extend_from_slice(&chunk[..n]);
         // Once the head + full body is captured we can stop; the proxy closes
         // the connection after a non-101 response.
-        if let Some(body_start) = find_header_end(&response_buf) {
-            if response_buf.len() >= body_start + body_size {
-                break;
-            }
+        if let Some(body_start) = find_header_end(&response_buf)
+            && response_buf.len() >= body_start + body_size
+        {
+            break;
         }
     }
     // The body is binary, so operate on the raw bytes — NOT a UTF-8 lossy
@@ -5988,10 +5988,10 @@ async fn ws_upgrade_non_101_chunked_body_decoded() {
                 Ok(Err(e)) => panic!("client read error: {e}"),
                 Err(_) => break, // idle — proxy done sending
             }
-            if let Some(body_start) = find_header_end(&buf) {
-                if buf.len() >= body_start + expected_body_len {
-                    break;
-                }
+            if let Some(body_start) = find_header_end(&buf)
+                && buf.len() >= body_start + expected_body_len
+            {
+                break;
             }
         }
         buf
@@ -6123,10 +6123,10 @@ async fn ws_upgrade_non_101_chunked_body_idle_timeout_returns_partial_body() {
                 Ok(Err(e)) => panic!("client read error: {e}"),
                 Err(_) => break, // idle — proxy done sending
             }
-            if let Some(body_start) = find_header_end(&buf) {
-                if buf.len() >= body_start + "Part".len() {
-                    break;
-                }
+            if let Some(body_start) = find_header_end(&buf)
+                && buf.len() >= body_start + "Part".len()
+            {
+                break;
             }
         }
         buf

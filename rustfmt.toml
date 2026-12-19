@@ -1,2 +1,5 @@
-edition = "2021"
+edition = "2024"
+# Keep the existing import ordering and expression formatting until the
+# codebase adopts Rust 2024 style separately.
+style_edition = "2021"
 max_width = 100

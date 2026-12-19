@@ -254,15 +254,13 @@ async fn spawn_raw_sse_upstream(
             "event: tick\ndata: 3\n\n",
         ];
         write_chunked_frame(&mut stream, events[0].as_bytes()).await;
-        if let Some(notify) = first_event_seen {
-            if tokio::time::timeout(Duration::from_secs(2), notify.notified())
+        if let Some(notify) = first_event_seen
+            && tokio::time::timeout(Duration::from_secs(2), notify.notified())
                 .await
                 .is_ok()
-            {
-                if let Some(flag) = &saw_client_early {
-                    flag.store(true, Ordering::SeqCst);
-                }
-            }
+            && let Some(flag) = &saw_client_early
+        {
+            flag.store(true, Ordering::SeqCst);
         }
         for event in &events[1..] {
             tokio::time::sleep(Duration::from_millis(120)).await;

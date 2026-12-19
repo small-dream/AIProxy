@@ -450,10 +450,10 @@ pub(crate) fn capture_rule_snapshot(
     rewrite_manager: &Option<Arc<RewriteManager>>,
     map_manager: &Option<Arc<MapManager>>,
 ) -> Arc<RuntimeRuleSnapshot> {
-    if let (Some(rewrite), Some(map)) = (rewrite_manager, map_manager) {
-        if rewrite.shares_runtime_with(map) {
-            return rewrite.runtime_snapshot();
-        }
+    if let (Some(rewrite), Some(map)) = (rewrite_manager, map_manager)
+        && rewrite.shares_runtime_with(map)
+    {
+        return rewrite.runtime_snapshot();
     }
     let rewrite = rewrite_manager
         .as_ref()

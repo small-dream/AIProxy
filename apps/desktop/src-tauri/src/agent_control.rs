@@ -188,8 +188,8 @@ fn handle_connection(
         Ok(data) => ControlResponse::success(request_id, data),
         Err(error) => ControlResponse::failure(request_id, error),
     };
-    if is_write {
-        if let Err(error) = append_control_audit(
+    if is_write
+        && let Err(error) = append_control_audit(
             &data_dir,
             &client_name,
             &client_version,
@@ -197,26 +197,26 @@ fn handle_connection(
             &action_summary,
             started,
             &response,
-        ) {
-            tracing::error!(
-                component = "desktop.agent_control",
-                event = "control_audit_write_failed",
-                method,
-                error = %error,
-                "control_audit_write_failed"
-            );
-            // Preflight should make this rare. If the action already ran, tell
-            // the Agent not to retry blindly rather than returning a false
-            // success without an audit trail.
-            if response.ok {
-                response = ControlResponse::failure(
+        )
+    {
+        tracing::error!(
+            component = "desktop.agent_control",
+            event = "control_audit_write_failed",
+            method,
+            error = %error,
+            "control_audit_write_failed"
+        );
+        // Preflight should make this rare. If the action already ran, tell
+        // the Agent not to retry blindly rather than returning a false
+        // success without an audit trail.
+        if response.ok {
+            response = ControlResponse::failure(
                     response.request_id,
                     ControlError::new(
                         "AUDIT_UNAVAILABLE",
                         "The action completed, but its Agent audit entry could not be written. Check AIProxy state before retrying a non-idempotent action, and fix the data-directory permissions.",
                     ),
                 );
-            }
         }
     }
     let response = cap_response_size(response);
@@ -1303,15 +1303,29 @@ fn read_app_log_evidence(
     level: DiagnosticLogLevel,
     max_lines: usize,
 ) -> Result<Vec<Value>, ControlError> {
+    read_app_log_evidence_for_files(
+        &crate::dev_logger::diagnostic_log_files(),
+        query,
+        level,
+        max_lines,
+    )
+}
+
+fn read_app_log_evidence_for_files(
+    files: &[PathBuf],
+    query: Option<&str>,
+    level: DiagnosticLogLevel,
+    max_lines: usize,
+) -> Result<Vec<Value>, ControlError> {
     let mut remaining_lines = max_lines;
     let mut remaining_bytes = DIAGNOSTIC_LOG_MAX_BYTES;
     let mut evidence = Vec::new();
-    for path in crate::dev_logger::diagnostic_log_files() {
+    for path in files {
         let mut file_evidence = DiagnosticFileEvidence {
             path: path.display().to_string(),
             ..DiagnosticFileEvidence::default()
         };
-        let file = match std::fs::File::open(&path) {
+        let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
@@ -2031,17 +2045,17 @@ fn validate_id(id: &str, field: &str) -> Result<(), ControlError> {
 
 fn control_error(error: impl Into<String>) -> ControlError {
     let message = error.into();
-    if let Ok(value) = serde_json::from_str::<Value>(&message) {
-        if let (Some(code), Some(message)) = (
+    if let Ok(value) = serde_json::from_str::<Value>(&message)
+        && let (Some(code), Some(message)) = (
             value.get("code").and_then(Value::as_str),
             value.get("message").and_then(Value::as_str),
-        ) {
-            let mut control_error = ControlError::new(code, message);
-            if let Some(details) = value.get("details") {
-                control_error = control_error.with_details(details.clone());
-            }
-            return control_error;
+        )
+    {
+        let mut control_error = ControlError::new(code, message);
+        if let Some(details) = value.get("details") {
+            control_error = control_error.with_details(details.clone());
         }
+        return control_error;
     }
     ControlError::new("INTERNAL_ERROR", message)
 }
@@ -2812,16 +2826,10 @@ mod tests {
             contents.push_str(&format!("2026-10-29 ERROR failure-{index}\n"));
         }
         std::fs::write(&rotated_path, contents).unwrap();
-        let previous = std::env::var_os("AIPROXY_DEV_LOG_FILE");
-        std::env::set_var("AIPROXY_DEV_LOG_FILE", &log_path);
+        let files = crate::dev_logger::diagnostic_log_files_for_base_path(&log_path);
 
-        let result = read_app_log_evidence(None, DiagnosticLogLevel::Error, 3);
-
-        match previous {
-            Some(value) => std::env::set_var("AIPROXY_DEV_LOG_FILE", value),
-            None => std::env::remove_var("AIPROXY_DEV_LOG_FILE"),
-        }
-        let evidence = result.unwrap();
+        let evidence =
+            read_app_log_evidence_for_files(&files, None, DiagnosticLogLevel::Error, 3).unwrap();
         assert_eq!(evidence[0]["returnedLines"], 3);
         assert_eq!(evidence[0]["truncated"], true);
         assert_eq!(evidence[0]["lines"][0], "2026-10-29 ERROR failure-4");

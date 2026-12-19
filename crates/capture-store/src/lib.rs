@@ -118,10 +118,10 @@ pub fn proxy_detail_to_row(
         }
         v.to_string()
     });
-    if timing_json.is_none() {
-        if let Some(ref source) = detail.timing_source {
-            timing_json = Some(serde_json::json!({ "timing_source": source }).to_string());
-        }
+    if timing_json.is_none()
+        && let Some(ref source) = detail.timing_source
+    {
+        timing_json = Some(serde_json::json!({ "timing_source": source }).to_string());
     }
 
     SessionDetailRow {

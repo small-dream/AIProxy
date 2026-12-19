@@ -486,12 +486,12 @@ fn validate_create_rule_request(
             "name must be 1-128 bytes when supplied.",
         ));
     }
-    if let Some(ttl_seconds) = request.ttl_seconds {
-        if ttl_seconds == 0 || ttl_seconds > MAX_TTL_SECONDS {
-            return Err(ToolError::invalid(format!(
-                "ttlSeconds must be between 1 and {MAX_TTL_SECONDS}."
-            )));
-        }
+    if let Some(ttl_seconds) = request.ttl_seconds
+        && (ttl_seconds == 0 || ttl_seconds > MAX_TTL_SECONDS)
+    {
+        return Err(ToolError::invalid(format!(
+            "ttlSeconds must be between 1 and {MAX_TTL_SECONDS}."
+        )));
     }
     let match_type = match request.match_type.as_deref().map(str::trim) {
         None | Some("") | Some("wildcard") => Some("wildcard".to_string()),

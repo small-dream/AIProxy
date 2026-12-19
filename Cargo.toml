@@ -14,9 +14,9 @@ members = [
 resolver = "2"
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 license = "Apache-2.0"
-version = "0.15.3"
+version = "0.15.4"
 repository = "https://github.com/small-dream/AIProxy"
 
 [profile.release]

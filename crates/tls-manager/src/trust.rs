@@ -956,12 +956,10 @@ fn linux_trust_dir_contains_target(
     };
 
     for path in entries {
-        if require_cert_ext {
-            if let Some(ext) = path.extension() {
-                let ext_lower = ext.to_string_lossy().to_ascii_lowercase();
-                if ext_lower != "crt" && ext_lower != "pem" && ext_lower != "cer" {
-                    continue;
-                }
+        if require_cert_ext && let Some(ext) = path.extension() {
+            let ext_lower = ext.to_string_lossy().to_ascii_lowercase();
+            if ext_lower != "crt" && ext_lower != "pem" && ext_lower != "cer" {
+                continue;
             }
         }
         // `/etc/ssl/certs` may contain directory symlinks (e.g. `java`); they
@@ -1146,20 +1144,19 @@ fn pem_sha1_fingerprints(pem: &str) -> Vec<String> {
             in_block = true;
             b64.clear();
         } else if trimmed.starts_with("-----END CERTIFICATE-----") {
-            if in_block {
-                if let Ok(der) =
+            if in_block
+                && let Ok(der) =
                     base64::engine::general_purpose::STANDARD.decode(b64.replace(['\n', '\r'], ""))
-                {
-                    let mut hasher = Sha1::new();
-                    hasher.update(&der);
-                    let fingerprint: String = hasher
-                        .finalize()
-                        .iter()
-                        .map(|byte| format!("{byte:02X}"))
-                        .collect::<Vec<_>>()
-                        .join(":");
-                    fingerprints.push(fingerprint);
-                }
+            {
+                let mut hasher = Sha1::new();
+                hasher.update(&der);
+                let fingerprint: String = hasher
+                    .finalize()
+                    .iter()
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(":");
+                fingerprints.push(fingerprint);
             }
             in_block = false;
             b64.clear();

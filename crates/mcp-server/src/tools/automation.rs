@@ -317,19 +317,18 @@ pub(super) fn redact_automation_fields(
                         | "sourcePattern"
                         | "targetValue"
                         | "approvedPath"
-                ) {
-                    if let serde_json::Value::String(url) = item {
-                        let redacted = redactor.redact_url(url);
-                        if redacted != *url {
-                            records.push(crate::redaction::RedactionRecord {
-                                path: next.clone(),
-                                rule: "url-query".to_string(),
-                                action: "redact".to_string(),
-                            });
-                            *url = redacted;
-                        }
-                        continue;
+                ) && let serde_json::Value::String(url) = item
+                {
+                    let redacted = redactor.redact_url(url);
+                    if redacted != *url {
+                        records.push(crate::redaction::RedactionRecord {
+                            path: next.clone(),
+                            rule: "url-query".to_string(),
+                            action: "redact".to_string(),
+                        });
+                        *url = redacted;
                     }
+                    continue;
                 }
                 if redactor.redact_json_field(key, item, &next, records) {
                     continue;

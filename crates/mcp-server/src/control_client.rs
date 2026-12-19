@@ -1093,10 +1093,10 @@ fn descriptor_is_new(previous: Option<&ControlDescriptor>, current: &ControlDesc
 }
 
 fn resolve_desktop_executable() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("AIPROXY_DESKTOP_PATH").map(PathBuf::from) {
-        if path.is_file() {
-            return Some(path);
-        }
+    if let Some(path) = std::env::var_os("AIPROXY_DESKTOP_PATH").map(PathBuf::from)
+        && path.is_file()
+    {
+        return Some(path);
     }
     let current = std::env::current_exe().ok()?;
     let directory = current.parent()?;

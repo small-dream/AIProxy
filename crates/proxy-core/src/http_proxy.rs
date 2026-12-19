@@ -1935,41 +1935,41 @@ pub(crate) async fn handle_http_request(
 
     // --- Stage 5a: WebSocket upgrade (after full request-stage pipeline) ---
     // Only enter WS relay if no local response was produced by rules.
-    if let Some(on_upgrade) = ws_on_upgrade {
-        if local_response.is_none() {
-            // Do NOT disarm the cancellation_guard before entering WS relay:
-            // the handler handles all upstream failures internally (sending 502
-            // sessions) and returns Ok. The guard remains as a last-resort for
-            // truly unexpected errors only.
-            match crate::ws_upgrade::handle_ws_upgrade_via_hyper(
-                on_upgrade,
-                request,
-                ctx,
-                started_at,
-                started_at_instant,
-                map_traces,
-                rewrite_traces,
-                script_traces,
-                throttle_traces,
-            )
-            .await
-            {
-                Ok(response) => {
-                    cancellation_guard.disarm();
-                    return Ok(response);
-                }
-                Err(e) => {
-                    // Unreachable in normal operation — all upstream errors are
-                    // handled inside the WS handler and return Ok(502). If we
-                    // reach here, it's an unexpected internal error; the guard
-                    // will send a 499 session as a last resort.
-                    cancellation_guard.mark_proxy_internal(e.to_string());
-                    return Err(e.into());
-                }
+    if let Some(on_upgrade) = ws_on_upgrade
+        && local_response.is_none()
+    {
+        // Do NOT disarm the cancellation_guard before entering WS relay:
+        // the handler handles all upstream failures internally (sending 502
+        // sessions) and returns Ok. The guard remains as a last-resort for
+        // truly unexpected errors only.
+        match crate::ws_upgrade::handle_ws_upgrade_via_hyper(
+            on_upgrade,
+            request,
+            ctx,
+            started_at,
+            started_at_instant,
+            map_traces,
+            rewrite_traces,
+            script_traces,
+            throttle_traces,
+        )
+        .await
+        {
+            Ok(response) => {
+                cancellation_guard.disarm();
+                return Ok(response);
+            }
+            Err(e) => {
+                // Unreachable in normal operation — all upstream errors are
+                // handled inside the WS handler and return Ok(502). If we
+                // reach here, it's an unexpected internal error; the guard
+                // will send a 499 session as a last resort.
+                cancellation_guard.mark_proxy_internal(e.to_string());
+                return Err(e.into());
             }
         }
-        // local_response is set — fall through to normal response handling below.
     }
+    // local_response is set — fall through to normal response handling below.
 
     // --- Stage 5b: Forward upstream ---
     // P0-4: decide before forwarding whether the response stage may stream.
@@ -2471,10 +2471,8 @@ pub(crate) fn build_hyper_response_from_upstream(
     // fixed-length response instead of chunked encoding.
     if let Some(len) = streamed_content_length {
         builder = builder.header(CONTENT_LENGTH, len);
-    } else if preserve_declared_content_length {
-        if let Some(len) = declared_content_length {
-            builder = builder.header(CONTENT_LENGTH, len);
-        }
+    } else if preserve_declared_content_length && let Some(len) = declared_content_length {
+        builder = builder.header(CONTENT_LENGTH, len);
     }
 
     builder

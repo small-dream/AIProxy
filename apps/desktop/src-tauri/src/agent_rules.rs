@@ -364,19 +364,18 @@ impl AgentRuleRegistry {
         if let Some(rule_id) = &record.auxiliary_rule_id {
             self.rewrite_manager.delete_rule(rule_id);
         }
-        if let Some(path) = &record.mock_file {
-            if let Err(error) = fs::remove_file(path) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(
-                        component = "desktop.agent_rules",
-                        event = "agent_mock_file_remove_failed",
-                        rule_id = %record.info.rule_id,
-                        path = %path.display(),
-                        error = %error,
-                        "agent_mock_file_remove_failed"
-                    );
-                }
-            }
+        if let Some(path) = &record.mock_file
+            && let Err(error) = fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                component = "desktop.agent_rules",
+                event = "agent_mock_file_remove_failed",
+                rule_id = %record.info.rule_id,
+                path = %path.display(),
+                error = %error,
+                "agent_mock_file_remove_failed"
+            );
         }
     }
 

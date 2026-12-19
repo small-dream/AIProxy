@@ -680,23 +680,23 @@ pub(crate) async fn stop_proxy_impl(
         "stop_proxy_requested"
     );
 
-    if state.read_status().system_proxy_enabled {
-        if let Err(error) = disable_system_proxy_impl(Arc::clone(&state)).await {
-            tracing::warn!(
-                component = "desktop.commands",
-                event = "stop_proxy_system_proxy_restore_failed",
-                workspace_id = %input.workspace_id,
-                error = %error,
-                "stop_proxy_system_proxy_restore_failed"
-            );
-            // The proxy can still be stopped safely, but leaving the OS routed
-            // to it would break network access after shutdown. Keep the flag
-            // true and surface the failure through the existing recovery
-            // warning so both the UI and Agent control callers can report it.
-            state.set_system_proxy_recovery_warning(Some(format!(
+    if state.read_status().system_proxy_enabled
+        && let Err(error) = disable_system_proxy_impl(Arc::clone(&state)).await
+    {
+        tracing::warn!(
+            component = "desktop.commands",
+            event = "stop_proxy_system_proxy_restore_failed",
+            workspace_id = %input.workspace_id,
+            error = %error,
+            "stop_proxy_system_proxy_restore_failed"
+        );
+        // The proxy can still be stopped safely, but leaving the OS routed
+        // to it would break network access after shutdown. Keep the flag
+        // true and surface the failure through the existing recovery
+        // warning so both the UI and Agent control callers can report it.
+        state.set_system_proxy_recovery_warning(Some(format!(
                 "Capture stopped, but the original system proxy could not be restored: {error}. Turn off the system proxy manually or retry from Settings."
             )));
-        }
     }
 
     let _ = shutdown_proxy_runtime(Arc::clone(&state)).await;
@@ -1215,20 +1215,19 @@ pub(crate) async fn disable_system_proxy_impl(
     }
 
     let mut pending_clear_error: Option<String> = None;
-    if let Some(app_handle) = state.read_app_handle() {
-        if let Err(error) = run_blocking_command("disable_system_proxy_clear_recovery", move || {
+    if let Some(app_handle) = state.read_app_handle()
+        && let Err(error) = run_blocking_command("disable_system_proxy_clear_recovery", move || {
             system_proxy_recovery::clear_pending_snapshot(&app_handle)
         })
         .await
-        {
-            tracing::error!(
-                component = "desktop.commands",
-                event = "disable_system_proxy_recovery_clear_failed",
-                error = %error,
-                "disable_system_proxy_recovery_clear_failed: OS proxy restored but the pending recovery snapshot could not be cleared"
-            );
-            pending_clear_error = Some(error);
-        }
+    {
+        tracing::error!(
+            component = "desktop.commands",
+            event = "disable_system_proxy_recovery_clear_failed",
+            error = %error,
+            "disable_system_proxy_recovery_clear_failed: OS proxy restored but the pending recovery snapshot could not be cleared"
+        );
+        pending_clear_error = Some(error);
     }
 
     tracing::info!(

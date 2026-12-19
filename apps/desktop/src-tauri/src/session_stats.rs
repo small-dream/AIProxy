@@ -135,10 +135,10 @@ fn append_to_log_file(line: &str) {
 }
 
 fn resolve_log_file_path() -> PathBuf {
-    if let Ok(log_file) = env::var(SESSION_STATS_FILE_ENV_VAR) {
-        if !log_file.trim().is_empty() {
-            return PathBuf::from(log_file);
-        }
+    if let Ok(log_file) = env::var(SESSION_STATS_FILE_ENV_VAR)
+        && !log_file.trim().is_empty()
+    {
+        return PathBuf::from(log_file);
     }
 
     discover_workspace_root_from_current_exe()

@@ -66,10 +66,10 @@ impl H1Lease {
 
 impl Drop for H1Lease {
     fn drop(&mut self) {
-        if !self.connection.closed.load(Ordering::Acquire) {
-            if let Ok(mut last_used) = self.connection.last_used.lock() {
-                *last_used = Instant::now();
-            }
+        if !self.connection.closed.load(Ordering::Acquire)
+            && let Ok(mut last_used) = self.connection.last_used.lock()
+        {
+            *last_used = Instant::now();
         }
         self.notify.notify_one();
     }
@@ -164,14 +164,14 @@ impl H1PooledConnection {
     }
 
     fn abort_driver(&self) {
-        if let Ok(mut stored) = self.driver.lock() {
-            if let Some(driver) = stored.take() {
-                if !self.driver_finished.load(Ordering::Acquire) && !driver.is_finished() {
-                    driver.abort();
-                    #[cfg(test)]
-                    crate::upstream::h1_pool_driver_aborted_for_test();
-                }
-            }
+        if let Ok(mut stored) = self.driver.lock()
+            && let Some(driver) = stored.take()
+            && !self.driver_finished.load(Ordering::Acquire)
+            && !driver.is_finished()
+        {
+            driver.abort();
+            #[cfg(test)]
+            crate::upstream::h1_pool_driver_aborted_for_test();
         }
     }
 
@@ -699,10 +699,8 @@ impl UpstreamConnectionPool {
                 pool.evict_if_same(&driver_key, &pooled).await;
             }
         });
-        if is_h1 {
-            if let Some(connection) = pooled.h1_connection() {
-                connection.set_driver(driver);
-            }
+        if is_h1 && let Some(connection) = pooled.h1_connection() {
+            connection.set_driver(driver);
         }
     }
 

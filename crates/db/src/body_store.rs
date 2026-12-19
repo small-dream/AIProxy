@@ -191,10 +191,11 @@ impl BodyStore {
             };
             // A concurrent writer may create/remove entries while we iterate;
             // treat a vanished entry (NotFound) as success.
-            if let Err(error) = result {
-                if error.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
-                    first_error = Some(error);
-                }
+            if let Err(error) = result
+                && error.kind() != std::io::ErrorKind::NotFound
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
         }
         match first_error {
@@ -241,10 +242,10 @@ impl BodyStore {
         let mut first_error: Option<String> = None;
         for name in names {
             let path = self.base_dir.join(name);
-            if let Err(error) = remove_entry(&path) {
-                if first_error.is_none() {
-                    first_error = Some(format!("{name}: {error}"));
-                }
+            if let Err(error) = remove_entry(&path)
+                && first_error.is_none()
+            {
+                first_error = Some(format!("{name}: {error}"));
             }
         }
         match first_error {
@@ -780,10 +781,10 @@ mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     if let Ok(range) =
                         reader_store.read_body_range("sess/response.body", 0, 4 * 1024 * 1024)
+                        && range.bytes != expected_a
+                        && range.bytes != expected_b
                     {
-                        if range.bytes != expected_a && range.bytes != expected_b {
-                            partial_reads.fetch_add(1, Ordering::Relaxed);
-                        }
+                        partial_reads.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             })

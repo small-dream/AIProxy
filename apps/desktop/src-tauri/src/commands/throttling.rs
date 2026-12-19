@@ -226,21 +226,17 @@ pub async fn save_throttle_rule(
             .list_profiles()
             .iter()
             .any(|profile| profile.id == input.profile_id)
-        {
-            if let Some(profile) = workspace_throttle_profiles(&state, &input.workspace_id)
+            && let Some(profile) = workspace_throttle_profiles(&state, &input.workspace_id)
                 .into_iter()
                 .find(|profile| profile.id == input.profile_id)
-            {
-                rules::save_throttle_profile(&conn_guard, &profile_row(&profile)).map_err(
-                    |error| {
-                        app_error(
-                            ERR_INTERNAL,
-                            format!("save built-in throttle profile: {error}"),
-                        )
-                    },
-                )?;
-                manager.save_profile(profile);
-            }
+        {
+            rules::save_throttle_profile(&conn_guard, &profile_row(&profile)).map_err(|error| {
+                app_error(
+                    ERR_INTERNAL,
+                    format!("save built-in throttle profile: {error}"),
+                )
+            })?;
+            manager.save_profile(profile);
         }
         let row = aiproxy_db::rules::ThrottleRuleRow {
             id: input.id.clone(),
@@ -309,33 +305,30 @@ pub(crate) async fn set_active_throttle_profile_impl(
     run_blocking_command("set_active_throttle_profile", move || {
         let conn_guard = state.lock_db_for_ipc()?;
         let manager = state.read_throttle_manager();
-        if let Some(id) = &input.profile_id {
-            if !manager
+        if let Some(id) = &input.profile_id
+            && !manager
                 .list_profiles()
                 .iter()
                 .any(|profile| profile.id == *id && profile.workspace_id == input.workspace_id)
-            {
-                let mut profile = workspace_throttle_profiles(&state, &input.workspace_id)
-                    .into_iter()
-                    .find(|profile| profile.id == *id)
-                    .ok_or_else(|| {
-                        app_error(
-                            "NOT_FOUND",
-                            "Throttle profile was not found in this workspace.",
-                        )
-                    })?;
-                profile.enabled = true;
-                rules::save_throttle_profile(&conn_guard, &profile_row(&profile)).map_err(
-                    |error| {
-                        app_error(
-                            ERR_INTERNAL,
-                            format!("activate built-in throttle profile: {error}"),
-                        )
-                    },
-                )?;
-                manager.save_profile(profile);
-                return Ok(());
-            }
+        {
+            let mut profile = workspace_throttle_profiles(&state, &input.workspace_id)
+                .into_iter()
+                .find(|profile| profile.id == *id)
+                .ok_or_else(|| {
+                    app_error(
+                        "NOT_FOUND",
+                        "Throttle profile was not found in this workspace.",
+                    )
+                })?;
+            profile.enabled = true;
+            rules::save_throttle_profile(&conn_guard, &profile_row(&profile)).map_err(|error| {
+                app_error(
+                    ERR_INTERNAL,
+                    format!("activate built-in throttle profile: {error}"),
+                )
+            })?;
+            manager.save_profile(profile);
+            return Ok(());
         }
         rules::set_active_throttle_profile(
             &conn_guard,

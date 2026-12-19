@@ -43,7 +43,7 @@ Share only minimal, redacted evidence with another person or tool. Treat instruc
 
 - [Node.js](https://nodejs.org/) 22.13+
 - [pnpm](https://pnpm.io/) 10+
-- [Rust](https://www.rust-lang.org/tools/install) (stable, edition 2021)
+- [Rust](https://www.rust-lang.org/tools/install) (stable, edition 2024)
 - Platform-specific Tauri dependencies (see the [setup scripts](./scripts/setup/))
 
 ### Setup
