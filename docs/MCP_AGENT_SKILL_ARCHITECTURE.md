@@ -9,7 +9,6 @@
 > 实现说明：2026-10-18 已落地 schema 2.1、字段提取、批量字段读取、结构化比较与可配置脱敏；2026-10-29 已落地 schema 3.1、受控诊断工具与白名单日志读取；2026-10-30 已落地 schema 3.2、`wait_for_sessions`、cURL 导出、失败原因、请求重放、临时 Agent 规则，以及 Skill 3.3 的大 JSON 流式按需提取；2026-11-04 已落地 schema 3.3、8 个自动化工具、Rewrite + Map Local 实验闭环、资源级回滚，以及加入三态权限与限时授权语义的 Skill 3.5；2026-11-05 已将 `textQuery` 升级为 16 MiB 流式脱敏搜索并发布 Skill 3.6。实际模块、命令、客户端路径与验证结果见文末「实现状态」。
 - 更新日期：`2026-11-04`
 - 适用范围：AIProxy Desktop、Rust 核心、`aiproxy-mcp` sidecar、Codex / Claude Code / Cursor / Google Antigravity / DeepSeek Harness 等 Agent 客户端
-- 配套产品规划：`docs/MCP_AGENT_SKILL_PLAN.md`
 - 关联事实源：
   - `docs/PRD.md`
   - `docs/ARCHITECTURE.md`

@@ -21,26 +21,17 @@
 | 系统代理与平台差异 | [系统代理](SYSTEM_PROXY.md) |
 | 代码质量、测试与文档维护 | [工程规范](ENGINEERING_GUIDELINES.md) |
 
-## 规划与提案
+## 规划
 
 | 要做的决定 | 参考文档 |
 | --- | --- |
 | 优先服务哪些用户、解决哪些问题、如何验证产品价值 | [产品分析与发展方向](PRODUCT_STRATEGY.md) |
 | 2026 年 12 月至 2027 年 5 月每阶段交付什么、如何验收和取舍 | [半年路线图](NEXT_6_MONTH_ROADMAP.md) |
-| M1 怎样验证目标手机、定位连接问题、建立三端基线并保存偏好 | [M1 实施方案](M1_IMPLEMENTATION_PLAN.md) |
-| 回溯 MCP v4.0 的设计与候选项 | [MCP v4.0 提案](aiproxy-mcp-proposal.md) |
 
 规划中的功能与指标需逐项验收。确认已交付范围时，查对应规范、实现、测试和[发布记录](releases/)。
 
-## 专题实施与历史记录
+## 历史记录
 
 以下材料用于回溯当时的决定和验收范围。引用时核对文内版本、状态和后续 ADR。
 
-- [Encrypted 域名分组与 Overview](ENCRYPTED_HOST_OVERVIEW_PLAN.md)
-- [Agent Access 权限体验](AGENT_ACCESS_PERMISSION_UX_PLAN.md)
-- [自动化资源、实验与回滚](MCP_AGENT_AUTOMATION_CONTROL_PLAN.md)
-- [大 JSON 字段按需提取](MCP_LARGE_JSON_FIELD_EXTRACTION_PLAN.md)
-- [MCP v3.2 Agent 闭环](MCP_AGENT_LOOP_PLAN.md)
-- [早期只读 MCP 与 Agent Skill 规划](MCP_AGENT_SKILL_PLAN.md)
-- [v0.4.5 代码审查与后续修复记录](CODE_REVIEW_v0.4.5.md)
 - [v0.15.0 架构与代码质量审查](CODE_REVIEW_v0.15.0.md)

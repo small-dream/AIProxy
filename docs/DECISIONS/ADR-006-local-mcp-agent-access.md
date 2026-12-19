@@ -2,7 +2,7 @@
 
 - 状态：`Accepted（只读边界由 ADR-007 扩展）`
 - 日期：`2026-10-17`
-- 关联文档：`docs/MCP_AGENT_SKILL_PLAN.md`、`docs/MCP_AGENT_SKILL_ARCHITECTURE.md`、`docs/API_SPEC.md`
+- 关联文档：`docs/MCP_AGENT_SKILL_ARCHITECTURE.md`、`docs/API_SPEC.md`
 
 ## 背景
 

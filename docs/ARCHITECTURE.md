@@ -1113,7 +1113,7 @@ erDiagram
 
 - `docs/API_SPEC.md` — Tauri 命令、事件与数据模型契约
 - `docs/UI_GUIDELINES.md` — UI 规范与交互规则
-- `docs/DECISIONS/` — 架构决策记录（ADR-001 ~ ADR-005，清单见 `docs/DECISIONS/README.md`）
+- `docs/DECISIONS/` — 架构决策记录（清单见 `docs/DECISIONS/README.md`）
 
 ## Runtime Safety Constraints
 

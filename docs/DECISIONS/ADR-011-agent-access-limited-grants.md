@@ -2,7 +2,7 @@
 
 - 状态：`Accepted`
 - 日期：`2026-11-04`
-- 关联文档：`docs/PRD.md`、`docs/ARCHITECTURE.md`、`docs/API_SPEC.md`、`docs/UI_GUIDELINES.md`、`docs/PAGE_BLUEPRINTS.md`、`docs/AGENT_ACCESS_PERMISSION_UX_PLAN.md`、`docs/DECISIONS/ADR-006-local-mcp-agent-access.md`、`docs/DECISIONS/ADR-007-agent-control-ipc.md`
+- 关联文档：`docs/PRD.md`、`docs/ARCHITECTURE.md`、`docs/API_SPEC.md`、`docs/UI_GUIDELINES.md`、`docs/PAGE_BLUEPRINTS.md`、`docs/DECISIONS/ADR-006-local-mcp-agent-access.md`、`docs/DECISIONS/ADR-007-agent-control-ipc.md`
 
 ## 背景
 
