@@ -180,66 +180,92 @@ pub fn detect_framing(mime_type: Option<&str>) -> Result<FramingKind, ProtobufEr
 /// stream and quanta may cross gRPC frame boundaries. Whitespace is ignored.
 pub fn decode_grpc_web_text(input: &[u8]) -> Result<Vec<u8>, ProtobufError> {
     let mut output = Vec::with_capacity(input.len() * 3 / 4);
-    let mut quantum = String::with_capacity(4);
-    for (offset, &byte) in input.iter().enumerate() {
-        let current = offset;
-        if byte.is_ascii_whitespace() {
-            continue;
+    let mut decoder = GrpcWebTextDecoder::default();
+    decoder.push(input, |bytes| output.extend_from_slice(bytes))?;
+    decoder.finish(|bytes| output.extend_from_slice(bytes))?;
+    Ok(output)
+}
+
+/// The last quantum may span HTTP chunks, contain padding before the next
+/// flush, or omit padding at EOF. Keep only its undecoded bytes between calls.
+#[derive(Default)]
+pub(crate) struct GrpcWebTextDecoder {
+    quantum: [u8; 4],
+    used: usize,
+    offset: u64,
+}
+
+impl GrpcWebTextDecoder {
+    pub(crate) fn push(
+        &mut self,
+        input: &[u8],
+        mut emit: impl FnMut(&[u8]),
+    ) -> Result<(), ProtobufError> {
+        for &byte in input {
+            let current = self.offset;
+            self.offset = self.offset.saturating_add(1);
+            if byte.is_ascii_whitespace() {
+                continue;
+            }
+            if !byte.is_ascii_alphanumeric() && !matches!(byte, b'+' | b'/' | b'=') {
+                return Err(ProtobufError::new(
+                    ProtobufErrorCode::InvalidFrame,
+                    "Invalid character in gRPC-Web text Base64 stream.",
+                )
+                .at(current));
+            }
+            if byte == b'=' && self.used < 2 {
+                return Err(ProtobufError::new(
+                    ProtobufErrorCode::InvalidFrame,
+                    "Misplaced Base64 padding in gRPC-Web text stream.",
+                )
+                .at(current));
+            }
+            self.quantum[self.used] = byte;
+            self.used += 1;
+            if self.used == self.quantum.len() {
+                self.decode_quantum(current, &mut emit)?;
+            }
         }
-        let valid = byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=');
-        if !valid {
-            return Err(ProtobufError::new(
-                ProtobufErrorCode::InvalidFrame,
-                "Invalid character in gRPC-Web text Base64 stream.",
-            )
-            .at(current as u64));
-        }
-        let ch = byte as char;
-        if ch == '=' && quantum.len() < 2 {
-            return Err(ProtobufError::new(
-                ProtobufErrorCode::InvalidFrame,
-                "Misplaced Base64 padding in gRPC-Web text stream.",
-            )
-            .at(current as u64));
-        }
-        quantum.push(ch);
-        if quantum.len() == 4 {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(quantum.as_bytes())
-                .map_err(|error| {
-                    ProtobufError::new(
-                        ProtobufErrorCode::InvalidFrame,
-                        format!("Invalid Base64 quantum in gRPC-Web text stream: {error}"),
-                    )
-                    .at(current as u64)
-                })?;
-            output.extend_from_slice(&decoded);
-            quantum.clear();
-        }
+        Ok(())
     }
-    if !quantum.is_empty() {
-        let pad = (4 - quantum.len()) % 4;
-        let original_len = quantum.len();
-        if original_len == 1 {
+
+    pub(crate) fn finish(&mut self, emit: impl FnMut(&[u8])) -> Result<(), ProtobufError> {
+        if self.used == 0 {
+            return Ok(());
+        }
+        if self.used == 1 {
             return Err(ProtobufError::new(
                 ProtobufErrorCode::TruncatedFrame,
                 "Truncated Base64 quantum in gRPC-Web text stream.",
             )
-            .at(input.len() as u64));
+            .at(self.offset));
         }
-        quantum.extend(std::iter::repeat_n('=', pad));
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(quantum.as_bytes())
+        self.quantum[self.used..].fill(b'=');
+        self.decode_quantum(self.offset, emit)
+    }
+
+    fn decode_quantum(
+        &mut self,
+        offset: u64,
+        mut emit: impl FnMut(&[u8]),
+    ) -> Result<(), ProtobufError> {
+        let trailing = self.used < self.quantum.len();
+        self.used = 0;
+        let mut bytes = [0; 3];
+        let count = base64::engine::general_purpose::STANDARD
+            .decode_slice(self.quantum, &mut bytes)
             .map_err(|error| {
+                let label = if trailing { "trailing " } else { "" };
                 ProtobufError::new(
                     ProtobufErrorCode::InvalidFrame,
-                    format!("Invalid trailing Base64 quantum in gRPC-Web text stream: {error}"),
+                    format!("Invalid {label}Base64 quantum in gRPC-Web text stream: {error}"),
                 )
-                .at(input.len() as u64)
+                .at(offset)
             })?;
-        output.extend_from_slice(&decoded);
+        emit(&bytes[..count]);
+        Ok(())
     }
-    Ok(output)
 }
 
 pub fn parse_framing(
@@ -346,6 +372,35 @@ pub fn parse_framing(
     })
 }
 
+pub(crate) const GRPC_HEADER_BYTES: usize = 5;
+
+pub(crate) struct GrpcFrameHeader {
+    pub kind: FrameKind,
+    pub compressed: bool,
+    pub length: usize,
+    pub valid_flags: bool,
+}
+
+impl GrpcFrameHeader {
+    pub(crate) fn parse(framing: FramingKind, bytes: [u8; GRPC_HEADER_BYTES]) -> Self {
+        let [flags, a, b, c, d] = bytes;
+        let web = matches!(
+            framing,
+            FramingKind::GrpcWebBinary | FramingKind::GrpcWebText
+        );
+        Self {
+            kind: if web && flags & 0x80 != 0 {
+                FrameKind::Trailer
+            } else {
+                FrameKind::Data
+            },
+            compressed: flags & 0x01 != 0,
+            length: u32::from_be_bytes([a, b, c, d]) as usize,
+            valid_flags: matches!(flags, 0x00 | 0x01) || (web && matches!(flags, 0x80 | 0x81)),
+        }
+    }
+}
+
 fn parse_binary_frames(
     bytes: &[u8],
     framing: FramingKind,
@@ -361,7 +416,7 @@ fn parse_binary_frames(
         }
         let index = frames.len();
         let offset = cursor as u64;
-        if bytes.len() - cursor < 5 {
+        let Some(&header) = bytes[cursor..].first_chunk() else {
             frames.push(RawFrame::failed(
                 index,
                 FrameKind::Data,
@@ -375,27 +430,13 @@ fn parse_binary_frames(
                 .at(offset),
             ));
             break;
-        }
-        let flags = bytes[cursor];
-        let length = u32::from_be_bytes([
-            bytes[cursor + 1],
-            bytes[cursor + 2],
-            bytes[cursor + 3],
-            bytes[cursor + 4],
-        ]) as usize;
-        let compressed = flags & 0x01 != 0;
-        let grpc_web = framing != FramingKind::Grpc;
-        let trailer_flag = grpc_web && flags & 0x80 != 0;
-        let kind = if trailer_flag {
-            FrameKind::Trailer
-        } else {
-            FrameKind::Data
         };
-        let valid_flags = if grpc_web {
-            flags == 0x00 || flags == 0x01 || flags == 0x80 || flags == 0x81
-        } else {
-            flags == 0x00 || flags == 0x01
-        };
+        let GrpcFrameHeader {
+            kind,
+            compressed,
+            length,
+            valid_flags,
+        } = GrpcFrameHeader::parse(framing, header);
         if !valid_flags {
             frames.push(RawFrame::failed(
                 index,
@@ -405,7 +446,7 @@ fn parse_binary_frames(
                 compressed,
                 ProtobufError::new(
                     ProtobufErrorCode::InvalidFrame,
-                    format!("Invalid gRPC frame flags 0x{flags:02x}."),
+                    format!("Invalid gRPC frame flags 0x{:02x}.", header[0]),
                 )
                 .at(offset),
             ));
@@ -430,7 +471,7 @@ fn parse_binary_frames(
             frame_limit_hit = true;
             break;
         }
-        let header_end = cursor + 5;
+        let header_end = cursor + GRPC_HEADER_BYTES;
         let Some(end) = header_end.checked_add(length) else {
             frames.push(RawFrame::failed(
                 index,

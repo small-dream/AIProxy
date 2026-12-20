@@ -17,7 +17,9 @@ import {
   decodeSessionProtobuf,
   deleteProtobufDescriptorSet,
   deleteProtobufSessionBinding,
+  getLiveGrpcFrame,
   importProtobufDescriptorSet,
+  listLiveGrpcFrames,
   listProtobufDescriptorSets,
   listProtobufMessageTypes,
   listProtobufSessionBindings,
@@ -107,6 +109,48 @@ describe("protobuf commands", () => {
 
     expect(invoke).toHaveBeenCalledWith("list_protobuf_descriptor_sets");
     expect(sets).toEqual([descriptorSummary]);
+  });
+
+  it("rejects a live snapshot that belongs to another session", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      sessionId: "other-session",
+      requestCount: 0,
+      responseCount: 0,
+      droppedCount: 0,
+      frames: [],
+      issues: [],
+    });
+
+    await expect(listLiveGrpcFrames("session-1")).rejects.toMatchObject({
+      code: "INVALID_PROTOBUF_PAYLOAD",
+    });
+    expect(invoke).toHaveBeenCalledWith("list_live_grpc_frames", {
+      input: { sessionId: "session-1" },
+    });
+  });
+
+  it("rejects a live candidate preview unless explicitly requested", async () => {
+    const result = {
+      hex: "0801",
+      preview: {
+        descriptorSetId: descriptorSummary.id,
+        messageType: "demo.Response",
+        frame: decodeResult.frames[0],
+        partial: false,
+      },
+    };
+    const input = { sessionId: "session-1", sequence: 1 };
+    vi.mocked(invoke).mockResolvedValue(result);
+
+    await expect(getLiveGrpcFrame(input)).rejects.toMatchObject({
+      code: "INVALID_PROTOBUF_PAYLOAD",
+    });
+    await expect(getLiveGrpcFrame({ ...input, allowUnconfirmedPreview: true })).resolves.toEqual(
+      result,
+    );
+    expect(invoke).toHaveBeenLastCalledWith("get_live_grpc_frame", {
+      input: { ...input, allowUnconfirmedPreview: true },
+    });
   });
 
   it("lists session bindings with the input wrapper for both scoped and unscoped calls", async () => {
@@ -267,6 +311,7 @@ describe("protobuf commands", () => {
     await expect(listProtobufDescriptorSets()).resolves.toEqual([]);
     await expect(listProtobufSessionBindings("session-1")).resolves.toEqual([]);
     await expect(listSessionCompletionRecords()).resolves.toEqual([]);
+    await expect(listLiveGrpcFrames("session-1")).resolves.toBeNull();
     await expect(importProtobufDescriptorSet()).rejects.toMatchObject({
       code: "DESKTOP_RUNTIME_REQUIRED",
     });

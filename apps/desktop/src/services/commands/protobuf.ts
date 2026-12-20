@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   coerceAppError,
   parseImportProtobufDescriptorSetResult,
+  parseLiveGrpcFrameDetail,
+  parseLiveGrpcSnapshot,
   parseProtobufDecodeResult,
   parseProtobufDescriptorSetSummaries,
   parseProtobufMessageTypes,
@@ -11,7 +13,10 @@ import {
   parseSessionCompletionRecords,
   type ConfirmProtobufSessionBindingInput,
   type DecodeSessionProtobufInput,
+  type GetLiveGrpcFrameInput,
   type ImportProtobufDescriptorSetResult,
+  type LiveGrpcFrameDetail,
+  type LiveGrpcSnapshot,
   type ProtobufDecodeResult,
   type ProtobufDescriptorSetSummary,
   type ProtobufMessageTypes,
@@ -170,6 +175,53 @@ export async function deleteProtobufSessionBinding(input: {
     return payload;
   } catch (error) {
     reportCommandFailure("delete_protobuf_session_binding", error, input);
+    throw coerceAppError(error);
+  }
+}
+
+export async function listLiveGrpcFrames(sessionId: string): Promise<LiveGrpcSnapshot | null> {
+  if (!isTauriRuntime()) return null;
+
+  try {
+    const payload = await invoke<unknown>("list_live_grpc_frames", { input: { sessionId } });
+    const result = parseLiveGrpcSnapshot(payload);
+    if (result && result.sessionId !== sessionId) {
+      throw new AppCommandError(
+        "INVALID_PROTOBUF_PAYLOAD",
+        "The live gRPC snapshot does not match the requested session.",
+      );
+    }
+    return result;
+  } catch (error) {
+    reportCommandFailure("list_live_grpc_frames", error, { sessionId });
+    throw coerceAppError(error);
+  }
+}
+
+export async function getLiveGrpcFrame(
+  input: GetLiveGrpcFrameInput,
+): Promise<LiveGrpcFrameDetail | null> {
+  requireDesktopRuntime("get_live_grpc_frame");
+
+  try {
+    const payload = await invoke<unknown>("get_live_grpc_frame", { input });
+    const result = parseLiveGrpcFrameDetail(payload);
+    if (
+      result?.preview &&
+      (!input.allowUnconfirmedPreview ||
+        (input.descriptorSetId && input.descriptorSetId !== result.preview.descriptorSetId))
+    ) {
+      throw new AppCommandError(
+        "INVALID_PROTOBUF_PAYLOAD",
+        "The live gRPC preview does not match the requested selection.",
+      );
+    }
+    return result;
+  } catch (error) {
+    reportCommandFailure("get_live_grpc_frame", error, {
+      sessionId: input.sessionId,
+      sequence: input.sequence,
+    });
     throw coerceAppError(error);
   }
 }

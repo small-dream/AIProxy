@@ -162,6 +162,8 @@ async fn start_proxy_server_at(
 
     let listener_pool = Arc::clone(&upstream_pool);
     let listener_capture_budget = Arc::clone(&capture_budget);
+    let grpc_live = crate::GrpcLiveStore::default();
+    let listener_grpc_live = grpc_live.clone();
     let join_handle = tokio::spawn(async move {
         let mut consecutive_accept_errors: u32 = 0;
         loop {
@@ -195,6 +197,7 @@ async fn start_proxy_server_at(
                             let ws_message_sender = ws_message_sender.clone();
                             let encrypted_tunnel_sender = encrypted_tunnel_sender.clone();
                             let capture_budget = Some(Arc::clone(&listener_capture_budget));
+                            let grpc_live = listener_grpc_live.clone();
                             let managers = managers.clone();
                             let config = config.clone();
                             let upstream_pool = listener_pool.clone();
@@ -209,6 +212,7 @@ async fn start_proxy_server_at(
                                     ws_message_sender,
                                     encrypted_tunnel_sender,
                                     capture_budget,
+                                    grpc_live,
                                     managers,
                                     config,
                                     upstream_pool,
@@ -282,6 +286,7 @@ async fn start_proxy_server_at(
         bound_port,
         server_handle: ProxyServerHandle {
             shutdown_sender: Some(shutdown_sender),
+            grpc_live,
             join_handle,
             upstream_pool: Some(upstream_pool),
         },
@@ -323,6 +328,7 @@ async fn handle_connection(
     ws_message_sender: mpsc::Sender<crate::ws::WsMessageData>,
     encrypted_tunnel_sender: mpsc::Sender<EncryptedTunnelSummary>,
     capture_budget: Option<Arc<crate::capture_budget::CaptureBudget>>,
+    grpc_live: crate::GrpcLiveStore,
     managers: ProxyManagers,
     config: ProxyConfig,
     upstream_pool: Arc<crate::upstream_pool::UpstreamConnectionPool>,
@@ -546,6 +552,7 @@ async fn handle_connection(
                     upstream_proxy,
                     connection_semaphore,
                     capture_budget,
+                    grpc_live,
                 )
                 .await;
             }
@@ -559,6 +566,7 @@ async fn handle_connection(
         client_addr,
         session_sender,
         capture_budget,
+        grpc_live,
         ws_message_sender,
         rewrite_manager,
         map_manager,

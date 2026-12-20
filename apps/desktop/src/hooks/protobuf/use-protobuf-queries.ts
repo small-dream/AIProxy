@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tansta
 import {
   type ConfirmProtobufSessionBindingInput,
   type DecodeSessionProtobufInput,
+  type GetLiveGrpcFrameInput,
   type ImportProtobufDescriptorSetResult,
   type ProtobufDecodeResult,
   type ProtobufDescriptorSetSummary,
@@ -17,7 +18,9 @@ import {
   decodeSessionProtobuf,
   deleteProtobufDescriptorSet,
   deleteProtobufSessionBinding,
+  getLiveGrpcFrame,
   importProtobufDescriptorSet,
+  listLiveGrpcFrames,
   listProtobufDescriptorSets,
   listProtobufMessageTypes,
   listProtobufSessionBindings,
@@ -47,6 +50,33 @@ export type ProtobufDecodeParams = {
 export type ProtobufDecodeQueryOptions = {
   enabled?: boolean;
 };
+
+const LIVE_GRPC_REFRESH_MS = 350;
+
+export function useLiveGrpcFrames(sessionId: string, paused: boolean) {
+  return useQuery({
+    enabled: !paused,
+    gcTime: 0,
+    meta: { suppressGlobalErrorNotification: true },
+    queryFn: () => listLiveGrpcFrames(sessionId),
+    queryKey: ["live-grpc-frames", sessionId],
+    refetchInterval: (query) => (query.state.status === "error" ? false : LIVE_GRPC_REFRESH_MS),
+    retry: false,
+    staleTime: 0,
+  });
+}
+
+export function useLiveGrpcFrame(input: GetLiveGrpcFrameInput) {
+  const descriptorVersion = useProtobufQueryVersionStore((state) => state.descriptorVersion);
+  return useQuery({
+    gcTime: 0,
+    meta: { suppressGlobalErrorNotification: true },
+    queryFn: () => getLiveGrpcFrame(input),
+    queryKey: ["live-grpc-frame", input, input.allowUnconfirmedPreview ? descriptorVersion : null],
+    retry: false,
+    staleTime: Infinity,
+  });
+}
 
 export function useProtobufDescriptorSets() {
   const descriptorVersion = useProtobufQueryVersionStore((state) => state.descriptorVersion);

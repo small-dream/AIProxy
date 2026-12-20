@@ -51,6 +51,7 @@ pub(crate) struct ConnectionContext {
     /// `None` only in in-crate unit tests that construct raw channels directly;
     /// servers started through `start_proxy_server*` always set a budget.
     pub capture_budget: Option<Arc<crate::capture_budget::CaptureBudget>>,
+    pub grpc_live: crate::GrpcLiveStore,
     #[allow(dead_code)]
     pub ws_message_sender: mpsc::Sender<crate::ws::WsMessageData>,
     pub rewrite_manager: Option<Arc<RewriteManager>>,

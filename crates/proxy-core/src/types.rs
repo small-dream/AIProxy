@@ -908,6 +908,7 @@ impl ProxySessionSummary {
 }
 
 pub struct ProxyServerHandle {
+    pub(crate) grpc_live: crate::GrpcLiveStore,
     pub(crate) shutdown_sender: Option<oneshot::Sender<()>>,
     pub(crate) join_handle: JoinHandle<()>,
     pub(crate) upstream_pool: Option<Arc<crate::upstream_pool::UpstreamConnectionPool>>,
@@ -920,7 +921,12 @@ impl std::fmt::Debug for ProxyServerHandle {
 }
 
 impl ProxyServerHandle {
+    pub fn live_grpc(&self) -> &crate::GrpcLiveStore {
+        &self.grpc_live
+    }
+
     pub async fn shutdown(mut self) {
+        self.grpc_live.disable();
         if let Some(shutdown_sender) = self.shutdown_sender.take() {
             let _ = shutdown_sender.send(());
         }

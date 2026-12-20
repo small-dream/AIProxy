@@ -41,6 +41,7 @@ import {
   useProtobufSessionBindings,
 } from "@/hooks/protobuf/use-protobuf-queries";
 import { useSessionCompletionSequence } from "@/hooks/protobuf/use-session-completion";
+import { LiveGrpcTimeline } from "./LiveGrpcTimeline";
 import { ProtobufDescriptorManagerDialog } from "./ProtobufDescriptorManagerDialog";
 import { ProtobufFrameCard } from "./ProtobufFrameCard";
 import { InspectorScrollArea } from "./SessionInspectorShared";
@@ -416,9 +417,13 @@ export function SessionInspectorProtobufPane({
           </Stack>
 
           {!completed ? (
-            <Alert data-testid="protobuf-incomplete" severity="info">
-              {t("inspector.protobuf.incomplete")}
-            </Alert>
+            <Box data-testid="protobuf-incomplete">
+              {isGrpc ? (
+                <LiveGrpcTimeline key={session.id} sessionId={session.id} />
+              ) : (
+                <Alert severity="info">{t("inspector.protobuf.incomplete")}</Alert>
+              )}
+            </Box>
           ) : (
             <>
               {bindingsQuery.isLoading && !bindingsQuery.data ? (

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   isProtobufSession,
+  parseLiveGrpcFrameDetail,
+  parseLiveGrpcSnapshot,
   parseProtobufDecodeResult,
   parseProtobufDescriptorSetSummaries,
   parseProtobufSessionBindings,
@@ -64,6 +66,51 @@ const result: ProtobufDecodeResult = {
 };
 
 describe("protobuf shared contract", () => {
+  it("preserves live frame positions and reports a dropped prefix", () => {
+    const snapshot = {
+      sessionId: "s1",
+      requestCount: 1,
+      responseCount: 1,
+      droppedCount: 1,
+      issues: [{ part: "response", reason: "frameTooLarge" }],
+      frames: [
+        {
+          sequence: 2,
+          part: "response",
+          kind: "data",
+          index: 0,
+          offset: 0,
+          elapsedMs: 3,
+          length: 300000,
+          compressed: false,
+          available: false,
+        },
+      ],
+    };
+
+    expect(parseLiveGrpcSnapshot(snapshot)).toEqual(snapshot);
+    expect(parseLiveGrpcSnapshot(null)).toBeNull();
+    expect(() =>
+      parseLiveGrpcSnapshot({ ...snapshot, frames: [...snapshot.frames, ...snapshot.frames] }),
+    ).toThrow();
+    expect(() =>
+      parseLiveGrpcSnapshot({ ...snapshot, issues: [{ part: "response", reason: "unknown" }] }),
+    ).toThrow();
+    expect(() =>
+      parseLiveGrpcSnapshot({ ...snapshot, frames: [{ ...snapshot.frames[0], hex: "ab" }] }),
+    ).toThrow();
+  });
+
+  it("distinguishes evicted frames from empty payloads and checks live preview limits", () => {
+    expect(parseLiveGrpcFrameDetail(null)).toBeNull();
+    expect(parseLiveGrpcFrameDetail({ hex: "" })).toEqual({ hex: "" });
+    expect(parseLiveGrpcFrameDetail({ hex: "ab".repeat(1024) })?.hex).toHaveLength(2048);
+    expect(() => parseLiveGrpcFrameDetail({ hex: "ab".repeat(1025) })).toThrow();
+    expect(() => parseLiveGrpcFrameDetail({ hex: "abc" })).toThrow();
+    expect(() => parseLiveGrpcFrameDetail({ hex: "xx" })).toThrow();
+    expect(() => parseLiveGrpcFrameDetail({ hex: "ab", preview: { partial: true } })).toThrow();
+  });
+
   it("accepts the stable frames[] result and preserves trailer placeholders", () => {
     const parsed = parseProtobufDecodeResult(result);
     expect(parsed.frames[1]).toMatchObject({ index: 1, kind: "trailer", decoded: null });

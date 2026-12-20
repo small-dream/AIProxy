@@ -21,8 +21,9 @@
 //!   is eligible for `StreamTee`:
 //!   the body streams to the upstream through [`RequestTeeBody`], which only
 //!   keeps the first `MAX_CAPTURED_BODY_BYTES` bytes and counts the true total.
-//! - A body with a known `Content-Length` over the limit streams from the first
-//!   byte. A body of unknown length (chunked, or an h2 request without
+//! - gRPC must forward the very first message without waiting for client EOF.
+//!   A body with a known `Content-Length` over the limit also streams from the
+//!   first byte. An ordinary unknown-length body (chunked, or h2 without
 //!   `Content-Length`) is prefetched up to the limit first: if it fits, the
 //!   request stays on the exact legacy buffered path (ordinary requests keep
 //!   their previous behaviour); only once it crosses the limit does the
@@ -69,8 +70,8 @@ pub(crate) enum RequestBodyMode {
     /// or rewrite the complete body is active, or the request is a WebSocket
     /// upgrade. Bodies over the capture limit are still rejected with 413.
     BufferForFullBody(&'static str),
-    /// No request-stage transformation needs the body. Bodies over the capture
-    /// limit stream upstream while only a prefix is captured.
+    /// No request-stage transformation needs the body. gRPC and bodies over
+    /// the capture limit stream upstream while only a prefix is captured.
     StreamTee,
 }
 
@@ -153,6 +154,44 @@ pub(crate) enum RequestBodyCaptureFailure {
     ClientBodyError,
 }
 
+/// A single inactivity deadline shared by the two halves of a gRPC call.
+/// The request tee, send-phase safety net and response pump observe updates
+/// lazily when their timers expire, without waking one another for each DATA.
+#[derive(Clone)]
+pub(crate) struct GrpcActivity {
+    deadline: Arc<Mutex<tokio::time::Instant>>,
+    pub(crate) idle: Duration,
+}
+
+impl GrpcActivity {
+    pub(crate) fn new() -> Self {
+        let idle = crate::timeout_for(TimeoutKind::GrpcIdle);
+        Self {
+            deadline: Arc::new(Mutex::new(tokio::time::Instant::now() + idle)),
+            idle,
+        }
+    }
+
+    pub(crate) fn touch(&self) {
+        let mut deadline = self.deadline.lock().unwrap_or_else(|e| e.into_inner());
+        *deadline = tokio::time::Instant::now() + self.idle;
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) async fn wait_for_idle(&self) {
+        loop {
+            let deadline = self.deadline();
+            tokio::time::sleep_until(deadline).await;
+            if self.deadline() <= tokio::time::Instant::now() {
+                return;
+            }
+        }
+    }
+}
+
 struct CaptureInner {
     /// Captured prefix, at most `MAX_CAPTURED_BODY_BYTES` bytes.
     captured: Vec<u8>,
@@ -177,6 +216,7 @@ struct CaptureInner {
 /// `ParsedProxyRequest`.
 pub(crate) struct RequestBodyCaptureState {
     inner: Mutex<CaptureInner>,
+    pub(crate) grpc_activity: Option<GrpcActivity>,
     /// Flips to `true` once the body stream finishes (clean EOF or failure), so
     /// the send-phase timer can start a fresh `UpstreamRequest` budget for the
     /// response head after the request body has been delivered.
@@ -189,6 +229,7 @@ impl RequestBodyCaptureState {
         debug_assert!(initial_captured.len() <= initial_total);
         let (done, _) = tokio::sync::watch::channel(false);
         Self {
+            grpc_activity: None,
             inner: Mutex::new(CaptureInner {
                 captured: initial_captured,
                 total_bytes: initial_total,
@@ -210,6 +251,11 @@ impl RequestBodyCaptureState {
     /// Record a data chunk yielded from the live client body.
     fn record(&self, data: &[u8]) {
         let mut inner = self.lock();
+        if inner.applied {
+            // A terminal response may close the call before the client does.
+            // The snapshot has already consumed our prefix in that case.
+            return;
+        }
         let remaining = MAX_CAPTURED_BODY_BYTES.saturating_sub(inner.captured.len());
         if remaining > 0 {
             inner
@@ -237,6 +283,10 @@ impl RequestBodyCaptureState {
     /// The request body stream reached its clean EOF.
     pub(crate) fn is_completed(&self) -> bool {
         self.lock().completed
+    }
+
+    pub(crate) fn has_body_bytes(&self) -> bool {
+        self.lock().total_bytes > 0
     }
 
     /// The failure that aborted the body stream, if any.
@@ -333,6 +383,7 @@ pub(crate) struct StreamingSendMeta {
 pub(crate) struct RequestTeeBody<B> {
     inner: B,
     state: Arc<RequestBodyCaptureState>,
+    grpc_tap: Option<crate::grpc_live::GrpcLiveTap>,
     /// Prefetched 20 MiB prefix (`state` already holds a copy); yielded in
     /// `PREFETCH_CHUNK_BYTES` slices.
     prefix: Option<(Bytes, usize)>,
@@ -411,12 +462,20 @@ where
 
         // 3. Lazy ClientBodyRead deadline, armed on the first poll so upstream
         //    connect time (bounded separately) does not consume it.
-        if this.deadline.is_none() {
-            this.deadline = Some(Box::pin(tokio::time::sleep(this.body_budget)));
-        }
-        if let Some(deadline) = this.deadline.as_mut()
-            && deadline.as_mut().poll(cx).is_ready()
-        {
+        let deadline = this.deadline.get_or_insert_with(|| {
+            if let Some(activity) = &this.state.grpc_activity {
+                activity.touch();
+            }
+            Box::pin(tokio::time::sleep(this.body_budget))
+        });
+        while deadline.as_mut().poll(cx).is_ready() {
+            if let Some(activity) = &this.state.grpc_activity {
+                let next = activity.deadline();
+                if next > tokio::time::Instant::now() {
+                    deadline.as_mut().reset(next);
+                    continue;
+                }
+            }
             this.done = true;
             this.state
                 .finish_error(RequestBodyCaptureFailure::ClientBodyTimeout);
@@ -431,8 +490,26 @@ where
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(data))) => {
                 this.state.record(&data);
+                if !data.is_empty() {
+                    if let Some(activity) = &this.state.grpc_activity {
+                        activity.touch();
+                    }
+                    if let Some(tap) = &mut this.grpc_tap {
+                        tap.push(&data);
+                    }
+                }
                 if let Some(expected) = this.expected_remaining.as_mut() {
                     *expected = expected.saturating_sub(data.len() as u64);
+                }
+                // Hyper can stop polling once the final DATA carries
+                // END_STREAM, particularly for known-length gRPC-Web calls.
+                if this.state.grpc_activity.is_some()
+                    && this.expected_remaining.unwrap_or_default() == 0
+                    && this.inner.is_end_stream()
+                {
+                    this.done = true;
+                    this.grpc_tap = None;
+                    this.state.finish_ok();
                 }
                 Poll::Ready(Some(Ok(Frame::data(data))))
             }
@@ -458,6 +535,7 @@ where
                     ))));
                 }
                 this.done = true;
+                this.grpc_tap = None;
                 this.state.finish_ok();
                 Poll::Ready(None)
             }
@@ -491,20 +569,27 @@ pub(crate) struct StreamingRequestBody {
 }
 
 impl StreamingRequestBody {
-    /// Stream a `Content-Length`-framed body from its first byte. The declared
+    /// Stream a body from its first byte. The declared
     /// length is trusted only to size the upstream framing/size hint; the body
     /// still errors if the client ends early.
     pub(crate) fn from_start(
         incoming: hyper::body::Incoming,
         declared_content_length: Option<u64>,
-        body_budget: Duration,
+        grpc: bool,
     ) -> Self {
         let declared_total =
             declared_content_length.map(|length| usize::try_from(length).unwrap_or(usize::MAX));
-        let state = Arc::new(RequestBodyCaptureState::new(Vec::new(), 0, declared_total));
+        let mut state = RequestBodyCaptureState::new(Vec::new(), 0, declared_total);
+        state.grpc_activity = grpc.then(GrpcActivity::new);
+        let body_budget = state.grpc_activity.as_ref().map_or_else(
+            || crate::timeout_for(TimeoutKind::ClientBodyRead),
+            |a| a.idle,
+        );
+        let state = Arc::new(state);
         let body = RequestTeeBody {
             inner: incoming,
             state: Arc::clone(&state),
+            grpc_tap: None,
             prefix: None,
             leftover: None,
             deadline: None,
@@ -535,6 +620,7 @@ impl StreamingRequestBody {
         let body = RequestTeeBody {
             inner: incoming,
             state: Arc::clone(&state),
+            grpc_tap: None,
             prefix: Some((prefix_bytes, 0)),
             leftover: Some(leftover),
             deadline: None,
@@ -553,6 +639,10 @@ impl StreamingRequestBody {
 
     pub(crate) fn state(&self) -> Arc<RequestBodyCaptureState> {
         Arc::clone(&self.state)
+    }
+
+    pub(crate) fn set_grpc_tap(&mut self, tap: crate::grpc_live::GrpcLiveTap) {
+        self.body.grpc_tap = Some(tap);
     }
 
     pub(crate) fn declared_content_length(&self) -> Option<u64> {
@@ -792,6 +882,7 @@ mod tests {
                 Frame::data(Bytes::from_static(b"tail")),
             )])),
             state: Arc::clone(&state),
+            grpc_tap: None,
             prefix: Some((Bytes::from(prefix.clone()), 0)),
             leftover: Some(leftover.clone()),
             deadline: None,

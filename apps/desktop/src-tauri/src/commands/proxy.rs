@@ -423,6 +423,7 @@ pub(crate) async fn start_proxy_impl(
     )
     .await?;
 
+    started_proxy_server.server_handle.live_grpc().enable();
     let mut session_receiver = started_proxy_server.session_receiver;
     let mut ws_message_receiver = started_proxy_server.ws_message_receiver;
     let mut encrypted_tunnel_receiver = started_proxy_server.encrypted_tunnel_receiver;

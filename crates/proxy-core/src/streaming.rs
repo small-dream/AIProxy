@@ -1,4 +1,4 @@
-//! Server-Sent Events (SSE) response passthrough.
+//! Server-Sent Events (SSE) and gRPC response passthrough.
 //!
 //! ## Scope
 //!
@@ -7,21 +7,13 @@
 //! returned to the client, which made SSE / long-lived streaming responses
 //! unusable (P0-4). This module adds the **minimal** streaming path:
 //!
-//! - Only responses whose `Content-Type` media type is `text/event-stream`
-//!   are streamed. Every other response keeps the existing full-buffer path
-//!   (including the >20 MiB spool).
-//! - Only requests for which the response stage is guaranteed not to mutate
-//!   the response are streamed: no matching response rewrite rule, no
-//!   matching response script rule, no response-stage breakpoint rule and no
-//!   response-stage throttle selection. [`response_mode_for_request`] makes
-//!   this decision conservatively before the upstream request is sent; anything
-//!   that could need the full body (or the whole request/response pipeline
-//!   order of rewrite → session → breakpoint → throttle) stays buffered so the
-//!   existing semantics are unchanged.
+//! - SSE and gRPC stream when no matching rule needs the whole response.
+//!   Both support header rewrites and throttling. Only SSE can perform
+//!   incremental field rewrites. All other responses stay buffered.
 //! - The streamed body is tee'd into the usual 20 MiB capture buffer (first
 //!   `MAX_CAPTURED_BODY_BYTES` bytes are kept, the rest is counted and marked
-//!   truncated), the per-chunk idle timeout (`ResponseBodyReadIdle`) is
-//!   enforced while streaming, trailers are forwarded downstream, and the h1
+//!   truncated), the idle timeout (`ResponseBodyReadIdle`, or `GrpcIdle` for
+//!   both RPC directions) is enforced, trailers are forwarded downstream, and the h1
 //!   upstream connection lifetime (pooled lease / direct driver) is bound to
 //!   the response body instead of the request handler.
 //!
@@ -33,6 +25,7 @@
 //! body ends (or is dropped early); the pending record was already emitted
 //! before forwarding.
 
+use crate::request_stream::GrpcActivity;
 use crate::*;
 use bytes::Bytes;
 use std::collections::VecDeque;
@@ -52,7 +45,7 @@ pub(crate) enum ResponseMode {
     /// Buffer the complete body: a response-stage script / breakpoint /
     /// whole-body rewrite (or a HEAD request) may need it.
     BufferForMutation(&'static str),
-    /// SSE responses may stream; response header rewrites and response-stage
+    /// SSE and gRPC may stream; response header rewrites and response-stage
     /// throttling still apply, but the response body itself is not rewritten.
     Passthrough,
     /// SSE responses may stream while matching response-body field rewrites
@@ -75,11 +68,11 @@ impl ResponseMode {
 pub(crate) enum ForwardedResponse {
     /// Full body read via the existing buffer/spool path.
     Buffered(UpstreamResponse),
-    /// SSE body still connected to the upstream; see [`StreamingUpstreamResponse`].
+    /// Body still connected to the upstream; see [`StreamingUpstreamResponse`].
     Streaming(StreamingUpstreamResponse),
 }
 
-/// Decide whether a request is allowed to use the SSE passthrough path.
+/// Decide whether a request is allowed to use the streaming passthrough path.
 ///
 /// Conservative by design: if *any* response-stage rule that could observe or
 /// change the response matches the request, we buffer the full body and run
@@ -167,11 +160,11 @@ pub(crate) fn is_event_stream_content_type(headers: &HeaderMap) -> bool {
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
-/// Whether this upstream response is eligible for the SSE streaming path.
+/// Whether this upstream response is eligible for streaming.
 ///
 /// Rejects bodyless responses (HEAD, 1xx, 204, 304) even when a buggy upstream
-/// sends an SSE content type on them.
-pub(crate) fn is_streamable_sse_response(
+/// sends a streaming content type on them.
+pub(crate) fn is_streamable_response(
     request_method: &http::Method,
     status: StatusCode,
     headers: &HeaderMap,
@@ -183,23 +176,40 @@ pub(crate) fn is_streamable_sse_response(
     {
         return false;
     }
-    is_event_stream_content_type(headers)
+    is_event_stream_content_type(headers) || crate::grpc_live::is_grpc(headers)
 }
 
 /// `true` when the upstream response should be returned as a live stream.
 /// `mode` is the pre-forwarding gate result ([`response_mode_for_request`]).
-pub(crate) fn should_stream_response(
-    response: &hyper::Response<hyper::body::Incoming>,
+pub(crate) fn should_stream_response<B: http_body::Body>(
+    response: &hyper::Response<B>,
     request_method: &http::Method,
     mode: ResponseMode,
     request_id: &str,
 ) -> bool {
     if !mode.allows_streaming()
-        || !is_streamable_sse_response(request_method, response.status(), response.headers())
+        || !is_streamable_response(request_method, response.status(), response.headers())
     {
         return false;
     }
-    if mode.has_body_rewrite() && crate::has_non_identity_content_encoding(response.headers()) {
+    if crate::grpc_live::is_grpc(response.headers()) {
+        // Trailers-only RPCs must end on the initial HEADERS. A live body
+        // wrapper would falsely imply DATA could follow the status.
+        if http_body::Body::is_end_stream(response.body()) {
+            return false;
+        }
+        if mode.has_body_rewrite() {
+            tracing::info!(
+                event = "response_streaming_skipped",
+                request_id = %request_id,
+                reason = "grpc_body_rewrite",
+                "response_streaming_skipped"
+            );
+            return false;
+        }
+    } else if mode.has_body_rewrite()
+        && crate::has_non_identity_content_encoding(response.headers())
+    {
         tracing::info!(
             event = "response_streaming_skipped",
             request_id = %request_id,
@@ -211,7 +221,7 @@ pub(crate) fn should_stream_response(
     true
 }
 
-/// Upstream SSE response whose body has not been read yet.
+/// Upstream streaming response whose body has not been read yet.
 ///
 /// The body keeps the upstream connection alive: for h1, `h1_lifetime` holds
 /// the pooled connection lease (or the direct connection-driver guard) until
@@ -259,6 +269,8 @@ pub(crate) struct StreamOutcome {
 
 /// Options for a streamed response body.
 pub(crate) struct StreamingBodyOptions {
+    pub(crate) grpc_activity: Option<GrpcActivity>,
+    pub(crate) grpc_tap: Option<crate::grpc_live::GrpcLiveTap>,
     /// Optional incremental SSE response rewriter (header rewrites already
     /// applied by the caller; body field rewrites run per event here).
     pub(crate) rewriter: Option<StreamingResponseRewrite>,
@@ -279,6 +291,8 @@ pub(crate) struct StreamingBodyOptions {
 impl Default for StreamingBodyOptions {
     fn default() -> Self {
         Self {
+            grpc_activity: None,
+            grpc_tap: None,
             rewriter: None,
             forward_trailers: true,
             trailer_allowlist: None,
@@ -450,7 +464,11 @@ fn capture_stream_data(
     body_size_bytes: &mut usize,
     body_truncated: &mut bool,
     data: &Bytes,
+    grpc_tap: &mut Option<crate::grpc_live::GrpcLiveTap>,
 ) {
+    if let Some(tap) = grpc_tap {
+        tap.push(data);
+    }
     if capture.len() < MAX_CAPTURED_BODY_BYTES {
         let remaining = MAX_CAPTURED_BODY_BYTES - capture.len();
         capture.extend_from_slice(&data[..remaining.min(data.len())]);
@@ -563,6 +581,11 @@ async fn pump_stream(
     use http_body_util::BodyExt;
 
     let mut rewriter = options.rewriter;
+    let mut grpc_tap = options.grpc_tap;
+    let grpc_activity = options.grpc_activity;
+    if let Some(activity) = &grpc_activity {
+        activity.touch();
+    }
     let forward_trailers = options.forward_trailers;
     let trailer_allowlist = options.trailer_allowlist;
     let download_kbps = options.download_kbps;
@@ -581,6 +604,9 @@ async fn pump_stream(
 
     loop {
         if upstream_done && pending_output.is_empty() {
+            // Flush any final unpadded gRPC-Web text quantum before the
+            // completion task releases this call's live timeline.
+            drop(grpc_tap);
             finish_stream_pump(
                 &mut h1_lifetime,
                 &mut completion,
@@ -693,6 +719,7 @@ async fn pump_stream(
                         &mut body_size_bytes,
                         &mut body_truncated,
                         &chunk,
+                        &mut grpc_tap,
                     );
                     let _ = permit.send(http_body::Frame::data(chunk));
                     timeout_at
@@ -740,10 +767,16 @@ async fn pump_stream(
 
         let frame_result = tokio::select! {
             biased;
-            _ = timeout_at.as_mut() => {
+            _ = async {
+                if let Some(activity) = &grpc_activity {
+                    activity.wait_for_idle().await;
+                } else {
+                    timeout_at.as_mut().await;
+                }
+            } => {
                 let message = format!(
                     "response body idle timed out after {}s",
-                    idle_ceiling.as_secs()
+                    grpc_activity.as_ref().map_or(idle_ceiling, |a| a.idle).as_secs()
                 );
                 drop(permit);
                 finish_stream_pump(
@@ -786,6 +819,11 @@ async fn pump_stream(
                     .reset(tokio::time::Instant::now() + idle_ceiling);
                 match frame.into_data() {
                     Ok(data) => {
+                        if !data.is_empty()
+                            && let Some(activity) = &grpc_activity
+                        {
+                            activity.touch();
+                        }
                         if rewriter.is_some() {
                             // Transform incrementally in the next loop iteration
                             // with downstream capacity already reserved.
@@ -803,6 +841,7 @@ async fn pump_stream(
                                 &mut body_size_bytes,
                                 &mut body_truncated,
                                 &data,
+                                &mut grpc_tap,
                             );
                             let _ = permit.send(http_body::Frame::data(data));
                         } else {
@@ -812,6 +851,12 @@ async fn pump_stream(
                     }
                     Err(frame) => match frame.into_trailers() {
                         Ok(trailers_frame) => {
+                            // A gRPC client may drop the body immediately
+                            // after receiving the final status. Treat that
+                            // trailer as EOF before observing tx.closed().
+                            if grpc_activity.is_some() {
+                                upstream_done = true;
+                            }
                             // Flush any parser tail BEFORE queuing trailers so
                             // DATA cannot be sent after trailers (which ends the
                             // stream on HTTP/2).
@@ -937,6 +982,47 @@ mod unit_tests {
     use super::*;
 
     #[test]
+    fn grpc_body_field_rules_cannot_apply_the_sse_rewriter() {
+        for mime in [
+            "application/grpc+proto",
+            "application/grpc-web",
+            "application/grpc-web-text+proto; charset=utf-8",
+        ] {
+            let response = hyper::Response::builder()
+                .header(CONTENT_TYPE, mime)
+                .body(http_body_util::Full::new(Bytes::from_static(b"\0\0\0\0\0")))
+                .unwrap();
+            assert!(should_stream_response(
+                &response,
+                &Method::POST,
+                ResponseMode::Passthrough,
+                "test"
+            ));
+            assert!(!should_stream_response(
+                &response,
+                &Method::POST,
+                ResponseMode::StreamingBodyRewrite,
+                "test"
+            ));
+        }
+    }
+
+    #[test]
+    fn grpc_trailers_only_response_keeps_end_stream_on_headers() {
+        let response = hyper::Response::builder()
+            .header(CONTENT_TYPE, "application/grpc")
+            .header("grpc-status", "7")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        assert!(!should_stream_response(
+            &response,
+            &Method::POST,
+            ResponseMode::Passthrough,
+            "test"
+        ));
+    }
+
+    #[test]
     fn event_stream_media_type_ignores_parameters_and_case() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -968,22 +1054,22 @@ mod unit_tests {
             CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream; charset=utf-8"),
         );
-        assert!(is_streamable_sse_response(
+        assert!(is_streamable_response(
             &http::Method::GET,
             StatusCode::OK,
             &headers
         ));
-        assert!(!is_streamable_sse_response(
+        assert!(!is_streamable_response(
             &http::Method::HEAD,
             StatusCode::OK,
             &headers
         ));
-        assert!(!is_streamable_sse_response(
+        assert!(!is_streamable_response(
             &http::Method::GET,
             StatusCode::NO_CONTENT,
             &headers
         ));
-        assert!(!is_streamable_sse_response(
+        assert!(!is_streamable_response(
             &http::Method::GET,
             StatusCode::NOT_MODIFIED,
             &headers

@@ -414,6 +414,14 @@ export function formatHexPreviewRows(
   return rows;
 }
 
+/** Live hex contains just the payload. Offsets include the gRPC frame header. */
+export function formatLiveGrpcPayload(hex: string, frameOffset: number): string {
+  const bytes = Uint8Array.from(hex.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16));
+  return formatHexPreviewRows(bytes, frameOffset + GRPC_FRAME_HEADER_BYTES)
+    .map((row) => `${row.offset}  ${row.hex}  ${row.ascii}`)
+    .join("\n");
+}
+
 export function getProtobufErrorHintKey(code: string): TranslationKey | undefined {
   switch (code) {
     case "SESSION_NOT_COMPLETED":

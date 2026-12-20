@@ -85,6 +85,50 @@ export type ProtobufFrame = {
   error?: ProtobufError;
 };
 
+const LIVE_GRPC_ISSUES = [
+  "httpEncoding",
+  "invalidBase64",
+  "invalidFrame",
+  "truncatedFrame",
+  "frameTooLarge",
+] as const;
+const LIVE_GRPC_MAX_FRAMES = 256;
+const LIVE_GRPC_MAX_HEX_BYTES = 1024;
+
+export type LiveGrpcFrame = Omit<ProtobufFrame, "decoded" | "error"> & {
+  sequence: number;
+  part: ProtobufPart;
+  elapsedMs: number;
+  available: boolean;
+};
+
+export type LiveGrpcSnapshot = {
+  sessionId: string;
+  requestCount: number;
+  responseCount: number;
+  droppedCount: number;
+  issues: Array<{ part: ProtobufPart; reason: (typeof LIVE_GRPC_ISSUES)[number] }>;
+  frames: LiveGrpcFrame[];
+};
+
+export type GetLiveGrpcFrameInput = {
+  sessionId: string;
+  sequence: number;
+  allowUnconfirmedPreview?: boolean;
+  descriptorSetId?: string;
+};
+
+export type LiveGrpcFrameDetail = {
+  hex: string;
+  preview?: {
+    descriptorSetId: string;
+    messageType: string;
+    frame: ProtobufFrame;
+    partial: boolean;
+  };
+  previewError?: string;
+};
+
 export type GrpcStatus = {
   state: StatusState;
   code?: number;
@@ -324,18 +368,88 @@ function isSessionBindingShape(value: unknown): value is ProtobufSessionBinding 
   );
 }
 
-function isFrameShape(value: unknown): value is ProtobufFrame {
-  if (!isRecord(value)) return false;
+function isFrameMetadata(value: Record<string, unknown>): boolean {
   return (
     isNonNegativeInteger(value.index) &&
     typeof value.kind === "string" &&
     FRAME_KINDS.has(value.kind) &&
     isNonNegativeInteger(value.offset) &&
     isNonNegativeInteger(value.length) &&
-    typeof value.compressed === "boolean" &&
-    (value.decoded === null || "decoded" in value) &&
+    typeof value.compressed === "boolean"
+  );
+}
+
+function isFrameShape(value: unknown): value is ProtobufFrame {
+  return (
+    isRecord(value) &&
+    isFrameMetadata(value) &&
+    "decoded" in value &&
     (value.error === undefined || isProtobufError(value.error))
   );
+}
+
+// Live payloads may contain raw bytes. Keep them out of contract-error diagnostics.
+export function parseLiveGrpcSnapshot(value: unknown): LiveGrpcSnapshot | null {
+  if (value === null) return null;
+  if (
+    !isRecord(value) ||
+    typeof value.sessionId !== "string" ||
+    !value.sessionId ||
+    !isNonNegativeInteger(value.requestCount) ||
+    !isNonNegativeInteger(value.responseCount) ||
+    !isNonNegativeInteger(value.droppedCount) ||
+    !Array.isArray(value.issues) ||
+    !value.issues.every(
+      (issue) =>
+        isRecord(issue) &&
+        typeof issue.part === "string" &&
+        PARTS.has(issue.part) &&
+        LIVE_GRPC_ISSUES.some((reason) => reason === issue.reason),
+    ) ||
+    !Array.isArray(value.frames) ||
+    value.frames.length > LIVE_GRPC_MAX_FRAMES ||
+    !value.frames.every(
+      (frame, index, frames) =>
+        isRecord(frame) &&
+        isFrameMetadata(frame) &&
+        isNonNegativeInteger(frame.sequence) &&
+        Number.isSafeInteger(frame.sequence) &&
+        frame.sequence > (index === 0 ? 0 : frames[index - 1].sequence) &&
+        typeof frame.part === "string" &&
+        PARTS.has(frame.part) &&
+        isNonNegativeInteger(frame.elapsedMs) &&
+        typeof frame.available === "boolean" &&
+        !("decoded" in frame || "hex" in frame),
+    )
+  ) {
+    throw createContractError("INVALID_PROTOBUF_PAYLOAD", "Invalid live gRPC snapshot.");
+  }
+  return value as LiveGrpcSnapshot;
+}
+
+export function parseLiveGrpcFrameDetail(value: unknown): LiveGrpcFrameDetail | null {
+  if (value === null) return null;
+  if (
+    !isRecord(value) ||
+    typeof value.hex !== "string" ||
+    value.hex.length > LIVE_GRPC_MAX_HEX_BYTES * 2 ||
+    !/^(?:[0-9a-f]{2})*$/.test(value.hex) ||
+    (value.previewError !== undefined &&
+      (typeof value.previewError !== "string" ||
+        !value.previewError ||
+        value.preview !== undefined)) ||
+    (value.preview !== undefined &&
+      (!isRecord(value.preview) ||
+        typeof value.preview.descriptorSetId !== "string" ||
+        !value.preview.descriptorSetId ||
+        typeof value.preview.messageType !== "string" ||
+        !value.preview.messageType ||
+        typeof value.preview.partial !== "boolean" ||
+        !isFrameShape(value.preview.frame)))
+  ) {
+    throw createContractError("INVALID_PROTOBUF_PAYLOAD", "Invalid live gRPC frame detail.");
+  }
+  return value as LiveGrpcFrameDetail;
 }
 
 function isStatusShape(value: unknown): value is GrpcStatus {

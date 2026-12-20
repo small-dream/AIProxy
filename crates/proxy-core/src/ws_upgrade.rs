@@ -1946,6 +1946,7 @@ mod tests {
             client_addr: "127.0.0.1:0".parse().unwrap(),
             session_sender,
             capture_budget: None,
+            grpc_live: Default::default(),
             ws_message_sender: ws_sender,
             rewrite_manager: None,
             map_manager: None,

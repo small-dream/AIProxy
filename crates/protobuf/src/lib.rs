@@ -4,6 +4,7 @@ pub mod descriptor;
 pub mod error;
 pub mod framing;
 pub mod limits;
+mod live;
 pub mod projection;
 pub mod status;
 
@@ -13,5 +14,6 @@ pub use descriptor::*;
 pub use error::*;
 pub use framing::*;
 pub use limits::*;
+pub use live::{LiveGrpcFrame, LiveGrpcFramer, LiveGrpcIssue};
 pub use projection::*;
 pub use status::*;

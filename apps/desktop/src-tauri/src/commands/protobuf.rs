@@ -7,6 +7,9 @@
 
 use super::common::*;
 
+mod live;
+pub use live::*;
+
 use crate::bootstrap::converters::{detail_row_to_proxy, summary_row_to_proxy};
 use crate::bootstrap::SessionCompletionRecord;
 use aiproxy_db::body_store::BodyStore;
@@ -2233,6 +2236,70 @@ mod tests {
     // ------------------------------------------------------------------
     // Decode tests
     // ------------------------------------------------------------------
+
+    fn live_response(payload: Vec<u8>) -> aiproxy_proxy_core::LiveGrpcMessage {
+        aiproxy_proxy_core::LiveGrpcMessage {
+            info: aiproxy_proxy_core::LiveGrpcFrameInfo {
+                sequence: 12,
+                part: Direction::Response,
+                elapsed_ms: 35,
+                index: 7,
+                kind: aiproxy_protobuf::FrameKind::Data,
+                offset: 125,
+                length: payload.len(),
+                compressed: false,
+                available: true,
+            },
+            rpc_path: Arc::from("/test.EchoService/Unary"),
+            grpc_encoding: "identity",
+            payload: payload.into(),
+        }
+    }
+
+    #[test]
+    fn live_inspection_defaults_to_a_bounded_hex_prefix() {
+        let (state, _dir) = test_state();
+        let message = live_response(vec![0xab; 1025]);
+
+        let detail = live::frame_detail(&state, &message, false, None).unwrap();
+
+        let json = serde_json::to_value(detail).unwrap();
+        assert_eq!(json, serde_json::json!({ "hex": "ab".repeat(1024) }));
+    }
+
+    #[test]
+    fn live_candidate_uses_response_schema_and_redaction_without_a_binding() {
+        let (state, _dir) = test_state();
+        let id = import_descriptor(&state, &primary_descriptor_bytes(), "echo.pb");
+        let message = live_response(echo_response_payload("hi", 11, "synthetic"));
+
+        let detail = live::frame_detail(&state, &message, true, None).unwrap();
+
+        let json = serde_json::to_value(detail).unwrap();
+        let preview = &json["preview"];
+        assert_eq!(preview["descriptorSetId"], id);
+        assert_eq!(preview["messageType"], "test.EchoResponse");
+        assert_eq!(preview["frame"]["index"], 7);
+        assert_eq!(preview["frame"]["offset"], 125);
+        assert_eq!(preview["frame"]["decoded"]["text"], "hi");
+        assert_eq!(preview["frame"]["decoded"]["secret"], "[REDACTED]");
+        assert!(preview.get("termination").is_none());
+    }
+
+    #[test]
+    fn live_ambiguous_method_returns_hex_and_an_error_code() {
+        let (state, _dir) = test_state();
+        import_descriptor(&state, &primary_descriptor_bytes(), "echo.pb");
+        import_descriptor(&state, &alternate_descriptor_bytes(), "other.pb");
+        let message = live_response(field_one_payload("hi"));
+
+        let detail = live::frame_detail(&state, &message, true, None).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(detail).unwrap(),
+            serde_json::json!({ "hex": "0a026869", "previewError": "PROTOBUF_TYPE_AMBIGUOUS" })
+        );
+    }
 
     #[test]
     fn decode_confirmed_session_uses_binding_and_reports_coverage_and_termination() {

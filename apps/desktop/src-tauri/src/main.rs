@@ -236,6 +236,8 @@ pub fn run() {
             commands::confirm_protobuf_session_binding,
             commands::delete_protobuf_session_binding,
             commands::decode_session_protobuf,
+            commands::list_live_grpc_frames,
+            commands::get_live_grpc_frame,
             commands::clear_sessions,
             commands::delete_sessions,
             commands::delete_sessions_except,

@@ -631,6 +631,7 @@ impl AppState {
         // The database clear committed (body cleanup may still report a
         // non-fatal error below), so pre-clear tunnel updates must not return.
         self.discard_encrypted_clear_pending();
+        self.remove_live_grpc_sessions(&ids_set);
         let body_cleanup_error = storage_result.body_cleanup_error.clone();
 
         if let Some(body_cleanup_error) = body_cleanup_error {
@@ -717,6 +718,7 @@ impl AppState {
         let removed_ids = self.cache.retain_summaries(keep_session_id);
         let ids_set: HashSet<String> = removed_ids.iter().cloned().collect();
         self.cache.remove_details(&ids_set);
+        self.remove_live_grpc_sessions(&ids_set);
         self.emit_sessions_removed_event(removed_ids);
 
         if let Some(error) = body_delete_failed_error(&storage_result) {
@@ -758,6 +760,7 @@ impl AppState {
         let ids_set: HashSet<String> = unique_ids.iter().cloned().collect();
         self.cache.remove_summaries(&ids_set);
         self.cache.remove_details(&ids_set);
+        self.remove_live_grpc_sessions(&ids_set);
 
         self.emit_sessions_removed_event(unique_ids);
         if let Some(error) = body_delete_failed_error(&storage_result) {
@@ -995,6 +998,7 @@ impl AppState {
                     "session summary cache cap reached; evicted sessions are removed from storage"
                 );
                 self.cache.remove_details(&removed_set);
+                self.remove_live_grpc_sessions(&removed_set);
                 for removed_id in &evicted_ids {
                     self.emit_session_remove_event(removed_id);
                 }
@@ -1162,6 +1166,30 @@ impl AppState {
     }
 
     // ── runtime handles ─────────────────────────────────────────────
+
+    fn live_grpc_store(&self) -> Option<aiproxy_proxy_core::GrpcLiveStore> {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|runtime| runtime.proxy_server_handle.live_grpc().clone())
+    }
+
+    pub(crate) fn live_grpc_for_session(
+        &self,
+        session_id: &str,
+    ) -> Option<aiproxy_proxy_core::GrpcLiveStore> {
+        // Never expose unadmitted captures or a session hidden by an
+        // optimistic clear. A rollback restores access to the same timeline.
+        self.cache.find_summary(session_id)?;
+        self.live_grpc_store()
+    }
+
+    fn remove_live_grpc_sessions(&self, ids: &HashSet<String>) {
+        if let Some(store) = self.live_grpc_store() {
+            store.remove_sessions(ids);
+        }
+    }
 
     pub fn set_runtime(&self, runtime_handles: RuntimeHandles) {
         let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());

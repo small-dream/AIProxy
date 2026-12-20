@@ -362,7 +362,7 @@ pub(crate) fn build_session_detail(
 ) -> ProxySessionDetail {
     let id = request.request_id.clone();
     let response_header_entries = build_header_entries_from_map(response_headers);
-    let summary = build_session_summary(SessionSummaryInput {
+    let mut summary = build_session_summary(SessionSummaryInput {
         id: id.clone(),
         method: request.method.to_string(),
         host: request.host.clone(),
@@ -378,6 +378,9 @@ pub(crate) fn build_session_detail(
         started_at,
         started_at_instant,
     });
+    if let Some(protocol) = crate::grpc_live::application_protocol(&request.headers) {
+        summary.application_protocol = protocol.to_string();
+    }
 
     ProxySessionDetail {
         client_address: request.client_address.clone(),
@@ -444,7 +447,10 @@ pub(crate) fn build_pending_session_detail(
     started_at: DateTime<Utc>,
 ) -> ProxySessionDetail {
     let started_at_text = started_at.to_rfc3339();
-    let protocol_metadata = infer_protocol_metadata(&request.protocol, request.url.as_str());
+    let mut protocol_metadata = infer_protocol_metadata(&request.protocol, request.url.as_str());
+    if let Some(protocol) = crate::grpc_live::application_protocol(&request.headers) {
+        protocol_metadata.application_protocol = protocol.to_string();
+    }
 
     ProxySessionDetail {
         client_address: request.client_address.clone(),

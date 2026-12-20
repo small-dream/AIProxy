@@ -13,6 +13,7 @@ const commandMocks = vi.hoisted(() => ({
   deleteProtobufDescriptorSet: vi.fn(),
   deleteProtobufSessionBinding: vi.fn(),
   importProtobufDescriptorSet: vi.fn(),
+  listLiveGrpcFrames: vi.fn(),
   listProtobufDescriptorSets: vi.fn(),
   listProtobufMessageTypes: vi.fn(),
   listProtobufSessionBindings: vi.fn(),
@@ -183,6 +184,14 @@ describe("Protobuf completion signal integration", () => {
     useSessionCompletionStore.getState().resetSessionCompletions();
     useProtobufQueryVersionStore.getState().resetProtobufQueryVersions();
     commandMocks.listSessionCompletionRecords.mockResolvedValue([]);
+    commandMocks.listLiveGrpcFrames.mockResolvedValue({
+      sessionId: "grpc-pending",
+      requestCount: 0,
+      responseCount: 0,
+      droppedCount: 0,
+      frames: [],
+      issues: [],
+    });
     commandMocks.listProtobufDescriptorSets.mockResolvedValue([]);
     commandMocks.listProtobufSessionBindings.mockResolvedValue([binding]);
     commandMocks.decodeSessionProtobuf.mockResolvedValue(decodeResult("initial-version"));
@@ -217,6 +226,7 @@ describe("Protobuf completion signal integration", () => {
     renderHarness();
 
     expect(await screen.findByTestId("protobuf-incomplete")).toBeInTheDocument();
+    expect(await screen.findByTestId("grpc-live-timeline")).toBeInTheDocument();
     await waitFor(() => {
       expect(eventHarness.handlers["session-completed"]).toBeTypeOf("function");
       expect(eventHarness.handlers["session-upsert"]).toBeTypeOf("function");
@@ -250,6 +260,7 @@ describe("Protobuf completion signal integration", () => {
       sessionId: "grpc-pending",
     });
     expect(screen.queryByTestId("protobuf-incomplete")).toBeNull();
+    expect(screen.queryByTestId("grpc-live-timeline")).toBeNull();
     expect(screen.getByTestId("protobuf-decoded-result")).toHaveTextContent("first-version");
 
     // A replayed lower/equal sequence does not refetch or rewrite the result.

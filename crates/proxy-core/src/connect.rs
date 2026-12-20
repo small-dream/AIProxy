@@ -844,6 +844,7 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
     connection_semaphore: Arc<Semaphore>,
     // Byte budget shared with the capture queue, forwarded into the context.
     capture_budget: Option<Arc<crate::capture_budget::CaptureBudget>>,
+    grpc_live: crate::GrpcLiveStore,
 ) -> Result<(), ProxyError> {
     // Send 200 Connection Established. Bounded (P0-2 residual): a client that
     // stops reading must not pin this connection's permit forever.
@@ -1014,6 +1015,7 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
         client_addr,
         session_sender,
         capture_budget,
+        grpc_live,
         ws_message_sender,
         rewrite_manager,
         map_manager,

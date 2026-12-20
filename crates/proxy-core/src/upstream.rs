@@ -103,8 +103,8 @@ impl Drop for ConnDriverAbortOnDrop {
 /// than ignoring them, so they have to be dropped when a request captured from
 /// an h1 client is replayed onto an h2 upstream connection.
 pub(crate) fn is_h2_forbidden_request_header(name: &str) -> bool {
-    // `te` is conditionally legal (only `te: trailers`), but the captured
-    // value is not worth re-validating here — dropping it is always safe.
+    // Never relay arbitrary TE values. The h2 request builder generates
+    // the only legal value, "trailers", when forwarding gRPC.
     const FORBIDDEN: [&str; 7] = [
         "host",
         "connection",
@@ -180,7 +180,8 @@ where
 ///    hyper never polls the body) the send future may take at most
 ///    `ClientBodyRead + one UpstreamRequest` from the start of this phase. If
 ///    that safety net fires while the client body is still incomplete, the
-///    stall is reported as a client body timeout (408).
+///    stall is reported as a client body timeout (408). A gRPC call instead
+///    renews its idle budget on progress so a long upload is not cut short.
 /// 2. **Head phase** — once the body stream finishes (clean EOF or failure),
 ///    the upstream response head gets its OWN full `UpstreamRequest` budget,
 ///    measured from body completion. A fast body upload followed by a silent
@@ -222,8 +223,14 @@ where
 
     if !*done.borrow() {
         // Stage 1: body upload + (possibly early) response head.
-        let outer_deadline =
-            tokio::time::Instant::now() + streaming.body_budget.saturating_add(head_timeout);
+        let mut outer_timeout = std::pin::pin!(async {
+            if let Some(activity) = &streaming.state.grpc_activity {
+                activity.touch();
+                activity.wait_for_idle().await;
+            } else {
+                tokio::time::sleep(streaming.body_budget.saturating_add(head_timeout)).await;
+            }
+        });
         loop {
             tokio::select! {
                 biased;
@@ -233,7 +240,7 @@ where
                         break;
                     }
                 }
-                _ = tokio::time::sleep_until(outer_deadline) => {
+                _ = &mut outer_timeout => {
                     match streaming.state.failure() {
                         Some(failure) => {
                             return Err(body_failure_error(Some(failure), body_timeout_secs));
@@ -290,11 +297,8 @@ where
 /// full response (status, headers, body, timing).
 ///
 /// `response_mode` comes from the response-stage gate in `streaming.rs`. When
-/// it is `Passthrough` and the upstream response is an SSE
-/// (`text/event-stream`) response, the returned variant is
-/// [`ForwardedResponse::Streaming`] and the body has not been read yet; every
-/// other case keeps the historical full-buffer behaviour and returns
-/// [`ForwardedResponse::Buffered`].
+/// the gate permits streaming an SSE or gRPC response, the returned variant
+/// is [`ForwardedResponse::Streaming`] and the body has not been read yet.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_request(
     request: &ParsedProxyRequest,
@@ -432,6 +436,11 @@ pub(crate) async fn forward_request(
                 // Raw values keep legal non-UTF-8 bytes (obs-text) instead of
                 // dropping the header.
                 builder = builder.header(name.clone(), value.clone());
+            }
+            if crate::grpc_live::application_protocol(&request.headers) == Some("grpc") {
+                // Native gRPC servers use this to detect intermediaries
+                // that cannot carry the final status in HTTP/2 trailers.
+                builder = builder.header(http::header::TE, "trailers");
             }
             if let Some(stream) = streaming.take() {
                 // Preserve the client's declared length when known so the h2
@@ -641,7 +650,7 @@ pub(crate) async fn forward_request(
         };
         let waiting_ms = waiting_started_at.elapsed().as_millis();
 
-        // P0-4: SSE responses that need no response-stage mutation are handed
+        // SSE and gRPC responses that can stream are handed
         // back with their body still attached to the upstream (h2 stream reset
         // on drop is handled by hyper). Everything else is read fully here.
         let result: Result<ForwardedResponse, ProxyError> =
@@ -1067,7 +1076,7 @@ async fn forward_h1_request(
                 .is_some_and(|proxy| !proxy.should_bypass(&request.host)),
         }
     });
-    // P0-4: SSE + no response-stage mutation → hand the live upstream body to
+    // SSE or gRPC with stream-safe rules → hand the live upstream body to
     // the caller. The connection lifetime (pooled lease / direct driver) moves
     // into the stream guard and is released when the body reaches EOF, or
     // closed/aborted when the client disconnects mid-stream.
@@ -1157,15 +1166,9 @@ async fn build_upstream_response_from_hyper(
         }
     }
 
-    // P0-4: an SSE response is only buffered here when the response-stage gate
-    // required the full response body (rewrite/script/breakpoint/throttle).
-    // Record the skip reason so the passthrough decision is diagnosable.
+    // Record why a normally streamable body was buffered.
     if let ResponseMode::BufferForMutation(reason) = response_mode
-        && crate::streaming::is_streamable_sse_response(
-            &request.method,
-            status_code,
-            &response_headers,
-        )
+        && crate::streaming::is_streamable_response(&request.method, status_code, &response_headers)
     {
         tracing::info!(
             event = "response_streaming_skipped",
@@ -1250,11 +1253,8 @@ async fn build_upstream_response_from_hyper(
 /// Build a [`StreamingUpstreamResponse`] from a hyper response without reading
 /// the body (P0-4).
 ///
-/// Only called when `should_stream_response` returned true, i.e. the response
-/// is a body-carrying SSE response and the response-stage gate selected
-/// passthrough. No response-stage rewrite/script/breakpoint/throttle runs on
-/// this path, so status and headers are forwarded verbatim (modulo the normal
-/// hop-by-hop stripping in `build_hyper_response_from_upstream`).
+/// Called when `should_stream_response` accepts an SSE or gRPC response.
+/// Streaming header rules and throttling run in the response stage.
 fn build_streaming_response_from_hyper(
     response: hyper::Response<hyper::body::Incoming>,
     request: &ParsedProxyRequest,

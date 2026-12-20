@@ -1,4 +1,5 @@
 import type {
+  LiveGrpcSnapshot,
   ProtobufDecodeResult,
   ProtobufFrame,
   ProtobufSessionBinding,
@@ -13,7 +14,9 @@ const commandMocks = vi.hoisted(() => ({
   decodeSessionProtobuf: vi.fn(),
   deleteProtobufDescriptorSet: vi.fn(),
   deleteProtobufSessionBinding: vi.fn(),
+  getLiveGrpcFrame: vi.fn(),
   importProtobufDescriptorSet: vi.fn(),
+  listLiveGrpcFrames: vi.fn(),
   listProtobufDescriptorSets: vi.fn(),
   listProtobufMessageTypes: vi.fn(),
   listProtobufSessionBindings: vi.fn(),
@@ -160,6 +163,30 @@ const dataFrame = (overrides: Partial<ProtobufFrame> = {}): ProtobufFrame => ({
   ...overrides,
 });
 
+function liveSnapshot(): LiveGrpcSnapshot {
+  const frame = {
+    sequence: 1,
+    index: 0,
+    kind: "data" as const,
+    offset: 0,
+    elapsedMs: 12,
+    length: 2,
+    available: true,
+    compressed: false,
+  };
+  return {
+    sessionId: "grpc-session",
+    requestCount: 1,
+    responseCount: 1,
+    droppedCount: 0,
+    issues: [],
+    frames: [
+      { ...frame, part: "request" },
+      { ...frame, part: "response", sequence: 2, elapsedMs: 51 },
+    ],
+  };
+}
+
 function renderPane(
   session: SessionSummary,
   detail: SessionDetail | undefined,
@@ -180,6 +207,8 @@ describe("SessionInspectorProtobufPane", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useSessionCompletionStore.getState().resetSessionCompletions();
+    commandMocks.listLiveGrpcFrames.mockResolvedValue(null);
+    commandMocks.getLiveGrpcFrame.mockResolvedValue({ hex: "0801" });
     commandMocks.listProtobufDescriptorSets.mockResolvedValue([descriptor]);
     commandMocks.listProtobufSessionBindings.mockResolvedValue([]);
     commandMocks.listProtobufMessageTypes.mockResolvedValue({
@@ -193,14 +222,90 @@ describe("SessionInspectorProtobufPane", () => {
     const summary = grpcSummary({ statusCode: 0 });
     renderPane(summary, makeDetail(summary));
 
-    expect(await screen.findByTestId("protobuf-incomplete")).toHaveTextContent(
-      "This session has not completed yet",
+    await waitFor(() =>
+      expect(screen.getByTestId("protobuf-incomplete")).toHaveTextContent(
+        "This session has not completed yet",
+      ),
     );
     await waitFor(() => {
       expect(commandMocks.listProtobufSessionBindings).toHaveBeenCalled();
     });
     expect(commandMocks.decodeSessionProtobuf).not.toHaveBeenCalled();
     expect(screen.queryByTestId("protobuf-bindings-required")).toBeNull();
+  });
+
+  it("shows both directions from pending request headers without reading any payload", async () => {
+    const summary = grpcSummary({ statusCode: 0 });
+    delete summary.applicationProtocol;
+    delete summary.responseMimeType;
+    commandMocks.listLiveGrpcFrames.mockResolvedValue(liveSnapshot());
+
+    renderPane(summary, makeDetail(summary, { responseHeaders: [] }));
+
+    expect(await screen.findByTestId("grpc-live-frame-1")).toHaveTextContent("Request");
+    expect(screen.getByTestId("grpc-live-frame-2")).toHaveTextContent("Response");
+    fireEvent.click(screen.getByRole("button", { name: "Responses 1" }));
+    expect(screen.queryByTestId("grpc-live-frame-1")).toBeNull();
+    expect(screen.getByTestId("grpc-live-frame-2")).toHaveTextContent("+51 ms");
+    expect(commandMocks.getLiveGrpcFrame).not.toHaveBeenCalled();
+    expect(commandMocks.decodeSessionProtobuf).not.toHaveBeenCalled();
+  });
+
+  it("pins one frame and only decodes an unconfirmed preview on explicit request", async () => {
+    const summary = grpcSummary({ statusCode: 0 });
+    commandMocks.listLiveGrpcFrames.mockResolvedValue(liveSnapshot());
+    commandMocks.getLiveGrpcFrame.mockResolvedValueOnce({ hex: "0801" }).mockResolvedValueOnce({
+      hex: "0801",
+      preview: {
+        descriptorSetId: descriptor.id,
+        messageType: "demo.Response",
+        frame: dataFrame({ offset: 0, decoded: { text: "live-value" } }),
+        partial: true,
+      },
+    });
+    renderPane(summary, makeDetail(summary));
+
+    fireEvent.click(await screen.findByTestId("grpc-live-frame-2"));
+
+    expect(await screen.findByText(/00000005 +08 01/)).toBeInTheDocument();
+    expect(commandMocks.getLiveGrpcFrame).toHaveBeenCalledWith({
+      sessionId: summary.id,
+      sequence: 2,
+    });
+    expect(screen.getByText("View paused")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Preview Unconfirmed Candidate" }));
+    expect(await screen.findByText(/Unconfirmed preview \(view only\)/)).toBeInTheDocument();
+    expect(screen.getByTestId("grpc-live-detail")).toHaveTextContent("live-value");
+    expect(screen.getByTestId("grpc-live-detail")).toHaveTextContent("Partial result");
+    expect(commandMocks.getLiveGrpcFrame).toHaveBeenLastCalledWith({
+      sessionId: summary.id,
+      sequence: 2,
+      allowUnconfirmedPreview: true,
+    });
+    expect(commandMocks.decodeSessionProtobuf).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Resume Live" }));
+    expect(screen.queryByTestId("grpc-live-detail")).toBeNull();
+  });
+
+  it("reports expired frame bytes instead of rendering an empty message", async () => {
+    const summary = grpcSummary({ statusCode: 0 });
+    commandMocks.listLiveGrpcFrames.mockResolvedValue(liveSnapshot());
+    commandMocks.getLiveGrpcFrame.mockResolvedValueOnce(null);
+    renderPane(summary, makeDetail(summary));
+
+    fireEvent.click(await screen.findByTestId("grpc-live-frame-1"));
+
+    expect(await screen.findByText(/This frame has left the live buffer/)).toBeInTheDocument();
+    expect(screen.queryByText("The frame has an empty payload.")).toBeNull();
+  });
+
+  it("never polls the live gRPC buffer for pending bare Protobuf", async () => {
+    const summary = rawProtobufSummary({ statusCode: 0 });
+
+    renderPane(summary, makeDetail(summary));
+
+    expect(await screen.findByTestId("protobuf-incomplete")).toBeInTheDocument();
+    expect(commandMocks.listLiveGrpcFrames).not.toHaveBeenCalled();
   });
 
   it("requires an explicit type for bare Protobuf and never offers a guessed candidate preview", async () => {

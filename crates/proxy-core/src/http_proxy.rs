@@ -1,6 +1,8 @@
 use super::*;
 use crate::capture_budget::{log_capture_send_result, CaptureSendMode};
 use crate::connection::{ConnectionContext, ConnectionMode};
+use crate::grpc_live::{is_grpc, GrpcLiveSession};
+use crate::request_stream::{GrpcActivity, RequestBodyCaptureState};
 use crate::streaming::{
     ForwardedResponse, ResponseMode, StreamOutcome, StreamingBody, StreamingUpstreamResponse,
 };
@@ -14,6 +16,7 @@ use crate::{
     ParsedProxyRequest, ProxySessionDetail, ProxyTimingBreakdown, RequestRuntimeOutcome,
     UpstreamResponse,
 };
+use aiproxy_protobuf::Direction;
 use http_body_util::BodyExt;
 use std::future::Future;
 use std::pin::Pin;
@@ -424,7 +427,7 @@ async fn stage_read_buffered_request_body(
 /// Decide and perform the Stage 1 body read for `prepared`.
 ///
 /// For the streaming gate:
-/// - a declared `Content-Length` over the capture limit streams from the first
+/// - gRPC and a declared `Content-Length` over the limit stream from the first
 ///   byte (the client body itself still errors if it ends early);
 /// - any other body is prefetched up to the limit: bodies that fit stay on the
 ///   exact legacy buffered path, and only a body that crosses the limit
@@ -454,14 +457,11 @@ async fn stage_acquire_request_body(
     let limit = MAX_CAPTURED_BODY_BYTES;
 
     if mode.allows_streaming() && !is_ws_upgrade {
-        // Known large Content-Length: stream from the first byte, preserving
-        // the exact upstream length via the body's exact size hint.
-        if declared_content_length.is_some_and(|len| len > limit as u64) {
-            let streaming = StreamingRequestBody::from_start(
-                body,
-                declared_content_length,
-                crate::timeout_for(crate::TimeoutKind::ClientBodyRead),
-            );
+        // A client may wait for a reply to message one before sending
+        // message two. Prefetching until EOF would deadlock such an RPC.
+        let grpc = is_grpc(&request.headers);
+        if grpc || declared_content_length.is_some_and(|len| len > limit as u64) {
+            let streaming = StreamingRequestBody::from_start(body, declared_content_length, grpc);
             return Ok(Stage1Outcome::Streaming { request, streaming });
         }
 
@@ -1645,14 +1645,12 @@ async fn stage_process_upstream_response(
 }
 
 // ---------------------------------------------------------------------------
-// Stage 6 (streaming): SSE passthrough response
+// Stage 6 (streaming): SSE / gRPC passthrough response
 // ---------------------------------------------------------------------------
 
-/// Finish a response that the gate selected for SSE passthrough (P0-4).
+/// Finish a response that the gate selected for streaming.
 ///
-/// No response-stage rewrite, script, breakpoint or throttle runs on this
-/// path: the pre-forward gate only returns `Passthrough` when none of them
-/// matches the request. The handler returns the response head immediately and
+/// After header rules and throttle selection, the handler returns the head and
 /// hands the live body to hyper; a spawned task waits for the stream wrapper's
 /// completion signal and then emits the terminal session record with the
 /// captured prefix (up to `MAX_CAPTURED_BODY_BYTES`), total size, timing and
@@ -1664,8 +1662,10 @@ async fn stage_process_upstream_response(
 /// no longer be turned into a 502 before the first byte.
 #[allow(clippy::too_many_arguments)]
 async fn stage_process_streaming_response(
-    request: ParsedProxyRequest,
+    mut request: ParsedProxyRequest,
     stream: StreamingUpstreamResponse,
+    request_capture: Option<Arc<RequestBodyCaptureState>>,
+    grpc_session: Option<GrpcLiveSession>,
     ctx: &ConnectionContext,
     rule_snapshot: &crate::RuntimeRuleSnapshot,
     throttle_selection: &Option<crate::ThrottleRuntimeSelection>,
@@ -1694,6 +1694,17 @@ async fn stage_process_streaming_response(
         body,
         h1_lifetime,
     } = stream;
+
+    let grpc_response = is_grpc(&response_headers);
+    let grpc_activity = grpc_response.then(|| {
+        request_capture
+            .as_ref()
+            .and_then(|state| state.grpc_activity.clone())
+            .unwrap_or_else(GrpcActivity::new)
+    });
+    let grpc_tap = grpc_session
+        .as_ref()
+        .and_then(|session| session.tap(Direction::Response, &response_headers));
 
     tracing::debug!(
         event = "request_forwarded",
@@ -1743,6 +1754,9 @@ async fn stage_process_streaming_response(
                     manager.record_trace(&failure.trace);
                 }
                 throttle_traces.push(failure.trace);
+                if let Some(state) = &request_capture {
+                    state.apply_to_request(&mut request);
+                }
                 let message = "The response was dropped by the active throttle profile.";
                 let mut detail = build_session_detail(
                     &request,
@@ -1809,13 +1823,24 @@ async fn stage_process_streaming_response(
     } else {
         Some(declared_trailer_names.clone())
     };
+    let mut rewrite_traces = rewrite_traces;
+    let rewriter = if grpc_activity.is_some() {
+        // Only header actions are allowed for a streamed RPC. Finalize their
+        // traces here and keep the binary payload out of the SSE parser.
+        rewrite_traces.extend(rewriter.into_traces());
+        None
+    } else {
+        Some(rewriter)
+    };
     let (completion_tx, completion_rx) = tokio::sync::oneshot::channel::<StreamOutcome>();
     let body = StreamingBody::new_with_options(
         body,
         h1_lifetime,
         completion_tx,
         crate::streaming::StreamingBodyOptions {
-            rewriter: Some(rewriter),
+            grpc_activity,
+            grpc_tap,
+            rewriter,
             forward_trailers,
             trailer_allowlist,
             download_kbps: response_download_kbps,
@@ -1852,9 +1877,15 @@ async fn stage_process_streaming_response(
     let session_sender = ctx.session_sender.clone();
     let capture_budget = ctx.capture_budget.clone();
     let response_headers_for_session = response_headers;
-    let mut rewrite_traces = rewrite_traces;
     tokio::spawn(async move {
-        let Ok(outcome) = completion_rx.await else {
+        let outcome = completion_rx.await;
+        // The request may still have been uploading when the server sent
+        // the head. Snapshot the tee only once the RPC has ended.
+        if let Some(state) = &request_capture {
+            state.apply_to_request(&mut request);
+        }
+        drop(grpc_session);
+        let Ok(outcome) = outcome else {
             // The pump owns the only completion sender. If it disappears without
             // reporting an outcome (e.g. runtime shutdown or a panic), the
             // pending record admitted at stage 4 must not be left pending
@@ -1945,7 +1976,8 @@ async fn stage_process_streaming_response(
         // `response_read_ms` covers the whole stream duration (head arrival to
         // EOF/abort), matching the buffered path's body-read timing window.
         let upstream_response = UpstreamResponse {
-            body_truncated: outcome.body_truncated,
+            // Even a frame-aligned prefix is partial on reset or timeout.
+            body_truncated: outcome.body_truncated || (grpc_response && !outcome.completed),
             connect_ms,
             connection_reused,
             connection_wait_ms,
@@ -2143,6 +2175,15 @@ pub(crate) async fn handle_http_request(
         }
     };
 
+    // Bind the live view to the final request identity before publishing the
+    // pending session. No live body is stored in pending session records.
+    let grpc_session = if local_response.is_none() && !is_ws_upgrade {
+        ctx.grpc_live
+            .begin(&request.request_id, &request.headers, request.url.path())
+    } else {
+        None
+    };
+
     // --- Stage 4: Pending session + request throttle ---
     let mut cancellation_guard = match stage_send_pending_and_throttle(
         ctx,
@@ -2164,6 +2205,11 @@ pub(crate) async fn handle_http_request(
         }
         PendingThrottleOutcome::Proceed { guard } => guard,
     };
+    if let Some(state) = &streaming_state
+        && state.grpc_activity.is_some()
+    {
+        cancellation_guard.grpc_request_capture = Some(Arc::clone(state));
+    }
 
     // --- Stage 5a: WebSocket upgrade (after full request-stage pipeline) ---
     // Only enter WS relay if no local response was produced by rules.
@@ -2204,9 +2250,18 @@ pub(crate) async fn handle_http_request(
     // local_response is set — fall through to normal response handling below.
 
     // --- Stage 5b: Forward upstream ---
-    // P0-4: decide before forwarding whether the response stage may stream.
-    // Only when no response rewrite/script/breakpoint/throttle can apply does
-    // the upstream layer hand back a live SSE body instead of buffering it.
+    // Tee streamed requests as hyper consumes them. For a request that was
+    // buffered for rules, inspect only the final bytes sent upstream.
+    if let Some(mut tap) = grpc_session
+        .as_ref()
+        .and_then(|session| session.tap(Direction::Request, &request.headers))
+    {
+        if let Some(body) = &mut streaming_body {
+            body.set_grpc_tap(tap);
+        } else {
+            tap.push(&request.body);
+        }
+    }
     let response_mode = if local_response.is_some() {
         ResponseMode::BufferForMutation("local_response")
     } else {
@@ -2246,9 +2301,16 @@ pub(crate) async fn handle_http_request(
                 || client_failure
                     == Some(crate::request_stream::RequestBodyCaptureFailure::ClientBodyTimeout);
             if is_body_timeout {
+                let budget = streaming_state
+                    .as_ref()
+                    .and_then(|state| state.grpc_activity.as_ref())
+                    .map_or_else(
+                        || crate::timeout_for(crate::TimeoutKind::ClientBodyRead),
+                        |a| a.idle,
+                    );
                 let response_message = format!(
                     "Timed out after {}s while reading the request body.",
-                    crate::timeout_for(crate::TimeoutKind::ClientBodyRead).as_secs()
+                    budget.as_secs()
                 );
                 tracing::warn!(
                     event = "request_body_read_timeout",
@@ -2301,7 +2363,10 @@ pub(crate) async fn handle_http_request(
             upstream_response,
             cancellation_guard,
         } => {
-            if let Some(state) = streaming_state.as_ref() {
+            if let Some(state) = streaming_state.as_ref()
+                && !(state.grpc_activity.is_some()
+                    && matches!(&upstream_response, ForwardedResponse::Streaming(_)))
+            {
                 let completed = state.is_completed();
                 state.apply_to_request(&mut request);
                 if !completed {
@@ -2346,6 +2411,8 @@ pub(crate) async fn handle_http_request(
         ForwardedResponse::Streaming(streaming_response) => stage_process_streaming_response(
             request,
             streaming_response,
+            streaming_state,
+            grpc_session,
             ctx,
             &rule_snapshot,
             &throttle_selection,
@@ -3000,6 +3067,7 @@ async fn send_session(
 struct PendingRequestCancellationGuard {
     disarmed: bool,
     failure: crate::SessionFailure,
+    grpc_request_capture: Option<Arc<RequestBodyCaptureState>>,
     map_traces: Vec<crate::MapTrace>,
     request: ParsedProxyRequest,
     sender: mpsc::Sender<ProxySessionDetail>,
@@ -3019,6 +3087,7 @@ impl PendingRequestCancellationGuard {
     ) -> Self {
         Self {
             disarmed: false,
+            grpc_request_capture: None,
             failure: crate::SessionFailure::client(
                 "client_closed",
                 "The client disconnected or the request was cancelled before a response completed.",
@@ -3079,6 +3148,10 @@ impl Drop for PendingRequestCancellationGuard {
         // the response direction never arrived and stays unset here.
         if !self.request.body.is_empty()
             || (self.request.body_truncated && self.request.body_size_bytes > 0)
+            || self
+                .grpc_request_capture
+                .as_ref()
+                .is_some_and(|state| state.has_body_bytes())
         {
             detail.request_body_state = Some(crate::BodyCaptureState::Dropped);
         }
@@ -3126,6 +3199,7 @@ mod tests {
         let pool = Arc::new(crate::upstream_pool::UpstreamConnectionPool::new());
         ConnectionContext {
             mode,
+            grpc_live: Default::default(),
             client_addr: "127.0.0.1:0".parse().unwrap(),
             session_sender,
             capture_budget: None,
@@ -3144,6 +3218,130 @@ mod tests {
             tls_verify_hosts: Arc::from(Vec::<String>::new()),
             connection_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
         }
+    }
+
+    #[tokio::test]
+    async fn grpc_duplex_forwards_and_inspects_messages_before_client_half_close() {
+        use bytes::Bytes;
+        use futures_util::{StreamExt, TryStreamExt};
+        use http_body::Frame;
+        use http_body_util::StreamBody;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let root = aiproxy_tls_manager::RootCaPair::generate().unwrap();
+        let storage = Arc::new(aiproxy_tls_manager::CertStorage::new_in_temp_dir());
+        let config = root
+            .create_server_config_for_host(&storage, Some(vec![b"h2".to_vec()]), Some("127.0.0.1"))
+            .unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(config)
+                .accept(socket)
+                .await
+                .unwrap();
+            let echo = hyper::service::service_fn(
+                |req: hyper::Request<hyper::body::Incoming>| async move {
+                    assert_eq!(req.headers()[http::header::TE], "trailers");
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                    let frames = req
+                        .into_body()
+                        .into_data_stream()
+                        .map_ok(Frame::data)
+                        .chain(futures_util::stream::iter([Ok(Frame::trailers(trailers))]));
+                    hyper::Response::builder()
+                        .header(CONTENT_TYPE, "application/grpc")
+                        .body(StreamBody::new(frames))
+                },
+            );
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), echo)
+                .await;
+        });
+
+        let mut ctx = make_ctx(ConnectionMode::MitmHttps {
+            host: "127.0.0.1".to_owned(),
+            port,
+            tls_protocol: None,
+            tls_cipher_suite: None,
+            tls_ms: 0,
+            alpn_protocol: Some("h2".to_owned()),
+        });
+        let (tx, mut sessions) = mpsc::channel(2);
+        ctx.session_sender = tx;
+        let live = ctx.grpc_live.clone();
+        live.enable();
+        let (client, proxy) = tokio::io::duplex(65536);
+        let service = HttpProxyService { ctx: Arc::new(ctx) };
+        tokio::spawn(async move {
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(proxy), service)
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut sender, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+                    .await
+                    .unwrap();
+            tokio::spawn(conn);
+            let (input, rx) = mpsc::channel::<Bytes>(1);
+            let frames = futures_util::stream::unfold(rx, |mut rx| async move {
+                let data = rx.recv().await?;
+                Some((Ok::<_, std::convert::Infallible>(Frame::data(data)), rx))
+            });
+            let request = hyper::Request::builder()
+                .method("POST")
+                .uri(format!("https://127.0.0.1:{port}/test.Echo/Chat"))
+                .header(CONTENT_TYPE, "application/grpc+proto")
+                .body(StreamBody::new(Box::pin(frames)))
+                .unwrap();
+            let first = Bytes::from_static(b"\0\0\0\0\x02\x08\x01");
+            let second = Bytes::from_static(b"\0\0\0\0\x02\x08\x02");
+            input.send(first.clone()).await.unwrap();
+            let mut response = sender.send_request(request).await.unwrap().into_body();
+            let pending = sessions.recv().await.unwrap();
+            assert_eq!(pending.summary.status_code, 0);
+            assert_eq!(pending.summary.application_protocol, "grpc");
+
+            // Each message must be observable in both directions before
+            // the next request message is written or the client sends EOF.
+            let mut received = Vec::new();
+            for (n, expected) in [first, second].into_iter().enumerate() {
+                if n > 0 {
+                    input.send(expected.clone()).await.unwrap();
+                }
+                let start = received.len();
+                while received.len() - start < expected.len() {
+                    let frame = response.frame().await.unwrap().unwrap();
+                    received.extend_from_slice(&frame.into_data().unwrap());
+                }
+                assert_eq!(&received[start..], expected.as_ref());
+                let snapshot = live.snapshot(&pending.id).unwrap();
+                assert_eq!(snapshot.request_count, (n + 1) as u64);
+                assert_eq!(snapshot.response_count, (n + 1) as u64);
+            }
+            drop(input);
+            let tail = response.collect().await.unwrap();
+            assert_eq!(tail.trailers().unwrap()["grpc-status"], "0");
+            let terminal = sessions.recv().await.unwrap();
+            assert_eq!(pending.id, terminal.id);
+            assert!(terminal.failure.is_none());
+            assert_eq!(
+                terminal.request_body.unwrap().read_bytes().unwrap(),
+                received
+            );
+            assert_eq!(
+                terminal.response_body.unwrap().read_bytes().unwrap(),
+                received
+            );
+            assert!(live.snapshot(&terminal.id).is_none());
+        })
+        .await
+        .expect("RPC blocked waiting for the other half of the stream to close");
+        upstream.abort();
     }
 
     // -----------------------------------------------------------------------
@@ -3288,6 +3486,7 @@ mod tests {
         let (ws_sender, _) = mpsc::channel(1);
         let ctx = ConnectionContext {
             mode: ConnectionMode::PlainHttp,
+            grpc_live: Default::default(),
             client_addr: "127.0.0.1:0".parse().unwrap(),
             session_sender,
             capture_budget: None,

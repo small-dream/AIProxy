@@ -17,6 +17,7 @@ pub(crate) enum TimeoutKind {
     CaptureSend,
     PreTunnelWrite,
     ResponseBodyReadIdle,
+    GrpcIdle,
     WsUpstreamBodyReadIdle,
     UpstreamProxyDial,
     UpstreamPoolIdle,
@@ -65,6 +66,9 @@ impl TimeoutKind {
             // no progress tracking needed at this size.
             Self::PreTunnelWrite => Duration::from_secs(30),
             Self::ResponseBodyReadIdle => Duration::from_secs(30),
+            // A gRPC call may be one-way for extended periods. Only silence
+            // in *both* directions expires a live RPC.
+            Self::GrpcIdle => Duration::from_secs(10 * 60),
             Self::WsUpstreamBodyReadIdle => Duration::from_secs(10),
             Self::UpstreamProxyDial => Duration::from_secs(20),
             Self::UpstreamPoolIdle => Duration::from_secs(60),
@@ -91,6 +95,7 @@ impl TimeoutKind {
         static CAPTURE_SEND_MS: AtomicU64 = AtomicU64::new(0);
         static PRE_TUNNEL_WRITE_MS: AtomicU64 = AtomicU64::new(0);
         static RESPONSE_BODY_READ_IDLE_MS: AtomicU64 = AtomicU64::new(0);
+        static GRPC_IDLE_MS: AtomicU64 = AtomicU64::new(0);
         static WS_UPSTREAM_BODY_READ_IDLE_MS: AtomicU64 = AtomicU64::new(0);
         static UPSTREAM_PROXY_DIAL_MS: AtomicU64 = AtomicU64::new(0);
         static UPSTREAM_POOL_IDLE_MS: AtomicU64 = AtomicU64::new(0);
@@ -113,6 +118,7 @@ impl TimeoutKind {
             Self::CaptureSend => &CAPTURE_SEND_MS,
             Self::PreTunnelWrite => &PRE_TUNNEL_WRITE_MS,
             Self::ResponseBodyReadIdle => &RESPONSE_BODY_READ_IDLE_MS,
+            Self::GrpcIdle => &GRPC_IDLE_MS,
             Self::WsUpstreamBodyReadIdle => &WS_UPSTREAM_BODY_READ_IDLE_MS,
             Self::UpstreamProxyDial => &UPSTREAM_PROXY_DIAL_MS,
             Self::UpstreamPoolIdle => &UPSTREAM_POOL_IDLE_MS,
@@ -179,6 +185,7 @@ mod tests {
             TimeoutKind::CaptureSend,
             TimeoutKind::PreTunnelWrite,
             TimeoutKind::ResponseBodyReadIdle,
+            TimeoutKind::GrpcIdle,
             TimeoutKind::WsUpstreamBodyReadIdle,
             TimeoutKind::UpstreamProxyDial,
             TimeoutKind::UpstreamPoolIdle,
