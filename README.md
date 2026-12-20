@@ -17,7 +17,7 @@ AIProxy 是面向开发者的跨平台代理调试工具。基于 Tauri 2 + Rust
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#下载安装)
 [![MCP](https://img.shields.io/badge/MCP-Agent%20Ready-6f42c1)](#ai-agent-接入)
 [![Tauri](https://img.shields.io/badge/Tauri-2-orange)](https://tauri.app)
-[![Rust](https://img.shields.io/badge/Rust-2021-dea584)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/Rust-2024-dea584)](https://www.rust-lang.org)
 
 </div>
 
