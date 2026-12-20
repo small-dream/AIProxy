@@ -245,7 +245,7 @@ pub(crate) struct RewriteQueryPayload {
     pub(crate) value: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RewriteBodyPayload {
     pub(crate) content_type: String,
@@ -259,7 +259,7 @@ pub(crate) struct RewriteBodyPayload {
     pub(crate) require_all_existing: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RewriteBodyFieldPayload {
     pub(crate) operation: Option<String>,

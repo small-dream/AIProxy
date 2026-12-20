@@ -220,6 +220,7 @@ fn applies_breakpoint_response_status_edits() {
         response_headers: HeaderMap::new(),
         response_read_ms: 0,
         spooled_response_path: None,
+        trailers: None,
         status_code: StatusCode::OK,
         tls_ms: None,
         waiting_ms: 0,
@@ -259,6 +260,7 @@ fn applies_breakpoint_response_body_edits_as_plain_body() {
         response_headers: HeaderMap::new(),
         response_read_ms: 0,
         spooled_response_path: None,
+        trailers: None,
         status_code: StatusCode::OK,
         tls_ms: None,
         waiting_ms: 0,
@@ -847,6 +849,7 @@ fn applies_response_body_rewrite_as_plain_body() {
         response_headers: HeaderMap::new(),
         response_read_ms: 0,
         spooled_response_path: None,
+        trailers: None,
         status_code: StatusCode::OK,
         tls_ms: None,
         waiting_ms: 0,
@@ -937,6 +940,7 @@ fn m3_response_body_rewrite_noop_preserves_integrity_headers() {
         response_headers: HeaderMap::new(),
         response_read_ms: 0,
         spooled_response_path: None,
+        trailers: None,
         status_code: StatusCode::OK,
         tls_ms: None,
         waiting_ms: 0,
@@ -1379,6 +1383,7 @@ fn isolates_a_failing_response_rewrite_rule_and_continues_cascade() {
         response_headers: HeaderMap::new(),
         response_read_ms: 0,
         spooled_response_path: None,
+        trailers: None,
         status_code: StatusCode::OK,
         tls_ms: None,
         waiting_ms: 0,
@@ -1466,9 +1471,10 @@ fn rewrite_rule_skipped_for_target_mismatch_keeps_skipped_outcome() {
     assert!(request.body.is_empty());
 }
 
-// H4 regression companion: HTTP/2 body rewrite is unsupported → skipped outcome.
+// HTTP/2 body rewrite is supported: request body rules apply and mutate the
+// upstream body now that h2 is no longer skipped.
 #[test]
-fn rewrite_rule_body_rewrite_over_http2_is_skipped_not_success() {
+fn rewrite_rule_body_rewrite_over_http2_applies_request_and_response_bodies() {
     let manager = RewriteManager::new();
     manager.save_rule(RewriteRule {
         id: "rewrite-request-body-h2".to_string(),
@@ -1491,22 +1497,103 @@ fn rewrite_rule_body_rewrite_over_http2_is_skipped_not_success() {
             "text": "{\"rewritten\":true}"
         }),
     });
+    manager.save_rule(RewriteRule {
+        id: "rewrite-response-body-h2".to_string(),
+        enabled: true,
+        name: "Response body fields over h2".to_string(),
+        note: None,
+        priority: 10,
+        r#match: RewriteRuleMatch {
+            methods: vec!["POST".to_string()],
+            stage: "response".to_string(),
+            url_pattern: "example.com".to_string(),
+            match_type: None,
+        },
+        rewrite_type: "body".to_string(),
+        actions: None,
+        workspace_id: "default".to_string(),
+        payload: json!({
+            "contentType": "application/json",
+            "fields": [
+                { "operation": "set", "path": "$.showOffer", "value": "true", "valueType": "json" }
+            ],
+            "mode": "fields",
+            "target": "response",
+            "text": ""
+        }),
+    });
 
     let mut request = build_test_request("http://example.com/api/users");
     request.method = Method::POST;
     request.body = br#"{"original":true}"#.to_vec();
+    request.body_size_bytes = request.body.len();
+    request.request_headers.push(ProxyHeaderEntry {
+        name: "content-length".to_string(),
+        value: "17".to_string(),
+        is_pseudo: None,
+    });
+    request.headers = build_upstream_headers_from_entries(&request.request_headers).unwrap();
 
-    // is_http2 = true → body rewrite unsupported → skipped.
-    let traces =
-        apply_request_rewrite_rules(&Some(Arc::new(manager)), "default", &mut request, true)
-            .unwrap();
+    // is_http2 = true → request body rewrite applies.
+    let manager = Some(Arc::new(manager));
+    let traces = apply_request_rewrite_rules(&manager, "default", &mut request, true).unwrap();
 
     assert_eq!(traces.len(), 1);
     assert_eq!(
-        traces[0].outcome, "skipped",
-        "HTTP/2 body rewrite must be skipped, not success"
+        traces[0].outcome, "success",
+        "HTTP/2 request body rewrite must succeed"
     );
-    assert_eq!(request.body, br#"{"original":true}"#);
+    assert_eq!(request.body, br#"{"rewritten":true}"#);
+    assert_eq!(request.body_size_bytes, request.body.len());
+    assert!(
+        !request
+            .request_headers
+            .iter()
+            .any(|entry| entry.name.eq_ignore_ascii_case("content-length")),
+        "stale content-length must be removed after body rewrite"
+    );
+
+    let mut response = UpstreamResponse {
+        body_truncated: false,
+        connect_ms: 0,
+        dns_ms: 0,
+        connection_reused: None,
+        connection_wait_ms: None,
+        request_send_ms: None,
+        response_body: br#"{"showOffer":false}"#.to_vec(),
+        response_body_size_bytes: 20,
+        response_headers: HeaderMap::new(),
+        response_read_ms: 0,
+        spooled_response_path: None,
+        trailers: None,
+        status_code: StatusCode::OK,
+        tls_ms: None,
+        waiting_ms: 0,
+        via_upstream_proxy: None,
+    };
+    response
+        .response_headers
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    response
+        .response_headers
+        .insert("content-length", HeaderValue::from_static("20"));
+
+    let response_traces =
+        apply_response_rewrite_rules(&manager, "default", &request, &mut response, true).unwrap();
+
+    assert_eq!(response_traces.len(), 1);
+    assert_eq!(
+        response_traces[0].outcome, "success",
+        "HTTP/2 response body field rewrite must succeed"
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response.response_body).unwrap()["showOffer"],
+        json!(true)
+    );
+    assert!(
+        response.response_headers.get("content-length").is_none(),
+        "stale content-length must be removed after response body rewrite"
+    );
 }
 
 #[test]
@@ -1552,6 +1639,7 @@ fn applies_response_body_rewrite_to_json_array_fields() {
         response_headers: HeaderMap::new(),
         response_read_ms: 0,
         spooled_response_path: None,
+        trailers: None,
         status_code: StatusCode::OK,
         tls_ms: None,
         waiting_ms: 0,

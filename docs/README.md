@@ -27,6 +27,7 @@
 | --- | --- |
 | 优先服务哪些用户、解决哪些问题、如何验证产品价值 | [产品分析与发展方向](PRODUCT_STRATEGY.md) |
 | 2026 年 12 月至 2027 年 5 月每阶段交付什么、如何验收和取舍 | [半年路线图](NEXT_6_MONTH_ROADMAP.md) |
+| HTTP/2 改写、trailers 透传与 SSE 流式规则的实现范围与验收 | [HTTP/2 改写、Trailers 与 SSE 流式规则实现计划](HTTP2_STREAMING_TRAILERS_PLAN.md) |
 
 规划中的功能与指标需逐项验收。确认已交付范围时，查对应规范、实现、测试和[发布记录](releases/)。
 

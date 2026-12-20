@@ -244,45 +244,36 @@ impl SessionPatchService<'_> {
         if self.wait_expiry(target)?.is_none() {
             return Ok(wait.result(target, "expired", None));
         }
-        let (status, code, verification_status) = match trace
-            .map(|trace| trace.run.outcome.as_str())
-        {
-            Some("skipped") => (
-                "skipped",
-                if is_http2(&detail.summary.http_version) && !supports_response_body_rewrite(true) {
-                    "HTTP2_BODY_REWRITE_UNSUPPORTED"
-                } else {
-                    "REWRITE_SKIPPED"
-                },
-                "rule_failed",
-            ),
-            // A successful rule trace with no readable body cannot prove the
-            // values, so it is not a mismatch.
-            Some("success") if !document_available => (
-                "insufficient_evidence",
-                "RESPONSE_BODY_UNAVAILABLE",
-                "insufficient_evidence",
-            ),
-            Some("success") if all_equal => ("verified", "VERIFIED", "passed"),
-            Some("success") => (
-                "mismatch",
-                if any_available {
-                    "VALUE_MISMATCH"
-                } else {
-                    "RESPONSE_FIELD_UNAVAILABLE"
-                },
-                "assertion_failed",
-            ),
-            Some(_) => ("mismatch", "REWRITE_FAILED", "rule_failed"),
-            None if detail
-                .failure
-                .as_ref()
-                .is_some_and(|failure| failure.origin == "upstream") =>
-            {
-                ("mismatch", "UPSTREAM_FAILED", "upstream_failed")
-            }
-            None => ("mismatch", "RULE_NOT_MATCHED", "not_matched"),
-        };
+        let (status, code, verification_status) =
+            match trace.map(|trace| trace.run.outcome.as_str()) {
+                Some("skipped") => ("skipped", "REWRITE_SKIPPED", "rule_failed"),
+                // A successful rule trace with no readable body cannot prove the
+                // values, so it is not a mismatch.
+                Some("success") if !document_available => (
+                    "insufficient_evidence",
+                    "RESPONSE_BODY_UNAVAILABLE",
+                    "insufficient_evidence",
+                ),
+                Some("success") if all_equal => ("verified", "VERIFIED", "passed"),
+                Some("success") => (
+                    "mismatch",
+                    if any_available {
+                        "VALUE_MISMATCH"
+                    } else {
+                        "RESPONSE_FIELD_UNAVAILABLE"
+                    },
+                    "assertion_failed",
+                ),
+                Some(_) => ("mismatch", "REWRITE_FAILED", "rule_failed"),
+                None if detail
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.origin == "upstream") =>
+                {
+                    ("mismatch", "UPSTREAM_FAILED", "upstream_failed")
+                }
+                None => ("mismatch", "RULE_NOT_MATCHED", "not_matched"),
+            };
 
         let session_id = detail.id.clone();
         let matched = trace

@@ -32,7 +32,7 @@ const MAX_THROTTLE_TRANSFER_DELAY_MS: u64 = 60_000;
 /// exists to fix. 16 KiB keeps the per-chunk delay tiny at any sane rate (e.g.
 /// 16 KiB @ 1 KiB/s ≈ 128 ms) and matches a typical TLS record / TCP segment
 /// granularity, so the client observes a steady drip of bytes.
-const THROTTLE_CHUNK_BYTES: usize = 16 * 1024;
+pub(crate) const THROTTLE_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Convert the configured packet-loss **percentage** into the `0.0..=1.0`
 /// probability consumed by [`should_drop_for_packet_loss`].
@@ -61,7 +61,7 @@ fn should_drop_for_packet_loss(profile: &ThrottleProfileData) -> bool {
     rand::random::<f32>() < normalized
 }
 
-fn transfer_delay_ms(byte_count: usize, kbps: u32) -> u64 {
+pub(crate) fn transfer_delay_ms(byte_count: usize, kbps: u32) -> u64 {
     if byte_count == 0 || kbps == 0 {
         return 0;
     }
@@ -277,7 +277,7 @@ where
 }
 
 /// Per-sub-chunk sleep, in ms. Capped at `MAX_THROTTLE_TRANSFER_DELAY_MS`.
-fn chunk_delay_ms(chunk_bytes: usize, download_kbps: u32) -> u64 {
+pub(crate) fn chunk_delay_ms(chunk_bytes: usize, download_kbps: u32) -> u64 {
     let mut ms = transfer_delay_ms(chunk_bytes, download_kbps);
     if ms > MAX_THROTTLE_TRANSFER_DELAY_MS {
         ms = MAX_THROTTLE_TRANSFER_DELAY_MS;

@@ -80,6 +80,8 @@ Agent 可以分析会话中的断点命中与放行记录，但不能替你放�
 响应：Upstream/Local Response -> Response Rewrite -> Script(onResponse) -> Breakpoint -> Throttle -> Client
 ```
 
+响应阶段断点需要使用完整响应正文，因此命中响应阶段断点的 SSE 响应会等待上游结束后再暂停并可编辑；仅响应头/字段改写或响应弱网仍按流式处理。
+
 ## 模拟响应
 
 在请求阶段点 **模拟响应** 进入模拟模式，可配置：

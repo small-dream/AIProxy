@@ -104,7 +104,7 @@ Tabs appear dynamically based on the response type:
 | Preview | Inline preview for images and other media |
 | Messages | WebSocket message inspector (see the [WebSocket guide](./websocket-inspector.md)) |
 | Automation | Trace of matched [Rewrite](./rewrite-rules.md) / [script](./script-rules.md) / [throttle](./throttling.md) rules |
-| Trailers | HTTP trailers (when present) |
+| Trailers | HTTP response trailers such as `grpc-status` (when present). HTTP/2 forwards them directly; HTTP/1.1 forwards them only when the client sent `TE: trailers` and upstream declared `Trailer`, otherwise they remain capture-only. Illegal fields and stale integrity/signature fields after a body rewrite are removed |
 
 Timing expands into phases such as connection-pool wait, DNS, connection setup, TLS, send, wait, and download. When an established connection is reused, DNS / connect / TLS may show **Connection reused**. If another request is still dialing the same host, a separate **Connection wait** row accounts for the queue time instead of folding it into DNS or TCP.
 

@@ -135,7 +135,7 @@ AIProxy 是一款面向开发者、测试工程师与平台团队的跨平台代
 - 代理预设模板与项目级配置（当前通过 Settings 中的 Proxy Presets 管理基础配置，模板共享待后续版本）
 - WebSocket 消息查看、过滤与重发（当前已实现消息查看、搜索与活跃连接注入，WebSocket 脚本化仍为后续方向）
 - 导入导出 `HAR`、`cURL`、`Postman`
-- HTTP/2 会话捕获与展示已实现。TLS ALPN 协商 `h2` 后将 stream 映射为 Session，设置页可回退 HTTP/1.1。正文改写和响应尾部字段的转发限制见 §9.1
+- HTTP/2 会话捕获与展示已实现。TLS ALPN 协商 `h2` 后将 stream 映射为 Session，设置页可回退 HTTP/1.1。HTTP/2 与 HTTP/1.1 均支持正文改写，响应 trailers 会捕获并按下游协商透传，详见 §9.1
 - Protobuf 正文解码与 gRPC-Web 检查规划中，覆盖 descriptor set 导入、Raw / Hex / Decoded 视图、grpc-status 与尾部字段展示。Native gRPC 单次请求与响应的检查列为预览候选
 - Scenario Replay 场景回放规划中，从选中会话生成回放场景，支持环境变量、顺序执行、断言与失败定位
 - TypeScript 脚本化规则引擎（HTTP/HTTPS 请求与响应阶段，单文件脚本，严格沙箱，支持日志与数据提取）
@@ -261,7 +261,8 @@ flowchart LR
 - 支持显示代理状态、证书状态、系统代理状态
 - 支持 HTTP / HTTPS / WebSocket 捕获
 - 已支持 HTTP/2 捕获。TLS ALPN 协商 `h2` 后将 HTTP/2 stream 映射为 Session，Inspector 可展示伪头及已记录的尾部字段，HAR 导出记录实际 HTTP 版本。设置页可关闭 HTTP/2 回退 HTTP/1.1 排障
-- v0.14.0 的 [Rewrite](../crates/proxy-core/src/rules/rewrite.rs) 跳过 HTTP/2 响应体改写，[上游响应读取路径](../crates/proxy-core/src/upstream.rs)未将响应 trailers 转发给客户端。转发保真和有限范围的正文改写已列入[半年路线图](NEXT_6_MONTH_ROADMAP.md)
+- HTTP/2 与 HTTP/1.1 都支持请求/响应正文改写（含 JSON 字段改写）。上游响应 trailers 会捕获到会话；HTTP/2 直接透传，HTTP/1.1 仅在客户端 `TE: trailers` 且上游声明 `Trailer` 时透传，非法字段与正文改写后失效的完整性字段会被过滤
+- SSE 响应支持流式化的响应头改写、body 字段改写（按事件增量转换，单事件 1 MiB 上限）与响应弱网；压缩 SSE 命中字段改写时降级缓冲并按事件改写。响应脚本、响应断点与整段替换仍需完整正文并缓冲；逐事件查看 UI 与 gRPC-Web 正文 trailer frame 仍属后续范围
 - 支持上游（链式）代理：将抓包流量经由 HTTP CONNECT / HTTPS / SOCKS5 上游代理出网，适配「手机连 AIProxy 抓包、由本机规则代理负责实际出网」的场景；提供绕行列表与连通性测试，会话详情标注每条请求是直连还是经由上游代理
 - 支持逐域名的 SSL 代理策略（对标 Charles SSL Proxying Settings）：include / exclude 两级列表决定哪些域名解密，未解密的域名仍正常盲转发。每个列表带总开关、每条规则带独立开关，可随时在「只看某个域名」与「解密全部」之间切换而无需删除/重加规则。默认解密全部并预置一份已知使用证书绑定的域名排除表，使 TikTok、iCloud 等 App 在开启抓包时仍可正常使用
 - 支持发现被 Include 白名单挡在解密之外的域名 — `已实现`：开启 Include 总开关后，未命中启用规则的盲转发 CONNECT 会在 Sessions 左侧进入独立的 **Encrypted** 分组（按规范化 `host:port` 聚合），右侧 Overview 展示未解密原因、连接状态与双向流量，并可通过右键菜单将该域名加入 Include。该能力只覆盖 Include 未命中，Exclude、`sslBlindHosts` 与全局关闭 SSL 解密仍刻意排除在外。记录仅保留在本次应用运行期间，随会话清空一起清除

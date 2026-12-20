@@ -8,7 +8,7 @@ use std::io::{Cursor, Read, Write};
 
 use brotli::Decompressor;
 use criterion::{criterion_group, criterion_main, Criterion};
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 

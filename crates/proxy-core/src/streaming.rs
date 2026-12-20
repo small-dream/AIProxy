@@ -35,6 +35,7 @@
 
 use crate::*;
 use bytes::Bytes;
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -48,16 +49,25 @@ use tokio::sync::{mpsc, oneshot};
 /// diagnosable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResponseMode {
-    /// Buffer the complete body: a response-stage rewrite / script /
-    /// breakpoint / throttle (or a HEAD request) may need it.
+    /// Buffer the complete body: a response-stage script / breakpoint /
+    /// whole-body rewrite (or a HEAD request) may need it.
     BufferForMutation(&'static str),
-    /// No response-stage transformation applies; SSE responses may stream.
+    /// SSE responses may stream; response header rewrites and response-stage
+    /// throttling still apply, but the response body itself is not rewritten.
     Passthrough,
+    /// SSE responses may stream while matching response-body field rewrites
+    /// transform each event incrementally (and response headers are
+    /// pre-cleaned before the head is sent).
+    StreamingBodyRewrite,
 }
 
 impl ResponseMode {
-    pub(crate) fn is_passthrough(self) -> bool {
-        matches!(self, Self::Passthrough)
+    pub(crate) fn allows_streaming(self) -> bool {
+        matches!(self, Self::Passthrough | Self::StreamingBodyRewrite)
+    }
+
+    pub(crate) fn has_body_rewrite(self) -> bool {
+        matches!(self, Self::StreamingBodyRewrite)
     }
 }
 
@@ -91,9 +101,6 @@ pub(crate) fn response_mode_for_request(
     if request.method == http::Method::HEAD {
         return ResponseMode::BufferForMutation("head_request");
     }
-    if response_rewrite_matches(rule_snapshot, workspace_id, request) {
-        return ResponseMode::BufferForMutation("response_rewrite_rule");
-    }
     if response_script_matches(script_manager, workspace_id, request) {
         return ResponseMode::BufferForMutation("response_script_rule");
     }
@@ -106,49 +113,18 @@ pub(crate) fn response_mode_for_request(
     {
         return ResponseMode::BufferForMutation("response_breakpoint_rule");
     }
-    if let Some(selection) = throttle_selection
-        && throttle_selection_matches_stage(selection, "response")
-    {
-        return ResponseMode::BufferForMutation("response_throttle");
+    // Response-stage throttle is stream-safe: latency/packet loss are handled
+    // before the head is sent and bandwidth shaping wraps the live body.
+    let _ = throttle_selection;
+    match crate::streaming_response_rewrite_kind(rule_snapshot, workspace_id, request) {
+        crate::StreamingRewriteKind::RequiresFullBody => {
+            ResponseMode::BufferForMutation("response_rewrite_rule")
+        }
+        crate::StreamingRewriteKind::BodyFields => ResponseMode::StreamingBodyRewrite,
+        crate::StreamingRewriteKind::HeaderOnly | crate::StreamingRewriteKind::None => {
+            ResponseMode::Passthrough
+        }
     }
-    ResponseMode::Passthrough
-}
-
-/// Mirrors `rules::active_rewrite_rules_for_snapshot(..., "response", ...)`
-/// (which is private to the rules module) using only pub(crate) helpers.
-fn response_rewrite_matches(
-    snapshot: &RuntimeRuleSnapshot,
-    workspace_id: &str,
-    request: &ParsedProxyRequest,
-) -> bool {
-    let now = chrono::Utc::now();
-    snapshot.rewrite.iter().any(|compiled| {
-        let rule = &compiled.rule;
-        rule.enabled
-            && compiled.expires_at.is_none_or(|deadline| deadline > now)
-            && rule.workspace_id == workspace_id
-            && rule_stage_matches(&rule.r#match.stage, "response")
-            && method_matches(&rule.r#match.methods, &request.method)
-            && compiled
-                .host_lock
-                .as_deref()
-                .is_none_or(|locked| locked.eq_ignore_ascii_case(&request.host))
-            && match rule.r#match.match_type.as_deref() {
-                Some("regex") => compiled
-                    .compiled_match
-                    .as_ref()
-                    .is_some_and(|regex| regex.is_match(request.url.as_str())),
-                Some(SESSION_REWRITE_MATCH_TYPE) => compiled
-                    .session_url
-                    .as_ref()
-                    .is_some_and(|expected| session_rewrite_url_matches(expected, &request.url)),
-                _ => pattern_matches(
-                    &rule.r#match.url_pattern,
-                    request.url.as_str(),
-                    rule.r#match.match_type.as_deref(),
-                ),
-            }
-    })
 }
 
 /// Mirrors `rules::active_script_rules_for_stage(..., "response", ...)`.
@@ -216,9 +192,23 @@ pub(crate) fn should_stream_response(
     response: &hyper::Response<hyper::body::Incoming>,
     request_method: &http::Method,
     mode: ResponseMode,
+    request_id: &str,
 ) -> bool {
-    mode.is_passthrough()
-        && is_streamable_sse_response(request_method, response.status(), response.headers())
+    if !mode.allows_streaming()
+        || !is_streamable_sse_response(request_method, response.status(), response.headers())
+    {
+        return false;
+    }
+    if mode.has_body_rewrite() && crate::has_non_identity_content_encoding(response.headers()) {
+        tracing::info!(
+            event = "response_streaming_skipped",
+            request_id = %request_id,
+            reason = "compressed_sse_body_rewrite",
+            "response_streaming_skipped"
+        );
+        return false;
+    }
+    true
 }
 
 /// Upstream SSE response whose body has not been read yet.
@@ -256,8 +246,46 @@ pub(crate) struct StreamOutcome {
     pub(crate) completed: bool,
     /// Body-read error (upstream reset / idle timeout), when one occurred.
     pub(crate) error: Option<String>,
-    /// Trailers received before EOF, if any (also forwarded downstream).
-    pub(crate) trailers: Option<Vec<ProxyHeaderEntry>>,
+    /// Sanitized trailers received before EOF, kept as raw HeaderMap values
+    /// (captured for the session; forwarded downstream only when the client
+    /// supports them).
+    pub(crate) trailers: Option<HeaderMap>,
+    /// Response-stage rewrite traces finalized when the stream ends/aborts.
+    pub(crate) rewrite_traces: Vec<RewriteTrace>,
+    /// `true` when an SSE event exceeded the rewrite buffer limit and parsing
+    /// stopped (remaining bytes were passed through unchanged).
+    pub(crate) sse_event_size_exceeded: bool,
+}
+
+/// Options for a streamed response body.
+pub(crate) struct StreamingBodyOptions {
+    /// Optional incremental SSE response rewriter (header rewrites already
+    /// applied by the caller; body field rewrites run per event here).
+    pub(crate) rewriter: Option<StreamingResponseRewrite>,
+    /// Whether upstream trailers may be forwarded on the wire (HTTP/2 always;
+    /// HTTP/1.1 only when the client negotiated `TE: trailers` and the
+    /// upstream declared the trailer names).
+    pub(crate) forward_trailers: bool,
+    /// HTTP/1.1 only: trailer names allowed by the response's `Trailer`
+    /// declaration (hyper refuses to emit undeclared trailers on h1).
+    pub(crate) trailer_allowlist: Option<Vec<String>>,
+    /// Download pacing rate in kbps applied inside the pump (0 = no shaping).
+    /// Pacing sleeps are intentionally separate from the downstream stall
+    /// timeout so a slow-but-reading client is never marked stalled.
+    pub(crate) download_kbps: u32,
+    pub(crate) request_id: String,
+}
+
+impl Default for StreamingBodyOptions {
+    fn default() -> Self {
+        Self {
+            rewriter: None,
+            forward_trailers: true,
+            trailer_allowlist: None,
+            download_kbps: 0,
+            request_id: String::new(),
+        }
+    }
 }
 
 /// Frames buffered between the independent upstream pump and the client body.
@@ -291,22 +319,62 @@ pub(crate) struct StreamingBody {
 }
 
 impl StreamingBody {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         body: hyper::body::Incoming,
         h1_lifetime: Option<crate::upstream::H1StreamLifetime>,
         completion: oneshot::Sender<StreamOutcome>,
     ) -> Self {
         let idle_ceiling = crate::timeout_for(crate::TimeoutKind::ResponseBodyReadIdle);
-        Self::new_with_idle_ceiling(body, h1_lifetime, completion, idle_ceiling)
+        Self::new_with_options_and_idle_ceiling(
+            body,
+            h1_lifetime,
+            completion,
+            StreamingBodyOptions::default(),
+            idle_ceiling,
+        )
+    }
+
+    pub(crate) fn new_with_options(
+        body: hyper::body::Incoming,
+        h1_lifetime: Option<crate::upstream::H1StreamLifetime>,
+        completion: oneshot::Sender<StreamOutcome>,
+        options: StreamingBodyOptions,
+    ) -> Self {
+        let idle_ceiling = crate::timeout_for(crate::TimeoutKind::ResponseBodyReadIdle);
+        Self::new_with_options_and_idle_ceiling(
+            body,
+            h1_lifetime,
+            completion,
+            options,
+            idle_ceiling,
+        )
     }
 
     /// Explicit-ceiling constructor: lets tests exercise the mid-stream idle
     /// timeout deterministically without mutating the process-global timeout
     /// override slots (which other parallel tests also arm).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_with_idle_ceiling(
         body: hyper::body::Incoming,
         h1_lifetime: Option<crate::upstream::H1StreamLifetime>,
         completion: oneshot::Sender<StreamOutcome>,
+        idle_ceiling: Duration,
+    ) -> Self {
+        Self::new_with_options_and_idle_ceiling(
+            body,
+            h1_lifetime,
+            completion,
+            StreamingBodyOptions::default(),
+            idle_ceiling,
+        )
+    }
+
+    pub(crate) fn new_with_options_and_idle_ceiling(
+        body: hyper::body::Incoming,
+        h1_lifetime: Option<crate::upstream::H1StreamLifetime>,
+        completion: oneshot::Sender<StreamOutcome>,
+        options: StreamingBodyOptions,
         idle_ceiling: Duration,
     ) -> Self {
         let (tx, receiver) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
@@ -318,6 +386,7 @@ impl StreamingBody {
             Some(completion),
             idle_ceiling,
             Arc::clone(&fatal_error),
+            options,
         ));
         Self {
             receiver,
@@ -399,8 +468,9 @@ fn finish_stream_pump(
     capture: &mut Vec<u8>,
     body_size_bytes: usize,
     body_truncated: bool,
-    trailers: &mut Option<Vec<ProxyHeaderEntry>>,
+    trailers: &mut Option<HeaderMap>,
     fatal_error: &Arc<Mutex<Option<String>>>,
+    rewriter: &mut Option<StreamingResponseRewrite>,
     completed: bool,
     error: Option<String>,
 ) {
@@ -419,6 +489,13 @@ fn finish_stream_pump(
             drop(lifetime);
         }
     }
+    let (rewrite_traces, sse_event_size_exceeded) = match rewriter.take() {
+        Some(rewriter) => {
+            let exceeded = rewriter.size_exceeded();
+            (rewriter.into_traces(), exceeded)
+        }
+        None => (Vec::new(), false),
+    };
     if let Some(tx) = completion.take() {
         let _ = tx.send(StreamOutcome {
             body: std::mem::take(capture),
@@ -427,12 +504,53 @@ fn finish_stream_pump(
             completed: clean,
             error,
             trailers: trailers.take(),
+            rewrite_traces,
+            sse_event_size_exceeded,
         });
+    }
+}
+
+fn combine_stream_outputs(outputs: Vec<Bytes>) -> Bytes {
+    if outputs.is_empty() {
+        return Bytes::new();
+    }
+    if outputs.len() == 1 {
+        return outputs.into_iter().next().unwrap_or_default();
+    }
+    let mut buffer = Vec::new();
+    for output in outputs {
+        buffer.extend_from_slice(&output);
+    }
+    Bytes::from(buffer)
+}
+
+enum PendingOutput {
+    Data(Bytes),
+    Trailers(HeaderMap),
+}
+
+fn enqueue_paced_data(queue: &mut VecDeque<PendingOutput>, data: Bytes, download_kbps: u32) {
+    if data.is_empty() {
+        return;
+    }
+    if download_kbps == 0 {
+        queue.push_back(PendingOutput::Data(data));
+        return;
+    }
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let len = (data.len() - offset).min(crate::THROTTLE_CHUNK_BYTES);
+        queue.push_back(PendingOutput::Data(data.slice(offset..offset + len)));
+        offset += len;
     }
 }
 
 /// Owns the upstream connection and reads it independently of downstream
 /// polling. See [`StreamingBody`] for the timeout/cancellation contract.
+///
+/// Download throttling is paced here rather than by wrapping the client body:
+/// the pace sleep is not governed by the downstream-stall idle timeout, so a
+/// slow rate cannot falsely terminate a client that is still reading.
 async fn pump_stream(
     mut inner: hyper::body::Incoming,
     mut h1_lifetime: Option<crate::upstream::H1StreamLifetime>,
@@ -440,18 +558,44 @@ async fn pump_stream(
     mut completion: Option<oneshot::Sender<StreamOutcome>>,
     idle_ceiling: Duration,
     fatal_error: Arc<Mutex<Option<String>>>,
+    options: StreamingBodyOptions,
 ) {
     use http_body_util::BodyExt;
 
+    let mut rewriter = options.rewriter;
+    let forward_trailers = options.forward_trailers;
+    let trailer_allowlist = options.trailer_allowlist;
+    let download_kbps = options.download_kbps;
+    let request_id = options.request_id;
     let mut capture: Vec<u8> = Vec::new();
     let mut body_size_bytes = 0usize;
     let mut body_truncated = false;
-    let mut trailers: Option<Vec<ProxyHeaderEntry>> = None;
+    let mut trailers: Option<HeaderMap> = None;
+    let mut pending_output: VecDeque<PendingOutput> = VecDeque::new();
+    let mut pending_input: Bytes = Bytes::new();
+    let mut upstream_done = false;
+    let mut logged_output_size_exceeded = false;
     let mut timeout_at = Box::pin(tokio::time::sleep_until(
         tokio::time::Instant::now() + idle_ceiling,
     ));
 
     loop {
+        if upstream_done && pending_output.is_empty() {
+            finish_stream_pump(
+                &mut h1_lifetime,
+                &mut completion,
+                &mut capture,
+                body_size_bytes,
+                body_truncated,
+                &mut trailers,
+                &fatal_error,
+                &mut rewriter,
+                true,
+                None,
+            );
+            return;
+        }
+
         // Reserve downstream capacity first. If the client stops reading and
         // the bounded channel fills, this wait is bounded by the idle ceiling
         // and does not depend on hyper polling the client body.
@@ -470,6 +614,7 @@ async fn pump_stream(
                     body_truncated,
                     &mut trailers,
                     &fatal_error,
+                    &mut rewriter,
                     false,
                     Some(message),
                 );
@@ -484,6 +629,7 @@ async fn pump_stream(
                     body_truncated,
                     &mut trailers,
                     &fatal_error,
+                    &mut rewriter,
                     false,
                     None,
                 );
@@ -500,6 +646,7 @@ async fn pump_stream(
                         body_truncated,
                         &mut trailers,
                         &fatal_error,
+                        &mut rewriter,
                         false,
                         None,
                     );
@@ -508,6 +655,89 @@ async fn pump_stream(
             },
         };
 
+        // Deliver queued output (parser tail / throttled chunks / trailers)
+        // before polling the upstream again. This keeps frame order strict:
+        // parser tail DATA is always queued before trailer HEADERS/frames.
+        if let Some(item) = pending_output.pop_front() {
+            match item {
+                PendingOutput::Data(chunk) => {
+                    if download_kbps > 0 {
+                        let delay_ms = crate::chunk_delay_ms(chunk.len(), download_kbps);
+                        if delay_ms > 0 {
+                            let mut sleep =
+                                Box::pin(tokio::time::sleep(Duration::from_millis(delay_ms)));
+                            let client_closed = tokio::select! {
+                                _ = tx.closed() => true,
+                                _ = sleep.as_mut() => false,
+                            };
+                            if client_closed {
+                                drop(permit);
+                                finish_stream_pump(
+                                    &mut h1_lifetime,
+                                    &mut completion,
+                                    &mut capture,
+                                    body_size_bytes,
+                                    body_truncated,
+                                    &mut trailers,
+                                    &fatal_error,
+                                    &mut rewriter,
+                                    false,
+                                    None,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    capture_stream_data(
+                        &mut capture,
+                        &mut body_size_bytes,
+                        &mut body_truncated,
+                        &chunk,
+                    );
+                    let _ = permit.send(http_body::Frame::data(chunk));
+                    timeout_at
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + idle_ceiling);
+                    continue;
+                }
+                PendingOutput::Trailers(map) => {
+                    let _ = permit.send(http_body::Frame::trailers(map));
+                    timeout_at
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + idle_ceiling);
+                    continue;
+                }
+            }
+        }
+
+        // Parse/transform only one output at a time, after downstream capacity
+        // has been reserved. This gives transformed SSE output real
+        // backpressure instead of materializing a whole upstream frame's
+        // expanded events in memory first.
+        if !pending_input.is_empty() {
+            let outputs = match rewriter.as_mut() {
+                Some(rewriter) => {
+                    let outputs = rewriter.transform_partial(&mut pending_input);
+                    if rewriter.output_size_exceeded() && !logged_output_size_exceeded {
+                        logged_output_size_exceeded = true;
+                        tracing::warn!(
+                            event = "sse_rewrite_output_exceeded",
+                            request_id = %request_id,
+                            max_bytes = crate::MAX_SSE_REWRITE_OUTPUT_BYTES,
+                            "rewritten SSE event exceeded the output limit and was passed through unchanged"
+                        );
+                    }
+                    outputs
+                }
+                None => Vec::new(),
+            };
+            for output in outputs {
+                enqueue_paced_data(&mut pending_output, output, download_kbps);
+            }
+            drop(permit);
+            continue;
+        }
+
         let frame_result = tokio::select! {
             biased;
             _ = timeout_at.as_mut() => {
@@ -515,9 +745,6 @@ async fn pump_stream(
                     "response body idle timed out after {}s",
                     idle_ceiling.as_secs()
                 );
-                // The fatal error is delivered through the shared slot when
-                // the client body is next polled; never block the pump on a
-                // full downstream channel to deliver it.
                 drop(permit);
                 finish_stream_pump(
                     &mut h1_lifetime,
@@ -527,6 +754,7 @@ async fn pump_stream(
                     body_truncated,
                     &mut trailers,
                     &fatal_error,
+                    &mut rewriter,
                     false,
                     Some(message),
                 );
@@ -542,6 +770,7 @@ async fn pump_stream(
                     body_truncated,
                     &mut trailers,
                     &fatal_error,
+                    &mut rewriter,
                     false,
                     None,
                 );
@@ -552,43 +781,121 @@ async fn pump_stream(
 
         match frame_result {
             Some(Ok(frame)) => {
-                // Any upstream progress (and the successful delivery to the
-                // client-side channel below) resets the idle ceiling.
                 timeout_at
                     .as_mut()
                     .reset(tokio::time::Instant::now() + idle_ceiling);
                 match frame.into_data() {
                     Ok(data) => {
-                        capture_stream_data(
-                            &mut capture,
-                            &mut body_size_bytes,
-                            &mut body_truncated,
-                            &data,
-                        );
-                        // `OwnedPermit::send` is synchronous. If the receiver
-                        // closed concurrently the next loop iteration detects
-                        // it through `tx.closed()` / `reserve_owned` and
-                        // records a client disconnect.
-                        let _ = permit.send(http_body::Frame::data(data));
+                        if rewriter.is_some() {
+                            // Transform incrementally in the next loop iteration
+                            // with downstream capacity already reserved.
+                            pending_input = data;
+                            drop(permit);
+                            continue;
+                        }
+                        if data.is_empty() {
+                            drop(permit);
+                            continue;
+                        }
+                        if download_kbps == 0 {
+                            capture_stream_data(
+                                &mut capture,
+                                &mut body_size_bytes,
+                                &mut body_truncated,
+                                &data,
+                            );
+                            let _ = permit.send(http_body::Frame::data(data));
+                        } else {
+                            enqueue_paced_data(&mut pending_output, data, download_kbps);
+                            drop(permit);
+                        }
                     }
                     Err(frame) => match frame.into_trailers() {
                         Ok(trailers_frame) => {
-                            let names = trailers_frame
-                                .keys()
-                                .map(|name| name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            tracing::debug!(
-                                trailer_count = trailers_frame.len(),
-                                trailer_names = %names,
-                                event = "upstream_response_trailers_forwarded",
-                                "forwarding streamed response trailers to the client"
-                            );
-                            trailers = Some(build_header_entries_from_map(&trailers_frame));
-                            let _ = permit.send(http_body::Frame::trailers(trailers_frame));
+                            // Flush any parser tail BEFORE queuing trailers so
+                            // DATA cannot be sent after trailers (which ends the
+                            // stream on HTTP/2).
+                            let tail = match rewriter.as_mut() {
+                                Some(rewriter) => combine_stream_outputs(rewriter.finish()),
+                                None => Bytes::new(),
+                            };
+                            let strip_integrity = rewriter
+                                .as_ref()
+                                .is_some_and(|rewriter| rewriter.body_changed());
+                            if !tail.is_empty() {
+                                enqueue_paced_data(&mut pending_output, tail, download_kbps);
+                            }
+                            let (captured, _entries, removed) =
+                                sanitize_trailer_headers(&trailers_frame, strip_integrity);
+                            if !removed.is_empty() {
+                                tracing::debug!(
+                                    request_id = %request_id,
+                                    removed = %removed.join(", "),
+                                    body_changed = strip_integrity,
+                                    event = "response_trailers_invalid_removed",
+                                    "streamed response trailers removed by sanitization"
+                                );
+                            }
+                            if captured.is_empty() {
+                                drop(permit);
+                                continue;
+                            }
+                            // Session capture always keeps every legal captured
+                            // trailer, independent of what the downstream wire
+                            // negotiation allows.
+                            trailers = Some(captured.clone());
+                            if forward_trailers {
+                                let mut forwarded = captured;
+                                let mut undeclared = Vec::new();
+                                if let Some(allowlist) = trailer_allowlist.as_deref() {
+                                    let before: Vec<String> = forwarded
+                                        .keys()
+                                        .map(|name| name.as_str().to_string())
+                                        .collect();
+                                    forwarded.retain(|name, _| {
+                                        allowlist.iter().any(|allowed| {
+                                            allowed.eq_ignore_ascii_case(name.as_str())
+                                        })
+                                    });
+                                    for name in before {
+                                        if !forwarded.contains_key(name.as_str()) {
+                                            undeclared.push(name);
+                                        }
+                                    }
+                                }
+                                if !undeclared.is_empty() {
+                                    tracing::debug!(
+                                        request_id = %request_id,
+                                        undeclared = %undeclared.join(", "),
+                                        event = "response_trailers_undeclared_not_forwarded",
+                                        "HTTP/1.1 Trailer declaration excluded captured trailers from the wire"
+                                    );
+                                }
+                                if !forwarded.is_empty() {
+                                    let names = forwarded
+                                        .keys()
+                                        .map(|name| name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    tracing::debug!(
+                                        request_id = %request_id,
+                                        trailer_count = forwarded.len(),
+                                        trailer_names = %names,
+                                        event = "upstream_response_trailers_forwarded",
+                                        "forwarding streamed response trailers to the client"
+                                    );
+                                    pending_output.push_back(PendingOutput::Trailers(forwarded));
+                                }
+                            } else {
+                                tracing::debug!(
+                                    request_id = %request_id,
+                                    trailer_count = captured.len(),
+                                    event = "trailers_dropped_client_unsupported",
+                                    "client did not negotiate HTTP/1.1 trailers; dropping streamed response trailers on the wire"
+                                );
+                            }
+                            drop(permit);
                         }
-                        // An unrecognised frame kind carries nothing we can
-                        // forward; drop the reserved slot and continue.
                         Err(_) => drop(permit),
                     },
                 }
@@ -604,25 +911,22 @@ async fn pump_stream(
                     body_truncated,
                     &mut trailers,
                     &fatal_error,
+                    &mut rewriter,
                     false,
                     Some(message),
                 );
                 return;
             }
             None => {
+                upstream_done = true;
+                let tail = match rewriter.as_mut() {
+                    Some(rewriter) => combine_stream_outputs(rewriter.finish()),
+                    None => Bytes::new(),
+                };
+                if !tail.is_empty() {
+                    enqueue_paced_data(&mut pending_output, tail, download_kbps);
+                }
                 drop(permit);
-                finish_stream_pump(
-                    &mut h1_lifetime,
-                    &mut completion,
-                    &mut capture,
-                    body_size_bytes,
-                    body_truncated,
-                    &mut trailers,
-                    &fatal_error,
-                    true,
-                    None,
-                );
-                return;
             }
         }
     }
@@ -643,6 +947,18 @@ mod unit_tests {
 
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         assert!(!is_event_stream_content_type(&headers));
+    }
+
+    #[test]
+    fn non_identity_content_encoding_blocks_streaming_body_rewrite() {
+        let mut headers = HeaderMap::new();
+        assert!(!crate::has_non_identity_content_encoding(&headers));
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        assert!(!crate::has_non_identity_content_encoding(&headers));
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip, identity"));
+        assert!(crate::has_non_identity_content_encoding(&headers));
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("br"));
+        assert!(crate::has_non_identity_content_encoding(&headers));
     }
 
     #[test]

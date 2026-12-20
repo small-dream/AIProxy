@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use brotli::Decompressor;
 use chrono::{DateTime, Utc};
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use http::header::{
     CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING,
 };
@@ -195,19 +195,23 @@ pub(crate) use http_io::{
     build_body_reference, build_cookie_entries, build_header_entries_from_httparse_headers,
     build_header_entries_from_map, build_pending_session_detail, build_query_params,
     build_raw_http_head, build_request_path, build_session_detail, build_session_summary,
-    build_upstream_headers, build_upstream_headers_from_entries, find_header_end,
-    hop_by_hop_strip_set, is_pseudo_header_name, map_io_error, resolve_target_url,
-    should_skip_request_header, should_strip_hop_by_hop, write_plain_text_response,
-    OwnedPrefixedStream, SessionSummaryInput,
+    build_upstream_headers, build_upstream_headers_from_entries, client_accepts_trailers,
+    content_encoding_chain, declared_trailer_names, find_header_end,
+    has_non_identity_content_encoding, hop_by_hop_strip_set, is_pseudo_header_name, map_io_error,
+    resolve_target_url, sanitize_trailer_headers, should_skip_request_header,
+    should_strip_hop_by_hop, write_plain_text_response, OwnedPrefixedStream, SessionSummaryInput,
 };
 pub(crate) use http_proxy::HttpProxyService;
 pub(crate) use rules::{
     apply_request_runtime_rules_with_snapshot, apply_request_script_rules, apply_request_throttle,
     apply_response_rewrite_rules_with_snapshot, apply_response_script_rules, capture_rule_snapshot,
-    evaluate_response_throttle, method_matches, pattern_matches, request_map_rule_matches,
-    request_rewrite_rules_match, request_script_rules_match, resolve_dns_override,
-    response_script_rules_match, rule_stage_matches, throttle_response_body,
-    throttle_selection_for_request, throttle_selection_matches_stage, RequestRuntimeOutcome,
-    RuntimeRuleSnapshot, ThrottleRuntimeSelection,
+    chunk_delay_ms, evaluate_response_throttle, method_matches, pattern_matches,
+    request_map_rule_matches, request_rewrite_rules_match, request_script_rules_match,
+    resolve_dns_override, response_script_rules_match, rule_stage_matches,
+    streaming_response_rewrite_kind, strip_streaming_body_rewrite_headers, throttle_response_body,
+    throttle_selection_for_request, throttle_selection_matches_stage, transfer_delay_ms,
+    RequestRuntimeOutcome, RuntimeRuleSnapshot, StreamingResponseRewrite, StreamingRewriteKind,
+    ThrottleRuntimeSelection, MAX_SSE_EVENT_BYTES, MAX_SSE_REWRITE_OUTPUT_BYTES,
+    THROTTLE_CHUNK_BYTES,
 };
 pub(crate) use types::{ParsedProxyRequest, UpstreamResponse};

@@ -66,6 +66,33 @@ impl<S> OwnedPrefixedStream<S> {
 
 // ---------------------------------------------------------------------------
 
+/// Parse every `Content-Encoding` header value into one ordered encoding chain
+/// (joined with commas, identity removed). Both the streaming gate and the
+/// buffered rewrite/decode path must use this so split header lines and a
+/// single comma-separated line are treated identically.
+pub(crate) fn content_encoding_chain(headers: &HeaderMap) -> Option<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for value in headers.get_all(CONTENT_ENCODING).iter() {
+        let Ok(text) = value.to_str() else { continue };
+        for token in text.split(',') {
+            let token = token.trim().to_ascii_lowercase();
+            if token.is_empty() || token == "identity" {
+                continue;
+            }
+            tokens.push(token);
+        }
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(","))
+    }
+}
+
+pub(crate) fn has_non_identity_content_encoding(headers: &HeaderMap) -> bool {
+    content_encoding_chain(headers).is_some()
+}
+
 pub(crate) fn resolve_target_url(
     raw_target: &str,
     headers: &[httparse::Header<'_>],
@@ -738,6 +765,176 @@ pub(crate) async fn write_plain_text_response<S: AsyncReadExt + AsyncWriteExt + 
     write_pre_tunnel_bytes(stream, response.as_bytes()).await
 }
 
+// ---------------------------------------------------------------------------
+// HTTP response trailers
+// ---------------------------------------------------------------------------
+
+/// Whether a field name is illegal in an HTTP trailer (RFC 9110 §6.5.1 plus
+/// HTTP/2 pseudo-headers). The same filter applies to HTTP/1.1 and HTTP/2 —
+/// a pseudo-header or connection-specific field in an h2 trailers frame can
+/// make the stream fail at the client.
+pub(crate) fn is_forbidden_trailer_field(name: &str) -> bool {
+    if name.starts_with(':') {
+        return true;
+    }
+    const FORBIDDEN: &[&str] = &[
+        // Framing and connection-specific fields.
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+        "trailer",
+        "content-length",
+        // Routing.
+        "host",
+        // Request modifiers / conditionals / auth.
+        "cache-control",
+        "max-forwards",
+        "expect",
+        "range",
+        "if-match",
+        "if-none-match",
+        "if-modified-since",
+        "if-unmodified-since",
+        "if-range",
+        "authorization",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "www-authenticate",
+        // Payload processing / response control.
+        "content-encoding",
+        "content-type",
+        "content-range",
+        "location",
+        "retry-after",
+    ];
+    FORBIDDEN
+        .iter()
+        .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
+}
+
+/// Trailer fields that describe the integrity/signature of the original body
+/// and become invalid once a rule changes that body.
+pub(crate) fn is_integrity_trailer_field(name: &str) -> bool {
+    const INTEGRITY: &[&str] = &[
+        "content-md5",
+        "digest",
+        "content-digest",
+        "repr-digest",
+        "etag",
+        "signature",
+        "signature-input",
+    ];
+    INTEGRITY
+        .iter()
+        .any(|field| name.eq_ignore_ascii_case(field))
+}
+
+/// Sanitize a trailer header map for forwarding and session capture.
+///
+/// Returns the legal trailers plus the names that were dropped. `strip_integrity`
+/// removes body-integrity/signature fields after a rule changes the body.
+pub(crate) fn sanitize_trailer_headers(
+    trailers: &HeaderMap,
+    strip_integrity: bool,
+) -> (HeaderMap, Vec<ProxyHeaderEntry>, Vec<String>) {
+    let mut sanitized = HeaderMap::new();
+    let mut removed = Vec::new();
+    for (name, value) in trailers {
+        let name_str = name.as_str();
+        if is_forbidden_trailer_field(name_str)
+            || (strip_integrity && is_integrity_trailer_field(name_str))
+        {
+            removed.push(name_str.to_string());
+            continue;
+        }
+        if let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(name_str.as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            sanitized.append(header_name, header_value);
+        } else {
+            removed.push(name_str.to_string());
+        }
+    }
+    let entries = build_header_entries_from_map(&sanitized);
+    (sanitized, entries, removed)
+}
+
+/// Sanitize trailer entries for forwarding/session capture. Returns the legal
+/// entries and the removed names.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn sanitize_trailer_entries(
+    trailers: &[ProxyHeaderEntry],
+    strip_integrity: bool,
+) -> (Vec<ProxyHeaderEntry>, Vec<String>) {
+    let mut sanitized = Vec::new();
+    let mut removed = Vec::new();
+    for entry in trailers {
+        if is_forbidden_trailer_field(&entry.name)
+            || (strip_integrity && is_integrity_trailer_field(&entry.name))
+            || is_pseudo_header_name(&entry.name)
+            || HeaderName::from_bytes(entry.name.as_bytes()).is_err()
+            || HeaderValue::from_bytes(entry.value.as_bytes()).is_err()
+        {
+            removed.push(entry.name.clone());
+            continue;
+        }
+        sanitized.push(entry.clone());
+    }
+    (sanitized, removed)
+}
+
+/// Trailer field names declared by an upstream `Trailer` response header,
+/// parsed case-insensitively, deduplicated, and filtered to legal trailer
+/// fields. Used to build the HTTP/1.1 `Trailer` declaration when the response
+/// head must be sent before the trailers arrive.
+pub(crate) fn declared_trailer_names(headers: &HeaderMap) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for value in headers.get_all("trailer").iter() {
+        let Ok(text) = value.to_str() else { continue };
+        for token in text.split(',') {
+            let name = token.trim();
+            if name.is_empty()
+                || is_forbidden_trailer_field(name)
+                || HeaderName::from_bytes(name.as_bytes()).is_err()
+            {
+                continue;
+            }
+            if !names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Whether the client request advertised support for trailers on an HTTP/1.1
+/// response (`TE: trailers`). HTTP/2 clients do not need this negotiation.
+pub(crate) fn client_accepts_trailers(request: &ParsedProxyRequest) -> bool {
+    let token_matches = |value: &str| {
+        value
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("trailers"))
+    };
+    request
+        .request_headers
+        .iter()
+        .filter(|entry| entry.name.eq_ignore_ascii_case("te"))
+        .any(|entry| token_matches(&entry.value))
+        || request
+            .headers
+            .get_all("te")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(token_matches)
+}
+
 pub(crate) fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer
         .windows(4)
@@ -1246,8 +1443,118 @@ mod tests {
         assert_eq!(decode_body_bytes(&encoded, Some("gzip")), None);
     }
 
+    #[test]
+    fn content_encoding_chain_collects_all_header_lines() {
+        let mut single = HeaderMap::new();
+        single.insert(CONTENT_ENCODING, HeaderValue::from_static("identity, gzip"));
+        assert_eq!(content_encoding_chain(&single).as_deref(), Some("gzip"));
+        let mut multi = HeaderMap::new();
+        multi.append(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        multi.append(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert_eq!(
+            content_encoding_chain(&multi),
+            content_encoding_chain(&single)
+        );
+        let mut identity_only = HeaderMap::new();
+        identity_only.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        assert!(content_encoding_chain(&identity_only).is_none());
+    }
+
+    #[test]
+    fn trailer_sanitization_removes_pseudo_and_forbidden_fields_for_all_protocols() {
+        let mut headers = HeaderMap::new();
+        headers.insert("grpc-status", HeaderValue::from_static("0"));
+        headers.insert("grpc-message", HeaderValue::from_static("ok"));
+        headers.insert("connection", HeaderValue::from_static("close"));
+        headers.insert("content-length", HeaderValue::from_static("12"));
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers.insert("host", HeaderValue::from_static("example.com"));
+        headers.insert("digest", HeaderValue::from_static("sha-256=stale"));
+        let (sanitized, entries, removed) = sanitize_trailer_headers(&headers, false);
+        assert_eq!(sanitized.get("grpc-status").unwrap(), "0");
+        assert_eq!(sanitized.get("grpc-message").unwrap(), "ok");
+        for forbidden in ["connection", "content-length", "content-type", "host"] {
+            assert!(
+                !sanitized.contains_key(forbidden),
+                "{forbidden} must be removed"
+            );
+            assert!(removed.iter().any(|name| name == forbidden));
+        }
+        assert!(
+            sanitized.contains_key("digest"),
+            "integrity kept when body unchanged"
+        );
+        assert!(entries.iter().any(|entry| entry.name == "grpc-status"));
+
+        let entries = vec![
+            ProxyHeaderEntry {
+                name: ":path".to_string(),
+                value: "/x".to_string(),
+                is_pseudo: Some(true),
+            },
+            ProxyHeaderEntry {
+                name: "grpc-status".to_string(),
+                value: "0".to_string(),
+                is_pseudo: None,
+            },
+            ProxyHeaderEntry {
+                name: "digest".to_string(),
+                value: "sha-256=stale".to_string(),
+                is_pseudo: None,
+            },
+        ];
+        let (sanitized_entries, removed) = sanitize_trailer_entries(&entries, true);
+        assert_eq!(sanitized_entries.len(), 1);
+        assert_eq!(sanitized_entries[0].name, "grpc-status");
+        assert!(removed.contains(&":path".to_string()));
+        assert!(removed.contains(&"digest".to_string()));
+    }
+
+    #[test]
+    fn client_accepts_trailers_parses_te_tokens() {
+        let request = &mut test_parsed_request_with_te("gzip, TRAILERS");
+        assert!(client_accepts_trailers(request));
+        let request = &mut test_parsed_request_with_te("deflate");
+        assert!(!client_accepts_trailers(request));
+    }
+
+    fn test_parsed_request_with_te(value: &str) -> ParsedProxyRequest {
+        let mut request = ParsedProxyRequest {
+            body: Vec::new(),
+            body_size_bytes: 0,
+            body_truncated: false,
+            client_address: None,
+            headers: HeaderMap::new(),
+            host: "example.com".to_string(),
+            method: Method::GET,
+            path: "/".to_string(),
+            protocol: "http".to_string(),
+            query_params: Vec::new(),
+            raw_request: String::new(),
+            request_headers: vec![ProxyHeaderEntry {
+                name: "te".to_string(),
+                value: value.to_string(),
+                is_pseudo: None,
+            }],
+            request_id: "te-test".to_string(),
+            url: Url::parse("http://example.com/").unwrap(),
+            tls_cipher_suite: None,
+            tls_protocol: None,
+        };
+        request.headers = build_upstream_headers_from_entries(&request.request_headers).unwrap();
+        request
+    }
+
     // The cap must not disturb the normal path: a compressed body that decodes
     // well below it still round-trips exactly.
+    #[test]
+    fn decode_body_bytes_decodes_concatenated_gzip_members() {
+        let mut encoded = encode_gzip(b"first-member|");
+        encoded.extend_from_slice(&encode_gzip(b"second-member"));
+        let decoded = decode_body_bytes(&encoded, Some("gzip")).expect("multi-member gzip decodes");
+        assert_eq!(decoded, b"first-member|second-member");
+    }
+
     #[test]
     fn decode_body_bytes_gzip_roundtrips_under_the_cap() {
         let plain: Vec<u8> = (0..100_000u32).flat_map(|i| i.to_le_bytes()).collect();

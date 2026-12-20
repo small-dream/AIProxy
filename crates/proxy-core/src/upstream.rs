@@ -645,7 +645,12 @@ pub(crate) async fn forward_request(
         // back with their body still attached to the upstream (h2 stream reset
         // on drop is handled by hyper). Everything else is read fully here.
         let result: Result<ForwardedResponse, ProxyError> =
-            if crate::streaming::should_stream_response(&response, &request.method, response_mode) {
+            if crate::streaming::should_stream_response(
+                &response,
+                &request.method,
+                response_mode,
+                &request.request_id,
+            ) {
                 Ok(ForwardedResponse::Streaming(
                     build_streaming_response_from_hyper(
                         response,
@@ -1066,7 +1071,12 @@ async fn forward_h1_request(
     // the caller. The connection lifetime (pooled lease / direct driver) moves
     // into the stream guard and is released when the body reaches EOF, or
     // closed/aborted when the client disconnects mid-stream.
-    if crate::streaming::should_stream_response(&response, &request.method, response_mode) {
+    if crate::streaming::should_stream_response(
+        &response,
+        &request.method,
+        response_mode,
+        &request.request_id,
+    ) {
         let lifetime = H1StreamLifetime::new(sender_handle, pooled_guard.take(), reusable);
         return Ok(ForwardedResponse::Streaming(
             build_streaming_response_from_hyper(
@@ -1169,7 +1179,7 @@ async fn build_upstream_response_from_hyper(
 
     // Read full response body.
     let response_read_started_at = Instant::now();
-    let (response_body, response_body_size_bytes, body_truncated, spooled_response_path) =
+    let (response_body, response_body_size_bytes, body_truncated, spooled_response_path, trailers) =
         read_hyper_response_body_with_limit(response, &request.request_id, true, None)
             .await
             .map_err(|error| {
@@ -1227,6 +1237,7 @@ async fn build_upstream_response_from_hyper(
         response_body,
         response_body_size_bytes,
         response_headers,
+        trailers,
         response_read_ms,
         spooled_response_path,
         status_code,
@@ -1425,10 +1436,11 @@ async fn read_hyper_response_body_with_limit(
     request_id: &str,
     preserve_full_body: bool,
     quota_limit_override: Option<u64>,
-) -> Result<(Vec<u8>, usize, bool, Option<PathBuf>), String> {
+) -> Result<(Vec<u8>, usize, bool, Option<PathBuf>, Option<HeaderMap>), String> {
     use http_body_util::BodyExt;
 
     let mut response_body = Vec::new();
+    let mut trailers: Option<HeaderMap> = None;
     let mut response_body_size_bytes = 0usize;
     let mut body_truncated = false;
     // P1-4: owns the spool path until the reader completes successfully, so
@@ -1457,24 +1469,31 @@ async fn read_hyper_response_body_with_limit(
 
         let chunk = match frame.into_data() {
             Ok(data) => data,
-            // P2 4.1-10: a non-data frame here is a trailers frame (e.g. the
-            // grpc-status trailer on every gRPC response). Trailers are not
-            // forwarded to the client, but log them so the dropped semantics
-            // are diagnosable instead of vanishing silently.
+            // A non-data frame here is a trailers frame (e.g. the grpc-status
+            // trailer on every native gRPC response). Capture it for the
+            // session record and downstream forwarding instead of dropping it.
             Err(frame) => match frame.into_trailers() {
-                Ok(trailers) => {
-                    let trailer_names = trailers
+                Ok(trailers_frame) => {
+                    let trailer_names = trailers_frame
                         .keys()
                         .map(|name| name.as_str())
                         .collect::<Vec<_>>()
                         .join(", ");
                     tracing::debug!(
                         request_id = %request_id,
-                        trailer_count = trailers.len(),
+                        trailer_count = trailers_frame.len(),
                         trailer_names = %trailer_names,
-                        event = "upstream_response_trailers_dropped",
-                        "response trailers received but not forwarded to client"
+                        event = "upstream_response_trailers_captured",
+                        "response trailers captured"
                     );
+                    match trailers.as_mut() {
+                        Some(existing) => {
+                            for (name, value) in &trailers_frame {
+                                existing.append(name.clone(), value.clone());
+                            }
+                        }
+                        None => trailers = Some(trailers_frame),
+                    }
                     continue;
                 }
                 // Unreachable in practice: a frame that is not data must be
@@ -1557,6 +1576,7 @@ async fn read_hyper_response_body_with_limit(
         response_body_size_bytes,
         body_truncated,
         spooled_response_path,
+        trailers,
     ))
 }
 
@@ -2048,7 +2068,7 @@ pub(crate) async fn read_hyper_response_body_with_limit_for_test(
     request_id: &str,
     preserve_full_body: bool,
     quota_limit: u64,
-) -> Result<(Vec<u8>, usize, bool, Option<PathBuf>), String> {
+) -> Result<(Vec<u8>, usize, bool, Option<PathBuf>, Option<HeaderMap>), String> {
     read_hyper_response_body_with_limit(response, request_id, preserve_full_body, Some(quota_limit))
         .await
 }

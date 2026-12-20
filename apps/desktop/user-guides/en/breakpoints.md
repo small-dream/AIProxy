@@ -80,6 +80,8 @@ Request: Rewrite -> Map -> Script(onRequest) -> Breakpoint -> Throttle -> Upstre
 Response: Upstream/Local Response -> Response Rewrite -> Script(onResponse) -> Breakpoint -> Throttle -> Client
 ```
 
+A response-stage breakpoint needs the complete response body, so an SSE response matching a response-stage breakpoint is buffered until upstream finishes before pausing for edits. Header/field Rewrite rules and response throttling still stream.
+
 ## Mock response
 
 In the request stage, click **Mock Response** to enter mock mode and configure:

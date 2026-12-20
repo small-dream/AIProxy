@@ -140,6 +140,7 @@ Notes:
 
 - If `Map Local` already returned a local response, `onRequest` won't run
 - But `onResponse` still runs on that local response
+- Response-stage scripts need the complete response body: an SSE response matching a response-stage script waits for upstream to finish before it is processed and returned. Header/field Rewrite rules and response throttling still stream
 
 ## `ctx` capabilities
 

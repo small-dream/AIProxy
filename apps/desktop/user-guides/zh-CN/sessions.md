@@ -104,7 +104,7 @@
 | 预览 | 图片等媒体的预览 |
 | 消息 | WebSocket 消息检视器（详见 [WebSocket 指南](./websocket-inspector.md)） |
 | 自动化 | 命中的 [改写](./rewrite-rules.md) / [脚本](./script-rules.md) / [限速](./throttling.md) 追踪记录 |
-| 尾部字段 | HTTP 尾部字段（存在时） |
+| 尾部字段 | HTTP 响应尾部字段（如 `grpc-status`，存在时）。HTTP/2 直接透传；HTTP/1.1 仅在客户端声明 `TE: trailers` 且上游声明 `Trailer` 时透传，否则只记录在会话中。非法字段与正文改写后失效的完整性/签名字段会被移除 |
 
 时序区域按连接池等待、DNS、建立连接、TLS、发送、等待和下载等阶段展开。复用已建立的连接时，DNS / 连接 / TLS 可能显示 **复用连接**；当同一主机的连接仍在建立、请求需要排队时，会单独显示 **连接等待**，避免这段延迟被计入 DNS 或 TCP 阶段。
 

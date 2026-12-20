@@ -5,7 +5,7 @@
 // `src/http_io.rs` (the production path) and from
 // `benches/body_decompress.rs` (so the benchmark exercises the crate's own
 // decode entry point instead of re-testing flate2). It therefore relies on
-// the including scope for its imports (`Cursor`, `Read`, `GzDecoder`,
+// the including scope for its imports (`Cursor`, `Read`, `MultiGzDecoder`,
 // `ZlibDecoder`, `DeflateDecoder`, `Decompressor`) and for the
 // `BROTLI_BUFFER_SIZE` constant.
 
@@ -73,7 +73,10 @@ pub(crate) fn decode_body_bytes(body: &[u8], content_encoding: Option<&str>) -> 
     for encoding in encodings.iter().rev() {
         decoded = match encoding.as_str() {
             "gzip" | "x-gzip" => read_decoded_bounded(
-                GzDecoder::new(Cursor::new(decoded)),
+                // Concatenated gzip members are valid Content-Encoding output;
+                // a single-member decoder would silently drop every member
+                // after the first.
+                MultiGzDecoder::new(Cursor::new(decoded)),
                 MAX_DECOMPRESSED_BODY_BYTES,
             )?,
             "deflate" => {

@@ -310,6 +310,7 @@ fn upstream_response_from_override(
         },
         response_read_ms: 0,
         spooled_response_path: None,
+        trailers: None,
         status_code: StatusCode::from_u16(override_response.status).map_err(|error| {
             format!(
                 "invalid mock response status '{}': {error}",
@@ -560,6 +561,7 @@ mod tests {
             response_headers: HeaderMap::new(),
             response_read_ms: 0,
             spooled_response_path: None,
+            trailers: None,
             status_code: StatusCode::OK,
             tls_ms: None,
             waiting_ms: 0,
@@ -809,6 +811,7 @@ mod tests {
             response_headers: HeaderMap::new(),
             response_read_ms: 0,
             spooled_response_path: None,
+            trailers: None,
             status_code: StatusCode::OK,
             tls_ms: None,
             waiting_ms: 0,
@@ -924,6 +927,7 @@ mod tests {
             response_headers: HeaderMap::new(),
             response_read_ms: 0,
             spooled_response_path: None,
+            trailers: None,
             status_code: StatusCode::OK,
             tls_ms: None,
             waiting_ms: 0,

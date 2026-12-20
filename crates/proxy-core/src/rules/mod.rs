@@ -44,11 +44,14 @@ pub(crate) use rewrite::apply_response_rewrite_rules;
 pub(crate) use rewrite::{
     apply_request_rewrite_rules, apply_request_rewrite_rules_with_snapshot,
     apply_response_rewrite_rules_with_snapshot, method_matches, rebuild_request_runtime_state,
-    strip_plain_body_edit_header_entries, strip_plain_body_edit_headers,
+    streaming_response_rewrite_kind, strip_plain_body_edit_header_entries,
+    strip_plain_body_edit_headers, strip_streaming_body_rewrite_headers, StreamingResponseRewrite,
+    StreamingRewriteKind, MAX_SSE_EVENT_BYTES, MAX_SSE_REWRITE_OUTPUT_BYTES,
 };
 pub(crate) use script::{apply_request_script_rules, apply_response_script_rules};
 pub(crate) use throttle::{
-    apply_request_throttle, evaluate_response_throttle, throttle_response_body,
+    apply_request_throttle, chunk_delay_ms, evaluate_response_throttle, throttle_response_body,
+    transfer_delay_ms, THROTTLE_CHUNK_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -115,7 +118,7 @@ fn active_rewrite_rules_for_stage(
     active_rewrite_rules_for_snapshot(&manager.runtime_snapshot(), workspace_id, stage, request)
 }
 
-fn active_rewrite_rules_for_snapshot(
+pub(crate) fn active_rewrite_rules_for_snapshot(
     snapshot: &RuntimeRuleSnapshot,
     workspace_id: &str,
     stage: &str,

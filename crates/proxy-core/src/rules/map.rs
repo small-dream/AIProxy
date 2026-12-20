@@ -213,6 +213,7 @@ fn build_local_file_response(path: &Path) -> Result<UpstreamResponse, String> {
         response_headers: headers,
         response_read_ms: 0,
         spooled_response_path: None,
+        trailers: None,
         status_code: StatusCode::OK,
         tls_ms: None,
         waiting_ms: 0,

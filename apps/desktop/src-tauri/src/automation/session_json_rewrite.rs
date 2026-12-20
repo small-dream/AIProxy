@@ -6,8 +6,8 @@ use aiproxy_agent_control::{
 };
 use aiproxy_db::sessions::load_session_summary;
 use aiproxy_proxy_core::{
-    session_rewrite_url_matches, supports_response_body_rewrite, ProxySessionSummary,
-    AGENT_REQUEST_MARKER_HEADER, AUTOMATION_VERIFICATION_HEADER, SESSION_REWRITE_MATCH_TYPE,
+    session_rewrite_url_matches, ProxySessionSummary, AGENT_REQUEST_MARKER_HEADER,
+    AUTOMATION_VERIFICATION_HEADER, SESSION_REWRITE_MATCH_TYPE,
 };
 use chrono::{DateTime, Utc};
 use url::Url;
@@ -108,11 +108,6 @@ impl SessionPatchService<'_> {
         }
         let preflight =
             self.session_rewrite_preflight(&status, workspace_id, &source.method, &source.pattern)?;
-        if preflight["code"] == "HTTP2_BODY_REWRITE_UNSUPPORTED" {
-            return Ok(
-                json!({ "status": "blocked", "match": match_scope, "preflight": preflight }),
-            );
-        }
         if params.mode == SessionPatchMode::Preview {
             let ops = params
                 .ops
@@ -704,7 +699,9 @@ fn protocol_preflight(
     runtime_http2: bool,
     evidence: Option<&ProxySessionSummary>,
 ) -> Value {
-    let mut result = json!({
+    // HTTP/2 response body rewriting is supported, so protocol drift is
+    // reported for diagnostics only and no longer blocks or warns.
+    json!({
         "workspaceId": workspace_id, "savedHttp2Enabled": saved_http2,
         "runtimeHttp2Enabled": runtime_http2, "appRunning": true, "controlAvailable": true,
         "observedProtocol": evidence.map(|session| if is_http2(&session.http_version) {
@@ -713,20 +710,7 @@ fn protocol_preflight(
             session.http_version.as_str()
         }),
         "evidenceSessionId": evidence.map(|session| &session.id),
-    });
-    if !supports_response_body_rewrite(true) {
-        if evidence.is_some_and(|session| is_http2(&session.http_version)) {
-            result["code"] = json!("HTTP2_BODY_REWRITE_UNSUPPORTED");
-            result["recommendedAction"] = json!(if saved_http2 == Some(false) {
-                "Reapply the workspace's saved HTTP/2-off setting, then retry."
-            } else {
-                "Disable HTTP/2 for the workspace and restart capture, then retry."
-            });
-        } else if runtime_http2 {
-            result["warnings"] = json!(["HTTP2_MAY_SKIP_BODY_REWRITE"]);
-        }
-    }
-    result
+    })
 }
 
 fn existing_result(

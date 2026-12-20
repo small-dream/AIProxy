@@ -128,12 +128,6 @@ impl SessionPatchService<'_> {
                 &target.method,
                 &target.pattern,
             )?;
-            if preflight["code"] == "HTTP2_BODY_REWRITE_UNSUPPORTED" {
-                return Ok(json!({
-                    "status": "blocked", "ruleId": target.rule.id,
-                    "changeId": target.change.id, "preflight": preflight,
-                }));
-            }
             Some(preflight)
         };
 

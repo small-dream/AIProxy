@@ -291,7 +291,8 @@ Notes:
 
 - When `Map Local` returns a local response directly, the request-stage Script doesn't run, but response-stage Rewrite / Script can still process that returned content
 - When the response body exceeds the capture limit (currently 20 MiB), AIProxy skips response Body rewrites to avoid performance issues with large files
-- HTTP/2 requests currently skip Body rewrites (recorded as a skipped trace entry)
+- HTTP/2 and HTTP/1.1 both support request/response body rewrites, including JSON field rewrites
+- For SSE responses, Response Body field rewrites apply per event while the stream is live; whole-body Replace still waits for the complete response
 
 ## Managing rules
 

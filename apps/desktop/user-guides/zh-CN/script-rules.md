@@ -140,6 +140,7 @@ export function onResponse(ctx) {}
 
 - 如果 `Map Local` 已经直接返回本地响应，`onRequest` 不会执行
 - 但 `onResponse` 仍然会对这份本地响应继续执行
+- 响应阶段脚本需要完整响应正文：命中响应阶段脚本的 SSE 响应会等待上游结束后才处理并返回；仅命中响应头/字段改写或响应弱网时仍保持流式
 
 ## `ctx` 可用能力
 

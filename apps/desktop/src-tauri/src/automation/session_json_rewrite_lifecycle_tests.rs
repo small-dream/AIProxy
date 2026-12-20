@@ -242,7 +242,7 @@ async fn expired_and_cleaned_rule_reactivates_once_from_the_new_activation() {
 }
 
 #[tokio::test]
-async fn expired_rule_reactivation_checks_current_http2_before_writing() {
+async fn expired_rule_reactivation_succeeds_with_current_http2_evidence() {
     let harness = test_harness();
     let state = &harness.state;
     let created = create(state).await;
@@ -268,13 +268,11 @@ async fn expired_rule_reactivation_checks_current_http2_before_writing() {
         .await
         .unwrap();
 
-    assert_eq!(result["status"], "blocked");
-    assert_eq!(
-        result["preflight"]["code"],
-        "HTTP2_BODY_REWRITE_UNSUPPORTED"
-    );
+    assert_eq!(result["status"], "active");
+    assert_eq!(result["reactivated"], true);
+    assert!(result["preflight"]["code"].is_null());
     assert_eq!(result["preflight"]["evidenceSessionId"], "blocking-http2");
-    assert!(state.read_rewrite_manager().list_rules().is_empty());
+    assert_eq!(state.read_rewrite_manager().list_rules().len(), 1);
 }
 
 #[tokio::test]
@@ -319,7 +317,7 @@ async fn renewal_database_failure_keeps_the_original_deadline_and_snapshot() {
 }
 
 #[tokio::test]
-async fn matching_http2_skip_is_not_verified_even_when_the_body_has_the_expected_value() {
+async fn matching_http2_skip_reports_generic_rewrite_skipped() {
     let harness = test_harness();
     let state = &harness.state;
     let created = create(state).await;
@@ -340,7 +338,7 @@ async fn matching_http2_skip_is_not_verified_even_when_the_body_has_the_expected
         .unwrap();
 
     assert_eq!(result["status"], "skipped");
-    assert_eq!(result["code"], "HTTP2_BODY_REWRITE_UNSUPPORTED");
+    assert_eq!(result["code"], "REWRITE_SKIPPED");
     assert_eq!(result["ruleTrace"]["outcome"], "skipped");
     assert_eq!(result["assertions"][0]["actual"], 1);
     assert_eq!(result["evidenceLevel"], "external");

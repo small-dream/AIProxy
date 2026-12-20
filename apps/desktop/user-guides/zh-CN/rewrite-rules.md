@@ -291,7 +291,8 @@ Upstream / Local Response -> Response Rewrite -> Script(onResponse) -> Breakpoin
 
 - `Map Local` 直接返回本地响应时，请求阶段脚本不执行，但响应阶段改写 / 脚本仍可继续处理返回内容
 - 响应体超过捕获上限（当前为 20 MB）时，AIProxy 会跳过响应体改写，避免大文件造成性能问题
-- HTTP/2 请求目前跳过消息体改写（会记录一条 skipped 轨迹）
+- HTTP/2 与 HTTP/1.1 都支持请求/响应消息体改写（含 JSON 字段改写）
+- SSE 响应的 Response Body 字段改写会按每个事件实时生效；整段 Replace 仍需等待完整响应后再返回
 
 ## 规则管理
 

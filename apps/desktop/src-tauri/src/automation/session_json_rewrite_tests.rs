@@ -53,7 +53,7 @@ async fn capture(state: &AppState, id: &str, url: &str, version: &str, time: &st
 }
 
 #[tokio::test]
-async fn current_http2_blocks_publication_and_reports_saved_runtime_drift() {
+async fn current_http2_allows_publication_and_reports_saved_runtime_drift() {
     let harness = test_harness();
     let state = &harness.state;
     {
@@ -95,15 +95,13 @@ async fn current_http2_blocks_publication_and_reports_saved_runtime_drift() {
         .await
         .unwrap();
 
-    assert_eq!(result["status"], "blocked");
-    assert_eq!(
-        result["preflight"]["code"],
-        "HTTP2_BODY_REWRITE_UNSUPPORTED"
-    );
+    assert_eq!(result["status"], "active");
+    assert!(result["preflight"]["code"].is_null());
+    assert!(result["preflight"]["warnings"].is_null());
     assert_eq!(result["preflight"]["savedHttp2Enabled"], false);
     assert_eq!(result["preflight"]["runtimeHttp2Enabled"], true);
     assert_eq!(result["preflight"]["evidenceSessionId"], SOURCE);
-    assert!(state.read_rewrite_manager().list_rules().is_empty());
+    assert_eq!(state.read_rewrite_manager().list_rules().len(), 1);
     assert_eq!(
         state
             .lock_db_for_ipc()
@@ -111,7 +109,7 @@ async fn current_http2_blocks_publication_and_reports_saved_runtime_drift() {
             .query_row("SELECT count(*) FROM automation_change_sets", [], |row| row
                 .get::<_, i64>(0),)
             .unwrap(),
-        0
+        1
     );
 }
 
@@ -156,7 +154,7 @@ async fn prior_listener_http2_and_replay_are_excluded_from_current_evidence() {
 }
 
 #[tokio::test]
-async fn http2_enabled_without_current_evidence_warns_and_preview_is_read_only() {
+async fn http2_enabled_without_current_evidence_has_no_warning_and_preview_is_read_only() {
     let harness = test_harness();
     let state = &harness.state;
     capture(
@@ -182,10 +180,7 @@ async fn http2_enabled_without_current_evidence_warns_and_preview_is_read_only()
         .unwrap();
 
     assert_eq!(result["status"], "ready");
-    assert_eq!(
-        result["preflight"]["warnings"],
-        json!(["HTTP2_MAY_SKIP_BODY_REWRITE"])
-    );
+    assert!(result["preflight"]["warnings"].is_null());
     assert!(state.read_rewrite_manager().list_rules().is_empty());
 }
 

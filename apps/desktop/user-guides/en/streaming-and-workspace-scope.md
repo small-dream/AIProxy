@@ -17,16 +17,22 @@ The **Hits**, **Drops**, and **Delay** pills on the Throttling page are cumulati
 
 ## When SSE responses stream
 
-Only responses with `Content-Type: text/event-stream` can use the live streaming path. A response streams only when:
+Only responses with `Content-Type: text/event-stream` can use the live streaming path, and they must not be `HEAD` requests or 1xx, 204, or 304 responses.
 
-- it is not a response to `HEAD` and its status is not 1xx, 204, or 304;
-- no **response-stage** Rewrite, Script, Breakpoint, or Throttling rule applies to it.
+- Response-stage Rewrite rules with **header actions only** still stream; headers are changed before they are sent to the client.
+- Response-stage **body field rewrites** (`fields` / `existingFields`) still stream: each complete SSE event (CRLF / LF / CR line endings, multi-line `data:`, and an optional leading UTF-8 BOM) is transformed and forwarded as soon as upstream flushes it. Non-JSON event data passes through unchanged with an error trace. Each event buffer is capped at 1 MiB; past the limit the buffered prefix is flushed unchanged and the rest of the stream stops being rewritten and passes through.
+- Response-stage **throttling** still streams: latency and packet loss run before the response head is sent (loss returns 504 and records a session), and bandwidth shapes the live body per frame.
+- Response-stage **scripts**, **breakpoints**, and whole-body **`replace`** rewrites need the complete body and stay on the buffered path until upstream finishes.
+- Compressed responses (e.g. `Content-Encoding: gzip` / `br`) matching a body field rewrite fall back to the buffered path: they are fully decoded, rewritten per event, and returned as plain SSE; header-only rewrites still stream compressed responses.
 
-Request-stage rules can still apply — their request changes happen before the upstream call. If any response-stage rule may apply, the response is fully buffered first; the rules then run and the final response is sent. That buffering includes response-stage body rewrite, script, throttling, and breakpoint rules. Other streaming media types (NDJSON, long polling, gRPC, and large file downloads) do not use this streaming path and stay on the buffered/spooled path.
+Before sending the response head for a body field rewrite, upstream `Content-Length`, `Content-Encoding`, `content-md5`, `digest`, `content-digest`, `repr-digest`, and `ETag` are stripped conservatively; matching response header rewrite actions then run in priority order, so headers they set explicitly are kept. Framing headers (`Content-Length` / `Transfer-Encoding`) are recomputed by the proxy for the streamed body. SSE session capture records the rewritten body the client actually received.
+
+Request-stage rules still apply before the upstream call. Other streaming media types (NDJSON, long polling, native gRPC, large downloads) do not use this streaming path and stay on the buffered/spooled path.
 
 ### During a stream
 
 - Response headers, data frames, and trailers are forwarded as upstream flushes them, so the client can receive events while the upstream request is still open.
+- **Response trailers** are captured into the session on both streaming and buffered paths. Forwarding: HTTP/2 forwards them directly; HTTP/1.1 forwards them only when the client sent `TE: trailers` and upstream declared the names in a `Trailer` header. The HTTP/1.1 `Trailer` response header lists only the names actually allowed to forward. Pseudo-headers, hop-by-hop/connection fields, routing/auth/payload-control fields, and other illegal trailers are filtered. After a body rewrite, integrity/signature fields tied to the original body (`digest`, `content-md5`, `etag`, `signature`, etc.) are removed from both the wire and the session, while status fields such as `grpc-status` remain.
 - Session capture keeps only the first **20 MiB** of the streamed body and keeps counting the total bytes; the session is marked truncated beyond that. Streamed SSE bodies are not written to the response spool.
 - The terminal session record is emitted when the stream ends, the upstream fails, or the client disconnects. Once response headers have been sent, an upstream failure cannot be turned into a 502; the client sees an interrupted stream and the session records the upstream error (`upstream_timeout` or `upstream_reset`).
 - The idle ceiling is **30 seconds** by default (`ResponseBodyReadIdle`). It applies both to upstream silence and to a client that stops reading. An independent pump task drives every stream, so a client holding the socket open without reading cannot pin the upstream connection or pool lease indefinitely: if the bounded client-side channel is full and no progress occurs for the idle ceiling, the proxy terminates the stream, releases the upstream connection, and records a session failure (`client_write_stalled`). The client body then reports an error when read.
@@ -35,10 +41,12 @@ Request-stage rules can still apply — their request changes happen before the 
 
 ## Verify it
 
-1. Create a response-stage Rewrite rule matching an SSE endpoint and call it from a real client: the response arrives only after the upstream completes (buffered path).
-2. Disable the rule and call again: each `event:` / `data:` event should appear as upstream flushes it.
-3. Open the session: the streamed body capture stops at 20 MiB. Breaking the upstream after headers interrupts the client stream and records an upstream failure.
-4. On Throttling, generate hits in two workspaces and switch between them: the Hits / Drops / Delay pills show the same process-wide cumulative values, matching the note under the stats.
+1. Create a response-stage header-only Rewrite rule for an SSE endpoint and call it from a real client: the rewritten headers arrive immediately and `event:` / `data:` events still arrive incrementally.
+2. Create a response-stage body field rewrite (for example changing `$.token`): each JSON event reaches the client rewritten as upstream flushes it, while non-JSON events stay unchanged. If upstream compresses the SSE stream, the response waits for upstream to finish, rewrites per event, and returns plain SSE.
+3. Match a response-stage Script or Breakpoint: the SSE response waits for upstream to complete before processing and returning.
+4. Open the session: streamed body capture stops at 20 MiB. Breaking the upstream after headers interrupts the client stream and records an upstream failure.
+5. When upstream sends trailers, an HTTP/2 client or an HTTP/1.1 client with `TE: trailers` receives the legal trailers and the session Trailers tab shows them; after a body rewrite, digest-type trailers are gone.
+6. On Throttling, generate hits in two workspaces and switch between them: the Hits / Drops / Delay pills show the same process-wide cumulative values, matching the note under the stats.
 
 ## Uploads larger than 20 MiB
 

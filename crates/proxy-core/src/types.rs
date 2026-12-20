@@ -969,6 +969,10 @@ pub(crate) struct UpstreamResponse {
     pub(crate) response_body: Vec<u8>,
     pub(crate) response_body_size_bytes: usize,
     pub(crate) response_headers: HeaderMap,
+    /// Upstream HTTP response trailers (e.g. `grpc-status`) captured from the
+    /// wire as raw HeaderMap values so non-UTF-8 trailer bytes are forwarded
+    /// unchanged; the session converts them to display entries separately.
+    pub(crate) trailers: Option<HeaderMap>,
     pub(crate) response_read_ms: u128,
     pub(crate) spooled_response_path: Option<PathBuf>,
     pub(crate) status_code: StatusCode,
