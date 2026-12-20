@@ -88,7 +88,7 @@ With a session selected, the right side splits into **Request** and **Response**
 | Body | Request body, searchable |
 | Headers | Request headers as key/value pairs |
 | Raw | Raw HTTP request text |
-| Protobuf | Shown only for Protobuf / gRPC sessions: session-level type confirmation, frames and decoded fields, gRPC termination status, and coverage. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md) |
+| Protobuf | Shown only for Protobuf / gRPC sessions: in-flight gRPC / gRPC-Web sessions show a live frame timeline with direction filters, pause, and per-frame hex/decoded previews; completed sessions show session-level type confirmation, offline decoded fields, gRPC termination status, and coverage. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md) |
 
 ### Response tabs
 
@@ -106,7 +106,7 @@ Tabs appear dynamically based on the response type:
 | Messages | WebSocket message inspector (see the [WebSocket guide](./websocket-inspector.md)) |
 | Automation | Trace of matched [Rewrite](./rewrite-rules.md) / [script](./script-rules.md) / [throttle](./throttling.md) rules |
 | Trailers | HTTP response trailers such as `grpc-status` (when present). HTTP/2 forwards them directly; HTTP/1.1 forwards them only when the client sent `TE: trailers` and upstream declared `Trailer`, otherwise they remain capture-only. Illegal fields and stale integrity/signature fields after a body rewrite are removed |
-| Protobuf | Shown only for Protobuf / gRPC responses: frame list, decoded fields, and gRPC termination status. Decoding is an offline check limited to stored, completed sessions; confirm the message type at session level first, and unconfirmed candidates are clearly marked. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md) |
+| Protobuf | Shown only for Protobuf / gRPC responses: an in-flight gRPC / gRPC-Web response shows a live frame timeline with pause, direction filters, and explicit single-frame previews (always marked as unconfirmed candidates). Offline field decoding applies only after the session is stored as completed and its message type is confirmed at session level; unconfirmed candidates are clearly marked. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md) |
 
 Timing expands into phases such as connection-pool wait, DNS, connection setup, TLS, send, wait, and download. When an established connection is reused, DNS / connect / TLS may show **Connection reused**. If another request is still dialing the same host, a separate **Connection wait** row accounts for the queue time instead of folding it into DNS or TCP.
 

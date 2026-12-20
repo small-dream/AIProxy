@@ -203,6 +203,14 @@ fn preview_message(
     })?;
     frame.index = message.info.index;
     frame.offset = message.info.offset;
+    // The shared decoder saw a synthetic single-frame body starting at zero.
+    // Translate any frame-relative / payload-relative error position back to
+    // the original direction's decoded transport layer before returning it.
+    if let Some(error) = frame.error.as_mut()
+        && let Some(offset) = error.offset.as_mut()
+    {
+        *offset = offset.saturating_add(message.info.offset);
+    }
     Ok(LiveGrpcPreview {
         message_type: candidate.message_type,
         descriptor_set_id: candidate.descriptor_set_id,

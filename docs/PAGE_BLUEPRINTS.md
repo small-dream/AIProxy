@@ -401,7 +401,7 @@ User double clicks a token in the JSON Text view
 - 复制请求、复制响应、保存响应、Compose、Repeat 会在需要时按需调用 `get_session_detail`。
 - `Cmd+F / Ctrl+F` 会把搜索焦点交给当前激活的 Inspector 面板。
 - Protobuf / gRPC 会话的请求区与响应区各增加 **Protobuf** 标签页（仅 `isProtobufSession` 为真时显示），原有 Raw / Trailers 等标签保持；面板与描述符管理对话框详见 §4.11。
-- Protobuf 解码查询只在会话存在权威完成记录时发起；已打开的 Inspector 在收到 `session-completed`（包括 HTTP 状态码 `0` 的已落库终态失败、重试提交成功）后刷新。普通 `session-upsert` 仅更新摘要/详情，不启用 Protobuf 查询；没有完成记录时不发起解码请求。
+- 离线 Protobuf 解码查询只在会话存在权威完成记录时发起；已打开的 Inspector 在收到 `session-completed`（包括 HTTP 状态码 `0` 的已落库终态失败、重试提交成功）后刷新。普通 `session-upsert` 仅更新摘要/详情，不启用离线 Protobuf 查询；没有完成记录时不发起离线解码请求。进行中的 gRPC / gRPC-Web 另有独立的只读实时快照轮询与单帧显式预览（§4.11），不写入类型绑定，也不构成离线字段证据。
 
 ### 4.9 后续扩展位
 
@@ -478,7 +478,7 @@ UI 布局：
 
 仅对 Protobuf / gRPC / gRPC-Web 会话（`isProtobufSession`，依据 protocol / applicationProtocol、响应与请求 Content-Type 或 MIME）在请求区与响应区各增加一个 **Protobuf** 标签页；普通 JSON / 文本 / WebSocket 会话不显示该标签页。入口只挂在 Inspector，不新增一级导航。
 
-范围：只对**已落库完成**的会话离线解码（完成判定只认 `session_completions` 完成记录，不看 `finishedAt`）；支持原始 Protobuf、gRPC-Web unary、native gRPC unary 预览；不提供实时流式检视、字段改写、`.proto` 解析或 headless 字段解码。
+范围：分两条互不混淆的路径。**离线解码**只对**已落库完成**的会话执行（完成判定只认 `session_completions` 完成记录，不看 `finishedAt`），支持原始 Protobuf、native gRPC 与 gRPC-Web 多帧；需要会话级确认，候选预览显式标注。**实时时间线**只对进行中的 native gRPC / gRPC-Web 会话在桌面本地显示代理实际转发的完整到达帧（最多 256 帧 / 1 MiB、单帧 256 KiB、32 个活动会话），可筛选/暂停/单帧 Hex 与显式未确认预览，不持久化、不进入 MCP / AI / HAR / 导出，不提供双向流注入、字段改写、`.proto` 解析或 headless 字段解码。
 
 低保真线框：
 
@@ -503,18 +503,34 @@ UI 布局：
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
+进行中的 gRPC / gRPC-Web 会话（同一 Protobuf 标签页，未完成时显示）：
+
+```text
+┌─ Protobuf ──────────────────────────────────────────────────────────────────┐
+│ Protobuf 解码                                           [管理描述符集]       │
+│ [实时 gRPC] [全部 N] [请求 n] [响应 n]                    [暂停视图]          │
+│ 缓冲区淘汰 / 问题提示（httpEncoding、invalidBase64、invalidFrame、...）       │
+├───────────────────────────────┬─────────────────────────────────────────────┤
+│ #1 ↑ 请求 +12 ms  8 B  data   │ #2 · 响应 · index · offset · length · 压缩   │
+│ #2 ↓ 响应 +51 ms  16 B data   │ [描述符集：按 RPC 路径匹配 ▼] [预览未确认候选] │
+│ ...（虚拟列表 max-height）     │ 未确认（仅供查看）警告 · 解码 JSON / 错误码     │
+│                               │ Hex 载荷前 1 KiB（本地，可能含敏感数据）        │
+└───────────────────────────────┴─────────────────────────────────────────────┘
+```
+
 组件树与文件映射：
 
 | 文件 | 职责 |
 |------|------|
 | `features/sessions/components/SessionInspectorRequestPane.tsx` / `SessionInspectorResponsePane.tsx` | 仅对 Protobuf 会话追加 `protobuf` 标签；传递会话、方向、查询与确认状态，保留已有标签与搜索行为 |
 | `features/sessions/components/SessionInspectorProtobufPane.tsx` | 展示 resolution / selection、描述符摘要、确认入口、候选警示、帧列表、gRPC 状态 Alert、bodyAvailability / bodyCoverage / partial 与加载 / 错误状态；打开描述符管理对话框 |
+| `features/sessions/components/LiveGrpcTimeline.tsx`、`LiveGrpcFrameDetails.tsx` | 进行中 gRPC 的实时时间线：两方向合并帧列表与虚拟窗口、全部/请求/响应筛选、自动跟随、暂停/恢复（冻结快照）、点选暂停并显示帧详情；帧详情展示本地 Hex 前 1 KiB、描述符下拉与显式候选预览、过期/不可用问题提示 |
 | `features/sessions/components/ProtobufFrameCard.tsx` | 帧卡片：`index` / `kind` / `offset` / `length` / `compressed`、解码 JSON 复用 `SessionInspectorJsonTree`、失败帧 `error` 占位、可折叠的本地 Hex 预览（前 1 KiB、截断标记） |
 | `features/sessions/components/ProtobufDescriptorManagerDialog.tsx` | 描述符集列表、导入 / 重复导入提示、删除二次确认、加载消息类型（上限提示）、当前会话方向绑定与 `确认用于此会话` / `移除绑定` |
 | `features/sessions/session-inspector.helpers.ts` | `RequestInspectorTab` / `ResponseInspectorTab` 增加 `"protobuf"` 及标签可见性纯函数 |
 | `hooks/protobuf/session-completion.store.ts`、`use-session-completion.ts` | 权威完成状态仓库：历史初始化与 `session-completed` 更新合并，`sequence` 单调、同会话保留最新；提供 `useSessionCompletion(sessionId)` / 版本 selector，测试可重置 |
-| `hooks/protobuf/protobuf-version.store.ts`、`protobuf-query-keys.ts`、`use-protobuf-queries.ts`、`protobuf-helpers.ts` | 描述符 / 绑定查询与失效版本；解码查询键覆盖全部输入与完成版本；导入、删除、确认、移除后的失效与候选切换隔离（共享层，供 Inspector、Compare 与 HAR 导出复用，避免跨 feature 引用） |
-| `services/commands/protobuf.ts`、`services/commands/index.ts` | 命令客户端：`listProtobufDescriptorSets`、`importProtobufDescriptorSet`（取消返回 `null`）、`deleteProtobufDescriptorSet`、`listProtobufMessageTypes`、`listProtobufSessionBindings`、`confirmProtobufSessionBinding`、`deleteProtobufSessionBinding`、`decodeSessionProtobuf`、`listSessionCompletionRecords`；统一 parser 与 `coerceAppError` |
+| `hooks/protobuf/protobuf-version.store.ts`、`protobuf-query-keys.ts`、`use-protobuf-queries.ts`、`protobuf-helpers.ts` | 描述符 / 绑定查询与失效版本；解码查询键覆盖全部输入与完成版本；`useLiveGrpcFrames(sessionId, paused)` 仅在未暂停时约每 350ms 轮询 `list_live_grpc_frames`（失败停止，gcTime=0，不后台轮询），`useLiveGrpcFrame(input)` 按完整输入与描述符版本缓存且不轮询；导入、删除、确认、移除后的失效与候选切换隔离（共享层，供 Inspector、Compare 与 HAR 导出复用，避免跨 feature 引用） |
+| `services/commands/protobuf.ts`、`services/commands/index.ts` | 命令客户端：`listProtobufDescriptorSets`、`importProtobufDescriptorSet`（取消返回 `null`）、`deleteProtobufDescriptorSet`、`listProtobufMessageTypes`、`listProtobufSessionBindings`、`confirmProtobufSessionBinding`、`deleteProtobufSessionBinding`、`decodeSessionProtobuf`、`listLiveGrpcFrames`、`getLiveGrpcFrame`、`listSessionCompletionRecords`；统一 parser 与 `coerceAppError`。实时命令只在桌面运行时可用，读取载荷失败不回显原始 Hex；`parseLiveGrpcSnapshot` / `parseLiveGrpcFrameDetail` 严格校验计数、淘汰序号与 1 KiB Hex 上限 |
 | `services/events/index.ts`、`features/sessions/use-session-events.ts` | `onSessionCompleted` 订阅 `session-completed`；parser 失败记日志且不调用回调；与完成状态仓库和查询失效联动 |
 
 状态模型：
@@ -534,6 +550,12 @@ interface ProtobufInspectorState {
   selectedFrameIndex: number | null;
   hexPreviewOpen: Record<number, boolean>;
   managerOpen: boolean;
+  // 仅进行中 gRPC 实时时间线（组件本地状态，不属于离线解码查询）
+  liveDirection: "all" | "request" | "response";
+  liveFrozenSnapshot: LiveGrpcSnapshot | undefined; // 暂停/点选时冻结
+  liveSelectedSequence: number | undefined;
+  livePreviewRequested: boolean;             // 默认 false，只取 Hex
+  liveDescriptorId: string;                  // "" = 按 RPC 路径自动匹配
 }
 ```
 
@@ -546,12 +568,13 @@ interface ProtobufInspectorState {
 5. 用户切换候选或快速更换消息类型时，每个参数组合有独立查询键与请求令牌；只接受当前键的结果，乱序响应不渲染到当前候选。
 6. 描述符管理对话框：导入成功后刷新列表（重复导入显示提示）；删除确认后刷新列表与绑定；确认 / 移除当前方向绑定后提升绑定与描述符版本，使解码查询按新绑定刷新或失效。
 7. 解码错误以结构化错误展示（例如缺描述符、类型歧义、未完成、`HTTP_LAYER_UNRESOLVED`、`BODY_TOO_LARGE`、`PROTOBUF_DECODE_LIMIT`），不用空 JSON 冒充结果。
+8. 进行中的 gRPC / gRPC-Web：面板挂载 `LiveGrpcTimeline`，约每 350ms 轮询实时快照；`null` 时显示无可用实时流，错误显示 retry 并停止定时轮询。无新帧时仍允许暂停；暂停后不再轮询 React Query，其他面板对同一快照的查询不受影响（本地冻结副本优先）。点选帧时冻结当前快照并按 `sequence` 读取单帧 Hex（默认不发解码预览）；只有用户点击候选预览才带 `allowUnconfirmedPreview=true` 和所选描述符重新查询。帧被淘汰后返回 `null` 显示过期提示，不显示为空载荷。会话 `session-completed` 到达后此视图卸载，切到上述离线解码流程。
 
 界面状态规则：
 
 - **未确认候选预览**必须显著标注 `未确认（仅供查看）` 及说明；不显示“已确认”。候选预览不改变绑定状态，不进入 Compare / 字段搜索 / HAR 扩展 / MCP。
 - **裸 Protobuf**：只提供显式类型选择入口，提示“裸 Protobuf 不会自动猜测类型，请选择并确认该会话的消息类型。”，不自动解码。
-- **未完成**：显示“该会话尚未完成，终态数据落库后才能解码。”，不发起解码请求。
+- **未完成**：进行中的 gRPC / gRPC-Web 显示实时时间线，不发起离线解码；未完成的裸 Protobuf 仍显示“该会话尚未完成，终态数据落库后才能解码。”，且不轮询实时源。实时视图始终突出“实时 gRPC / 视图已暂停”和帧方向；帧详情始终带“未确认（仅供查看）”警示，不能出现“已确认”或“RPC 成功”。实时问题以警告列出（每方向去重），淘汰帧显示 `droppedCount`，不可用帧不能当空帧。实时 Hex 仅本地显示，最多 1 KiB，可能含敏感数据；实时状态不进入离线覆盖率 / 终止提示。
 - **帧稳定结构**：`frames[]` 下标等于协议帧 `index`；trailer 帧和失败帧占位不重排；失败帧显示 `index`、offset、`error.code` / `message`。
 - **Hex 预览**：仅桌面本地，读取帧原始载荷前 1 KiB 并显示截断标记；不进入 MCP、AI 载荷或导出。若无法取得原始帧载荷则不显示伪造的 Hex。
 - **gRPC 状态 Alert**：`ok` 显示成功；`error` 显示 `grpc-status` 代码、名称、消息与来源；`absent` 显示状态未知；`invalid` / `conflicting` 明确提示不能视为成功；`trust != "valid"` 一律不显示成功（包括 code 为 0 的 invalid / conflicting）。`notApplicable` 对请求与裸 Protobuf 不视为错误、不置 `partial`。

@@ -2,6 +2,8 @@
 
 2026-12-20 · 基线 v0.15.4
 
+> 后续更新：本计划完成后又实现了 gRPC / gRPC-Web 的流式请求转发、逐帧响应与只读实时帧时间线；当前范围以 [Protobuf / gRPC 用户指南](../apps/desktop/user-guides/zh-CN/protobuf-grpc.md) 和 [API 规范 §6.15](API_SPEC.md#615-protobuf--grpc-commands--已实现) 为准。下文保留本计划制定时的 SSE/trailers 范围。
+
 ## 背景
 
 当前代理在协议正确性上存在三个缺口，会直接影响移动端与 AI 流式场景：

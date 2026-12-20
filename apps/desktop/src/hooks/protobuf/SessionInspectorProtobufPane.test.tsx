@@ -218,13 +218,13 @@ describe("SessionInspectorProtobufPane", () => {
     commandMocks.decodeSessionProtobuf.mockResolvedValue(baseResult());
   });
 
-  it("shows the pending state and never requests a decode before completion", async () => {
+  it("shows the pending live state and never requests a decode before completion", async () => {
     const summary = grpcSummary({ statusCode: 0 });
     renderPane(summary, makeDetail(summary));
 
     await waitFor(() =>
       expect(screen.getByTestId("protobuf-incomplete")).toHaveTextContent(
-        "This session has not completed yet",
+        "No live gRPC frames are available right now",
       ),
     );
     await waitFor(() => {

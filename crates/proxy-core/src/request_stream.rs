@@ -165,11 +165,19 @@ pub(crate) struct GrpcActivity {
 
 impl GrpcActivity {
     pub(crate) fn new() -> Self {
-        let idle = crate::timeout_for(TimeoutKind::GrpcIdle);
+        Self::with_idle(crate::timeout_for(TimeoutKind::GrpcIdle))
+    }
+
+    fn with_idle(idle: Duration) -> Self {
         Self {
             deadline: Arc::new(Mutex::new(tokio::time::Instant::now() + idle)),
             idle,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_idle_for_test(idle: Duration) -> Self {
+        Self::with_idle(idle)
     }
 
     pub(crate) fn touch(&self) {
@@ -383,7 +391,9 @@ pub(crate) struct StreamingSendMeta {
 pub(crate) struct RequestTeeBody<B> {
     inner: B,
     state: Arc<RequestBodyCaptureState>,
-    grpc_tap: Option<crate::grpc_live::GrpcLiveTap>,
+    // Keep the streaming path's enum and future sizes small; the tap is only
+    // present for an enabled live gRPC capture.
+    grpc_tap: Option<Box<crate::grpc_live::GrpcLiveTap>>,
     /// Prefetched 20 MiB prefix (`state` already holds a copy); yielded in
     /// `PREFETCH_CHUNK_BYTES` slices.
     prefix: Option<(Bytes, usize)>,
@@ -642,7 +652,7 @@ impl StreamingRequestBody {
     }
 
     pub(crate) fn set_grpc_tap(&mut self, tap: crate::grpc_live::GrpcLiveTap) {
-        self.body.grpc_tap = Some(tap);
+        self.body.grpc_tap = Some(Box::new(tap));
     }
 
     pub(crate) fn declared_content_length(&self) -> Option<u64> {

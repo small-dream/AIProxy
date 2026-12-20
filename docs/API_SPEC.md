@@ -759,6 +759,40 @@ type ProtobufFrame = {
   error?: ProtobufError;       // 帧级失败原因
 };
 
+// 进行中 gRPC 的桌面本地只读快照（不是 ProtobufDecodeResult；不进入 MCP / AI / HAR）
+type LiveGrpcIssue =
+  | "httpEncoding" | "invalidBase64" | "invalidFrame" | "truncatedFrame" | "frameTooLarge";
+type LiveGrpcFrame = Omit<ProtobufFrame, "decoded" | "error"> & {
+  sequence: number;            // 两个方向合并递增，从 1 开始；淘汰后不回收
+  part: ProtobufPart;
+  elapsedMs: number;           // 该帧记录时距本次 live session 开始的毫秒数
+  available: boolean;          // false = 超限 / 无效 / 已不可读，不是空载荷
+};
+type LiveGrpcSnapshot = {
+  sessionId: string;
+  requestCount: number;        // 已记录请求帧总数（含 trailer、超限/无效帧与已淘汰帧）
+  responseCount: number;
+  droppedCount: number;        // 已从最旧一端淘汰的帧数 = 两方向计数之和 - frames.length
+  issues: Array<{ part: ProtobufPart; reason: LiveGrpcIssue }>; // 按 part + reason 去重
+  frames: LiveGrpcFrame[];     // 仅保留的最近至多 256 帧，sequence 严格递增
+};
+type GetLiveGrpcFrameInput = {
+  sessionId: string;
+  sequence: number;            // >= 1
+  allowUnconfirmedPreview?: boolean; // 缺省 false：只返回 hex，不读取描述符、不解码
+  descriptorSetId?: string;    // 仅在显式预览时使用；省略则按 RPC 路径跨集合匹配
+};
+type LiveGrpcFrameDetail = {
+  hex: string;                 // 原始载荷前至多 1024 字节的小写十六进制，不含 5 字节帧头
+  preview?: {
+    descriptorSetId: string;
+    messageType: string;
+    frame: ProtobufFrame;      // 保留原 index / offset；decoded 走 redacted-text 投影
+    partial: boolean;
+  };
+  previewError?: string;       // 仅错误码；与 preview 互斥，此时仍保留 hex
+};
+
 type StatusState = "ok" | "error" | "absent" | "invalid";
 type GrpcStatus = {
   state: StatusState;
@@ -3764,7 +3798,7 @@ stdio 模式下 stdout 只输出协议消息；日志固定写 stderr。
 
 ## 6.15 Protobuf / gRPC Commands — `已实现`
 
-实现位于 `apps/desktop/src-tauri/src/commands/protobuf.rs`，经 `commands/mod.rs` 导出并在 `main.rs` 的 `generate_handler![]` 注册；持久化封装在 `bootstrap/repository.rs` 的 `Repository`（统一走 DB mutex），所有命令通过 `run_blocking_command` 在阻塞线程执行，不阻塞 IPC。前端客户端在 `apps/desktop/src/services/commands/protobuf.ts`，返回值使用 `packages/shared-types/src/protobuf.ts` 的 parser 校验，错误经 `coerceAppError` 解析为 `AppError`。
+实现位于 `apps/desktop/src-tauri/src/commands/protobuf.rs` 与只读实时子模块 `commands/protobuf/live.rs`，经 `commands/mod.rs` 导出并在 `main.rs` 的 `generate_handler![]` 注册；持久化封装在 `bootstrap/repository.rs` 的 `Repository`（统一走 DB mutex），阻塞工作通过 `run_blocking_command` 执行，不阻塞 IPC。前端客户端在 `apps/desktop/src/services/commands/protobuf.ts`，返回值使用 `packages/shared-types/src/protobuf.ts` 的 parser 校验，错误经 `coerceAppError` 解析为 `AppError`。
 
 通用约定：
 
@@ -3773,6 +3807,26 @@ stdio 模式下 stdout 只输出协议消息；日志固定写 stderr。
 - 描述符集全局存储、不按 workspace 隔离，按 `sha256` 唯一去重；会话绑定主键 `(session_id, part)`，删除会话或描述符集时外键级联清除绑定。
 - `bindingVersion = hex(sha256(confirmedAt + "\n" + descriptorSha256))`（64 位小写十六进制）；`confirmedAt` 为 RFC 3339 时间。绑定 SHA-256 记录**确认当时**的描述符摘要，解码时与当前描述符字节重新解析的 SHA-256 比对，不一致不得返回 `confirmed`。
 - 结构化错误统一为 `app_error_with_details(code, message, details)`；`details` 常用字段：`descriptorSetId`、`rpcPath`、`messageType`、`candidates[]`（`descriptorSetId`、`sha256`、`messageType`、可选 `service`/`method`）、`direction`、`expectedType`、`actualType`、`sessionId`、`part`、`sizeBytes`、`maxBytes`、`offset`、`resolution`。
+
+### `list_live_grpc_frames`
+
+- 入参：`{ sessionId: string }`；去除首尾空白后为空返回 `INVALID_INPUT`。
+- 返回：`LiveGrpcSnapshot | null`。`null` 表示当前没有这个会话的实时检视数据（不是错误）：会话尚未进入摘要缓存、代理已停止/重启、会话已被清空/删除，或该会话当时不满足 gRPC 实时捕获条件。它不要求 `session_completions` 完成记录，也不读写 SQLite 正文。
+- 后端实时源：`aiproxy-proxy-core` 的 `GrpcLiveStore`；仅由桌面本地代理启动成功后 `live_grpc().enable()`，headless 与 MCP 不开启。会话以最终 `request_id` 为键，在请求规则处理完、pending 摘要发送前登记；只有已进入桌面摘要缓存且未隐藏的会话可查询。
+- 按帧记录：请求与响应各自增量分帧（native gRPC、gRPC-Web 二进制/文本），只保存已完整到达的帧；一帧在先前帧之后立即记录，`sequence` 是两个方向合并递增的全局序号，`index` / `offset` 是**该方向**的协议帧序号与二进制（文本为 Base64 解码后）层偏移。`elapsedMs` 从本次 live session 开始计。gzip 帧保留压缩标记与原始载荷，实时路径不做解压。
+- 每个活动会话最多保留最近 **256 帧** 与合计 **1 MiB** 载荷，超限帧的载荷上限为 **256 KiB**；超过单帧上限或 flags 无效的帧保留位置 / 长度但 `available=false`（同时记录 `frameTooLarge` / `invalidFrame`），为新增帧腾空间时从最旧帧淘汰。`droppedCount` 等于两方向已记录总数减当前 `frames.length`。最多同时跟踪 **32 个活动会话**，准入按数量拒绝而不是阻塞转发。`issues` 按 `part + reason` 去重，最多 10 项。
+- 字节层与问题：外层 HTTP `Content-Encoding` 不为 `identity`（或不可解析）的方向不进入实时分帧并记录 `httpEncoding`；`grpc-encoding` 仅识别 `identity`、`gzip`、`x-gzip`（后两者归一化为 `gzip`），其他值仍保留原始帧并用 `unsupported` 交给预览解码器返回不支持。Base64 损坏记录 `invalidBase64` 并停止该方向；EOF 时仍有残缺 header/payload 记录 `truncatedFrame`；Web 文本无 padding 的尾量子只在 EOF 冲刷。帧回调中的可恢复问题不阻止后续对齐帧进入快照，但无效 flags、trailer 后继续 DATA 的帧不保留载荷。
+- 生命周期：实时缓冲区只存在桌面进程内，不写数据库、不进 HAR/导出/MCP/AI；代理正常开启时创建，随会话流终态完成、清空/删除/容量淘汰会话、代理停止（`shutdown`）释放。它不是历史数据源：完成后由前端 `session-completed` 权威信号切到 `decode_session_protobuf` 离线结果。快照只含帧结构，不序列化载荷。
+- 前端：`listLiveGrpcFrames(sessionId)`；`useLiveGrpcFrames(sessionId, paused)` 仅在进行中 gRPC / gRPC-Web 会话的 Protobuf 面板打开且未暂停时约每 **350 ms** 轮询。查询失败停轮询，清空/暂停/完成后停用；恢复跟随或完成切换单独处理。
+
+### `get_live_grpc_frame`
+
+- 入参：`GetLiveGrpcFrameInput`；`sessionId` 去空白后为空或 `sequence == 0` 返回 `INVALID_INPUT`。
+- 返回：`LiveGrpcFrameDetail | null`。帧已因淘汰/完成/删除不可用或会话没有实时源时返回 `null`，前端显示“帧已移出缓冲区”，不得显示为空载荷。
+- **十六进制**：始终先返回该帧**原始载荷**（不含 5 字节 gRPC 帧头）前 **1024 字节**的小写 hex，最多 2048 个字符；按需读取该单帧，不受快照载荷整体大小影响。desktop 本地专用，默认不读取描述符。此接口只读，不转发或重放任何字节。
+- **显式解码预览**：仅当 `allowUnconfirmedPreview=true` 且帧 `kind="data"` 时调用共享 `decode_protobuf`；否则只返回 `hex`。按 RPC 路径在描述符集中解析当前方向类型；指定 `descriptorSetId` 时只在该集合中查找。重建单帧 `application/grpc` 输入并传入声明并归一化后的 `grpc-encoding`，使用 `ProjectionMode::RedactedText` 与本地 `SensitiveKeyRedactor`；保留原帧 `index` / `offset`，输出预算 256 KiB（共享解码限额优先），响应只含单帧预览、类型、描述符 ID 与 `partial`，不返回 RPC 终止状态 / 覆盖率。预览始终是候选（`allow_unconfirmed_preview`），**不要求会话完成，也不写 `(session_id, part)` 绑定**；缺失/歧义/不支持/解码错误只将结构化的错误码放到 `previewError`，不清空已取得的 hex。预览并发由与离线解码共享的 `MAX_CONCURRENT_DECODES` 信号量约束；阻塞任务在专用阻塞线程执行。
+- 可预期错误：`INVALID_INPUT`（空 sessionId / sequence 0）以及描述符数据库读取失败的映射。单帧类型解析或解码失败不使命令失败，而是放进 `previewError` 并保留 Hex。会话完成后的字段证据仍只能通过已确认绑定的 `decode_session_protobuf` 获取，不能用本命令替代。
+- 前端：`getLiveGrpcFrame(input)`；`useLiveGrpcFrame(input)` 以完整输入和描述符版本为键，不自动轮询。默认只请求 hex；用户点击 **预览未确认候选** 后才发 `allowUnconfirmedPreview=true`（可选带所选 `descriptorSetId`）。
 
 ### `list_protobuf_descriptor_sets`
 

@@ -155,7 +155,17 @@ async fn bound_head_phase<F, T>(fut: F) -> Result<T, ProxyError>
 where
     F: std::future::Future<Output = T>,
 {
-    let deadline = crate::timeout_for(crate::TimeoutKind::UpstreamRequest);
+    bound_head_phase_with_timeout(fut, crate::timeout_for(crate::TimeoutKind::UpstreamRequest))
+        .await
+}
+
+async fn bound_head_phase_with_timeout<F, T>(
+    fut: F,
+    deadline: std::time::Duration,
+) -> Result<T, ProxyError>
+where
+    F: std::future::Future<Output = T>,
+{
     match tokio::time::timeout(deadline, fut).await {
         Ok(value) => Ok(value),
         Err(_) => {
@@ -194,12 +204,27 @@ async fn bound_send_phase<F, T>(
 where
     F: std::future::Future<Output = T>,
 {
+    bound_send_phase_with_head_timeout(
+        fut,
+        streaming,
+        crate::timeout_for(crate::TimeoutKind::UpstreamRequest),
+    )
+    .await
+}
+
+async fn bound_send_phase_with_head_timeout<F, T>(
+    fut: F,
+    streaming: Option<&crate::request_stream::StreamingSendMeta>,
+    head_timeout: std::time::Duration,
+) -> Result<T, ProxyError>
+where
+    F: std::future::Future<Output = T>,
+{
     let Some(streaming) = streaming else {
-        return bound_head_phase(fut).await;
+        return bound_head_phase_with_timeout(fut, head_timeout).await;
     };
     use crate::request_stream::RequestBodyCaptureFailure;
 
-    let head_timeout = crate::timeout_for(crate::TimeoutKind::UpstreamRequest);
     let body_timeout_secs = streaming.body_budget.as_secs();
 
     fn body_failure_error(
@@ -272,22 +297,35 @@ where
         return Err(body_failure_error(Some(failure), body_timeout_secs));
     }
 
-    // Stage 2: body completed — the response head gets its own full
-    // `UpstreamRequest` budget counted from body completion.
+    // Stage 2: body completed. Ordinary requests get a fresh `UpstreamRequest`
+    // budget for the response head. A live gRPC call keeps the shared
+    // two-direction idle deadline: silence in the response direction alone
+    // must not cut off an interactive or server-streaming RPC sooner.
     let head_timeout_secs = head_timeout.as_secs();
-    match tokio::time::timeout(head_timeout, &mut fut).await {
-        Ok(value) => Ok(value),
-        Err(_) => {
+    let (value, wait_secs) = if let Some(activity) = &streaming.state.grpc_activity {
+        tokio::select! {
+            value = &mut fut => (Some(value), activity.idle.as_secs()),
+            _ = activity.wait_for_idle() => (None, activity.idle.as_secs()),
+        }
+    } else {
+        (
+            tokio::time::timeout(head_timeout, &mut fut).await.ok(),
+            head_timeout_secs,
+        )
+    };
+    match value {
+        Some(value) => Ok(value),
+        None => {
             if let Some(failure) = streaming.state.failure() {
                 return Err(body_failure_error(Some(failure), body_timeout_secs));
             }
             tracing::warn!(
                 event = "upstream_head_phase_timed_out",
-                timeout_secs = head_timeout_secs,
+                timeout_secs = wait_secs,
                 "upstream_head_phase_timed_out"
             );
             Err(ProxyError::UpstreamTimeout {
-                timeout_secs: head_timeout_secs,
+                timeout_secs: wait_secs,
             })
         }
     }
@@ -2246,7 +2284,7 @@ mod spool_guard_tests {
 mod streaming_send_tests {
     use super::*;
     use crate::request_stream::{
-        RequestBodyCaptureFailure, RequestBodyCaptureState, StreamingSendMeta,
+        GrpcActivity, RequestBodyCaptureFailure, RequestBodyCaptureState, StreamingSendMeta,
     };
     use std::time::Duration;
 
@@ -2287,6 +2325,67 @@ mod streaming_send_tests {
         assert!(
             elapsed < Duration::from_millis(1500),
             "the head budget must not be inflated by body_budget (5s): took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grpc_response_head_keeps_the_shared_idle_budget_after_body_completion() {
+        let mut state = RequestBodyCaptureState::test_new(Some(1024));
+        state.grpc_activity = Some(GrpcActivity::with_idle_for_test(Duration::from_millis(350)));
+        let state = Arc::new(state);
+        let send_meta = meta(Arc::clone(&state), Duration::from_secs(5));
+        let finisher = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            finisher.test_finish_ok();
+        });
+
+        let started = tokio::time::Instant::now();
+        let result: Result<(), ProxyError> = bound_send_phase_with_head_timeout(
+            std::future::pending::<()>(),
+            Some(&send_meta),
+            Duration::from_millis(80),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(result, Err(ProxyError::UpstreamTimeout { .. })),
+            "a silent gRPC response head must use the shared idle timeout, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(1200),
+            "the gRPC idle budget must outlast UpstreamRequest after body completion: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grpc_response_head_may_arrive_after_the_upstream_request_budget() {
+        let mut state = RequestBodyCaptureState::test_new(Some(1024));
+        state.grpc_activity = Some(GrpcActivity::with_idle_for_test(Duration::from_millis(500)));
+        let state = Arc::new(state);
+        let send_meta = meta(Arc::clone(&state), Duration::from_secs(5));
+        let finisher = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            finisher.test_finish_ok();
+        });
+
+        let started = tokio::time::Instant::now();
+        let result = bound_send_phase_with_head_timeout(
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok::<u8, hyper::Error>(7)
+            },
+            Some(&send_meta),
+            Duration::from_millis(60),
+        )
+        .await;
+
+        assert!(matches!(result, Ok(Ok(7))), "unexpected result: {result:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(180),
+            "the response head should still arrive after the ordinary request budget"
         );
     }
 

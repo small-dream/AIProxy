@@ -2744,7 +2744,8 @@ export const enMessages = {
         response: "Responses {{count}}",
         resume: "Resume Live",
         title: "Live gRPC",
-        unavailable: "This session has not completed yet. No live stream is available.",
+        unavailable:
+          "No live gRPC frames are available right now. Forwarding may not have started, a rule may be buffering the call, the live buffer may be full, or the proxy may have restarted or stopped.",
         unavailableBytes: "Payload unavailable",
         zeroBytes: "The frame has an empty payload.",
       },

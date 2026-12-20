@@ -4,7 +4,9 @@
 
 本文记录 Protobuf / gRPC 正文解码的实现范围、设计决定、可信字段证据规则、脱敏与预算边界、契约稳定性要求与分阶段验收方式。当前状态为计划，按阶段实现后再同步更新 `PRD.md`、`ARCHITECTURE.md`、`API_SPEC.md`、`PAGE_BLUEPRINTS.md`、路线图进展与双语用户帮助。
 
-**修订说明**：保留三阶段交付。首版仅对已落库的完成会话做本地离线检查，不改变现有抓包正文。正文可用性、正文覆盖与 RPC 终止状态分别判断；旧库继续支持可读取的正文，完成信号以事务提交为准，非 RPC 响应不参与终止可信度判定。Compare 和 Agent 按投影与覆盖证据输出，批量工具与 HAR 解码扩展后置。
+**修订说明**：保留三阶段交付。离线字段解码仍只针对已落库的完成会话，不改变现有抓包正文。正文可用性、正文覆盖与 RPC 终止状态分别判断；旧库继续支持可读取的正文，完成信号以事务提交为准，非 RPC 响应不参与终止可信度判定。Compare 和 Agent 按投影与覆盖证据输出，批量工具与 HAR 解码扩展后置。
+
+**2026-12-20 实时扩展（已实现）**：在此基础上新增进行中 gRPC / gRPC-Web 的桌面本地只读帧时间线：允许流式路径时请求从首字节转发，响应逐帧转发；`GrpcLiveStore` 按会话保留有界近期帧（256 帧 / 1 MiB、单帧 256 KiB、共 32 个活动会话），Protobuf 标签页约每 350 ms 轮询并支持方向筛选、暂停、单帧 Hex（前 1 KiB）与显式未确认候选预览。实时数据只存在桌面内存，不写数据库、不进入 MCP / AI / HAR / 导出；离线字段证据仍只来自已提交完成记录 + 已确认绑定。命令与限额见 [API 规范 §6.15](API_SPEC.md#615-protobuf--grpc-commands--已实现)，交互与边界见[双语用户指南](../apps/desktop/user-guides/zh-CN/protobuf-grpc.md)。
 
 ## 1. 背景、目标与范围
 
@@ -13,7 +15,7 @@ AIProxy v0.16 已支持 HTTP/2 正文改写、响应 trailers 与流式 SSE，�
 本交付目标：
 
 - 仅支持导入 descriptor set（`.pb` / `.protoset`，由 `protoc` / `buf` 生成，含 `--include_imports`）；不解析 `.proto` 源文件。
-- 解码范围限定为**已完成的抓包会话**的多帧离线检查：原始 Protobuf、gRPC-Web unary、已完成的 native gRPC unary 预览（多帧按原始顺序显示，但不宣称实时或双向流式能力）。现有 HTTP/2 上游路径对 gRPC 响应仍做缓冲，完成抓包后能读取多帧不等于支持实时转发。
+- 离线解码范围限定为**已完成的抓包会话**的多帧检查：原始 Protobuf、gRPC-Web 与 native gRPC。进行中的 gRPC / gRPC-Web 另有只读[实时帧时间线](../apps/desktop/user-guides/zh-CN/protobuf-grpc.md#进行中的-grpc--grpc-web-会话实时时间线)（见文首修订说明），两者共享帧读取与解码器但生命周期、证据强度和 UI 状态隔离。
 - 桌面端 Inspector 展示描述符解析/类型确认、帧、字段与 gRPC 终止状态；Compare 使用已确认解码结果；HAR 导出提供显式开启的解码扩展。
 - MCP / Agent 分阶段接入；默认投影与比较覆盖范围通过测试后，才开放 MCP 和 AI 摘要。
 - 不做 Protobuf 字段改写 / 脚本注入、gRPC 服务端反射、WebSocket 二进制 Protobuf 解码或新的 CLI 写入命令。
@@ -21,7 +23,7 @@ AIProxy v0.16 已支持 HTTP/2 正文改写、响应 trailers 与流式 SSE，�
 ### 已知边界
 
 - 桌面端拒绝打开独立抓包目录（见 `apps/desktop/src-tauri/src/main.rs` 的数据目录检查），首版也没有独立目录的描述符导入方式。因此 **headless MCP 首版不开放字段解码，也不加入 `HEADLESS_TOOLS`**。等定义并验收独立目录的描述符供给方式后，再承诺 headless 字段解码。
-- 不做实时流式 gRPC 检视或双向流注入；不把缓冲完成后的多帧读取描述为流式能力。
+- 实时时间线不做双向流注入、消息改写或持久化；命中需要完整正文的规则时仍回退缓冲路径并发不出实时帧。不把缓冲完成后的多帧读取描述为实时能力。
 - 首版只做**会话级类型确认**，不做端点级绑定。后续若增加端点绑定，至少必须纳入 scheme、有效端口、HTTP 方法、协议和方向，并规定会话绑定优先；调用参数不能覆盖绑定后仍返回 confirmed。
 
 ## 2. 关键决定
@@ -177,7 +179,7 @@ AIProxy v0.16 已支持 HTTP/2 正文改写、响应 trailers 与流式 SSE，�
 - `list_protobuf_message_types`：按 descriptor set 返回可选消息全名列表（有上限）。
 - `confirm_protobuf_session_binding` / `delete_protobuf_session_binding`：保存或移除当前会话方向的类型确认；确认时重新校验会话已落库完成（同一完成判定）以及描述符存在与消息类型/方法合法，并记录 `descriptor_sha256`。会话级确认不能跨会话复用。
 - `decode_session_protobuf`：入参 `{ sessionId, part, descriptorSetId?, messageType?, allowUnconfirmedPreview? }`。
-  - **完成判定只认 `session_completions`**：复用 `crates/db/src/session_completion.rs` 的已落库完成记录（摘要行已完成且存在 completion 行），不把 `finished_at` 非空当作完成依据——现有 pending 会话创建时就把 `finished_at` 填成开始时间。未完成/仅 pending 行返回 `SESSION_NOT_COMPLETED`，不读取进行中的部分正文；HTTP 状态为 0 但已记录终态失败（有 `failure_kind` 且已进入 completion）的会话视为已完成，不得误判为 pending。确认绑定命令走同一检查。
+  - **完成判定只认 `session_completions`**：复用 `crates/db/src/session_completion.rs` 的已落库完成记录（摘要行已完成且存在 completion 行），不把 `finished_at` 非空当作完成依据——现有 pending 会话创建时就把 `finished_at` 填成开始时间。未完成/仅 pending 行返回 `SESSION_NOT_COMPLETED`，离线路径不读取进行中的部分正文；进行中 gRPC 只能走 `get_live_grpc_frame(allowUnconfirmedPreview=true)` 的桌面本地未确认预览。HTTP 状态为 0 但已记录终态失败（有 `failure_kind` 且已进入 completion）的会话视为已完成，不得误判为 pending。确认绑定命令走同一检查。
   - 读取详情与正文引用，通过共享输入适配与有界读取读取正文；仅当会话已有匹配的 `confirmed` 绑定且请求参数与绑定一致时返回 `resolution: "confirmed"`；否则仅当 `allowUnconfirmedPreview=true`（桌面 Inspector 专用）时返回 `candidate` 预览并标注未确认，不改变绑定状态，也不被导出、Compare 或 MCP 使用。
   - 返回 `ProtobufDecodeResult`（含 `resolution`、`selection`、`frames`、`status`、`bodyAvailability`、`bodyCoverage`、`termination`、限额标记）。正文可用性按 §3.4 判定：旧库可读取的引用仍为 `present`，编码来源独立判断；`bodyUnavailable` 保留原因，不得构造零帧完整覆盖。
   - 已证实无正文的合法 trailers-only 响应返回空帧与终止状态；若只是正文不可用，保留已捕获的状态值及来源，不宣称已证实 trailers-only。
@@ -287,7 +289,7 @@ AIProxy v0.16 已支持 HTTP/2 正文改写、响应 trailers 与流式 SSE，�
 ## 10. 交付顺序与阶段验收
 
 1. **第一阶段：会话级确认与本地 Inspector**
-   - 内容：`aiproxy-protobuf` 有界解码、wire 预扫描与内存预算、终止状态有效性、字节层来源标记与适配、描述符与**会话级**绑定 DB、桌面命令、Inspector；支持原始 Protobuf、gRPC-Web unary、已完成 native gRPC unary 预览；不接 MCP、AI 摘要、HAR 解码扩展或批量搜索。
+   - 内容：`aiproxy-protobuf` 有界解码、wire 预扫描与内存预算、终止状态有效性、字节层来源标记与适配、描述符与**会话级**绑定 DB、桌面命令、Inspector；支持原始 Protobuf、gRPC-Web、native gRPC 与进行中 gRPC 的只读实时时间线（限桌面本地）；不接 MCP、AI 摘要、HAR 解码扩展或批量搜索。
    - **协议与回归**：用合成 `.proto` 生成 descriptor set，经真实代理捕获本地 gRPC / gRPC-Web 流量，与参考解码对照字节层、帧边界、字段和终止状态。覆盖 §3.6 的分帧、压缩、格式错误、类型确认、预算与投影用例；旧版 HAR、脚本和普通 Inspector 的正文保持不变。
    - **正文与旧库**：分别读取迁移前的可读无外层编码正文、无正文引用且无法证实为空、可读但外层编码来源不明的会话，预期依次为可解码的 `present`、`bodyUnavailable`、带 `httpLayerUnresolved` 的 `present`。合法 trailers-only 与预算丢弃正文分别返回完整覆盖与 `bodyUnavailable`。完整 gRPC 请求和裸 Protobuf 不因 `notApplicable` 被标记为 `partial`；正文完整但缺状态的 RPC 响应单独标示终止未知。
    - **完成与 Inspector**：已有 `finished_at` 的 pending 行不允许解码；在同一批次注入一条终态写入失败，确认其普通摘要可照常更新，但不会发出权威完成信号或启用字段解码，且不影响同批已提交的会话。同 ID 成功提交后已打开的 Inspector 无需切换即可刷新（包括状态码为 0 的终态失败）；重新启动后首次打开历史会话也可解码。候选快速切换时，乱序响应不得串到当前面板。
@@ -331,5 +333,5 @@ AIProxy v0.16 已支持 HTTP/2 正文改写、响应 trailers 与流式 SSE，�
 - 抓包正文被截断、外层 HTTP 解码失败或旧数据无法确认（含非 identity 外层编码）时显式降级并标记，不猜测、不二次解压。
 - 抓包正文与普通 HAR/脚本/Inspector 行为在首版保持兼容；修复通用编码链处理需单独立项验证，不混入本功能。
 - Compare、字段搜索与导出只消费已确认绑定；部分结果可以展示或显式导出，但不得报告为完整相等、RPC 成功或字段不存在的证据；默认投影只能表述“可见字段无差异”，schema 不同需显式提示。
-- 首版不承诺实时 gRPC 流式或 headless 字段解码；headless 旧工具的 `decode` 分支在读取正文/申请授权前拒绝；文档、UI 文案与工具清单保持一致。
+- 实时 gRPC 时间线已实现，但仅限桌面本地、内存中、只读且有界；不承诺双向流注入或 headless 字段解码。headless 旧工具的 `decode` 分支在读取正文/申请授权前拒绝；文档、UI 文案与工具清单保持一致。
 - 正文可用性必须可证实：可读的旧正文引用仍可用；预算丢弃、文件不可读，或缺少引用且无法证实为空时，返回 `bodyUnavailable`，不得显示为零帧完整覆盖。Compare 的 AI 预览与发送遵守 `includeBodyForAi`；Compare 与导出均保留可见字段语义。

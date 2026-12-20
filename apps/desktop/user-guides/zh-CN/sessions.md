@@ -88,7 +88,7 @@
 | 请求体 | 请求体，支持搜索 |
 | 请求头 | 请求头键值对 |
 | 原始内容 | 原始 HTTP 请求文本 |
-| Protobuf | 仅 Protobuf / gRPC 会话显示：会话级类型确认、帧与解码字段、gRPC 终止状态与覆盖范围，详见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md) |
+| Protobuf | 仅 Protobuf / gRPC 会话显示：进行中的 gRPC / gRPC-Web 会话显示实时帧时间线、方向筛选、暂停与单帧 Hex/解码预览；已完成后显示会话级类型确认、离线解码字段、gRPC 终止状态与覆盖范围，详见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md) |
 
 ### 响应区标签页
 
@@ -106,7 +106,7 @@
 | 消息 | WebSocket 消息检视器（详见 [WebSocket 指南](./websocket-inspector.md)） |
 | 自动化 | 命中的 [改写](./rewrite-rules.md) / [脚本](./script-rules.md) / [限速](./throttling.md) 追踪记录 |
 | 尾部字段 | HTTP 响应尾部字段（如 `grpc-status`，存在时）。HTTP/2 直接透传；HTTP/1.1 仅在客户端声明 `TE: trailers` 且上游声明 `Trailer` 时透传，否则只记录在会话中。非法字段与正文改写后失效的完整性/签名字段会被移除 |
-| Protobuf | 仅 Protobuf / gRPC 响应显示：帧列表、解码字段与 gRPC 终止状态。仅对已落库完成的会话离线解码；需要先在会话级确认消息类型，未确认候选会显著标注。详见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md) |
+| Protobuf | 仅 Protobuf / gRPC 响应显示：进行中的 gRPC / gRPC-Web 响应显示实时帧时间线，可暂停、筛选并显式预览单帧（始终标记为未确认候选）；已落库完成的会话才进行离线字段解码，需要先在会话级确认消息类型，未确认候选会显著标注。详见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md) |
 
 时序区域按连接池等待、DNS、建立连接、TLS、发送、等待和下载等阶段展开。复用已建立的连接时，DNS / 连接 / TLS 可能显示 **复用连接**；当同一主机的连接仍在建立、请求需要排队时，会单独显示 **连接等待**，避免这段延迟被计入 DNS 或 TCP 阶段。
 

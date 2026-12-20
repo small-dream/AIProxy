@@ -32,7 +32,7 @@
 
 > **实现进展（2026-12-20）**：HTTP/2 请求/响应正文改写已生效；上游响应 trailers 在缓冲与流式路径均已捕获，并按协议/`TE: trailers` 协商与合法性规则透传；SSE 响应头改写、JSON 字段改写（按事件增量、1 MiB 单事件上限、压缩 SSE 降级缓冲）和响应弱网已可流式执行。响应脚本、响应断点与整段替换仍缓冲。
 >
-> 同日 Protobuf / gRPC 解码已实现并接入全链路：`aiproxy-protobuf` 共享解码器、descriptor set 导入与会话级类型确认、Inspector 帧 / Hex / Decoded 视图与 gRPC 终止状态、Compare 可见字段 / schema 差异与 partial 语义、AI 摘要投影、HAR 显式解码扩展、MCP `list_protobuf_descriptors` / `decode_session_protobuf` 及旧工具 `decode: "protobuf"`（契约 `4.2`）。范围限定为**已落库完成会话的离线检查**：不提供实时 gRPC 流式检视或双向流注入，不解析 `.proto`，不做字段改写，不提供 headless 字段解码（旧工具在 headless 下带 `decode: "protobuf"` 直接返回 `FEATURE_NOT_AVAILABLE`）。M3-5、M4-5 的交付范围已覆盖；M4-6 仅完成 native gRPC unary 预览，WebSocket 二进制 Protobuf 解码未实现。逐事件查看 UI、设备检测与脱敏分享等 M1/M2 其余项仍未完成；Protobuf 的端到端合成样本与三端原生安装验证仍需 QA 独立复验。
+> 同日 Protobuf / gRPC 解码已实现并接入全链路：`aiproxy-protobuf` 共享解码器、descriptor set 导入与会话级类型确认、Inspector 帧 / Hex / Decoded 视图与 gRPC 终止状态、Compare 可见字段 / schema 差异与 partial 语义、AI 摘要投影、HAR 显式解码扩展、MCP `list_protobuf_descriptors` / `decode_session_protobuf` 及旧工具 `decode: "protobuf"`（契约 `4.2`）。**离线字段证据**仍只来自已落库完成会话的已确认绑定；另已实现进行中 gRPC / gRPC-Web 的只读实时帧时间线：允许流式路径时请求从首字节转发、响应逐帧转发，桌面 Protobuf 面板显示有界内存帧（每会话 256 帧 / 1 MiB、单帧 256 KiB、最多 32 个活动会话），支持方向筛选、暂停、单帧 Hex 与显式未确认预览，不进入 MCP / AI / HAR / 导出。仍不支持双向流注入、`.proto` 解析、Protobuf 字段改写或 headless 字段解码（旧工具在 headless 下带 `decode: "protobuf"` 直接返回 `FEATURE_NOT_AVAILABLE`）。M3-5、M4-5、M4-6 的 native gRPC / gRPC-Web 多帧与实时检视范围已覆盖；WebSocket 二进制 Protobuf 解码未实现。逐事件查看 UI、设备检测与脱敏分享等 M1/M2 其余项仍未完成；Protobuf 的端到端合成样本与三端原生安装验证仍需 QA 独立复验。
 
 ## 3. 阶段一 · 建立可信的抓包与分享体验
 
@@ -93,8 +93,8 @@
 | M4-2 | P0 | 带格式版本的案例导入、导出和 Markdown 摘要，明确哪些步骤需人工处理 | 接收方能预览清单、脱敏范围与缺失变量。仅打开文件不联网、不执行脚本、不启用规则。损坏、版本不兼容或引用失效时指明原因，不破坏现有工作区 |
 | M4-3 | P0 | 场景顺序回放。仅支持明确批准的测试目标和 GET / HEAD，导入不继承发送权限 | 在受控环境按顺序请求列表和详情，第二步使用本次返回的 ID。变量替换后及跟随每次重定向前核验目标。缺变量、提取失败、越界或含写操作时阻止发送并标出步骤。取消后不再派发后续步骤 |
 | M4-4 | P0 | 状态码、JSON 路径和耗时断言，保留修复前后两轮结果 | 分别触发状态错误、HTTP 200 字段错误和耗时超限，可定位步骤及脱敏预期与实际值。复查修复版时排除实验规则干预，使用新证据，原失败记录保留。未提供页面观察时保持待验证 |
-| M4-5 | P0 | gRPC-Web unary 基础检查，复用 descriptor 解码（**已实现，2026-12-20**：gRPC-Web 二进制与文本帧、0x80 / 0x81 trailer、有界 Base64 增量解码与终止状态判读） | 已知样本可查看方法、元数据、请求与响应消息、尾部字段和 RPC 状态。成功与非零状态均能正确判读。缺少 descriptor 时仍可查看帧与状态，损坏帧保留原文并提示 |
-| M4-6 | P1 | Native gRPC unary 预览（**已实现，2026-12-20**）与 WebSocket 二进制消息尝试解码（**未实现**） | 通过 HTTP/2 结束状态对照后才开放预览。支持的样本与参考解码一致，不支持的压缩或多消息流不展示为完整单条结果。WebSocket 二进制 Protobuf 解码不在本版范围 |
+| M4-5 | P0 | gRPC-Web 基础检查，复用 descriptor 解码（**已实现，2026-12-20**：二进制与文本帧、0x80 / 0x81 trailer、有界 Base64 增量解码、终止状态判读，以及进行中的只读实时帧时间线） | 已知样本可查看方法、元数据、请求与响应消息、尾部字段和 RPC 状态。成功与非零状态均能正确判读。缺少 descriptor 时仍可查看帧与状态，损坏帧保留原文并提示 |
+| M4-6 | P1 | Native gRPC 多帧预览与进行中流式检视（**已实现，2026-12-20**），以及 WebSocket 二进制消息尝试解码（**未实现**） | 已完成的 native gRPC 通过 HTTP/2 结束状态对照后才开放离线字段预览；进行中会话在允许流式的规则路径下逐帧显示两方向完整消息并可显式未确认预览。WebSocket 二进制 Protobuf 解码不在本版范围 |
 
 **阶段验收**接收方仅凭案例和约定测试环境完成一次独立复验，无需发送方口头补充。记录独立成功数、阻塞步骤、准备时间及两周后的主动复用情况。第一轮至少 4/5 组成功后再扩大试点。
 
@@ -173,5 +173,5 @@
 ### P2 与下周期决策
 
 - 暂缓按资源类别扩大 Agent 写权限，包括统一计划中的 Map Remote、DNS、Throttle、Script 和 Breakpoint。保留已有独立弱网及临时规则能力。若反复阻塞真实案例，逐类评估最小授权、预览、审计、验证与回滚。
-- 暂缓 HTTP/3 / QUIC、反向代理、gRPC 字段级写入、完整 `.proto` 编译、实时 gRPC 流式检视 / 双向流注入、多文件脚本工程、批量 cURL 和独立 Insights 导出。优先保证本期案例和报告可用。headless 的 Protobuf 字段解码待定义并验收独立目录的描述符供给方式后再评估；当前该模式不支持字段解码。
+- 暂缓 HTTP/3 / QUIC、反向代理、gRPC 字段级写入、完整 `.proto` 编译、双向流注入、多文件脚本工程、批量 cURL 和独立 Insights 导出。优先保证本期案例和报告可用。headless 的 Protobuf 字段解码待定义并验收独立目录的描述符供给方式后再评估；当前该模式不支持字段解码。
 - 暂缓独立手机 App、云端账号与团队平台、插件市场和完整模型评测。若定位与交接达标且复用量增长，优先验证跨团队共享需求。若接入或定位仍慢，按失败记录改进对应步骤。AI 流量方向独立采用 M6 的试点结果决策。

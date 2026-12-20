@@ -291,8 +291,18 @@ impl GrpcLiveSession {
         // Only the compression method is needed, never retain arbitrary headers.
         let encoding = match headers.get("grpc-encoding") {
             None => "identity",
-            Some(value) if value.as_bytes().eq_ignore_ascii_case(b"gzip") => "gzip",
-            Some(value) if value.as_bytes().eq_ignore_ascii_case(b"identity") => "identity",
+            Some(value)
+                if value.as_bytes().eq_ignore_ascii_case(b"gzip")
+                    || value.as_bytes().eq_ignore_ascii_case(b"x-gzip") =>
+            {
+                "gzip"
+            }
+            Some(value)
+                if value.as_bytes().is_empty()
+                    || value.as_bytes().eq_ignore_ascii_case(b"identity") =>
+            {
+                "identity"
+            }
             Some(_) => "unsupported",
         };
         Some(GrpcLiveTap {
@@ -377,6 +387,25 @@ mod tests {
     }
 
     #[test]
+    fn active_session_cap_is_released_by_the_lifetime_guard() {
+        let store = GrpcLiveStore::default();
+        store.enable();
+        let headers = grpc_headers();
+        let mut guards = (0..MAX_ACTIVE_SESSIONS)
+            .map(|index| store.begin(&format!("call-{index}"), &headers, "/test.Service/Chat"))
+            .collect::<Vec<_>>();
+        assert!(guards.iter().all(Option::is_some));
+        assert!(store
+            .begin("overflow", &headers, "/test.Service/Chat")
+            .is_none());
+
+        drop(guards.pop());
+        assert!(store
+            .begin("admitted", &headers, "/test.Service/Chat")
+            .is_some());
+    }
+
+    #[test]
     fn timeline_interleaves_complete_messages_without_serializing_payloads() {
         let (store, session) = session();
         let mut request = session.tap(Direction::Request, &grpc_headers()).unwrap();
@@ -436,6 +465,34 @@ mod tests {
         assert!(session.tap(Direction::Response, &grpc_headers()).is_some());
         let snapshot = store.snapshot("call").unwrap();
         assert_eq!(snapshot.issues[0].reason, LiveGrpcIssue::HttpEncoding);
+    }
+
+    #[test]
+    fn live_preview_normalizes_the_shared_decoders_gzip_aliases() {
+        let (store, session) = session();
+        for (header, expected) in [
+            (None, "identity"),
+            (Some(""), "identity"),
+            (Some("identity"), "identity"),
+            (Some("gzip"), "gzip"),
+            (Some("X-GZIP"), "gzip"),
+            (Some("br"), "unsupported"),
+        ] {
+            let mut headers = grpc_headers();
+            if let Some(value) = header {
+                headers.insert("grpc-encoding", HeaderValue::from_str(value).unwrap());
+            }
+            let mut tap = session.tap(Direction::Request, &headers).unwrap();
+            tap.push(&[0, 0, 0, 0, 1, 8]);
+            drop(tap);
+            let snapshot = store.snapshot("call").unwrap();
+            let sequence = snapshot.frames.last().unwrap().sequence;
+            assert_eq!(
+                store.message("call", sequence).unwrap().grpc_encoding,
+                expected,
+                "grpc-encoding {header:?}"
+            );
+        }
     }
 
     #[test]

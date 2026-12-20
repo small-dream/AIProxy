@@ -99,6 +99,16 @@ describe("protobuf shared contract", () => {
     expect(() =>
       parseLiveGrpcSnapshot({ ...snapshot, frames: [{ ...snapshot.frames[0], hex: "ab" }] }),
     ).toThrow();
+    expect(() => parseLiveGrpcSnapshot({ ...snapshot, droppedCount: 0 })).toThrow();
+    expect(() =>
+      parseLiveGrpcSnapshot({
+        ...snapshot,
+        frames: [{ ...snapshot.frames[0], sequence: 3 }],
+      }),
+    ).toThrow();
+    expect(() =>
+      parseLiveGrpcSnapshot({ ...snapshot, requestCount: Number.MAX_SAFE_INTEGER }),
+    ).toThrow();
   });
 
   it("distinguishes evicted frames from empty payloads and checks live preview limits", () => {

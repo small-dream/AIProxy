@@ -2287,6 +2287,19 @@ mod tests {
     }
 
     #[test]
+    fn live_candidate_rebases_frame_error_offsets_to_the_original_transport() {
+        let (state, _dir) = test_state();
+        import_descriptor(&state, &primary_descriptor_bytes(), "echo.pb");
+        let message = live_response(vec![0xff]);
+
+        let detail = live::frame_detail(&state, &message, true, None).unwrap();
+
+        let json = serde_json::to_value(detail).unwrap();
+        assert_eq!(json["preview"]["frame"]["offset"], 125);
+        assert_eq!(json["preview"]["frame"]["error"]["offset"], 125);
+    }
+
+    #[test]
     fn live_ambiguous_method_returns_hex_and_an_error_code() {
         let (state, _dir) = test_state();
         import_descriptor(&state, &primary_descriptor_bytes(), "echo.pb");

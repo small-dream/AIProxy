@@ -2608,7 +2608,8 @@ export const zhCNMessages: Messages = {
         response: "响应 {{count}}",
         resume: "恢复跟随",
         title: "实时 gRPC",
-        unavailable: "该会话尚未完成，当前没有可检视的实时流。",
+        unavailable:
+          "当前没有可用的实时 gRPC 帧。可能尚未开始转发、规则正在缓冲、实时缓冲已满，或代理已重启/停止。",
         unavailableBytes: "载荷不可用",
         zeroBytes: "该帧的载荷为空。",
       },

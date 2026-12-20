@@ -156,7 +156,7 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 
 ## 读取 Protobuf / gRPC 字段
 
-已完成并已落库的 Protobuf / gRPC / gRPC-Web 会话，在桌面 Inspector 确认类型后可以通过 MCP 读取解码字段；完整流程、类型确认、状态判读与限制见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md)。
+已完成并已落库的 Protobuf / gRPC / gRPC-Web 会话，在桌面 Inspector 确认类型后可以通过 MCP 读取解码字段；进行中的 gRPC / gRPC-Web 只提供桌面本地、有界内存的实时时间线和未确认预览，不通过 MCP 暴露，也不能作为字段证据。完整流程、类型确认、状态判读与限制见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md)。
 
 - `list_protobuf_descriptors`：只列出描述符摘要与已确认会话绑定摘要，不返回描述符原始字节，也不返回未确认的自动解码结果。名称和 RPC 方法摘要可分页续查；最终响应受 `maxResponseBytes` 预算裁剪，超限时按 `next*Offset` 续查并检查 `*Truncated` / `*Omitted`。
 - `decode_session_protobuf`：入参 `{ sessionId, part, descriptorSetId?, messageType?, redactionMode? }`。只对当前会话、当前方向精确匹配且描述符 SHA-256 一致的已确认绑定返回字段；未确认、参数与绑定不一致或裸 Protobuf 未绑定时返回 `resolution: "unconfirmedType"` 与候选摘要（不含解码值），提示用户在桌面端确认。结果分别包含 `bodyAvailability`、`bodyCoverage` 与 `termination`；`bodyUnavailable`（如正文被捕获预算丢弃）不会伪装成零帧完整结果。

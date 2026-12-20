@@ -306,6 +306,10 @@ function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
 }
 
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 export function isProtobufError(value: unknown): value is ProtobufError {
   return (
     isRecord(value) &&
@@ -395,9 +399,9 @@ export function parseLiveGrpcSnapshot(value: unknown): LiveGrpcSnapshot | null {
     !isRecord(value) ||
     typeof value.sessionId !== "string" ||
     !value.sessionId ||
-    !isNonNegativeInteger(value.requestCount) ||
-    !isNonNegativeInteger(value.responseCount) ||
-    !isNonNegativeInteger(value.droppedCount) ||
+    !isNonNegativeSafeInteger(value.requestCount) ||
+    !isNonNegativeSafeInteger(value.responseCount) ||
+    !isNonNegativeSafeInteger(value.droppedCount) ||
     !Array.isArray(value.issues) ||
     !value.issues.every(
       (issue) =>
@@ -408,13 +412,16 @@ export function parseLiveGrpcSnapshot(value: unknown): LiveGrpcSnapshot | null {
     ) ||
     !Array.isArray(value.frames) ||
     value.frames.length > LIVE_GRPC_MAX_FRAMES ||
+    (value.requestCount as number) + (value.responseCount as number) > Number.MAX_SAFE_INTEGER ||
+    value.droppedCount !==
+      (value.requestCount as number) + (value.responseCount as number) - value.frames.length ||
     !value.frames.every(
       (frame, index, frames) =>
         isRecord(frame) &&
         isFrameMetadata(frame) &&
-        isNonNegativeInteger(frame.sequence) &&
-        Number.isSafeInteger(frame.sequence) &&
-        frame.sequence > (index === 0 ? 0 : frames[index - 1].sequence) &&
+        isNonNegativeSafeInteger(frame.sequence) &&
+        frame.sequence === (value.droppedCount as number) + index + 1 &&
+        (index === 0 || frame.sequence > (frames[index - 1].sequence as number)) &&
         typeof frame.part === "string" &&
         PARTS.has(frame.part) &&
         isNonNegativeInteger(frame.elapsedMs) &&
