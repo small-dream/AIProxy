@@ -230,6 +230,7 @@ pub fn run() {
             commands::list_session_completion_records,
             commands::list_protobuf_descriptor_sets,
             commands::import_protobuf_descriptor_set,
+            commands::import_protobuf_proto_file,
             commands::delete_protobuf_descriptor_set,
             commands::list_protobuf_message_types,
             commands::list_protobuf_session_bindings,

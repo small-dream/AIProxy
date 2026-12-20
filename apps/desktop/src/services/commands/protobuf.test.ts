@@ -19,6 +19,7 @@ import {
   deleteProtobufSessionBinding,
   getLiveGrpcFrame,
   importProtobufDescriptorSet,
+  importProtobufProtoFile,
   listLiveGrpcFrames,
   listProtobufDescriptorSets,
   listProtobufMessageTypes,
@@ -180,6 +181,16 @@ describe("protobuf commands", () => {
 
     vi.mocked(invoke).mockResolvedValueOnce(null);
     await expect(importProtobufDescriptorSet()).resolves.toBeNull();
+
+    vi.mocked(invoke).mockResolvedValueOnce({
+      descriptorSet: descriptorSummary,
+      duplicate: true,
+    });
+    await expect(importProtobufProtoFile()).resolves.toEqual({
+      descriptorSet: descriptorSummary,
+      duplicate: true,
+    });
+    expect(invoke).toHaveBeenLastCalledWith("import_protobuf_proto_file");
   });
 
   it("deletes descriptor sets and session bindings with wrapped inputs", async () => {

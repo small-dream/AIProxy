@@ -74,6 +74,21 @@ export async function importProtobufDescriptorSet(): Promise<ImportProtobufDescr
   }
 }
 
+export async function importProtobufProtoFile(): Promise<ImportProtobufDescriptorSetResult | null> {
+  requireDesktopRuntime("import_protobuf_proto_file");
+
+  try {
+    const payload = await invoke<unknown>("import_protobuf_proto_file");
+    if (payload === null || payload === undefined) {
+      return null;
+    }
+    return parseImportProtobufDescriptorSetResult(payload);
+  } catch (error) {
+    reportCommandFailure("import_protobuf_proto_file", error);
+    throw coerceAppError(error);
+  }
+}
+
 export async function deleteProtobufDescriptorSet(descriptorSetId: string): Promise<boolean> {
   requireDesktopRuntime("delete_protobuf_descriptor_set");
 

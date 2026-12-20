@@ -8,12 +8,12 @@ AIProxy 可以把已捕获的 Protobuf、gRPC 与 gRPC-Web 正文从二进制还
 - 支持原始 Protobuf（`application/x-protobuf`、`application/protobuf`、`application/vnd.google.protobuf`）、native gRPC（`application/grpc`、`application/grpc+proto`）和 gRPC-Web（二进制的 `application/grpc-web[+proto]` 与文本的 `application/grpc-web-text[+proto]`）；native gRPC 与 gRPC-Web 的流式会话可以在进行中查看实时时间线，完成后继续离线解码。
 - **实时时间线只读、短暂且有界**。它观察已到达的帧，不做双向流注入、Protobuf 字段改写或会话历史持久化；具体范围见下方的实时时间线说明。
 - **主动 gRPC 请求**：在 [构造请求的 gRPC 模式](./compose.md#grpc-请求) 中可用同一全局描述符库直接发起 HTTP/2 gRPC 一元、服务端流、客户端流和双向流调用，编辑 Protobuf JSON 与 metadata，半关闭、取消并逐条查看响应。它是本地直连测试调用，不经过抓包/规则，不写入会话，也不进入 MCP / AI / HAR。
-- 只接受 `protoc` / `buf` 生成的二进制 **FileDescriptorSet**（`.pb` / `.protoset`），**不解析 `.proto` 源文件**。
+- 描述符集来源支持 `protoc` / `buf` 生成的二进制 **FileDescriptorSet**（`.pb` / `.protoset`），也支持桌面端直接导入本地 **`.proto` 根文件**并由内置 `protox` 编译。`.proto` 的 imports 必须位于所选根文件所在目录内（可含子目录）；`google/protobuf/*.proto` 等内置 well-known 类型可直接引用。
 - 首版只做**会话级类型确认**，不做端点级、全局或跨会话的类型映射。
-- 不支持 Protobuf 字段改写、脚本注入、gRPC 服务端反射或 WebSocket 二进制 Protobuf 解码；也没有新增独立的命令行写入工具。
+- 不支持 Protobuf 字段改写、脚本注入、gRPC 服务端反射或 WebSocket 二进制 Protobuf 解码；也不支持编辑/同步 `.proto` 源文件、自定义 include 路径或远程拉取依赖；没有新增独立的命令行写入工具。
 - 独立抓包（headless）模式不开放字段解码，详见[通过 MCP 使用](#7-通过-mcp-使用)。
 
-## 1. 生成并导入描述符集
+## 1. 准备并导入描述符集
 
 描述符集必须包含消息用到的全部依赖类型（例如 `google/protobuf/timestamp.proto` 等导入文件）。用 `protoc` 时加 `--include_imports`：
 
@@ -29,11 +29,18 @@ protoc --include_imports \
 buf build --as-file-descriptor-set -o service.protoset
 ```
 
-> 若你的 `buf` 版本不认识 `--as-file-descriptor-set`，请升级 `buf` 或改用上面的 `protoc` 命令。文本格式的描述符、`.proto` 源文件和未包含依赖的 descriptor set 都不能直接导入。
+> 若你的 `buf` 版本不认识 `--as-file-descriptor-set`，请升级 `buf` 或改用上面的 `protoc` 命令。文本格式的描述符和未包含依赖的 descriptor set 不能直接导入；`.proto` 源码请使用下面的专门入口。
 
-在会话 Inspector 的 **Protobuf** 面板点击 **管理描述符集**（未确认时也显示为 **管理描述符集并确认类型**），打开 **Protobuf 描述符集** 对话框；导入入口只在这里，不新增一级导航。
+**直接导入 `.proto` 源文件**：无需预先安装 `protoc`，在描述符集对话框点击 **导入 .proto 源码**（Compose 的 gRPC 模式也提供同样入口），选择一个本地根 `.proto` 文件即可。AIProxy 使用内置 `protox` 在本地编译并解析 imports：
 
-- 在对话框的 **已导入的描述符集** 中点击 **导入描述符集**，后端用系统文件选择器选择 `.pb` / `.protoset`；取消选择不会导入任何内容。
+- 所有被导入文件必须位于所选根文件所在目录内（允许子目录，例如 `import "common/types.proto"`）；不支持 `..` 越出根目录、绝对路径或符号链接指向目录外。若项目有多个 include 根，请先把入口文件放到共同根目录下，或改用 `protoc` / `buf` 生成 `.pb` / `.protoset`。
+- `google/protobuf/timestamp.proto` 等 well-known 类型由内置版本提供，无需在根目录重复放置。
+- 本地限额：单个 `.proto` 文件 **1 MiB**、全部源文件合计 **8 MiB**、最多 **256** 个文件；编译后的 FileDescriptorSet 仍受 **4 MiB** 上限约束。超过限额、语法错误、缺少/越界导入都会以 `PROTOBUF_PROTO_COMPILE_FAILED` 或 `PROTOBUF_PROTO_SOURCE_INVALID` 拒绝，不保存任何部分结果。
+- 编译结果与二进制导入使用同一套校验、SHA-256 去重与全局存储；名称取根文件名去掉 `.proto` 后缀，`fileName` 保留根文件名。AIProxy 只保存编译后的描述符集，不保存或上传源码文本；后续修改 `.proto` 后需重新导入生成新的快照。
+
+在会话 Inspector 的 **Protobuf** 面板点击 **管理描述符集**（未确认时也显示为 **管理描述符集并确认类型**），打开 **Protobuf 描述符集** 对话框；导入入口位于该对话框和 Compose 的 gRPC 模式，不新增一级导航。
+
+- 在对话框的 **已导入的描述符集** 中点击 **导入描述符集** 选择 `.pb` / `.protoset`，或点击 **导入 .proto 源码** 选择根 `.proto` 文件；均由系统文件选择器选择，取消不会导入任何内容。
 - 单个描述符集上限 **4 MiB**。空文件、截断或损坏的字节、不是 FileDescriptorSet 的内容、缺少依赖导致无法解析的集合都会在导入时被拒绝并给出结构化错误，不会入库。
 - 导入前会做完整校验并统计文件数、包名、消息数、服务数与 RPC 方法（含输入/输出类型和 streaming 标记）。描述符集按内容 SHA-256 去重：再次导入完全相同的文件不会新建记录，而是返回已有集合，并提示“该描述符集已导入，无需重复导入。”
 - 描述符集保存在应用数据目录中，是**全局**资源，不按工作区隔离；列表展示名称、原文件名、SHA-256 摘要、大小、导入时间、消息/服务数量。名称取自文件名（去掉扩展名），`fileName` 保留原文件名。
@@ -209,7 +216,7 @@ Protobuf 能力沿用现有 Agent Access 权限，不新增权限枚举：
 
 ### Q: 导入 `.proto` 失败，或提示缺少依赖？
 
-AIProxy 只读二进制 FileDescriptorSet，不接受 `.proto` 源码。请用 `protoc --include_imports --descriptor_set_out=...` 或 `buf build --as-file-descriptor-set` 重新生成，确保 `google/protobuf/*.proto` 等依赖也被包含。文件超过 4 MiB、被截断或不是合法 FileDescriptorSet 时会在导入时直接拒绝。
+请先确认选的是根 `.proto` 文件，且所有 `import` 都在该根文件所在目录内并使用 `/` 相对路径；`google/protobuf/*.proto` 内置可用，其他导入需实际存在。`PROTOBUF_PROTO_COMPILE_FAILED` 表示语法、依赖或大小限制未通过（单文件 1 MiB、合计 8 MiB、最多 256 个文件、编译结果 4 MiB），`PROTOBUF_PROTO_SOURCE_INVALID` 表示选择路径或扩展名无效。若项目使用多个 include 根、需要在根目录之外解析依赖，请改用 `protoc --include_imports --descriptor_set_out=...` 或 `buf build --as-file-descriptor-set` 生成二进制 FileDescriptorSet 后通过 **导入描述符集** 导入。编译成功后会显示与二进制导入相同的描述符摘要；删除描述符集会按原规则使相关会话绑定失效。
 
 ### Q: 为什么显示“未确认（仅供查看）”或一直无法解码？
 

@@ -436,6 +436,10 @@ export function getProtobufErrorHintKey(code: string): TranslationKey | undefine
       return "inspector.protobuf.errorHints.httpLayerUnresolved";
     case "BODY_TOO_LARGE":
       return "inspector.protobuf.errorHints.bodyTooLarge";
+    case "PROTOBUF_PROTO_COMPILE_FAILED":
+      return "inspector.protobuf.errorHints.protoCompileFailed";
+    case "PROTOBUF_PROTO_SOURCE_INVALID":
+      return "inspector.protobuf.errorHints.protoSourceInvalid";
     default:
       return undefined;
   }

@@ -3842,11 +3842,11 @@ stdio 模式下 stdout 只输出协议消息；日志固定写 stderr。
 
 ## 6.15 Protobuf / gRPC Commands — `已实现`
 
-实现位于 `apps/desktop/src-tauri/src/commands/protobuf.rs` 与只读实时子模块 `commands/protobuf/live.rs`，经 `commands/mod.rs` 导出并在 `main.rs` 的 `generate_handler![]` 注册；持久化封装在 `bootstrap/repository.rs` 的 `Repository`（统一走 DB mutex），阻塞工作通过 `run_blocking_command` 执行，不阻塞 IPC。前端客户端在 `apps/desktop/src/services/commands/protobuf.ts`，返回值使用 `packages/shared-types/src/protobuf.ts` 的 parser 校验，错误经 `coerceAppError` 解析为 `AppError`。
+实现位于 `apps/desktop/src-tauri/src/commands/protobuf.rs`、只读实时子模块 `commands/protobuf/live.rs` 与本地源码编译子模块 `commands/protobuf/proto_source.rs`，经 `commands/mod.rs` 导出并在 `main.rs` 的 `generate_handler![]` 注册；持久化封装在 `bootstrap/repository.rs` 的 `Repository`（统一走 DB mutex），阻塞工作通过 `run_blocking_command` 执行，不阻塞 IPC。前端客户端在 `apps/desktop/src/services/commands/protobuf.ts`，返回值使用 `packages/shared-types/src/protobuf.ts` 的 parser 校验，错误经 `coerceAppError` 解析为 `AppError`。
 
 通用约定：
 
-- 入参使用 camelCase 字段；带 `input` 结构的命令由前端调用 `invoke(command, { input })`。`list_protobuf_descriptor_sets`、`import_protobuf_descriptor_set`、`list_session_completion_records` 无入参。`list_protobuf_session_bindings` 的 `input` 可省略或为 `{}` / `{ sessionId? }`。
+- 入参使用 camelCase 字段；带 `input` 结构的命令由前端调用 `invoke(command, { input })`。`list_protobuf_descriptor_sets`、`import_protobuf_descriptor_set`、`import_protobuf_proto_file`、`list_session_completion_records` 无入参。`list_protobuf_session_bindings` 的 `input` 可省略或为 `{}` / `{ sessionId? }`。
 - **完成判定只认 `session_completions`**：`confirm_protobuf_session_binding`、`decode_session_protobuf` 均调用 `aiproxy_db::session_completion::is_session_completed`；pending 即使 `finished_at` 非空也返回 `SESSION_NOT_COMPLETED`；HTTP 状态码为 `0` 但已记录终态失败并提交 completion 的会话视为已完成。
 - 描述符集全局存储、不按 workspace 隔离，按 `sha256` 唯一去重；会话绑定主键 `(session_id, part)`，删除会话或描述符集时外键级联清除绑定。
 - `bindingVersion = hex(sha256(confirmedAt + "\n" + descriptorSha256))`（64 位小写十六进制）；`confirmedAt` 为 RFC 3339 时间。绑定 SHA-256 记录**确认当时**的描述符摘要，解码时与当前描述符字节重新解析的 SHA-256 比对，不一致不得返回 `confirmed`。
@@ -3889,6 +3889,17 @@ stdio 模式下 stdout 只输出协议消息；日志固定写 stderr。
   - `fileName` 取原文件名（去空白；为空回退 `descriptor.pb`）；`name` 取文件名 stem（`echo.pb` → `echo`），无可用 stem 时回退原文件名；`id` 为新 UUID，`createdAt` 为当前 RFC 3339 时间。
   - 内容 SHA-256 已存在时返回已有描述符集摘要且 `duplicate=true`，不新建记录；并发插入遇到唯一约束冲突同样返回已有记录并标记 `duplicate=true`。
 - 前端：`importProtobufDescriptorSet()`。
+
+### `import_protobuf_proto_file`
+
+- 入参：无。后端以系统文件选择器拉起导入对话框（标题 `Import Protobuf .proto source`，过滤 `.proto`），用户取消返回 `null`。
+- 返回：`ImportProtobufDescriptorSetResult | null`，与 `import_protobuf_descriptor_set` 相同（`{ descriptorSet, duplicate }`）；后续校验、SHA-256 去重与存储走同一路径。
+- 编译行为（`commands/protobuf/proto_source.rs`，`protox = 0.10`）：
+  - 选择一个本地根 `.proto` 文件；扩展名必须为 `.proto`（大小写不敏感），规范化后必须是常规文件，否则 `PROTOBUF_PROTO_SOURCE_INVALID`。编译为独立 FileDescriptorSet，`include_imports=true`、`include_source_info=false`，并对结果先执行 `ParsedDescriptorSet::parse` 再入库；不要求系统安装 `protoc`。
+  - 以所选根文件规范化后的父目录为**唯一 include 根**。`import` 必须是由 `/` 分隔、位于该根目录内的相对 `.proto` 路径；拒绝 `..`、绝对路径、反斜杠、控制字符与解析后越出根目录的符号链接。protox 在解析阶段也会直接拒绝 `../` import（返回编译失败）。`google/protobuf/*.proto` 等 well-known 依赖由内置 `GoogleFileResolver` 提供；其余依赖必须实际存在于根目录内。
+  - 本地资源上限：单文件 **1 MiB**、全部源文件合计 **8 MiB**、最多 **256** 个唯一文件；导入前按文件元数据检查并在读取后校验。编译后的 descriptor bytes 不得超过 **4 MiB**（`PROTOBUF_DESCRIPTOR_TOO_LARGE`）。超限、语法/语义/缺失依赖/循环导入等编译错误统一返回 `PROTOBUF_PROTO_COMPILE_FAILED`（`details.file` 可含出错文件名；消息截断到 800 字符）；路径/扩展名/根文件无效返回 `PROTOBUF_PROTO_SOURCE_INVALID`。不会保存部分结果。源码内容不写日志、不入库，只保存编译后的描述符集；再次导入相同编译结果按 SHA-256 返回已有集合且 `duplicate=true`。
+  - `fileName` 为根 `.proto` 文件名，`name` 取其 stem；`createdAt`、`id`、全局存储、删除使绑定失效等行为与二进制导入一致。源文件后续修改不会自动更新描述符；需重新导入生成新快照。
+- 前端：`importProtobufProtoFile()`；`useImportProtobufProtoSource()` 在成功后递增描述符版本并刷新描述符/消息类型查询。入口位于描述符管理对话框与 Compose gRPC 模式的 **导入 .proto 源码**；错误提示通过 `getProtobufErrorHintKey` 映射新错误码。
 
 ### `delete_protobuf_descriptor_set`
 
@@ -4017,7 +4028,7 @@ stdio 模式下 stdout 只输出协议消息；日志固定写 stderr。
 
 ### 客户端 UI 契约（Compose）
 
-`pages/compose/index.tsx` 顶部新增 `HTTP | gRPC` 协议切换；`GrpcComposeWorkspace`（`features/compose/components/`）在 gRPC 模式替代 HTTP 工具栏/请求响应区，使用同一 Compose 分栏页面和环境变量替换。支持选择已导入描述符集/RPC 方法、服务器 origin、metadata、Protobuf JSON、发起调用、继续发送（client-streaming/bidi）、结束请求发送、取消，以及响应 headers/trailers、逐条请求/响应消息和最终状态展示。描述符为空时可在本面板点击“导入描述符集”（复用 `.pb`/`.protoset` 导入）。事件仅前端内存保留，最多 1024 条并在超限时显示省略计数；调用不写入会话列表。该模式仅桌面运行时可用。前端 composable 状态/排序/去重位于 `features/compose/grpc-client-call.ts`、`use-grpc-client-call.ts`。
+`pages/compose/index.tsx` 顶部新增 `HTTP | gRPC` 协议切换；`GrpcComposeWorkspace`（`features/compose/components/`）在 gRPC 模式替代 HTTP 工具栏/请求响应区，使用同一 Compose 分栏页面和环境变量替换。支持选择已导入描述符集/RPC 方法、服务器 origin、metadata、Protobuf JSON、发起调用、继续发送（client-streaming/bidi）、结束请求发送、取消，以及响应 headers/trailers、逐条请求/响应消息和最终状态展示。描述符为空时可在本面板点击“导入描述符集”（复用 `.pb`/`.protoset` 导入）或“导入 .proto 源码”（本地根文件编译，见 `import_protobuf_proto_file`）。事件仅前端内存保留，最多 1024 条并在超限时显示省略计数；调用不写入会话列表。该模式仅桌面运行时可用。前端 composable 状态/排序/去重位于 `features/compose/grpc-client-call.ts`、`use-grpc-client-call.ts`。
 
 ## 7. Event Specification
 

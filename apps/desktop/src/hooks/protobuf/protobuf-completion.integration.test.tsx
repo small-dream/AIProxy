@@ -13,6 +13,7 @@ const commandMocks = vi.hoisted(() => ({
   deleteProtobufDescriptorSet: vi.fn(),
   deleteProtobufSessionBinding: vi.fn(),
   importProtobufDescriptorSet: vi.fn(),
+  importProtobufProtoFile: vi.fn(),
   listLiveGrpcFrames: vi.fn(),
   listProtobufDescriptorSets: vi.fn(),
   listProtobufMessageTypes: vi.fn(),

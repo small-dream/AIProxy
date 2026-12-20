@@ -25,6 +25,7 @@ import { type ReactNode, useEffect, useMemo, useState } from "react";
 
 import {
   useImportProtobufDescriptorSet,
+  useImportProtobufProtoSource,
   useProtobufDescriptorSets,
 } from "@/hooks/protobuf/use-protobuf-queries";
 import { useI18n } from "@/i18n";
@@ -164,6 +165,7 @@ export function GrpcComposeWorkspace({
   const desktopAvailable = isTauriRuntime();
   const descriptorsQuery = useProtobufDescriptorSets();
   const importMutation = useImportProtobufDescriptorSet();
+  const protoImportMutation = useImportProtobufProtoSource();
   const { call, listenerReady, commandError, startCall, sendMessage, halfClose, cancelCall } =
     useGrpcClientCall();
 
@@ -313,6 +315,27 @@ export function GrpcComposeWorkspace({
     }
   }
 
+  async function handleImportProto() {
+    setImportNotice(null);
+    try {
+      const result = await protoImportMutation.mutateAsync();
+      if (result) {
+        setImportNotice(
+          t(
+            result.duplicate
+              ? "composePage.grpc.descriptorDuplicate"
+              : "composePage.grpc.descriptorImported",
+            { name: result.descriptorSet.name },
+          ),
+        );
+        setDescriptorSetId(result.descriptorSet.id);
+        setMethodPath(result.descriptorSet.methods[0]?.path ?? "");
+      }
+    } catch (error) {
+      setImportNotice(coerceAppError(error).message);
+    }
+  }
+
   function finishedHeading() {
     if (!finished) return "";
     if (finished.ok) return t("composePage.grpc.status.succeeded");
@@ -356,7 +379,12 @@ export function GrpcComposeWorkspace({
           >
             {environmentSelector}
             <Button
-              disabled={configLocked || importMutation.isPending || !desktopAvailable}
+              disabled={
+                configLocked ||
+                importMutation.isPending ||
+                protoImportMutation.isPending ||
+                !desktopAvailable
+              }
               onClick={() => void handleImportDescriptor()}
               size="small"
               variant="outlined"
@@ -364,6 +392,21 @@ export function GrpcComposeWorkspace({
               {importMutation.isPending
                 ? t("composePage.grpc.importingDescriptor")
                 : t("composePage.grpc.importDescriptor")}
+            </Button>
+            <Button
+              disabled={
+                configLocked ||
+                importMutation.isPending ||
+                protoImportMutation.isPending ||
+                !desktopAvailable
+              }
+              onClick={() => void handleImportProto()}
+              size="small"
+              variant="outlined"
+            >
+              {protoImportMutation.isPending
+                ? t("composePage.grpc.importingProto")
+                : t("composePage.grpc.importProto")}
             </Button>
           </Stack>
           {importNotice ? (

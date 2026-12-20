@@ -20,6 +20,7 @@ import {
   deleteProtobufSessionBinding,
   getLiveGrpcFrame,
   importProtobufDescriptorSet,
+  importProtobufProtoFile,
   listLiveGrpcFrames,
   listProtobufDescriptorSets,
   listProtobufMessageTypes,
@@ -143,6 +144,24 @@ export function useImportProtobufDescriptorSet() {
 
   return useMutation<ImportProtobufDescriptorSetResult | null, unknown, void>({
     mutationFn: importProtobufDescriptorSet,
+    meta: { suppressGlobalErrorNotification: true },
+    onSuccess: (result) => {
+      if (result === null) return;
+      bumpDescriptorVersion();
+      void queryClient.invalidateQueries({ queryKey: [PROTOBUF_DESCRIPTOR_SETS_QUERY_KEY] });
+      void queryClient.invalidateQueries({ queryKey: [PROTOBUF_MESSAGE_TYPES_QUERY_KEY] });
+    },
+  });
+}
+
+export function useImportProtobufProtoSource() {
+  const queryClient = useQueryClient();
+  const bumpDescriptorVersion = useProtobufQueryVersionStore(
+    (state) => state.bumpDescriptorVersion,
+  );
+
+  return useMutation<ImportProtobufDescriptorSetResult | null, unknown, void>({
+    mutationFn: importProtobufProtoFile,
     meta: { suppressGlobalErrorNotification: true },
     onSuccess: (result) => {
       if (result === null) return;

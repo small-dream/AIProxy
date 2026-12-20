@@ -1064,7 +1064,9 @@ export const enMessages = {
       halfClose: "End requests",
       headers: "Response headers",
       importDescriptor: "Import descriptor set",
+      importProto: "Import .proto source",
       importingDescriptor: "Importing...",
+      importingProto: "Compiling .proto...",
       listenerStarting: "Preparing the local event listener...",
       messageHint: "Protobuf JSON for {{type}}. Unknown fields and type mismatches are rejected.",
       messageHintNoType: "Select a descriptor set and RPC method before sending a message.",
@@ -1083,7 +1085,7 @@ export const enMessages = {
         unary: "Unary",
       },
       noDescriptors:
-        "No descriptor set is imported. Import a .pb or .protoset file to choose an RPC method.",
+        "No descriptor set is imported. Import a .pb / .protoset file or compile a .proto source to choose an RPC method.",
       requestHint:
         "Pick a descriptor method and send canonical Protobuf JSON. Client-streaming and bidirectional calls stay open until you end requests.",
       requestTitle: "gRPC request",
@@ -2732,6 +2734,10 @@ export const enMessages = {
           "This session is not completed yet. Wait for its final details to be stored.",
         unconfirmed:
           "The requested type does not match the confirmed session binding. Confirm it first.",
+        protoCompileFailed:
+          "Could not compile the .proto source. Check its syntax, imports, and size limits.",
+        protoSourceInvalid:
+          "Select a local .proto source file; its imports must stay under the selected root directory.",
       },
       framing: {
         bodyLayerSourceLabel: "Body layer source: {{source}}",
@@ -2840,7 +2846,7 @@ export const enMessages = {
         deleteSuccess: "Descriptor set deleted.",
         deleting: "Deleting...",
         description:
-          "Import compiled descriptor sets (.pb or .protoset, generated with imports included), then confirm the message type for the current session direction.",
+          "Import compiled descriptor sets (.pb or .protoset with imports included) or compile a local root .proto source, then confirm the message type for the current session direction.",
         descriptorLabel: "Descriptor set",
         descriptorPlaceholder: "Select a descriptor set",
         descriptorsEmpty: "No descriptor sets imported yet.",
@@ -2858,10 +2864,12 @@ export const enMessages = {
           size: "Size",
         },
         importButton: "Import Descriptor Set",
+        importProtoButton: "Import .proto Source",
         importDuplicate: "This descriptor set is already imported.",
         importFailed: "Failed to import descriptor set.",
         importSuccess: "Descriptor set imported.",
         importing: "Importing...",
+        importingProto: "Compiling .proto...",
         messageTypeLabel: "Message type",
         messageTypePlaceholder: "Select a message type",
         removeBinding: "Remove binding",

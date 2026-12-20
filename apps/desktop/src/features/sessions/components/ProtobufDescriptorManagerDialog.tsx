@@ -35,6 +35,7 @@ import {
   useDeleteProtobufDescriptorSet,
   useDeleteProtobufSessionBinding,
   useImportProtobufDescriptorSet,
+  useImportProtobufProtoSource,
   useProtobufDescriptorSets,
   useProtobufMessageTypes,
   useProtobufSessionBindings,
@@ -86,6 +87,7 @@ export function ProtobufDescriptorManagerDialog({
   const descriptorSetsQuery = useProtobufDescriptorSets();
   const bindingsQuery = useProtobufSessionBindings(session.id);
   const importMutation = useImportProtobufDescriptorSet();
+  const protoImportMutation = useImportProtobufProtoSource();
   const deleteMutation = useDeleteProtobufDescriptorSet();
   const confirmMutation = useConfirmProtobufSessionBinding();
   const deleteBindingMutation = useDeleteProtobufSessionBinding();
@@ -103,6 +105,7 @@ export function ProtobufDescriptorManagerDialog({
   const currentBinding = bindings?.find((entry) => entry.part === part);
   const isBusy =
     importMutation.isPending ||
+    protoImportMutation.isPending ||
     deleteMutation.isPending ||
     confirmMutation.isPending ||
     deleteBindingMutation.isPending;
@@ -170,6 +173,26 @@ export function ProtobufDescriptorManagerDialog({
     clearMessages();
     try {
       const result = await importMutation.mutateAsync();
+      if (result === null) return;
+      setSelectedDescriptorId(result.descriptorSet.id);
+      setSelectedMessageType("");
+      setFeedback({
+        severity: result.duplicate ? "info" : "success",
+        message: t(
+          result.duplicate
+            ? "inspector.protobuf.manager.importDuplicate"
+            : "inspector.protobuf.manager.importSuccess",
+        ),
+      });
+    } catch (error) {
+      setOperationError(toOperationError(error, "import"));
+    }
+  }
+
+  async function handleProtoImport() {
+    clearMessages();
+    try {
+      const result = await protoImportMutation.mutateAsync();
       if (result === null) return;
       setSelectedDescriptorId(result.descriptorSet.id);
       setSelectedMessageType("");
@@ -303,16 +326,28 @@ export function ProtobufDescriptorManagerDialog({
               <Typography variant="subtitle2">
                 {t("inspector.protobuf.manager.descriptorsTitle")}
               </Typography>
-              <Button
-                disabled={importMutation.isPending}
-                onClick={() => void handleImport()}
-                size="small"
-                variant="contained"
-              >
-                {importMutation.isPending
-                  ? t("inspector.protobuf.manager.importing")
-                  : t("inspector.protobuf.manager.importButton")}
-              </Button>
+              <Stack direction="row" spacing={1}>
+                <Button
+                  disabled={importMutation.isPending || protoImportMutation.isPending}
+                  onClick={() => void handleImport()}
+                  size="small"
+                  variant="contained"
+                >
+                  {importMutation.isPending
+                    ? t("inspector.protobuf.manager.importing")
+                    : t("inspector.protobuf.manager.importButton")}
+                </Button>
+                <Button
+                  disabled={importMutation.isPending || protoImportMutation.isPending}
+                  onClick={() => void handleProtoImport()}
+                  size="small"
+                  variant="outlined"
+                >
+                  {protoImportMutation.isPending
+                    ? t("inspector.protobuf.manager.importingProto")
+                    : t("inspector.protobuf.manager.importProtoButton")}
+                </Button>
+              </Stack>
             </Stack>
 
             {descriptorSetsQuery.isLoading ? (

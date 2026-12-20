@@ -8,7 +8,9 @@
 
 **2026-12-20 实时扩展（已实现）**：在此基础上新增进行中 gRPC / gRPC-Web 的桌面本地只读帧时间线：允许流式路径时请求从首字节转发，响应逐帧转发；`GrpcLiveStore` 按会话保留有界近期帧（256 帧 / 1 MiB、单帧 256 KiB、共 32 个活动会话），Protobuf 标签页约每 350 ms 轮询并支持方向筛选、暂停、单帧 Hex（前 1 KiB）与显式未确认候选预览。实时数据只存在桌面内存，不写数据库、不进入 MCP / AI / HAR / 导出；离线字段证据仍只来自已提交完成记录 + 已确认绑定。命令与限额见 [API 规范 §6.15](API_SPEC.md#615-protobuf--grpc-commands--已实现)，交互与边界见[双语用户指南](../apps/desktop/user-guides/zh-CN/protobuf-grpc.md)。
 
-**2026-12-20 主动调用扩展（已实现）**：Compose 新增 `HTTP | gRPC` 协议模式，用同一全局 `.pb` / `.protoset` 描述符库直连发送一元、服务端流、客户端流与双向流 RPC，支持严格 Protobuf JSON、metadata、half-close、取消、gzip 响应以及 headers/trailers/final status 事件；调用直连目标、不经过代理、不写 Sessions / 数据库 / MCP / 导出，见 [API 规范 §6.16](API_SPEC.md#616-interactive-grpc-client-commands--已实现) 与[构造请求指南](../apps/desktop/user-guides/zh-CN/compose.md#grpc-请求)。该能力不改变下文离线字段证据与已确认绑定的边界。
+**2026-12-20 主动调用扩展（已实现）**：Compose 新增 `HTTP | gRPC` 协议模式，用同一全局描述符库直连发送一元、服务端流、客户端流与双向流 RPC，支持严格 Protobuf JSON、metadata、half-close、取消、gzip 响应以及 headers/trailers/final status 事件；调用直连目标、不经过代理、不写 Sessions / 数据库 / MCP / 导出，见 [API 规范 §6.16](API_SPEC.md#616-interactive-grpc-client-commands--已实现) 与[构造请求指南](../apps/desktop/user-guides/zh-CN/compose.md#grpc-请求)。该能力不改变下文离线字段证据与已确认绑定的边界。
+
+**2026-12-20 `.proto` 源码导入扩展（已实现）**：描述符集除二进制 `.pb` / `.protoset` 外，支持在描述符管理对话框或 Compose gRPC 模式选择本地根 `.proto` 文件，由桌面端 `commands/protobuf/proto_source.rs` + `protox 0.10` 在本地编译。imports 仅允许所选根文件目录内（内置 Google well-known 解析器）；单文件 1 MiB、合计 8 MiB、最多 256 个文件，输出 ≤ 4 MiB，失败不落库。编译结果复用现有校验、SHA-256 去重与全局存储，可供离线解码与主动调用；源码不保存/不上传/不写日志。不支持服务端反射、源码编辑/同步、自定义 include 根或远程依赖；命令见 [API 规范 §6.15](API_SPEC.md#615-protobuf--grpc-commands--已实现)。
 
 ## 1. 背景、目标与范围
 
@@ -16,7 +18,7 @@ AIProxy v0.16 已支持 HTTP/2 正文改写、响应 trailers 与流式 SSE，�
 
 本交付目标：
 
-- 仅支持导入 descriptor set（`.pb` / `.protoset`，由 `protoc` / `buf` 生成，含 `--include_imports`）；不解析 `.proto` 源文件。
+- 导入 descriptor set 支持二进制（`.pb` / `.protoset`，由 `protoc` / `buf` 生成，含 `--include_imports`）或本地根 `.proto` 源码（内置 `protox` 本地编译，imports 必须在根文件目录内且可使用内置 well-known 类型）；不提供 `.proto` 源码编辑/同步、自定义 include 根或服务端反射。
 - 离线解码范围限定为**已完成的抓包会话**的多帧检查：原始 Protobuf、gRPC-Web 与 native gRPC。进行中的 gRPC / gRPC-Web 另有只读[实时帧时间线](../apps/desktop/user-guides/zh-CN/protobuf-grpc.md#进行中的-grpc--grpc-web-会话实时时间线)（见文首修订说明），两者共享帧读取与解码器但生命周期、证据强度和 UI 状态隔离。
 - 桌面端 Inspector 展示描述符解析/类型确认、帧、字段与 gRPC 终止状态；Compare 使用已确认解码结果；HAR 导出提供显式开启的解码扩展。
 - MCP / Agent 分阶段接入；默认投影与比较覆盖范围通过测试后，才开放 MCP 和 AI 摘要。
@@ -177,6 +179,7 @@ AIProxy v0.16 已支持 HTTP/2 正文改写、响应 trailers 与流式 SSE，�
 
 - `list_protobuf_descriptor_sets`：摘要（id、name、fileName、sha256、size、导入时间、消息/服务数量）。
 - `import_protobuf_descriptor_set`：后端拉起 `.pb` / `.protoset` 文件选择器（沿用 `commands/files.rs` 的 `pick_and_read_*` 信任模式），限制大小后校验解析再入库；重复 sha256 返回已有项或明确错误。
+- `import_protobuf_proto_file`：后端拉起 `.proto` 根文件选择器；`BoundedSourceResolver` 仅读取根文件规范化目录内的相对 `.proto` 导入（拒绝 `..`/绝对路径/越界符号链接），再接 `GoogleFileResolver`；本地限额单文件 1 MiB、合计 8 MiB、最多 256 个唯一文件；编译结果 ≤ 4 MiB 并通过同一解析校验、SHA-256 去重、入库。错误 `PROTOBUF_PROTO_COMPILE_FAILED` / `PROTOBUF_PROTO_SOURCE_INVALID`，不保存源码与部分结果。
 - `delete_protobuf_descriptor_set`：删除描述符集，同时使引用它的会话绑定失效（不悄悄沿用旧确认）。
 - `list_protobuf_message_types`：按 descriptor set 返回可选消息全名列表（有上限）。
 - `confirm_protobuf_session_binding` / `delete_protobuf_session_binding`：保存或移除当前会话方向的类型确认；确认时重新校验会话已落库完成（同一完成判定）以及描述符存在与消息类型/方法合法，并记录 `descriptor_sha256`。会话级确认不能跨会话复用。

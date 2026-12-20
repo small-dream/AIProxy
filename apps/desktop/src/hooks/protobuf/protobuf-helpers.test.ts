@@ -367,6 +367,12 @@ describe("display helpers", () => {
     expect(getProtobufErrorHintKey("HTTP_LAYER_UNRESOLVED")).toBe(
       "inspector.protobuf.errorHints.httpLayerUnresolved",
     );
+    expect(getProtobufErrorHintKey("PROTOBUF_PROTO_COMPILE_FAILED")).toBe(
+      "inspector.protobuf.errorHints.protoCompileFailed",
+    );
+    expect(getProtobufErrorHintKey("PROTOBUF_PROTO_SOURCE_INVALID")).toBe(
+      "inspector.protobuf.errorHints.protoSourceInvalid",
+    );
     expect(getProtobufErrorHintKey("UNKNOWN_CODE")).toBeUndefined();
   });
 });

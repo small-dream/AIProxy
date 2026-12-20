@@ -12,6 +12,7 @@ const commandMocks = vi.hoisted(() => ({
   deleteProtobufDescriptorSet: vi.fn(),
   deleteProtobufSessionBinding: vi.fn(),
   importProtobufDescriptorSet: vi.fn(),
+  importProtobufProtoFile: vi.fn(),
   listProtobufDescriptorSets: vi.fn(),
   listProtobufMessageTypes: vi.fn(),
   listProtobufSessionBindings: vi.fn(),
@@ -122,6 +123,7 @@ describe("ProtobufDescriptorManagerDialog", () => {
       messageTypes: ["demo.Request", "demo.Response"],
     });
     commandMocks.importProtobufDescriptorSet.mockResolvedValue(null);
+    commandMocks.importProtobufProtoFile.mockResolvedValue(null);
     commandMocks.deleteProtobufDescriptorSet.mockResolvedValue(true);
     commandMocks.confirmProtobufSessionBinding.mockResolvedValue(existingBinding);
     commandMocks.deleteProtobufSessionBinding.mockResolvedValue(true);
@@ -245,6 +247,34 @@ describe("ProtobufDescriptorManagerDialog", () => {
     expect(errorAlert).toHaveTextContent("Error code: PROTOBUF_DESCRIPTOR_INVALID");
     expect(errorAlert).toHaveTextContent(
       "The descriptor set is invalid or missing. Re-import it and confirm the type again.",
+    );
+  });
+
+  it("compiles a .proto source import and shows compile failure hints", async () => {
+    commandMocks.importProtobufProtoFile.mockResolvedValueOnce({
+      descriptorSet: { ...descriptorA, fileName: "demo.proto" },
+      duplicate: false,
+    });
+    renderDialog();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Import .proto Source" }));
+    expect(await screen.findByTestId("protobuf-manager-feedback")).toHaveTextContent(
+      "Descriptor set imported.",
+    );
+    expect(commandMocks.importProtobufProtoFile).toHaveBeenCalledTimes(1);
+    expect(commandMocks.importProtobufDescriptorSet).not.toHaveBeenCalled();
+    expect(useProtobufQueryVersionStore.getState().descriptorVersion).toBe(1);
+
+    commandMocks.importProtobufProtoFile.mockRejectedValueOnce({
+      code: "PROTOBUF_PROTO_COMPILE_FAILED",
+      message: "Failed to compile Protobuf .proto sources: syntax error",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Import .proto Source" }));
+    const errorAlert = await screen.findByTestId("protobuf-manager-error");
+    expect(errorAlert).toHaveTextContent("syntax error");
+    expect(errorAlert).toHaveTextContent("Error code: PROTOBUF_PROTO_COMPILE_FAILED");
+    expect(errorAlert).toHaveTextContent(
+      "Could not compile the .proto source. Check its syntax, imports, and size limits.",
     );
   });
 

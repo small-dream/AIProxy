@@ -16,6 +16,7 @@ const commandMocks = vi.hoisted(() => ({
   deleteProtobufSessionBinding: vi.fn(),
   getLiveGrpcFrame: vi.fn(),
   importProtobufDescriptorSet: vi.fn(),
+  importProtobufProtoFile: vi.fn(),
   listLiveGrpcFrames: vi.fn(),
   listProtobufDescriptorSets: vi.fn(),
   listProtobufMessageTypes: vi.fn(),

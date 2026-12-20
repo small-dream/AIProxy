@@ -39,6 +39,7 @@ tokio = { version = "1", features = ["sync"] }
 dirs = "7"
 mime_guess = "2"
 percent-encoding = "2"
+protox = "0.10"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
@@ -50,6 +51,7 @@ base64 = "0.23"
 interprocess = { version = "2.4.11", features = ["tokio"] }
 aiproxy-agent-control = { version = "0.17.0", path = "../../../crates/agent-control" }
 tauri-plugin-single-instance = "2"
+thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW for export writes: refuse a symbolic link in the final path

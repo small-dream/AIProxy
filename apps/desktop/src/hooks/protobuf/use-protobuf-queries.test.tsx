@@ -14,6 +14,7 @@ const commandMocks = vi.hoisted(() => ({
   deleteProtobufDescriptorSet: vi.fn(),
   deleteProtobufSessionBinding: vi.fn(),
   importProtobufDescriptorSet: vi.fn(),
+  importProtobufProtoFile: vi.fn(),
   listProtobufDescriptorSets: vi.fn(),
   listProtobufMessageTypes: vi.fn(),
   listProtobufSessionBindings: vi.fn(),
@@ -46,6 +47,7 @@ import {
   useDeleteProtobufDescriptorSet,
   useDeleteProtobufSessionBinding,
   useImportProtobufDescriptorSet,
+  useImportProtobufProtoSource,
   useProtobufDecodeQuery,
   useProtobufDescriptorSets,
   useProtobufMessageTypes,
@@ -478,6 +480,26 @@ describe("protobuf mutation hooks", () => {
       await result.current.mutateAsync();
     });
     expect(useProtobufQueryVersionStore.getState().descriptorVersion).toBe(0);
+  });
+
+  it("bumps the descriptor version after a compiled .proto import", async () => {
+    commandMocks.importProtobufProtoFile.mockResolvedValue({
+      descriptorSet: { ...descriptor, fileName: "demo.proto" },
+      duplicate: false,
+    });
+    const descriptorKey = buildProtobufDescriptorSetsQueryKey(0);
+    queryClient.setQueryData(descriptorKey, []);
+
+    const { result } = renderHook(() => useImportProtobufProtoSource(), {
+      wrapper: createWrapper(queryClient),
+    });
+    await act(async () => {
+      await result.current.mutateAsync();
+    });
+
+    expect(commandMocks.importProtobufProtoFile).toHaveBeenCalledTimes(1);
+    expect(useProtobufQueryVersionStore.getState().descriptorVersion).toBe(1);
+    expect(queryClient.getQueryState(descriptorKey)?.isInvalidated).toBe(true);
   });
 
   it("removes bindings of a deleted descriptor set and bumps both versions", async () => {

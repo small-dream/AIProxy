@@ -541,7 +541,13 @@ sequenceDiagram
 - 传输生命周期：`start` 在注册表中预留 callId 后 spawn driver（可安全由桌面 `run_blocking_command` 线程调用），先返回 `requestMessage` 初始事件再发送帧，避免早到事件乱序；非 client-streaming 自动关闭请求半边。`send_message` 在 `spawn_blocking` 编码后取得队列 permit、先发 `requestMessage` 事件再送入帧；`half_close` 丢弃请求 sender 令 h2 END_STREAM，响应仍继续读取；`cancel` 移除登记、发唯一 `finished{CANCELLED}` 后 abort，返回是否取消了活动调用。driver 的最终 `finished` 以 Tonic Status/infer_grpc_status 为准：成功 `statusCode=0`，非零为 gRPC 状态，空成功但无 grpc-status 不会被当作成功；本地连接/TLS/内容类型/超时错误用 `errorCode` 表达。
 - 超时沿用集中表：连接使用 `ConnectTunnelConnect`，等待响应头使用 `UpstreamRequest`（默认 120 秒），逐条响应等待使用 `GrpcIdle`（默认 10 分钟）；暂不提供 per-call deadline。响应单消息解码失败仅发 `responseMessage{decodeError,decodeErrorMessage}` 并继续流；不阻断 RPC。
 - **桌面命令与事件**：`commands/grpc_client.rs` 的 `start_grpc_client_call` 在阻塞线程读 DB 描述符并做完整性校验/解析，再启动 manager；`send_grpc_client_message` 等待核心编码/发送；`half_close_grpc_client_call` 与 `cancel_grpc_client_call` 为内存控制。事件统一通过 Tauri `grpc-client-event` 发送（共享类型 `GrpcClientEvent`）；命令不写 Sessions/SQLite，不经过代理/规则，不进入 MCP/AI/HAR。前端监听先于 start，用前端生成 callId 匹配并缓冲 start 返回前的事件。
-- **前端 Compose**：`pages/compose/index.tsx` 顶部 `HTTP | gRPC` 协议切换，gRPC 分支挂载 `features/compose/components/GrpcComposeWorkspace.tsx`。它选择描述符集与方法（输入/输出类型与 streaming 徽标）、输入 origin/metadata/Protobuf JSON、替换环境变量、发起/发送/半关闭/取消，并显示响应 headers、请求/响应消息、trailers 与终态；支持无描述符时导入 `.pb`/`.protoset`。`grpc-client-call.ts` 负责事件 reducer（按 sequence 排序/去重、最多保留最近 1024 条并计 droppedEvents、requestOpen/ended），`use-grpc-client-call.ts` 负责全局事件订阅、事件缓冲、命令调用和组件卸载取消；这些结果仅存在于当前页面内存。
+- **前端 Compose**：`pages/compose/index.tsx` 顶部 `HTTP | gRPC` 协议切换，gRPC 分支挂载 `features/compose/components/GrpcComposeWorkspace.tsx`。它选择描述符集与方法（输入/输出类型与 streaming 徽标）、输入 origin/metadata/Protobuf JSON、替换环境变量、发起/发送/半关闭/取消，并显示响应 headers、请求/响应消息、trailers 与终态；支持无描述符时导入 `.pb`/`.protoset` 或编译根 `.proto` 源码。`grpc-client-call.ts` 负责事件 reducer（按 sequence 排序/去重、最多保留最近 1024 条并计 droppedEvents、requestOpen/ended），`use-grpc-client-call.ts` 负责全局事件订阅、事件缓冲、命令调用和组件卸载取消；这些结果仅存在于当前页面内存。
+
+### Protobuf 描述符 `.proto` 源码导入
+
+- `commands/protobuf/proto_source.rs`（仅桌面层）通过 `protox = 0.10` 在本地编译 `.proto` 根文件：`Compiler::with_file_resolver` 使用 `BoundedSourceResolver`（仅允许所选根文件规范化父目录下的相对 `.proto` 路径，拒绝 `..`、绝对路径、反斜杠、控制字符与解析后越出根目录的符号链接）后接内置 `GoogleFileResolver` 解析 well-known 类型；`include_imports=true`、`include_source_info=false`。资源上限为单文件 1 MiB、总计 8 MiB、最多 256 个唯一文件；编译结果须 ≤ 4 MiB 并通过共享 `ParsedDescriptorSet::parse`，随后复用 `import_protobuf_descriptor_bytes_impl` 校验/SHA-256 去重/入库。
+- 编译失败返回结构化 `PROTOBUF_PROTO_COMPILE_FAILED`（`details.file`；消息截断），非法路径/扩展名返回 `PROTOBUF_PROTO_SOURCE_INVALID`；取消文件选择返回 `null`。不保存源码文本、不写日志；描述符名称取根文件 stem、`fileName` 保留根 `.proto` 文件名，后续修改不会自动刷新。当前没有服务端反射、自定义 include 根或远程依赖拉取。
+- 前端客户端 `importProtobufProtoFile()` 与 `useImportProtobufProtoSource()` 在成功后递增 descriptor 版本并刷新查询；入口为描述符管理对话框和 Compose gRPC 模式的 **导入 .proto 源码** 按钮（`getProtobufErrorHintKey` 为两个新错误码提供中英文提示）。导入逻辑不进入 MCP/headless，也不改变会话确认或离线证据规则。
 
 ## 7. 前后端交互设计
 
@@ -594,7 +600,7 @@ sequenceDiagram
 - `list_api_environment_variables` / `set_api_environment_variables`
 - `list_api_global_variables` / `set_api_global_variables`
 - `get_insights` — `已实现`，基于 SQLite 聚合查询返回流量统计分析结果
-- `list_protobuf_descriptor_sets` / `import_protobuf_descriptor_set` / `delete_protobuf_descriptor_set` — `已实现`，描述符集摘要、后端文件选择器导入（≤ 4 MiB、校验 FileDescriptorSet、SHA-256 去重）与删除（级联使绑定失效）
+- `list_protobuf_descriptor_sets` / `import_protobuf_descriptor_set` / `import_protobuf_proto_file` / `delete_protobuf_descriptor_set` — `已实现`，描述符集摘要、后端文件选择器导入二进制 set 或有界本地编译根 `.proto`（输出 ≤ 4 MiB、校验 FileDescriptorSet、SHA-256 去重）与删除（级联使绑定失效）
 - `list_protobuf_message_types` / `list_protobuf_session_bindings` / `confirm_protobuf_session_binding` / `delete_protobuf_session_binding` — `已实现`，消息类型列表与会话级 `(sessionId, part)` 确认的读取、保存与移除；确认时重校验完成记录、描述符、消息类型、方法存在与方向匹配
 - `decode_session_protobuf` — `已实现`，已完成会话的离线 Protobuf 解码；只对匹配的已确认绑定返回 `confirmed`，`allowUnconfirmedPreview=true` 仅用于桌面候选预览；有界读取正文并经共享 `aiproxy-protobuf` 返回固定 `frames[]`、状态、可用性 / 覆盖 / 终止信息
 - `list_live_grpc_frames` / `get_live_grpc_frame` — `已实现`，仅桌面本地、只读的进行中 gRPC / gRPC-Web 实时帧快照与单帧有界 Hex / 显式未确认候选预览；不读写数据库、不要求完成记录、不进入 MCP / HAR / AI / 导出，详见 API 规范 6.15
@@ -762,11 +768,11 @@ erDiagram
 ### `protobuf_descriptor_sets` — 已实现（全局，不按 workspace 隔离）
 
 - `id` — UUID / 主键
-- `name` — 导入时由文件名生成（去扩展名的 stem）
-- `file_name` — 原始 `.pb` / `.protoset` 文件名
+- `name` — 导入时由文件名生成（去扩展名的 stem；`.proto` 编译导入取根文件 stem）
+- `file_name` — 原始 `.pb` / `.protoset` 文件名，或 `.proto` 编译导入的根 `.proto` 文件名
 - `sha256` — 内容 SHA-256，唯一，用于去重与绑定校验
 - `size_bytes` — 原始字节数（≤ 4 MiB）
-- `descriptor_bytes` — 原始 FileDescriptorSet BLOB；API 摘要不返回该字段
+- `descriptor_bytes` — 校验/编译后的 FileDescriptorSet BLOB（`.proto` 源码本身不保存）；API 摘要不返回该字段
 - `created_at` — RFC 3339 导入时间
 
 ### `protobuf_session_bindings` — 已实现（会话级确认）

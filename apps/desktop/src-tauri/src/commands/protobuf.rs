@@ -9,6 +9,8 @@ use super::common::*;
 
 mod live;
 pub use live::*;
+mod proto_source;
+pub use proto_source::*;
 
 use crate::bootstrap::converters::{detail_row_to_proxy, summary_row_to_proxy};
 use crate::bootstrap::SessionCompletionRecord;

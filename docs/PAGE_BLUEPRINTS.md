@@ -478,7 +478,7 @@ UI 布局：
 
 仅对 Protobuf / gRPC / gRPC-Web 会话（`isProtobufSession`，依据 protocol / applicationProtocol、响应与请求 Content-Type 或 MIME）在请求区与响应区各增加一个 **Protobuf** 标签页；普通 JSON / 文本 / WebSocket 会话不显示该标签页。入口只挂在 Inspector，不新增一级导航。
 
-范围：分两条互不混淆的路径。**离线解码**只对**已落库完成**的会话执行（完成判定只认 `session_completions` 完成记录，不看 `finishedAt`），支持原始 Protobuf、native gRPC 与 gRPC-Web 多帧；需要会话级确认，候选预览显式标注。**实时时间线**只对进行中的 native gRPC / gRPC-Web 会话在桌面本地显示代理实际转发的完整到达帧（最多 256 帧 / 1 MiB、单帧 256 KiB、32 个活动会话），可筛选/暂停/单帧 Hex 与显式未确认预览，不持久化、不进入 MCP / AI / HAR / 导出，不提供双向流注入、字段改写、`.proto` 解析或 headless 字段解码。
+范围：分两条互不混淆的路径。**离线解码**只对**已落库完成**的会话执行（完成判定只认 `session_completions` 完成记录，不看 `finishedAt`），支持原始 Protobuf、native gRPC 与 gRPC-Web 多帧；需要会话级确认，候选预览显式标注。**实时时间线**只对进行中的 native gRPC / gRPC-Web 会话在桌面本地显示代理实际转发的完整到达帧（最多 256 帧 / 1 MiB、单帧 256 KiB、32 个活动会话），可筛选/暂停/单帧 Hex 与显式未确认预览，不持久化、不进入 MCP / AI / HAR / 导出，不提供双向流注入、字段改写或 headless 字段解码。描述符集除二进制 `.pb` / `.protoset` 外，可在描述符管理对话框或 Compose gRPC 模式选择本地根 `.proto` 文件由内置 `protox` 编译（imports 仅限根文件目录内，内置 well-known 类型，单文件 1 MiB / 合计 8 MiB / 最多 256 文件 / 输出 4 MiB；失败不落库，不保存源码，不支持反射、编辑/同步或自定义 include 根）。
 
 低保真线框：
 
@@ -526,11 +526,11 @@ UI 布局：
 | `features/sessions/components/SessionInspectorProtobufPane.tsx` | 展示 resolution / selection、描述符摘要、确认入口、候选警示、帧列表、gRPC 状态 Alert、bodyAvailability / bodyCoverage / partial 与加载 / 错误状态；打开描述符管理对话框 |
 | `features/sessions/components/LiveGrpcTimeline.tsx`、`LiveGrpcFrameDetails.tsx` | 进行中 gRPC 的实时时间线：两方向合并帧列表与虚拟窗口、全部/请求/响应筛选、自动跟随、暂停/恢复（冻结快照）、点选暂停并显示帧详情；帧详情展示本地 Hex 前 1 KiB、描述符下拉与显式候选预览、过期/不可用问题提示 |
 | `features/sessions/components/ProtobufFrameCard.tsx` | 帧卡片：`index` / `kind` / `offset` / `length` / `compressed`、解码 JSON 复用 `SessionInspectorJsonTree`、失败帧 `error` 占位、可折叠的本地 Hex 预览（前 1 KiB、截断标记） |
-| `features/sessions/components/ProtobufDescriptorManagerDialog.tsx` | 描述符集列表、导入 / 重复导入提示、删除二次确认、加载消息类型（上限提示）、当前会话方向绑定与 `确认用于此会话` / `移除绑定` |
+| `features/sessions/components/ProtobufDescriptorManagerDialog.tsx` | 描述符集列表、**导入描述符集**（`.pb` / `.protoset`）/ **导入 .proto 源码** / 重复导入提示 / `PROTOBUF_PROTO_COMPILE_FAILED`、`PROTOBUF_PROTO_SOURCE_INVALID` 错误提示、删除二次确认、加载消息类型（上限提示）、当前会话方向绑定与 `确认用于此会话` / `移除绑定` |
 | `features/sessions/session-inspector.helpers.ts` | `RequestInspectorTab` / `ResponseInspectorTab` 增加 `"protobuf"` 及标签可见性纯函数 |
 | `hooks/protobuf/session-completion.store.ts`、`use-session-completion.ts` | 权威完成状态仓库：历史初始化与 `session-completed` 更新合并，`sequence` 单调、同会话保留最新；提供 `useSessionCompletion(sessionId)` / 版本 selector，测试可重置 |
 | `hooks/protobuf/protobuf-version.store.ts`、`protobuf-query-keys.ts`、`use-protobuf-queries.ts`、`protobuf-helpers.ts` | 描述符 / 绑定查询与失效版本；解码查询键覆盖全部输入与完成版本；`useLiveGrpcFrames(sessionId, paused)` 仅在未暂停时约每 350ms 轮询 `list_live_grpc_frames`（失败停止，gcTime=0，不后台轮询），`useLiveGrpcFrame(input)` 按完整输入与描述符版本缓存且不轮询；导入、删除、确认、移除后的失效与候选切换隔离（共享层，供 Inspector、Compare 与 HAR 导出复用，避免跨 feature 引用） |
-| `services/commands/protobuf.ts`、`services/commands/index.ts` | 命令客户端：`listProtobufDescriptorSets`、`importProtobufDescriptorSet`（取消返回 `null`）、`deleteProtobufDescriptorSet`、`listProtobufMessageTypes`、`listProtobufSessionBindings`、`confirmProtobufSessionBinding`、`deleteProtobufSessionBinding`、`decodeSessionProtobuf`、`listLiveGrpcFrames`、`getLiveGrpcFrame`、`listSessionCompletionRecords`；统一 parser 与 `coerceAppError`。实时命令只在桌面运行时可用，读取载荷失败不回显原始 Hex；`parseLiveGrpcSnapshot` / `parseLiveGrpcFrameDetail` 严格校验计数、淘汰序号与 1 KiB Hex 上限 |
+| `services/commands/protobuf.ts`、`services/commands/index.ts` | 命令客户端：`listProtobufDescriptorSets`、`importProtobufDescriptorSet` / `importProtobufProtoFile`（取消返回 `null`）、`deleteProtobufDescriptorSet`、`listProtobufMessageTypes`、`listProtobufSessionBindings`、`confirmProtobufSessionBinding`、`deleteProtobufSessionBinding`、`decodeSessionProtobuf`、`listLiveGrpcFrames`、`getLiveGrpcFrame`、`listSessionCompletionRecords`；统一 parser 与 `coerceAppError`。实时命令只在桌面运行时可用，读取载荷失败不回显原始 Hex；`parseLiveGrpcSnapshot` / `parseLiveGrpcFrameDetail` 严格校验计数、淘汰序号与 1 KiB Hex 上限 |
 | `services/events/index.ts`、`features/sessions/use-session-events.ts` | `onSessionCompleted` 订阅 `session-completed`；parser 失败记日志且不调用回调；与完成状态仓库和查询失效联动 |
 
 状态模型：
@@ -611,7 +611,7 @@ interface ProtobufInspectorState {
 │ [HTTP | gRPC]                                                                │
 ├──────────────────────────────────┬───────────────────────────────────────────┤
 │ gRPC 请求                         │ gRPC 响应                                 │
-│ [环境▼] [导入描述符集]             │ path · counts                             │
+│ [环境▼] [导入描述符集] [导入 .proto 源码] │ path · counts                         │
 │ 描述符集 [echo ▼]  RPC 方法 [Chat ▼]│ [finished Alert: OK/NOT_FOUND/CANCELLED] │
 │ [双向流] inputType → outputType     │ Response headers (name: value)            │
 │ 服务器地址 [https://localhost:50051]│ ← Request / → Response 消息卡片           │
@@ -649,7 +649,7 @@ ComposePage
 │     └─ Tabs 复用 Sessions Inspector 的响应标签集合（Overview / Headers / Body / Timing 等）
 └─ gRPC 分支（协议为 grpc）
    └─ GrpcComposeWorkspace（左右分栏；环境选择器由 ComposePage 传入）
-      ├─ 描述符集 / RPC 方法 Select、streaming 类型 Chip、导入描述符集按钮
+      ├─ 描述符集 / RPC 方法 Select、streaming 类型 Chip、导入描述符集（.pb/.protoset）与导入 .proto 源码按钮
       ├─ 服务器 origin、metadata（EditableKeyValueTable）、消息 JSON（monospace multiline）
       ├─ 发起调用 / 发送消息 / 结束请求发送 / 取消调用
       └─ 响应头、请求/响应消息卡片、Trailers、finished Alert、事件省略提示

@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   halfClose: vi.fn(),
   cancel: vi.fn(),
   importDescriptor: vi.fn(),
+  importProto: vi.fn(),
   refetchDescriptors: vi.fn(),
   onEvent: vi.fn(),
   unlisten: vi.fn(),
@@ -56,6 +57,10 @@ vi.mock("@/hooks/protobuf/use-protobuf-queries", () => ({
   useImportProtobufDescriptorSet: () => ({
     isPending: false,
     mutateAsync: mocks.importDescriptor,
+  }),
+  useImportProtobufProtoSource: () => ({
+    isPending: false,
+    mutateAsync: mocks.importProto,
   }),
 }));
 
@@ -154,6 +159,7 @@ beforeEach(() => {
   mocks.halfClose.mockResolvedValue(true);
   mocks.cancel.mockResolvedValue(true);
   mocks.importDescriptor.mockResolvedValue(null);
+  mocks.importProto.mockResolvedValue(null);
 });
 
 describe("GrpcComposeWorkspace", () => {
