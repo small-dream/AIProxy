@@ -13,6 +13,8 @@ import {
   Select,
   Snackbar,
   Stack,
+  ToggleButton,
+  ToggleButtonGroup,
   Tooltip,
 } from "@mui/material";
 import { alpha } from "@mui/material/styles";
@@ -32,6 +34,7 @@ import { EnvironmentSelector } from "@/features/environments/components/Environm
 import { EnvironmentManagerDialog } from "@/features/environments/components/EnvironmentManagerDialog";
 import {
   buildMergedVariableMap,
+  substituteVariables,
   useEnvironments,
   useEnvironmentVariables,
   useGlobalVariables,
@@ -39,6 +42,7 @@ import {
 import { useComposeEditorStore } from "@/features/compose/compose-editor.store";
 import { encodeComposedRequest } from "@/features/compose/encode-request";
 import { ComposeRequestSection } from "@/features/compose/components/ComposeRequestSection";
+import { GrpcComposeWorkspace } from "@/features/compose/components/GrpcComposeWorkspace";
 import {
   ComposeResponseSection,
   type ComposeResponseTab,
@@ -82,6 +86,7 @@ function clampSplitRatio(ratio: number): number {
 export function ComposePage() {
   const { t } = useI18n();
   const sendMutation = useSendComposedRequest();
+  const [protocol, setProtocol] = useState<"http" | "grpc">("http");
   const upsertItemMutation = useUpsertCollectionItem();
   // M-7: composed sends must target the active workspace (see handleSend).
   const { data: proxyStatus } = useProxyStatus();
@@ -346,250 +351,291 @@ export function ComposePage() {
 
   return (
     <Stack spacing={0.375} sx={{ height: "100%", minHeight: 0 }}>
-      <Box
-        sx={(theme) => ({
-          bgcolor: alpha(
-            theme.palette.background.paper,
-            theme.palette.mode === "dark" ? 0.78 : 0.92,
-          ),
-          border: 1,
-          borderColor: "divider",
-          borderRadius: 1,
-          flexShrink: 0,
-          p: 0.75,
-        })}
+      <ToggleButtonGroup
+        exclusive
+        aria-label={t("composePage.protocolLabel")}
+        onChange={(_event, value: "http" | "grpc" | null) => {
+          if (value) setProtocol(value);
+        }}
+        size="small"
+        sx={{ alignSelf: "flex-start", flexShrink: 0 }}
+        value={protocol}
       >
-        <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", minWidth: 0 }}>
-          <Select
-            size="small"
-            sx={{
-              flex: "0 0 108px",
-              fontFamily: appFontCssVars.content,
-              fontSize: 13,
-              fontWeight: 700,
-              height: 36,
-              "& .MuiSelect-select": {
-                alignItems: "center",
-                boxSizing: "border-box",
-                display: "flex",
-                height: 34,
-                py: 0,
-              },
-            }}
-            value={method}
-            onChange={(e) => setMethod(e.target.value)}
-          >
-            {HTTP_METHODS.map((m) => (
-              <MenuItem key={m} sx={{ fontFamily: appFontCssVars.content, fontSize: 13 }} value={m}>
-                {m}
-              </MenuItem>
-            ))}
-          </Select>
-          <OutlinedInput
-            placeholder={t("composePage.urlPlaceholder")}
-            size="small"
-            sx={{
-              bgcolor: (theme) =>
-                alpha(
-                  theme.palette.background.default,
-                  theme.palette.mode === "dark" ? 0.34 : 0.52,
-                ),
-              flex: "1 1 160px",
-              fontFamily: appFontCssVars.content,
-              fontSize: 13,
-              height: 36,
-              minWidth: 0,
-              "& .MuiOutlinedInput-input": {
-                py: 0.875,
-              },
-            }}
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            onKeyDown={(e) => {
-              // M-low: match the send button's disabled guard — a request
-              // in flight plus repeated Enter used to bypass it and fire
-              // concurrent duplicate sends.
-              if (e.key === "Enter" && url.trim() && !sendMutation.isPending) handleSend();
-            }}
-          />
-          <EnvironmentSelector
-            activeEnvironmentId={activeEnvironmentId}
-            compact
-            environments={environmentsQuery.data ?? []}
-            hasEnvError={environmentsQuery.isError}
-            onEnvironmentChange={setActiveEnvironmentId}
-            onManageEnvironments={() => setManageEnvDialogOpen(true)}
-          />
+        <ToggleButton sx={{ px: 1.5, textTransform: "none" }} value="http">
+          {t("composePage.protocols.http")}
+        </ToggleButton>
+        <ToggleButton sx={{ px: 1.5, textTransform: "none" }} value="grpc">
+          {t("composePage.protocols.grpc")}
+        </ToggleButton>
+      </ToggleButtonGroup>
+      {protocol === "http" ? (
+        <>
           <Box
-            sx={{
-              alignItems: "stretch",
+            sx={(theme) => ({
+              bgcolor: alpha(
+                theme.palette.background.paper,
+                theme.palette.mode === "dark" ? 0.78 : 0.92,
+              ),
               border: 1,
               borderColor: "divider",
               borderRadius: 1,
-              display: "flex",
-              flex: "0 0 auto",
-              height: 36,
-              overflow: "hidden",
-            }}
+              flexShrink: 0,
+              p: 0.75,
+            })}
           >
-            <Tooltip title={t("composePage.importCurl")}>
-              <span style={{ display: "flex" }}>
-                <IconButton
-                  onClick={() => setCurlImportOpen(true)}
-                  size="small"
-                  sx={composeToolbarActionSx}
-                >
-                  <TerminalRoundedIcon />
-                </IconButton>
-              </span>
-            </Tooltip>
-            <Divider flexItem orientation="vertical" sx={{ my: 0.75 }} />
-            <Tooltip title={t("collectionsPage.saveToCollection")}>
-              <span style={{ display: "flex" }}>
-                <IconButton
-                  disabled={!url.trim() || bodyReadOnly}
-                  onClick={() => setSaveDialogOpen(true)}
-                  size="small"
-                  sx={composeToolbarActionSx}
-                >
-                  <BookmarkAddRoundedIcon />
-                </IconButton>
-              </span>
-            </Tooltip>
-            <Divider flexItem orientation="vertical" sx={{ my: 0.75 }} />
-            <Tooltip title={t("composePage.copyAsCurl")}>
-              <span style={{ display: "flex" }}>
-                <IconButton
-                  aria-label={t("composePage.copyAsCurl")}
-                  disabled={!url.trim() || bodyReadOnly}
-                  onClick={() => void handleExportCurl()}
-                  size="small"
-                  sx={composeToolbarActionSx}
-                >
-                  <ContentCopyRoundedIcon />
-                </IconButton>
-              </span>
-            </Tooltip>
-          </Box>
-          <Tooltip title={t("common.actions.send")}>
-            <span>
-              <Button
-                disabled={!url.trim() || sendMutation.isPending}
-                onClick={handleSend}
+            <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", minWidth: 0 }}>
+              <Select
                 size="small"
-                startIcon={sendMutation.isPending ? undefined : <SendRoundedIcon />}
                 sx={{
-                  flex: "0 0 auto",
+                  flex: "0 0 108px",
+                  fontFamily: appFontCssVars.content,
+                  fontSize: 13,
+                  fontWeight: 700,
                   height: 36,
-                  minWidth: 88,
-                  px: 1.75,
-                  "& .MuiButton-startIcon": {
-                    mr: 0.5,
+                  "& .MuiSelect-select": {
+                    alignItems: "center",
+                    boxSizing: "border-box",
+                    display: "flex",
+                    height: 34,
+                    py: 0,
                   },
                 }}
-                variant="contained"
+                value={method}
+                onChange={(e) => setMethod(e.target.value)}
               >
-                {sendMutation.isPending ? (
-                  <CircularProgress size={18} color="inherit" />
-                ) : (
-                  t("common.actions.send")
-                )}
-              </Button>
-            </span>
-          </Tooltip>
-        </Stack>
-      </Box>
+                {HTTP_METHODS.map((m) => (
+                  <MenuItem
+                    key={m}
+                    sx={{ fontFamily: appFontCssVars.content, fontSize: 13 }}
+                    value={m}
+                  >
+                    {m}
+                  </MenuItem>
+                ))}
+              </Select>
+              <OutlinedInput
+                placeholder={t("composePage.urlPlaceholder")}
+                size="small"
+                sx={{
+                  bgcolor: (theme) =>
+                    alpha(
+                      theme.palette.background.default,
+                      theme.palette.mode === "dark" ? 0.34 : 0.52,
+                    ),
+                  flex: "1 1 160px",
+                  fontFamily: appFontCssVars.content,
+                  fontSize: 13,
+                  height: 36,
+                  minWidth: 0,
+                  "& .MuiOutlinedInput-input": {
+                    py: 0.875,
+                  },
+                }}
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  // M-low: match the send button's disabled guard — a request
+                  // in flight plus repeated Enter used to bypass it and fire
+                  // concurrent duplicate sends.
+                  if (e.key === "Enter" && url.trim() && !sendMutation.isPending) handleSend();
+                }}
+              />
+              <EnvironmentSelector
+                activeEnvironmentId={activeEnvironmentId}
+                compact
+                environments={environmentsQuery.data ?? []}
+                hasEnvError={environmentsQuery.isError}
+                onEnvironmentChange={setActiveEnvironmentId}
+                onManageEnvironments={() => setManageEnvDialogOpen(true)}
+              />
+              <Box
+                sx={{
+                  alignItems: "stretch",
+                  border: 1,
+                  borderColor: "divider",
+                  borderRadius: 1,
+                  display: "flex",
+                  flex: "0 0 auto",
+                  height: 36,
+                  overflow: "hidden",
+                }}
+              >
+                <Tooltip title={t("composePage.importCurl")}>
+                  <span style={{ display: "flex" }}>
+                    <IconButton
+                      onClick={() => setCurlImportOpen(true)}
+                      size="small"
+                      sx={composeToolbarActionSx}
+                    >
+                      <TerminalRoundedIcon />
+                    </IconButton>
+                  </span>
+                </Tooltip>
+                <Divider flexItem orientation="vertical" sx={{ my: 0.75 }} />
+                <Tooltip title={t("collectionsPage.saveToCollection")}>
+                  <span style={{ display: "flex" }}>
+                    <IconButton
+                      disabled={!url.trim() || bodyReadOnly}
+                      onClick={() => setSaveDialogOpen(true)}
+                      size="small"
+                      sx={composeToolbarActionSx}
+                    >
+                      <BookmarkAddRoundedIcon />
+                    </IconButton>
+                  </span>
+                </Tooltip>
+                <Divider flexItem orientation="vertical" sx={{ my: 0.75 }} />
+                <Tooltip title={t("composePage.copyAsCurl")}>
+                  <span style={{ display: "flex" }}>
+                    <IconButton
+                      aria-label={t("composePage.copyAsCurl")}
+                      disabled={!url.trim() || bodyReadOnly}
+                      onClick={() => void handleExportCurl()}
+                      size="small"
+                      sx={composeToolbarActionSx}
+                    >
+                      <ContentCopyRoundedIcon />
+                    </IconButton>
+                  </span>
+                </Tooltip>
+              </Box>
+              <Tooltip title={t("common.actions.send")}>
+                <span>
+                  <Button
+                    disabled={!url.trim() || sendMutation.isPending}
+                    onClick={handleSend}
+                    size="small"
+                    startIcon={sendMutation.isPending ? undefined : <SendRoundedIcon />}
+                    sx={{
+                      flex: "0 0 auto",
+                      height: 36,
+                      minWidth: 88,
+                      px: 1.75,
+                      "& .MuiButton-startIcon": {
+                        mr: 0.5,
+                      },
+                    }}
+                    variant="contained"
+                  >
+                    {sendMutation.isPending ? (
+                      <CircularProgress size={18} color="inherit" />
+                    ) : (
+                      t("common.actions.send")
+                    )}
+                  </Button>
+                </span>
+              </Tooltip>
+            </Stack>
+          </Box>
 
+          <SaveToCollectionDialog
+            open={saveDialogOpen}
+            saving={upsertItemMutation.isPending}
+            sessionName={`${method} ${url}`.trim() || t("composePage.untitledRequest")}
+            onCancel={() => setSaveDialogOpen(false)}
+            onConfirm={handleSaveToCollection}
+          />
+          <CurlImportDialog open={curlImportOpen} onClose={() => setCurlImportOpen(false)} />
+
+          <Box
+            ref={gridRef}
+            sx={{
+              display: "grid",
+              flex: "1 1 0",
+              gap: 0,
+              gridTemplateRows: `${splitRatio}fr 1px ${1 - splitRatio}fr`,
+              minHeight: 0,
+            }}
+          >
+            <ComposeRequestSection
+              activeTab={activeTab}
+              body={body}
+              bodyMimeType={bodyMimeType}
+              bodyReadOnly={bodyReadOnly}
+              bodySizeBytes={bodySizeBytes}
+              bodyType={bodyType}
+              formDataEntries={formDataEntries}
+              formFiles={formFiles}
+              headers={headers}
+              onActiveTabChange={setActiveTab}
+              onBodyChange={setBody}
+              onBodyTypeChange={setBodyType}
+              onFormDataEntriesChange={setFormDataEntries}
+              onFormFilesChange={setFormFiles}
+              onHeadersChange={setHeaders}
+              onRawLanguageChange={setRawLanguage}
+              onUrlChange={setUrl}
+              onUrlEncodedEntriesChange={setUrlEncodedEntries}
+              rawLanguage={rawLanguage}
+              url={url}
+              urlEncodedEntries={urlEncodedEntries}
+            />
+
+            {/* Draggable Divider */}
+            <Box
+              aria-hidden
+              onPointerDown={startResize}
+              sx={{
+                cursor: "row-resize",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                minHeight: 0,
+                position: "relative",
+                touchAction: "none",
+                userSelect: "none",
+                "&::before": {
+                  bgcolor: (theme) =>
+                    alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.76 : 1),
+                  content: '""',
+                  height: 1,
+                  opacity: 1,
+                  transition: "background-color 120ms ease, opacity 120ms ease",
+                  width: "100%",
+                },
+                "&::after": {
+                  content: '""',
+                  inset: "-3px 0",
+                  position: "absolute",
+                },
+                "&:hover::before": {
+                  bgcolor: "primary.main",
+                  opacity: 1,
+                },
+              }}
+            />
+
+            <ComposeResponseSection
+              errorMessage={sendMutation.error?.message}
+              isError={sendMutation.isError}
+              isPending={sendMutation.isPending}
+              onResponseTabChange={setResponseTab}
+              responseDetail={responseDetail}
+              responseTab={responseTab}
+            />
+          </Box>
+        </>
+      ) : (
+        <>
+          <GrpcComposeWorkspace
+            environmentSelector={
+              <EnvironmentSelector
+                activeEnvironmentId={activeEnvironmentId}
+                compact
+                environments={environmentsQuery.data ?? []}
+                hasEnvError={environmentsQuery.isError}
+                onEnvironmentChange={setActiveEnvironmentId}
+                onManageEnvironments={() => setManageEnvDialogOpen(true)}
+              />
+            }
+            substitute={(value) => substituteVariables(value, mergedVarMap)}
+          />
+        </>
+      )}
       <EnvironmentManagerDialog
         open={manageEnvDialogOpen}
         onClose={() => setManageEnvDialogOpen(false)}
       />
-      <SaveToCollectionDialog
-        open={saveDialogOpen}
-        saving={upsertItemMutation.isPending}
-        sessionName={`${method} ${url}`.trim() || t("composePage.untitledRequest")}
-        onCancel={() => setSaveDialogOpen(false)}
-        onConfirm={handleSaveToCollection}
-      />
-      <CurlImportDialog open={curlImportOpen} onClose={() => setCurlImportOpen(false)} />
-
-      <Box
-        ref={gridRef}
-        sx={{
-          display: "grid",
-          flex: "1 1 0",
-          gap: 0,
-          gridTemplateRows: `${splitRatio}fr 1px ${1 - splitRatio}fr`,
-          minHeight: 0,
-        }}
-      >
-        <ComposeRequestSection
-          activeTab={activeTab}
-          body={body}
-          bodyMimeType={bodyMimeType}
-          bodyReadOnly={bodyReadOnly}
-          bodySizeBytes={bodySizeBytes}
-          bodyType={bodyType}
-          formDataEntries={formDataEntries}
-          formFiles={formFiles}
-          headers={headers}
-          onActiveTabChange={setActiveTab}
-          onBodyChange={setBody}
-          onBodyTypeChange={setBodyType}
-          onFormDataEntriesChange={setFormDataEntries}
-          onFormFilesChange={setFormFiles}
-          onHeadersChange={setHeaders}
-          onRawLanguageChange={setRawLanguage}
-          onUrlChange={setUrl}
-          onUrlEncodedEntriesChange={setUrlEncodedEntries}
-          rawLanguage={rawLanguage}
-          url={url}
-          urlEncodedEntries={urlEncodedEntries}
-        />
-
-        {/* Draggable Divider */}
-        <Box
-          aria-hidden
-          onPointerDown={startResize}
-          sx={{
-            cursor: "row-resize",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            minHeight: 0,
-            position: "relative",
-            touchAction: "none",
-            userSelect: "none",
-            "&::before": {
-              bgcolor: (theme) =>
-                alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.76 : 1),
-              content: '""',
-              height: 1,
-              opacity: 1,
-              transition: "background-color 120ms ease, opacity 120ms ease",
-              width: "100%",
-            },
-            "&::after": {
-              content: '""',
-              inset: "-3px 0",
-              position: "absolute",
-            },
-            "&:hover::before": {
-              bgcolor: "primary.main",
-              opacity: 1,
-            },
-          }}
-        />
-
-        <ComposeResponseSection
-          errorMessage={sendMutation.error?.message}
-          isError={sendMutation.isError}
-          isPending={sendMutation.isPending}
-          onResponseTabChange={setResponseTab}
-          responseDetail={responseDetail}
-          responseTab={responseTab}
-        />
-      </Box>
 
       <Snackbar
         anchorOrigin={{ horizontal: "center", vertical: "bottom" }}

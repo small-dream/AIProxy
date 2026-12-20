@@ -53,7 +53,7 @@ AIProxy 是一款面向开发者、测试工程师与平台团队的跨平台代
 - 反向代理（入站服务端 / Listen）模式：聚焦正向代理调试闭环，不做反向映射服务器
 - Block / Allow List 域名级黑白名单：暂不纳入，屏蔽类需求由 Focus / Ignore 视图状态与 SSL 逐域名策略部分覆盖
 - Repeat Advanced 高级重放（并发 N 次、编辑后批量重发）不单独实现。顺序回放由[路线图](NEXT_6_MONTH_ROADMAP.md)中的 Scenario Replay 承接
-- 双向流注入、Protobuf 字段改写 / 脚本注入、gRPC 服务端反射、从 `.proto` 源码编译或解析描述符，以及 headless（独立抓包）模式下的字段解码：Protobuf 解码范围见 §9.12（实时 gRPC 只读检视已实现）
+- 在代理抓包链路内注入或改写双向流载荷、Protobuf 字段改写 / 脚本注入、gRPC 服务端反射、从 `.proto` 源码编译或解析描述符，以及 headless（独立抓包）模式下的字段解码：实时 gRPC 只读检视与 Compose 主动直连 gRPC 客户端已实现，解码范围见 §9.12
 
 ## 4. 使用场景
 
@@ -137,7 +137,7 @@ AIProxy 是一款面向开发者、测试工程师与平台团队的跨平台代
 - WebSocket 消息查看、过滤与重发（当前已实现消息查看、搜索与活跃连接注入，WebSocket 脚本化仍为后续方向）
 - 导入导出 `HAR`、`cURL`、`Postman`
 - HTTP/2 会话捕获与展示已实现。TLS ALPN 协商 `h2` 后将 stream 映射为 Session，设置页可回退 HTTP/1.1。HTTP/2 与 HTTP/1.1 均支持正文改写，响应 trailers 会捕获并按下游协商透传，详见 §9.1
-- Protobuf / gRPC 解码已实现（2026-12-20）：覆盖 descriptor set 导入与会话级类型确认、Inspector 帧 / Hex / Decoded 视图、`grpc-status` 与终止可信度判读、Compare 可见字段差异与 schema 差异、HAR 显式解码扩展、MCP 只读工具与旧工具 `decode: "protobuf"` 扩展。桌面代理还会对进行中的 gRPC / gRPC-Web 会话流式转发请求与响应，并在 Inspector 显示有界的实时帧时间线、方向筛选、暂停和单帧显式预览；离线字段证据仍只来自已落库完成会话。不提供 headless 字段解码，详见 §9.12
+- Protobuf / gRPC 解码与调用已实现（2026-12-20）：覆盖 descriptor set 导入与会话级类型确认、Inspector 帧 / Hex / Decoded 视图、`grpc-status` 与终止可信度判读、Compare 可见字段差异与 schema 差异、HAR 显式解码扩展、MCP 只读工具与旧工具 `decode: "protobuf"` 扩展。桌面代理还会对进行中的 gRPC / gRPC-Web 会话流式转发请求与响应，并在 Inspector 显示有界的实时帧时间线、方向筛选、暂停和单帧显式预览；Compose 的 gRPC 模式可用描述符直连发送一元、服务端流、客户端流和双向流 RPC，编辑 Protobuf JSON/metadata、半关闭、取消并逐条查看响应，直连调用不写入会话或 MCP。离线字段证据仍只来自已落库完成会话。不提供 headless 字段解码，详见 §9.12
 - Scenario Replay 场景回放规划中，从选中会话生成回放场景，支持环境变量、顺序执行、断言与失败定位
 - TypeScript 脚本化规则引擎（HTTP/HTTPS 请求与响应阶段，单文件脚本，严格沙箱，支持日志与数据提取）
 - API Collections 与环境变量（当前已实现集合、请求项、从 Session 保存、变量替换与批量执行）
@@ -309,6 +309,7 @@ flowchart LR
 - 从 `cURL` 导入 — `已实现`（2026-08）：解析 POSIX / Windows 风格命令，识别 method、headers、-d / --data-raw / --data-binary（多 -d 以 & 拼接）、-F（文本值 / @path 文件），bodyType 按 content-type 推断，-F 文件进入 multipart 附件列表
 - 环境变量接入 Compose — `已实现`（2026-08）：Compose 顶栏共享环境选择器（与 Collections 同一活动环境），发送与 cURL 导出时替换 `{{var}}`，编辑器保留模板原文
 - 保存到 Collection — `已实现`（2026-08）：Compose 顶栏 "保存到 Collection" 复用保存对话框，body 以模板原文存储，multipart 附件一并保存
+- gRPC 主动调用 — `已实现`（2026-12-20）：Compose 顶部切换 `HTTP | gRPC`。gRPC 模式复用全局描述符库选择方法与 `.pb` / `.protoset` 输入输出类型，支持服务器 origin（http h2c / https TLS+h2）、自定义 metadata、标准 Protobuf JSON、一元/服务端流/客户端流/双向流、半关闭、取消与逐条响应/headers/trailers/终态；使用 `grpc-client-event` 增量推送，16 个活动调用、32 条队列、单消息 4 MiB、前端保留最近 1024 事件。调用直连目标、不经过代理规则，不写 Sessions / Collections / HAR / MCP / AI；当前不提供 `.proto` 源码导入、服务端反射、TLS 跳过校验、保存 gRPC 请求到 Collections 或 gRPC-Web 目标
 
 ### 9.5 Breakpoints — `已实现`
 
@@ -509,7 +510,7 @@ flowchart LR
 - **Compare 与 AI 摘要**：Compare 只消费已确认绑定的已完成会话；默认类型感知投影后生成差异。`comparison.visibleFieldsEqual` 表述为“可见字段无差异”，不等同完整相等；`omittedFields` 列出被省略 / 遮蔽字段，`schemaComparison` 单独报告描述符 SHA-256、消息类型、描述符集与 RPC 方法差异（schema 不同即使投影相同也显式呈现）。任一侧内容不完整（含 `outputTruncated`）标记 `partial`、原因与未比较帧；默认界面与 AI 摘要不得表述为完整相等或业务含义相等；`includeBodyForAi` 关闭时 AI 预览与发送载荷不含解码值、`frames[i]` 路径或正文派生状态。响应终止状态非 `valid` 单独显示。
 - **HAR 导出**：导出对话框提供默认关闭的“包含解码后的 Protobuf 结果”选项。显式开启后为已确认会话写入 `_aiproxy.protobuf` 解码扩展（默认 `redacted-text` 投影、类型 / 描述符摘要、帧与错误占位、`termination`、`bodyCoverage` / 限额与比较范围信息）；原始 `postData` / `content` 保持不变，解码失败只记录原因；批量解码有界并发、预算与取消，部分结果标记 `partial`。会话快照同理只带已确认的 `protobuf` 扩展；cURL 导出保持现状。界面提示开启后文件包含敏感数据。
 - **MCP / Agent**：工具契约 additive 升级 `4.1 → 4.2`，`SchemaCapabilities.protobufDescriptors` 报告描述符表能力。新增只读工具 `list_protobuf_descriptors`、`decode_session_protobuf`；`get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 增加可选 `decode: "protobuf"`。权限沿用现有枚举：`list_protobuf_descriptors` 只需 `readSessions`，解码工具与旧工具的 `decode: "protobuf"` 需要 `readSessions` + `readBodies`（临时授权流程），`raw` 另需 `readRawBodies`，不新增权限。输出分 `metadata` / `redacted-text`（默认）/ `raw` 三种投影，默认输出不泄露明文、Base64 或 map key 形式的合成敏感值；字段搜索游标绑定描述符快照与绑定版本，变化返回 `CURSOR_STALE`。旧数据库返回 `SCHEMA_INCOMPATIBLE`。headless 不开放字段解码：新工具不加入清单，四个旧工具带 `decode: "protobuf"` 在读取正文 / 申请授权 / 解析会话前返回 `FEATURE_NOT_AVAILABLE`。完整兼容矩阵见 API 规范。
-- **非目标（本版）**：双向流负载注入、Protobuf 字段改写 / 脚本注入、gRPC 服务端反射、WebSocket 二进制 Protobuf 解码、`.proto` 源码解析、端点级或全局类型绑定、headless 字段解码。实时时间线是只读的桌面本地观察窗口，不持久化历史，也不改变离线字段证据边界。
+- **非目标（本版）**：在代理抓包链路内注入或改写双向流载荷、Protobuf 字段改写 / 脚本注入、gRPC 服务端反射、WebSocket 二进制 Protobuf 解码、`.proto` 源码解析、端点级或全局类型绑定、headless 字段解码。实时时间线是只读的桌面本地观察窗口，不持久化历史，也不改变离线字段证据边界；Compose 主动 gRPC 客户端是独立的本地直连测试工具，不替代抓包证据或代理内注入。
 
 ## 10. 非功能需求
 

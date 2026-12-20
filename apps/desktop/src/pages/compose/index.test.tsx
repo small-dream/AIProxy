@@ -50,6 +50,22 @@ afterEach(() => {
 });
 
 describe("ComposePage copy cURL", () => {
+  it("switches between the HTTP editor and the gRPC workbench", async () => {
+    renderCompose();
+    expect(screen.getByPlaceholderText("https://example.com/api/resource")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "gRPC" }));
+    expect(await screen.findByText("gRPC request")).toBeInTheDocument();
+    expect(
+      screen.queryByPlaceholderText("https://example.com/api/resource"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "HTTP" }));
+    expect(
+      await screen.findByPlaceholderText("https://example.com/api/resource"),
+    ).toBeInTheDocument();
+  });
+
   it("reports success only after the clipboard write resolves", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {

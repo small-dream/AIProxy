@@ -1,10 +1,12 @@
 import { listen } from "@tauri-apps/api/event";
 import {
   coerceAppError,
+  GRPC_CLIENT_EVENT_NAME,
   isRecord,
   parseAgentGrant,
   type AgentGrant,
   parseEncryptedTunnelRemovedIds,
+  parseGrpcClientEvent,
   parseEncryptedTunnelSummary,
   parseAgentControlActionEvent,
   parseAutomationChangedEvent,
@@ -15,6 +17,7 @@ import {
   parseWsConnectionStatusEvent,
   parseWsMessage,
   type AgentControlActionEvent,
+  type GrpcClientEvent,
   type AutomationChangedEvent,
   type BreakpointHit,
   type BreakpointReleased,
@@ -307,6 +310,21 @@ export function onWsMessage(callback: (message: WsMessage) => void): Promise<Unl
       logDevWarn("events", "ws_message_parse_failed", {
         payload: payloadPreview(event.payload),
       });
+    }
+  });
+}
+
+export function onGrpcClientEvent(callback: (event: GrpcClientEvent) => void): Promise<Unlisten> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {});
+  }
+
+  return listen<unknown>(GRPC_CLIENT_EVENT_NAME, (event) => {
+    try {
+      callback(parseGrpcClientEvent(event.payload));
+    } catch (error) {
+      // Do not log the raw payload: active calls carry request/response data.
+      logDevWarn("events", "grpc_client_event_parse_failed", { error: failureReason(error) });
     }
   });
 }

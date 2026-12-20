@@ -1,10 +1,10 @@
 # Compose Guide
 
-Compose is AIProxy's built-in HTTP request builder, like a streamlined Postman. You can craft a request by hand and send it without leaving the desktop workspace, and see the response immediately.
+Compose is AIProxy's built-in HTTP and gRPC request tool. The HTTP side is like a streamlined Postman; switch the protocol selector at the top to **gRPC** to send unary, server-streaming, client-streaming, and bidirectional calls and inspect each message as it arrives.
 
 ## What it's for
 
-Compose requests **connect directly to the target server** and **do not go through the proxy rules** — meaning [DNS mapping](./dns-mapping.md), [Rewrite](./rewrite-rules.md), [mapping](./map-rules.md), [scripts](./script-rules.md), [breakpoints](./breakpoints.md), and [throttling](./throttling.md) don't apply. It fits verifying an endpoint's real response directly, not testing the proxy chain.
+Both HTTP and gRPC modes **connect directly to the target server** and **do not go through the proxy rules** — meaning [DNS mapping](./dns-mapping.md), [Rewrite](./rewrite-rules.md), [mapping](./map-rules.md), [scripts](./script-rules.md), [breakpoints](./breakpoints.md), and [throttling](./throttling.md) don't apply. They fit verifying an endpoint's real response directly, not testing the proxy chain.
 
 > To test "what a request looks like after going through proxy rules", use the normal capture flow — not Compose.
 
@@ -12,9 +12,9 @@ Compose requests **connect directly to the target server** and **do not go throu
 
 1. Click **Compose** in the left nav
 
-The page is split top/bottom: the request editor on top and the response preview on the bottom, with a draggable divider.
+The top of the page has an **HTTP / gRPC** protocol selector. HTTP mode is split top/bottom with the request editor above the response preview and a draggable divider; gRPC mode uses side-by-side request and response panels.
 
-The top toolbar offers:
+The HTTP toolbar offers:
 
 - **Environment selector**: pick the active environment; its `{{var}}` variables are substituted when the request is sent. The gear icon opens environment management
 - **Import cURL**: paste a cURL command containing an `http(s)` URL to convert it into a request
@@ -55,6 +55,20 @@ In the Chinese interface the tabs are **请求头 / 请求体 / 查询参数**, 
 
 Selecting **none** sends no request body. This differs from “No request body captured” in the session inspector, which reports missing captured content.
 
+## gRPC requests
+
+Select **gRPC** at the top of the page:
+
+1. **Choose a type definition**: pick an imported descriptor set and RPC method. The method shows **Unary / Server streaming / Client streaming / Bidirectional streaming** plus its input and output message types. If nothing is imported, click **Import descriptor set** and choose a `.pb` / `.protoset` file (the same global descriptor library used by the Protobuf Inspector).
+2. **Enter the server URL**: use the origin only, for example `https://localhost:50051` or `http://localhost:50051`. `http://` uses cleartext HTTP/2 (h2c prior knowledge); `https://` uses TLS + HTTP/2 with certificate and hostname verification. There is currently no skip-verify or custom-CA option, and redirects or HTTP/1.1 fallback are not performed.
+3. **Optional metadata**: add custom headers in the **Metadata** table. Values for `-bin` names use standard Base64. Protocol headers such as `Content-Type`, `TE`, `grpc-encoding`, and `grpc-timeout` are managed by the client; trying to set them as custom metadata is rejected.
+4. **Edit the message**: **Message (Protobuf JSON)** follows canonical Protobuf JSON, for example `{"message":"hello"}`. Unknown fields or type mismatches are rejected locally with an error. JSON input is capped at **8 MiB** and each protobuf message at **4 MiB**.
+5. **Start the call**: click **Start call**. Unary and server-streaming RPCs send the first message and immediately close the client request half; client-streaming and bidirectional RPCs keep the request side open. Response `grpc-encoding: gzip` is decompressed automatically; outbound requests are uncompressed by default.
+6. **Send more / finish**: for client-streaming and bidirectional calls, click **Send message** to send more messages (the editor clears to `{}` on success and keeps the draft on failure). **End requests** closes only the request half; the server can still send responses. **Cancel call** immediately cancels the whole call and releases the connection.
+7. **Inspect the result**: the right panel shows response headers, ordered request/response messages (direction, index, relative elapsed time, byte size, decoded JSON), trailers, and final status. A single response message that fails to decode only shows an error on that message and does not stop the RPC. Success without a response message, non-zero gRPC status, cancellation, and local connection/TLS/timeout errors are shown distinctly.
+
+`{{var}}` environment variables are substituted in the server URL, metadata names/values, and the Protobuf JSON. The gRPC mode does not write the Sessions list and does not enter capture, HAR, Compare, MCP, or AI; saving to Collections and cURL import/export are not supported yet. Up to **16** active calls are allowed, each call queues at most **32** outbound messages, and the live view keeps the most recent **1024** events with a dropped-count notice. Response-header wait defaults to 120 seconds and response-stream idle wait to 10 minutes; there is currently no per-call deadline input. Leaving Compose, switching back to HTTP, or unmounting this panel cancels any active call. gRPC definitions still accept only binary `.pb` / `.protoset` files — `.proto` source files and server reflection are not available yet.
+
 **raw** mode picks a language (which sets the Content-Type):
 
 | Language | Content-Type |
@@ -82,7 +96,7 @@ Request failures show an error.
 
 ## Relationship with Sessions
 
-Compose requests are **inserted into the Sessions list as sessions**, so you can revisit, search, and [compare](./session-compare.md) them like any captured traffic. So Compose is both a builder and a "send-and-record" capture method.
+HTTP requests are **inserted into the Sessions list as sessions**, so you can revisit, search, and [compare](./session-compare.md) them like any captured traffic. gRPC calls are local direct test calls and are **not written into Sessions**; their results stay only in the current Compose view. For offline field evidence, capture real client traffic through the proxy and confirm the type in the session Inspector.
 
 ## Current limits
 
@@ -90,6 +104,7 @@ Compose requests are **inserted into the Sessions list as sessions**, so you can
 - **No standalone request history** (persistence goes through [Collections](./collections-and-environments.md))
 - Bodies are truncated past **20 MB**
 - Binary/non-text bodies loaded from Sessions are **read-only** here and are sent from the original bytes (a `bodyBase64` whose decoded size exceeds **64 MB** is rejected with `INVALID_INPUT`); this version does not offer hex/text editing or binary cURL export for them
+- gRPC mode is desktop-only and targets HTTP/2 gRPC only (no gRPC-Web or HTTP/1.1 targets). It does not persist request history or write to Sessions / Collections / MCP / exports. Descriptor input is `.pb` / `.protoset` only; `.proto` source import and server reflection are not implemented yet.
 
 ## FAQ
 
@@ -99,7 +114,7 @@ Compose is a direct connection that intentionally bypasses the proxy rules. To t
 
 ### Q: Do Compose requests show up in Sessions?
 
-Yes. Each send is inserted as a session, for later inspection and comparison.
+In HTTP mode, yes: each send is inserted as a session for later inspection and comparison. In gRPC mode, no: calls only appear in the current Compose response panel.
 
 ### Q: How do I send a request with environment variables?
 
@@ -111,4 +126,6 @@ Right-click the request in Sessions or use the Inspector summary's **Repeat** ac
 
 ### Q: Can I save a crafted request for reuse?
 
-Yes — click **Save to Collection** in the toolbar to save the current draft to a [collection](./collections-and-environments.md). You can also right-click a captured request in Sessions → **Save to Collection**, then call it from the collection anytime.
+Yes for HTTP — click **Save to Collection** in the toolbar to save the current draft to a [collection](./collections-and-environments.md). You can also right-click a captured request in Sessions → **Save to Collection**, then call it from the collection anytime.
+
+gRPC mode does not participate in Collections saving yet; define the method and JSON through a descriptor set, then start the call again from Compose's gRPC mode.

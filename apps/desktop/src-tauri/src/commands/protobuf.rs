@@ -143,7 +143,7 @@ struct ProtobufTypeCandidate {
 // Structured error helpers
 // ---------------------------------------------------------------------------
 
-fn protobuf_error_to_app_error(error: ProtobufError) -> String {
+pub(super) fn protobuf_error_to_app_error(error: ProtobufError) -> String {
     let mut details = serde_json::Map::new();
     if let Some(offset) = error.offset {
         details.insert("offset".to_string(), serde_json::json!(offset));
@@ -239,7 +239,9 @@ fn db_error(context: &str, error: aiproxy_db::DbError) -> String {
 // Descriptor summaries
 // ---------------------------------------------------------------------------
 
-fn parse_stored_descriptor(row: &DescriptorSetRow) -> Result<ParsedDescriptorSet, String> {
+pub(super) fn parse_stored_descriptor(
+    row: &DescriptorSetRow,
+) -> Result<ParsedDescriptorSet, String> {
     let parsed = ParsedDescriptorSet::parse(&row.descriptor_bytes).map_err(|error| {
         descriptor_corrupt_error(
             &row.id,

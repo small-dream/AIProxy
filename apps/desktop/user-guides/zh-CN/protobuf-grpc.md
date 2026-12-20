@@ -7,6 +7,7 @@ AIProxy 可以把已捕获的 Protobuf、gRPC 与 gRPC-Web 正文从二进制还
 - **已完成的会话使用离线字段解码**。请求或响应还在进行、终态尚未提交时不会发起离线字段解码；已打开的 Inspector 会在该会话的完成记录提交后自动启用并刷新。完成判定只认数据库中的完成记录，不看摘要时间；HTTP 状态码仍是 `0` 但已提交终态失败的会话同样可以解码。进行中的 gRPC / gRPC-Web 会话改为显示[实时帧时间线](#进行中的-grpc--grpc-web-会话实时时间线)。
 - 支持原始 Protobuf（`application/x-protobuf`、`application/protobuf`、`application/vnd.google.protobuf`）、native gRPC（`application/grpc`、`application/grpc+proto`）和 gRPC-Web（二进制的 `application/grpc-web[+proto]` 与文本的 `application/grpc-web-text[+proto]`）；native gRPC 与 gRPC-Web 的流式会话可以在进行中查看实时时间线，完成后继续离线解码。
 - **实时时间线只读、短暂且有界**。它观察已到达的帧，不做双向流注入、Protobuf 字段改写或会话历史持久化；具体范围见下方的实时时间线说明。
+- **主动 gRPC 请求**：在 [构造请求的 gRPC 模式](./compose.md#grpc-请求) 中可用同一全局描述符库直接发起 HTTP/2 gRPC 一元、服务端流、客户端流和双向流调用，编辑 Protobuf JSON 与 metadata，半关闭、取消并逐条查看响应。它是本地直连测试调用，不经过抓包/规则，不写入会话，也不进入 MCP / AI / HAR。
 - 只接受 `protoc` / `buf` 生成的二进制 **FileDescriptorSet**（`.pb` / `.protoset`），**不解析 `.proto` 源文件**。
 - 首版只做**会话级类型确认**，不做端点级、全局或跨会话的类型映射。
 - 不支持 Protobuf 字段改写、脚本注入、gRPC 服务端反射或 WebSocket 二进制 Protobuf 解码；也没有新增独立的命令行写入工具。

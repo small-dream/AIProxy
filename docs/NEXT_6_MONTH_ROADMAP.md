@@ -32,7 +32,7 @@
 
 > **实现进展（2026-12-20）**：HTTP/2 请求/响应正文改写已生效；上游响应 trailers 在缓冲与流式路径均已捕获，并按协议/`TE: trailers` 协商与合法性规则透传；SSE 响应头改写、JSON 字段改写（按事件增量、1 MiB 单事件上限、压缩 SSE 降级缓冲）和响应弱网已可流式执行。响应脚本、响应断点与整段替换仍缓冲。
 >
-> 同日 Protobuf / gRPC 解码已实现并接入全链路：`aiproxy-protobuf` 共享解码器、descriptor set 导入与会话级类型确认、Inspector 帧 / Hex / Decoded 视图与 gRPC 终止状态、Compare 可见字段 / schema 差异与 partial 语义、AI 摘要投影、HAR 显式解码扩展、MCP `list_protobuf_descriptors` / `decode_session_protobuf` 及旧工具 `decode: "protobuf"`（契约 `4.2`）。**离线字段证据**仍只来自已落库完成会话的已确认绑定；另已实现进行中 gRPC / gRPC-Web 的只读实时帧时间线：允许流式路径时请求从首字节转发、响应逐帧转发，桌面 Protobuf 面板显示有界内存帧（每会话 256 帧 / 1 MiB、单帧 256 KiB、最多 32 个活动会话），支持方向筛选、暂停、单帧 Hex 与显式未确认预览，不进入 MCP / AI / HAR / 导出。仍不支持双向流注入、`.proto` 解析、Protobuf 字段改写或 headless 字段解码（旧工具在 headless 下带 `decode: "protobuf"` 直接返回 `FEATURE_NOT_AVAILABLE`）。M3-5、M4-5、M4-6 的 native gRPC / gRPC-Web 多帧与实时检视范围已覆盖；WebSocket 二进制 Protobuf 解码未实现。逐事件查看 UI、设备检测与脱敏分享等 M1/M2 其余项仍未完成；Protobuf 的端到端合成样本与三端原生安装验证仍需 QA 独立复验。
+> 同日 Protobuf / gRPC 解码已实现并接入全链路：`aiproxy-protobuf` 共享解码器、descriptor set 导入与会话级类型确认、Inspector 帧 / Hex / Decoded 视图与 gRPC 终止状态、Compare 可见字段 / schema 差异与 partial 语义、AI 摘要投影、HAR 显式解码扩展、MCP `list_protobuf_descriptors` / `decode_session_protobuf` 及旧工具 `decode: "protobuf"`（契约 `4.2`）。**离线字段证据**仍只来自已落库完成会话的已确认绑定；另已实现进行中 gRPC / gRPC-Web 的只读实时帧时间线：允许流式路径时请求从首字节转发、响应逐帧转发，桌面 Protobuf 面板显示有界内存帧（每会话 256 帧 / 1 MiB、单帧 256 KiB、最多 32 个活动会话），支持方向筛选、暂停、单帧 Hex 与显式未确认预览，不进入 MCP / AI / HAR / 导出。Compose 顶部新增 `HTTP | gRPC` 协议切换，gRPC 模式使用同一描述符库主动直连发送一元、服务端流、客户端流、双向流调用（Protobuf JSON、metadata、半关闭、取消、逐条响应、headers/trailers 与状态；16 个活动调用、每调用 32 条队列、单消息 4 MiB、前端保留最近 1024 事件），调用不写 Sessions / MCP / 导出。仍不支持在代理抓包链路内注入或改写双向流、`.proto` 源码导入、服务端反射、Protobuf 字段改写或 headless 字段解码（旧工具在 headless 下带 `decode: "protobuf"` 直接返回 `FEATURE_NOT_AVAILABLE`）。M3-5、M4-5、M4-6 的 native gRPC / gRPC-Web 多帧、实时检视与主动调用范围已覆盖；WebSocket 二进制 Protobuf 解码未实现。逐事件查看 UI、设备检测与脱敏分享等 M1/M2 其余项仍未完成；Protobuf 的端到端合成样本与三端原生安装验证仍需 QA 独立复验。
 
 ## 3. 阶段一 · 建立可信的抓包与分享体验
 
@@ -173,5 +173,5 @@
 ### P2 与下周期决策
 
 - 暂缓按资源类别扩大 Agent 写权限，包括统一计划中的 Map Remote、DNS、Throttle、Script 和 Breakpoint。保留已有独立弱网及临时规则能力。若反复阻塞真实案例，逐类评估最小授权、预览、审计、验证与回滚。
-- 暂缓 HTTP/3 / QUIC、反向代理、gRPC 字段级写入、完整 `.proto` 编译、双向流注入、多文件脚本工程、批量 cURL 和独立 Insights 导出。优先保证本期案例和报告可用。headless 的 Protobuf 字段解码待定义并验收独立目录的描述符供给方式后再评估；当前该模式不支持字段解码。
+- 暂缓 HTTP/3 / QUIC、反向代理、gRPC 字段级写入、完整 `.proto` 编译、抓包链路内双向流注入、多文件脚本工程、批量 cURL 和独立 Insights 导出。优先保证本期案例和报告可用。headless 的 Protobuf 字段解码待定义并验收独立目录的描述符供给方式后再评估；当前该模式不支持字段解码。
 - 暂缓独立手机 App、云端账号与团队平台、插件市场和完整模型评测。若定位与交接达标且复用量增长，优先验证跨团队共享需求。若接入或定位仍慢，按失败记录改进对应步骤。AI 流量方向独立采用 M6 的试点结果决策。

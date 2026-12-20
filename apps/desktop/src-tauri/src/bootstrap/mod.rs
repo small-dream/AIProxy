@@ -186,6 +186,7 @@ pub struct AppState {
     session_lifecycle_lock: tokio::sync::Mutex<()>,
     session_generation: AtomicU64,
     encrypted_tunnels: EncryptedTunnelCache,
+    grpc_client_calls: aiproxy_proxy_core::GrpcClientManager,
     // Cutoff, plus the bounded set of updates received for pre-clear tunnels
     // while a session clear is waiting on SQLite. Both are guarded together so
     // the collector and clear/rollback cannot interleave.
@@ -253,6 +254,7 @@ impl AppState {
             session_lifecycle_lock: tokio::sync::Mutex::new(()),
             session_generation: AtomicU64::new(0),
             encrypted_tunnels: EncryptedTunnelCache::new(),
+            grpc_client_calls: aiproxy_proxy_core::GrpcClientManager::default(),
             encrypted_tunnel_clear: Mutex::new(EncryptedTunnelClearState::default()),
             repository: Repository::new(db, body_store),
             #[cfg(test)]
@@ -1084,6 +1086,10 @@ impl AppState {
         &self,
     ) -> Result<std::sync::MutexGuard<'_, aiproxy_db::rusqlite::Connection>, String> {
         self.repository.lock_for_ipc()
+    }
+
+    pub fn grpc_client_calls(&self) -> &aiproxy_proxy_core::GrpcClientManager {
+        &self.grpc_client_calls
     }
 
     /// Shared body store used by bounded Protobuf body reads.

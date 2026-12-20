@@ -49,6 +49,14 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sy
 tokio-util = { version = "0.7", features = ["io"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 tower-service = "0.3"
+tonic = { version = "0.14.11", default-features = false, features = [
+    "channel",
+    "codegen",
+    "gzip",
+    "tls-native-roots",
+    "tls-ring",
+    "tls-webpki-roots",
+] }
 url = "2"
 webpki-root-certs = "1"
 tracing = "0.1"
@@ -58,6 +66,8 @@ libc = "0.2"
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
+prost = "0.14"
+prost-types = "0.14"
 proptest = "1"
 tempfile = "3"
 

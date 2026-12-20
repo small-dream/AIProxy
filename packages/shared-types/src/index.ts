@@ -17,3 +17,4 @@ export * from "./ai";
 export * from "./agent";
 export * from "./automation";
 export * from "./protobuf";
+export * from "./grpc-client";

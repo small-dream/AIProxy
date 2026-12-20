@@ -534,6 +534,15 @@ sequenceDiagram
 - **桌面命令**：`commands/protobuf/live.rs` 的 `list_live_grpc_frames` 只返回快照；`get_live_grpc_frame` 返回单帧原始载荷前 1 KiB 十六进制。只有 `allowUnconfirmedPreview=true` 且 `kind=data` 时才用所选/自动匹配描述符调用共享 `decode_protobuf`（`redacted-text`、原帧 index/offset、单帧 256 KiB 输出预算，并把错误 offset 从合成单帧平移到原方向字节层）。预览始终是候选，不要求完成记录、不写绑定、不进入脱敏字段证据链；`previewError` 只有错误码，Hex 仍可用。预览并发与原解码共享信号量。
 - **桌面 UI**：`SessionInspectorProtobufPane` 仅在**进行中且识别为 gRPC / gRPC-Web** 时显示 `LiveGrpcTimeline`；`useLiveGrpcFrames` 仅在此面板打开且未暂停时约每 350ms 轮询（不是事件推送）。`LiveGrpcTimeline` 合并两方向帧并支持全部/请求/响应筛选、暂停/恢复与自动跟随滚动；点选帧会冻结快照并读取 Hex；`LiveGrpcFrameDetails` 用描述符下拉与显式按钮请求未确认预览。进行中的裸 Protobuf 仍走原“未完成”提示，不轮询实时源。
 
+### Compose 主动 gRPC 客户端链路
+
+- `aiproxy-protobuf/src/message.rs` 提供主动调用专用的严格 JSON 编解码：`encode_grpc_json_message` 用 `prost-reflect` 标准映射与 `deny_unknown_fields=true` 将 JSON 对象编码为未分帧消息（JSON 8 MiB / payload 4 MiB 上限），`decode_grpc_json_message` 先做 wire pre-scan 再动态解码并输出标准 protobuf JSON（8 MiB 输出上限）。它与离线 `decode_protobuf` 的脱敏/覆盖契约分离，因为主动调用需要展示真实 JSON，且不作为抓包字段证据。
+- `proxy-core/src/grpc_client.rs` 是纯传输/调用注册层：`GrpcClientManager` 最多登记 16 个活动调用；每调用 `callId`、有界 mpsc 出站队列 32、AbortHandle、EventSink（单调用递增 sequence，finish 后拒绝后续事件，序列化输出 `GrpcClientEvent`）。基于 tonic 0.14 `Channel` + 自定义 raw-bytes `Codec`，`http://` 走 h2c prior knowledge、`https://` 用原生+内置 webpki 根证书校验 TLS/主机名；不使用代理池、重定向、HTTP/1.1 或 gRPC-Web。自动管理 `content-type`、`te: trailers`、`grpc-accept-encoding: gzip`，仅接受 `application/grpc` / `application/grpc+*` 响应；支持 gzip 响应并按 4 MiB 帧上限传递。自定义 metadata 在入队前校验，拒绝保留协议头；`-bin` 以 Base64 编解码。
+- 传输生命周期：`start` 在注册表中预留 callId 后 spawn driver（可安全由桌面 `run_blocking_command` 线程调用），先返回 `requestMessage` 初始事件再发送帧，避免早到事件乱序；非 client-streaming 自动关闭请求半边。`send_message` 在 `spawn_blocking` 编码后取得队列 permit、先发 `requestMessage` 事件再送入帧；`half_close` 丢弃请求 sender 令 h2 END_STREAM，响应仍继续读取；`cancel` 移除登记、发唯一 `finished{CANCELLED}` 后 abort，返回是否取消了活动调用。driver 的最终 `finished` 以 Tonic Status/infer_grpc_status 为准：成功 `statusCode=0`，非零为 gRPC 状态，空成功但无 grpc-status 不会被当作成功；本地连接/TLS/内容类型/超时错误用 `errorCode` 表达。
+- 超时沿用集中表：连接使用 `ConnectTunnelConnect`，等待响应头使用 `UpstreamRequest`（默认 120 秒），逐条响应等待使用 `GrpcIdle`（默认 10 分钟）；暂不提供 per-call deadline。响应单消息解码失败仅发 `responseMessage{decodeError,decodeErrorMessage}` 并继续流；不阻断 RPC。
+- **桌面命令与事件**：`commands/grpc_client.rs` 的 `start_grpc_client_call` 在阻塞线程读 DB 描述符并做完整性校验/解析，再启动 manager；`send_grpc_client_message` 等待核心编码/发送；`half_close_grpc_client_call` 与 `cancel_grpc_client_call` 为内存控制。事件统一通过 Tauri `grpc-client-event` 发送（共享类型 `GrpcClientEvent`）；命令不写 Sessions/SQLite，不经过代理/规则，不进入 MCP/AI/HAR。前端监听先于 start，用前端生成 callId 匹配并缓冲 start 返回前的事件。
+- **前端 Compose**：`pages/compose/index.tsx` 顶部 `HTTP | gRPC` 协议切换，gRPC 分支挂载 `features/compose/components/GrpcComposeWorkspace.tsx`。它选择描述符集与方法（输入/输出类型与 streaming 徽标）、输入 origin/metadata/Protobuf JSON、替换环境变量、发起/发送/半关闭/取消，并显示响应 headers、请求/响应消息、trailers 与终态；支持无描述符时导入 `.pb`/`.protoset`。`grpc-client-call.ts` 负责事件 reducer（按 sequence 排序/去重、最多保留最近 1024 条并计 droppedEvents、requestOpen/ended），`use-grpc-client-call.ts` 负责全局事件订阅、事件缓冲、命令调用和组件卸载取消；这些结果仅存在于当前页面内存。
+
 ## 7. 前后端交互设计
 
 ## 7.1 通讯模式
@@ -589,6 +598,7 @@ sequenceDiagram
 - `list_protobuf_message_types` / `list_protobuf_session_bindings` / `confirm_protobuf_session_binding` / `delete_protobuf_session_binding` — `已实现`，消息类型列表与会话级 `(sessionId, part)` 确认的读取、保存与移除；确认时重校验完成记录、描述符、消息类型、方法存在与方向匹配
 - `decode_session_protobuf` — `已实现`，已完成会话的离线 Protobuf 解码；只对匹配的已确认绑定返回 `confirmed`，`allowUnconfirmedPreview=true` 仅用于桌面候选预览；有界读取正文并经共享 `aiproxy-protobuf` 返回固定 `frames[]`、状态、可用性 / 覆盖 / 终止信息
 - `list_live_grpc_frames` / `get_live_grpc_frame` — `已实现`，仅桌面本地、只读的进行中 gRPC / gRPC-Web 实时帧快照与单帧有界 Hex / 显式未确认候选预览；不读写数据库、不要求完成记录、不进入 MCP / HAR / AI / 导出，详见 API 规范 6.15
+- `start_grpc_client_call` / `send_grpc_client_message` / `half_close_grpc_client_call` / `cancel_grpc_client_call` — `已实现`，Compose 的主动直连 gRPC 调用（一元/服务端流/客户端流/双向流）；通过 `grpc-client-event` 推送事件，支持 metadata、严格 Protobuf JSON、半关闭、取消、gzip 响应与 Status 映射；不写 Sessions / 数据库 / MCP / 导出，详见 API 规范 6.16
 - `list_session_completion_records` — `已实现`，读取已提交的 `session_completions`（`{ sessionId, sequence }`），供前端初始化权威完成信号；旧库无表时返回空列表或结构化能力错误（以实际能力探测为准）
 
 ## 7.3 关键事件示例
@@ -1000,7 +1010,7 @@ erDiagram
 ### 页面结构映射
 
 - `SessionsPage`：`Sessions Header Toolbar`（Search / Clear / Export）+ `Session Explorer Pane` + `Split Resize Handle` + `Session Inspector Workspace` + `SessionContextMenu`；`SessionExportDialog` 处理 `Session Snapshot / HAR / cURL` 三类导出，右键菜单负责复制、重放、Host 聚焦 / 忽略与规则页跳转。Protobuf / gRPC 会话的请求与响应区增加 **Protobuf** 标签页（`SessionInspectorProtobufPane` / `ProtobufFrameCard`），描述符管理与会话级确认在 `ProtobufDescriptorManagerDialog` 中完成；进行中的 gRPC / gRPC-Web 会话在这里显示 `LiveGrpcTimeline` / `LiveGrpcFrameDetails` 的实时帧时间线，候选解码预览始终带未确认警示，完整说明见 `docs/API_SPEC.md` 与 `docs/PAGE_BLUEPRINTS.md` §4.11
-- `ComposePage`：`SectionCard "Request Builder"`（Method/URL/Headers/Body/Query 编辑器）+ `SectionCard "Response Preview"`（复用 Inspector 组件渲染 Overview/Headers/Body/Timing），`Send` + `Export cURL` 工具栏按钮
+- `ComposePage`：顶部 `HTTP | gRPC` 协议切换；HTTP 模式为 `SectionCard "Request Builder"`（Method/URL/Headers/Body/Query 编辑器）+ `SectionCard "Response Preview"`（复用 Inspector 组件渲染 Overview/Headers/Body/Timing），`Send` + `Export cURL` 工具栏按钮。gRPC 模式为 `GrpcComposeWorkspace` 的左右分栏：描述符/方法、origin、metadata、Protobuf JSON、发起/继续发送/半关闭/取消，以及 headers、逐条请求/响应消息、trailers、终态；直连调用不写入 Sessions
 - `CollectionsPage`：三栏布局 — `CollectionTreePane`（集合/文件夹树）+ `CollectionItemListPane`（请求列表）+ `CollectionItemEditorPane`（请求编辑器，复用 ComposeRequestSection + ComposeResponseSection）。底部环境选择器支持切换环境，变量替换引擎支持 `{{key}}` 语法
 - `ComparePage`：独立 AI 对比工作台；顶部选择 Left / Right sessions，中间展示 summary / query / headers / body / timing diff，右侧 AI Summary 面板通过 `summarize_session_diff` 手动生成解释。Body diff 默认 lazy，展开后才计算 JSON path / 文本行 diff；超大 body 受 size guard 保护，截断和 binary / non-text 状态通过 section 元数据展示。AI payload 默认脱敏，模型配置来自 Settings 的 AI Model section
 - `RulesPage`：顶层 `Rule Center` 卡片 + `Tabs` 切换规则域（Breakpoint / Rewrite / Mapping / Script）；`Mapping` 内部用分段控制切换 Map Local / Map Remote / DNS，规则编辑采用 `Rule List Pane` + `Rule Editor Pane`

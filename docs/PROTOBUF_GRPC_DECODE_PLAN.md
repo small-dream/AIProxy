@@ -8,6 +8,8 @@
 
 **2026-12-20 实时扩展（已实现）**：在此基础上新增进行中 gRPC / gRPC-Web 的桌面本地只读帧时间线：允许流式路径时请求从首字节转发，响应逐帧转发；`GrpcLiveStore` 按会话保留有界近期帧（256 帧 / 1 MiB、单帧 256 KiB、共 32 个活动会话），Protobuf 标签页约每 350 ms 轮询并支持方向筛选、暂停、单帧 Hex（前 1 KiB）与显式未确认候选预览。实时数据只存在桌面内存，不写数据库、不进入 MCP / AI / HAR / 导出；离线字段证据仍只来自已提交完成记录 + 已确认绑定。命令与限额见 [API 规范 §6.15](API_SPEC.md#615-protobuf--grpc-commands--已实现)，交互与边界见[双语用户指南](../apps/desktop/user-guides/zh-CN/protobuf-grpc.md)。
 
+**2026-12-20 主动调用扩展（已实现）**：Compose 新增 `HTTP | gRPC` 协议模式，用同一全局 `.pb` / `.protoset` 描述符库直连发送一元、服务端流、客户端流与双向流 RPC，支持严格 Protobuf JSON、metadata、half-close、取消、gzip 响应以及 headers/trailers/final status 事件；调用直连目标、不经过代理、不写 Sessions / 数据库 / MCP / 导出，见 [API 规范 §6.16](API_SPEC.md#616-interactive-grpc-client-commands--已实现) 与[构造请求指南](../apps/desktop/user-guides/zh-CN/compose.md#grpc-请求)。该能力不改变下文离线字段证据与已确认绑定的边界。
+
 ## 1. 背景、目标与范围
 
 AIProxy v0.16 已支持 HTTP/2 正文改写、响应 trailers 与流式 SSE，但 Protobuf / gRPC 流量目前只能看到原始字节或 base64：Inspector 没有字段视图，`grpc-status` 需要人工从 trailers 判读，MCP 无法读取解码字段，Compare 与字段搜索对二进制正文失效。

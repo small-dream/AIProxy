@@ -34,6 +34,7 @@ import {
   onAgentGrantChanged,
   onAgentGrantRequested,
   onAutomationChanged,
+  onGrpcClientEvent,
   onMenuEvent,
   onSessionCompleted,
   onSessionsCleared,
@@ -290,5 +291,38 @@ describe("Tauri event payload runtime guards (P1-8)", () => {
       "session_completed_parse_failed",
       expect.objectContaining({ payload: expect.any(String) }),
     );
+  });
+
+  it("delivers valid gRPC client events and rejects malformed ones without logging payloads", async () => {
+    const callback = vi.fn();
+    await onGrpcClientEvent(callback);
+    expect(listenState.eventName).toBe("grpc-client-event");
+    const send = (payload: unknown) => listenState.handler?.({ payload });
+    const event = {
+      callId: "call-1",
+      sequence: 1,
+      elapsedMs: 4,
+      kind: "requestMessage",
+      index: 0,
+      sizeBytes: 3,
+      message: { message: "secret-value" },
+    };
+
+    send(event);
+    expect(callback).toHaveBeenCalledOnce();
+    expect(callback).toHaveBeenCalledWith(event);
+
+    send({ ...event, kind: "finished", ok: true, statusCode: 5, trailers: [], durationMs: 4 });
+    send({ ...event, sequence: 0 });
+
+    expect(callback).toHaveBeenCalledOnce();
+    expect(logDevWarn).toHaveBeenCalledTimes(2);
+    expect(logDevWarn).toHaveBeenNthCalledWith(
+      1,
+      "events",
+      "grpc_client_event_parse_failed",
+      expect.objectContaining({ error: expect.stringContaining("finished") }),
+    );
+    expect(JSON.stringify(vi.mocked(logDevWarn).mock.calls)).not.toContain("secret-value");
   });
 });

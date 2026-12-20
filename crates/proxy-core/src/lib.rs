@@ -90,6 +90,7 @@ mod connection;
 mod context;
 mod encrypted_tunnel;
 mod error;
+pub mod grpc_client;
 mod grpc_live;
 mod host_pattern;
 mod http_io;
@@ -133,6 +134,7 @@ pub use encrypted_tunnel::{
     format_timestamp, EncryptedTunnelReason, EncryptedTunnelStatus, EncryptedTunnelSummary,
 };
 pub use error::ProxyError;
+pub use grpc_client::*;
 pub use grpc_live::{GrpcLiveStore, LiveGrpcFrameInfo, LiveGrpcMessage, LiveGrpcSnapshot};
 pub use rules::{
     evaluate_offline, json_field_paths_overlap, paired_rule_managers, read_json_field,

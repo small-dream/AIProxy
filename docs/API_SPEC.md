@@ -924,6 +924,50 @@ type SessionCompletionRecord = { sessionId: string; sequence: number };
 - **数值与枚举**：解码 JSON 使用 proto 的 `json_name`（默认 lowerCamelCase）；64 位整数以十进制字符串输出；枚举输出名称，未知数值保留数字；`proto3` 未出现在 wire 上的默认值字段不补出。
 - **Schema 差异**：`schemaComparison` 独立于投影后的 JSON 相等性；两侧描述符 SHA-256、消息类型、描述符集或 RPC 方法不同须显式呈现，不得暗示业务含义相等。
 
+## 5.14 Interactive gRPC Client Shared Types — `已实现`
+
+权威定义位于 `packages/shared-types/src/grpc-client.ts` 并经 `index.ts` 重导出；Rust 序列化来源是 `aiproxy-proxy-core` 的 `grpc_client`。这是 **Compose 主动直连调用** 的契约，独立于抓包会话、`decode_session_protobuf` 与实时只读帧时间线。
+
+```ts
+type StartGrpcClientCallInput = {
+  callId: string;                    // 前端生成，非空、≤128、不可含控制字符；活动期不得重复
+  url: string;                       // 仅 origin：http:// 为 h2c，https:// 为 TLS+h2
+  methodPath: string;                // "/pkg.Service/Method"，来自所选描述符方法
+  descriptorSetId: string;           // 已导入的不可变 descriptor set
+  metadata: HeaderEntry[];           // 自定义 metadata；-bin 值按标准 Base64 解码
+  initialMessageJson?: string;       // 非 client-streaming 必填；client-streaming/bidi 可省略
+};
+
+type GrpcClientStarted = {
+  callId: string;
+  service: string;
+  method: string;
+  path: string;
+  inputType: string;
+  outputType: string;
+  clientStreaming: boolean;
+  serverStreaming: boolean;
+};
+
+type GrpcClientEvent =
+  | { callId: string; sequence: number; elapsedMs: number; kind: "responseHeaders"; headers: HeaderEntry[] }
+  | { callId: string; sequence: number; elapsedMs: number; kind: "requestMessage"; index: number; sizeBytes: number; message: unknown }
+  | { callId: string; sequence: number; elapsedMs: number; kind: "responseMessage"; index: number; sizeBytes: number;
+      message?: unknown; decodeError?: string; decodeErrorMessage?: string }
+  | { callId: string; sequence: number; elapsedMs: number; kind: "finished"; ok: boolean;
+      statusCode?: number; statusName?: string; statusMessage?: string; errorCode?: string;
+      trailers: HeaderEntry[]; durationMs: number };
+
+const GRPC_CLIENT_EVENT_NAME = "grpc-client-event";
+const GRPC_CLIENT_MAX_MESSAGE_JSON_BYTES = 8 * 1024 * 1024;
+const GRPC_CLIENT_MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
+const GRPC_CLIENT_MAX_ACTIVE_CALLS = 16;
+```
+
+- `parseGrpcClientStarted` / `parseGrpcClientEvent` 严格校验字段类型、安全整数、事件 kind、Metadata 列表（≤256 项）、`finished.ok` 时必须有 `statusCode=0` 且无 `errorCode`、响应消息的 `message` 与 `decodeError` 互斥；解析失败抛 `INVALID_GRPC_CLIENT_PAYLOAD`，**错误 details 不包含原始 message 内容**。
+- 事件 `sequence` 在同一调用内从 1 单调递增，`elapsedMs` 从调用开始计时；前端只接受匹配当前 `callId` 且未重复的 sequence，并按 sequence 排序。发送事件前会先缓冲后端在 `start` 返回前产生的事件。
+- `responseHeaders.headers`、`trailers` 使用现有 `HeaderEntry`；二进制值以标准 Base64 文本表示。最终 gRPC 状态由 `finished.statusCode/statusName/statusMessage` 表达，不以是否存在 `grpc-status` 文本头替代。
+
 ## 6. Command Specification
 
 ## 6.1 Proxy Commands
@@ -3928,6 +3972,52 @@ stdio 模式下 stdout 只输出协议消息；日志固定写 stderr。
 | 正文引用不可读 / 预算丢弃 / 状态未知 | 返回 `bodyUnavailable`，原因分别为 `bodyReadFailed` / `captureBodyDropped` / `captureStateUnknown`（不伪造空正文） |
 | 外层 HTTP 编码来源无法证实 | `bodyAvailability` 可为 `present`，`bodyCoverage.complete=false`、`reasons.httpLayerUnresolved=true`、`partial=true`；不二次解压 |
 | 帧损坏 / trailer 位置或内容无效 / 压缩不支持 / 解压或复杂度超限 / 输出超限 | 帧级 `error` 或结果内 `decodeLimit` / `outputTruncated` 等原因；结构化错误码见上表；不崩溃、不伪造字段 |
+
+## 6.16 Interactive gRPC Client Commands — `已实现`
+
+实现位于 `apps/desktop/src-tauri/src/commands/grpc_client.rs`，传输层位于 `crates/proxy-core/src/grpc_client.rs`，protojson 编解码位于 `crates/protobuf/src/message.rs`。这是 Compose 的主动 gRPC 发送能力：**直连目标，不走本地代理、规则、上游代理池或抓包存储**，不写 Sessions、Compare、AI、HAR 或 MCP。命令均 async，DB 读取/解析/初始消息编码通过 `run_blocking_command`，后续消息编码在 core 的 `spawn_blocking` 中完成。
+
+通用限制与行为：
+
+- 调用注册表最多 **16** 个活动调用（`MAX_CONCURRENT_GRPC_CLIENT_CALLS`）。每个调用有前端生成的 `callId`；调用在 `finished` 或 `cancel` 后从注册表移除。响应 HTTP 层之前失败时也发送 `finished`，不留下永久 loading。
+- 只支持 HTTP/2 gRPC：`http://` 为 h2c prior knowledge，`https://` 走系统/内置 Mozilla 根证书的 TLS + h2，校验证书与主机名；没有跳过证书校验的选项，不跟随重定向，不经过 HTTP/1.1 或 gRPC-Web。服务器返回的 `content-type` 必须为 `application/grpc` 或 `application/grpc+*`，否则 `finished{errorCode:"GRPC_CLIENT_INVALID_CONTENT_TYPE"}`。
+- protojson：使用 `prost-reflect` 标准映射，要求顶层 JSON 对象，`deny_unknown_fields=true`；JSON 输入/解码输出上限 **8 MiB**（`MAX_GRPC_CLIENT_MESSAGE_JSON_BYTES`），单帧 protobuf payload 上限 **4 MiB**（`MAX_FRAME_BYTES`，发送前与 Tonic 接收均强制）。响应 `grpc-encoding: gzip` 由 Tonic 解码并受同一 4 MiB 上限约束；出站不压缩。单条消息解码/输出失败只产生 `responseMessage.decodeError`，不终止 RPC。
+- 资源与超时：消息队列容量 32 帧；连接/响应头等待复用 `UpstreamRequest`（120 秒）与 `ConnectTunnelConnect` 连接超时，响应流单次等待复用 `GrpcIdle`（10 分钟，每个响应消息/结束事件续期）；这些是默认值，暂无 per-call 超时 UI。`grpc-accept-encoding: gzip`、`content-type`、`te: trailers` 等协议头自动管理。
+- 自定义 metadata：名称去空白/规范化为小写后按 `HeaderName` 校验；禁止伪头、空白/控制字符及保留头 `content-type`、`content-length`、`te`、`host`、`connection`、`transfer-encoding`、`upgrade`、`grpc-encoding`、`grpc-accept-encoding`、`grpc-timeout`、`grpc-status`、`grpc-message`、`grpc-status-details-bin`。以 `-bin` 结尾的值按标准 Base64 解码为原始字节；其他值必须是合法 ASCII header value。响应 headers/trailers 中二进制值重新按标准 Base64 输出。
+- 事件通过全局 Tauri 事件 `grpc-client-event` 发送；前端应在调用 `start_grpc_client_call` **之前**监听并使用自己生成的 `callId`。后端可能在 `start` 返回前先发出初始 `requestMessage` 事件，前端按 `callId` 缓冲后合并。事件负载为共享类型 `GrpcClientEvent`（camelCase，字段扁平）。
+
+### `start_grpc_client_call`
+
+- 入参：`StartGrpcClientCallInput`。`descriptorSetId` 必须指向存在的已导入描述符集，否则 `PROTOBUF_DESCRIPTOR_NOT_FOUND`；描述符经 `ParsedDescriptorSet::parse` 与存储 SHA/大小完整性校验。
+- 方法校验：`methodPath` 必须在所选描述符集中存在；否则 `INVALID_INPUT`。`clientStreaming`/`serverStreaming` 取自描述符方法，不接受调用参数覆盖。
+- 初始消息：非 client-streaming 方法必须提供 `initialMessageJson`（`INVALID_INPUT` 否则）；client-streaming / bidirectional 可省略或用首条消息启动。初始 JSON 立即按输入类型编码；未知字段/类型不匹配返回 Protobuf 映射的 `INVALID_ARGUMENT`。编码成功后在注册表中预留调用并启动传输任务；非 client-streaming 方法自动关闭客户端请求半边（等价 half-close）。
+- 返回：`GrpcClientStarted`（含 service/method/path/inputType/outputType/两种 streaming 标记）。`callId` 已存在或非法返回 `INVALID_INPUT`；超过并发上限返回 `TOO_MANY_GRPC_CALLS`。
+- 副作用：初始 `requestMessage{index:0}` 在启动前发出；随后由传输层发出 `responseHeaders`（若收到响应头）、`requestMessage`（仅后续 `send`）、`responseMessage` 与唯一的最终 `finished`。连接/TLS/超时等本地失败通过 `finished.errorCode` 报告：`GRPC_CLIENT_INVALID_ENDPOINT`、`GRPC_CLIENT_TLS_ERROR`、`GRPC_CLIENT_CONNECT_FAILED`、`GRPC_CLIENT_TIMEOUT`、`GRPC_CLIENT_INVALID_CONTENT_TYPE`、`GRPC_CLIENT_IDLE_TIMEOUT`。
+- gRPC 状态：成功路径用共享解码器同源的 `grpc_status_name` 生成规范名称；非零状态由 Tonic Status 映射到 `finished{ok:false,statusCode,statusName,statusMessage,trailers}`，HTTP 状态缺失映射规则由 Tonic 实现（200 且缺 `grpc-status` 视为协议错误，不显示成功）。`finished.statusCode=1` 用于本地取消。
+- 前端：`startGrpcClientCall(input)`，返回经 `parseGrpcClientStarted` 校验。
+
+### `send_grpc_client_message`
+
+- 入参：`{ callId, messageJson }`。仅对 `clientStreaming=true` 且尚未 half-close/终结的调用可用；不存在返回 `GRPC_CALL_NOT_FOUND`，非 client-streaming 或已关闭返回 `GRPC_CALL_NOT_OPEN`。
+- 行为：按调用的 inputType 编码 protojson（8 MiB JSON / 4 MiB payload 限制与校验同上）；有界队列（32 帧）背压等待；成功后将 `requestMessage{index:1,2,...}` 通过事件发出，`sizeBytes` 为未加 5 字节头/未压缩的 protobuf 长度，`message` 为规范 protojson 的 JSON 值。**事件在帧交给传输层之前发出**，sequence 保持与随后响应事件一致。
+- 失败：编码错误返回 Protobuf 错误码（调用仍活动，可修正后重试）；队列关闭/调用终结返回 `GRPC_CALL_NOT_FOUND`；half-close 后返回 `GRPC_CALL_NOT_OPEN`。消息内容不写日志或错误 details。
+- 前端：`sendGrpcClientMessage({callId,messageJson})`。
+
+### `half_close_grpc_client_call`
+
+- 入参：`{ callId }`。对活动调用取出并丢弃请求侧 sender，令 HTTP/2 请求流正常 END_STREAM；**不取消**响应读取，后续服务端消息与 trailers 继续通过事件到达。
+- 返回：`boolean`，表示本次是否确实关闭了一个仍打开的请求半边；重复关闭返回 `false`；调用已不在活动注册表中返回 `GRPC_CALL_NOT_FOUND`。对非 client-streaming 调用没有打开的 sender，返回 `false`。
+- 前端：`halfCloseGrpcClientCall({callId})`；成功后本地视图清除 requestOpen，隐藏“发送消息/结束请求”按钮，保留取消。
+
+### `cancel_grpc_client_call`
+
+- 入参：`{ callId }`。若调用活动则立即从注册表移除：丢弃请求 sender、发出且仅发出一个 `finished{ok:false,statusCode:1,statusName:"CANCELLED",statusMessage:"The call was cancelled.",trailers:[],durationMs}`，然后 abort 传输任务（释放响应流/连接）。若调用已经结束或不存在返回 `false`，不重复发终态。
+- 返回：`boolean`（是否取消了活动调用）。取消不等待服务器确认、不把取消当作 gRPC 服务端错误。
+- 前端：`cancelGrpcClientCall({callId})`；页面卸载/切换协议时调用活动调用取消，终态后保留结果供查看，下一次 Start 使用新 `callId`。
+
+### 客户端 UI 契约（Compose）
+
+`pages/compose/index.tsx` 顶部新增 `HTTP | gRPC` 协议切换；`GrpcComposeWorkspace`（`features/compose/components/`）在 gRPC 模式替代 HTTP 工具栏/请求响应区，使用同一 Compose 分栏页面和环境变量替换。支持选择已导入描述符集/RPC 方法、服务器 origin、metadata、Protobuf JSON、发起调用、继续发送（client-streaming/bidi）、结束请求发送、取消，以及响应 headers/trailers、逐条请求/响应消息和最终状态展示。描述符为空时可在本面板点击“导入描述符集”（复用 `.pb`/`.protoset` 导入）。事件仅前端内存保留，最多 1024 条并在超限时显示省略计数；调用不写入会话列表。该模式仅桌面运行时可用。前端 composable 状态/排序/去重位于 `features/compose/grpc-client-call.ts`、`use-grpc-client-call.ts`。
 
 ## 7. Event Specification
 

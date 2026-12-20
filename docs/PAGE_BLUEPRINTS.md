@@ -584,7 +584,7 @@ interface ProtobufInspectorState {
 
 ### 5.1 页面目标
 
-提供主动构造请求、发送请求、查看响应的完整工作台。
+提供主动构造请求、发送请求、查看响应的完整工作台；顶部协议切换支持 **HTTP** 与 **gRPC**，gRPC 模式可直连发送一元、服务端流、客户端流与双向流 RPC。
 
 ### 5.2 低保真线框
 
@@ -605,11 +605,30 @@ interface ProtobufInspectorState {
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
+```text
+[Compose Page — gRPC mode]
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ [HTTP | gRPC]                                                                │
+├──────────────────────────────────┬───────────────────────────────────────────┤
+│ gRPC 请求                         │ gRPC 响应                                 │
+│ [环境▼] [导入描述符集]             │ path · counts                             │
+│ 描述符集 [echo ▼]  RPC 方法 [Chat ▼]│ [finished Alert: OK/NOT_FOUND/CANCELLED] │
+│ [双向流] inputType → outputType     │ Response headers (name: value)            │
+│ 服务器地址 [https://localhost:50051]│ ← Request / → Response 消息卡片           │
+│ 元数据：EditableKeyValueTable        │   方向 · index · +ms · bytes · JSON       │
+│ 消息（Protobuf JSON）多行编辑器       │ Trailers (name: value)                    │
+│ [发起调用] [发送消息] [结束请求发送]   │ 省略事件计数 / 空态 / 解码错误            │
+│ [取消调用] · 本地直连不进入抓包提示     │                                           │
+└──────────────────────────────────┴───────────────────────────────────────────┘
+```
+
 ### 5.3 实际 React 组件树
 
 ```text
 ComposePage
 ├─ PageHeader (title + description)
+├─ ProtocolToggleButtonGroup（HTTP | gRPC；切换时按条件卸载 HTTP 区或 gRPC 工作区）
+├─ HTTP 分支（协议为 http）
 ├─ Toolbar（统一 36px 高控件的单行工具栏，窄窗口下 URL/环境选择器可收缩，避免溢出重叠）
 │  ├─ MethodSelect (GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS)
 │  ├─ UrlInput (OutlinedInput, Enter 键触发发送)
@@ -628,6 +647,12 @@ ComposePage
 │  └─ SectionCard "Response Preview"
 │     ├─ InspectorSummaryBar (复用 Sessions Inspector 组件)
 │     └─ Tabs 复用 Sessions Inspector 的响应标签集合（Overview / Headers / Body / Timing 等）
+└─ gRPC 分支（协议为 grpc）
+   └─ GrpcComposeWorkspace（左右分栏；环境选择器由 ComposePage 传入）
+      ├─ 描述符集 / RPC 方法 Select、streaming 类型 Chip、导入描述符集按钮
+      ├─ 服务器 origin、metadata（EditableKeyValueTable）、消息 JSON（monospace multiline）
+      ├─ 发起调用 / 发送消息 / 结束请求发送 / 取消调用
+      └─ 响应头、请求/响应消息卡片、Trailers、finished Alert、事件省略提示
 ```
 
 ### 5.4 实现文件映射
@@ -642,6 +667,8 @@ ComposePage
 | `features/compose/components/ComposeRequestSection.tsx` | 请求构造区（含 body 类型切换） |
 | `features/compose/components/ComposeResponseSection.tsx` | 响应预览区（复用 Inspector） |
 | `features/compose/components/EditableKeyValueTable.tsx` | 可编辑键值对组件（Headers/Query/form-data 共用） |
+| `features/compose/components/GrpcComposeWorkspace.tsx` | gRPC 模式的描述符/方法选择、metadata/JSON 编辑、调用控制、逐条消息与最终状态展示 |
+| `features/compose/grpc-client-call.ts`、`use-grpc-client-call.ts` | gRPC 调用视图 reducer（按 sequence 排序/去重、保留最近 1024 事件、requestOpen/ended、headers/trailers）与事件订阅/命令流程 hook；缓冲 `start` 返回前的事件，卸载时取消活动调用 |
 
 ### 5.5 页面状态模型
 
@@ -667,6 +694,17 @@ type ComposeEditorState = {
 // mutation.data → SessionDetail（直接复用 Inspector 组件渲染）
 // mutation.isPending → 加载状态
 // mutation.isError → 错误提示
+
+// GrpcComposeWorkspace 本地状态 + use-grpc-client-call.ts
+type GrpcClientCallView = {
+  callId: string;
+  started: GrpcClientStarted;   // 含 inputType/outputType/clientStreaming/serverStreaming
+  events: GrpcClientEvent[];    // 按 sequence 升序、最多 1024 条
+  droppedEvents: number;
+  lastSequence: number;
+  requestOpen: boolean;         // 非 client-streaming 初始为 false；Finished 后强制 false
+  ended: boolean;
+};
 ```
 
 ### 5.6 页面事件流
@@ -691,6 +729,13 @@ Sessions Inspector 选中会话 → 点击 "Repeat" 按钮
 -> 发送与 cURL 导出共用 encodeComposedRequest：内联替换 {{var}}，编辑器保留模板原文
 -> multipart 编辑器下半区附件行；附件只存文件名、大小和后端短生命周期 token（D1），发送时 Rust 重新校验路径并构建字节，
    支持 multipartEntries -> send_direct_request_bytes
+
+gRPC 流程：
+顶部切到 gRPC → 挂载 GrpcComposeWorkspace → onGrpcClientEvent 监听全局 grpc-client-event
+→ 选择描述符方法并填 URL/metadata/Protobuf JSON → start_grpc_client_call（直连 h2，不写库）
+→ 事件按 callId 过滤、按 sequence 合并；初始 requestMessage 若早于 start 返回则暂存在 pending 队列
+→ unary/server-stream 自动半关闭；client-stream/bidi 可 send_grpc_client_message、half_close_grpc_client_call
+→ cancel_grpc_client_call 或组件卸载取消活动调用；finished 后展示 grpc-status/本地 errorCode 并停止按钮
 ```
 
 ## 6. Rules Page — `规则中心首版已实现`
