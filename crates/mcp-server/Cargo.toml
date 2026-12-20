@@ -9,7 +9,7 @@ name = "aiproxy-mcp"
 path = "src/bin/aiproxy-mcp.rs"
 
 [dependencies]
-aiproxy-agent-control = { version = "0.16.0", path = "../agent-control" }
+aiproxy-agent-control = { version = "0.17.0", path = "../agent-control" }
 aiproxy-db = { path = "../db" }
 aiproxy-protobuf = { path = "../protobuf" }
 base64 = "0.23"
