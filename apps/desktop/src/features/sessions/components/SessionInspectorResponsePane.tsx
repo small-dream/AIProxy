@@ -25,7 +25,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
+import { isProtobufSession, type SessionDetail, type SessionSummary } from "@aiproxy/shared-types";
 
 import { useI18n } from "@/i18n";
 import { copyText } from "@/lib/clipboard";
@@ -54,6 +54,7 @@ import {
 } from "./session-inspector.helpers";
 import { isWebSocketSession } from "./session-inspector.helpers";
 import { SessionInspectorMediaPreview } from "./SessionInspectorMediaPreview";
+import { SessionInspectorProtobufPane } from "./SessionInspectorProtobufPane";
 import { SearchBar } from "./SearchBar";
 import { useSearchController } from "./use-search-controller";
 import { useSessionDetailFetching } from "../use-session-detail";
@@ -105,6 +106,9 @@ function getVisibleResponseTabs(
   if (isWebSocketSession(session)) {
     const tabs: ResponseInspectorTab[] = ["overview", "messages", "headers", "raw"];
     if (hasTrailers) tabs.push("trailers");
+    if (isProtobufSession(session, detail)) {
+      tabs.splice(tabs.indexOf("overview") + 1, 0, "protobuf");
+    }
     return tabs;
   }
 
@@ -129,6 +133,9 @@ function getVisibleResponseTabs(
   }
 
   if (hasTrailers) tabs.push("trailers");
+  if (isProtobufSession(session, detail)) {
+    tabs.splice(tabs.indexOf("overview") + 1, 0, "protobuf");
+  }
   return tabs;
 }
 
@@ -303,6 +310,9 @@ export const SessionInspectorResponsePane = forwardRef<
           variant="scrollable"
         >
           <Tab label={t("inspector.response.tabs.overview")} value="overview" />
+          {visibleTabs.includes("protobuf") ? (
+            <Tab label={t("inspector.response.tabs.protobuf")} value="protobuf" />
+          ) : null}
           {visibleTabs.includes("preview") ? (
             <Tab label={t("inspector.response.tabs.preview")} value="preview" />
           ) : null}
@@ -504,6 +514,10 @@ function ResponseTabContent({
 
   if (responseTab === "overview") {
     return <SessionInspectorOverview detail={detail} session={session} />;
+  }
+
+  if (responseTab === "protobuf") {
+    return <SessionInspectorProtobufPane detail={detail} part="response" session={session} />;
   }
 
   if (responseTab === "preview") {

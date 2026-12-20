@@ -180,6 +180,8 @@ fn create_fixture(name: &str) -> (PathBuf, AppContext) {
             trailers: None,
             h2_stream_id: Some(1),
             via_upstream_proxy: Some(false),
+            request_body_state: None,
+            response_body_state: None,
             failure_message: None,
         };
         upsert_session(&connection, &summary, &detail).unwrap();
@@ -486,6 +488,8 @@ fn insert_inline_body_session(directory: &Path, id: &str, body: &str, mime_type:
         trailers: None,
         h2_stream_id: None,
         via_upstream_proxy: None,
+        request_body_state: None,
+        response_body_state: None,
         failure_message: None,
     };
     upsert_session(&connection, &summary, &detail).unwrap();
@@ -582,6 +586,7 @@ async fn search_get_body_and_compare_are_redacted_by_default() {
             context_bytes: None,
             include_form_params: false,
             form_param_names: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -614,6 +619,7 @@ async fn search_get_body_and_compare_are_redacted_by_default() {
             context_bytes: None,
             include_form_params: false,
             form_param_names: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -636,6 +642,7 @@ async fn search_get_body_and_compare_are_redacted_by_default() {
             context_bytes: None,
             include_form_params: false,
             form_param_names: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -673,6 +680,7 @@ async fn search_get_body_and_compare_are_redacted_by_default() {
             context_bytes: Some(20),
             include_form_params: false,
             form_param_names: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -686,6 +694,7 @@ async fn search_get_body_and_compare_are_redacted_by_default() {
             part: BodyPart::Response,
             json_paths: vec!["$.ab.ab_test".to_string()],
             redaction_mode: BodyRedactionMode::RedactedText,
+            decode: None,
         },
     )
     .await
@@ -700,10 +709,11 @@ async fn search_get_body_and_compare_are_redacted_by_default() {
             right_session_id: "right".to_string(),
             include_body: true,
             body_part: Some(BodyPart::Response),
-            redaction_mode: RedactionMode::RedactedText,
+            redaction_mode: BodyRedactionMode::RedactedText,
             json_paths: vec!["$.ab.ab_test".to_string()],
             diff_mode: DiffMode::Auto,
             ignore_headers: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -958,6 +968,8 @@ fn insert_form_request_session(directory: &Path, id: &str, body: &str, mime_type
         trailers: None,
         h2_stream_id: None,
         via_upstream_proxy: None,
+        request_body_state: None,
+        response_body_state: None,
         failure_message: None,
     };
     upsert_session(&connection, &summary, &detail).unwrap();
@@ -1005,6 +1017,7 @@ async fn form_request_parameters_are_extracted_and_redacted() {
             context_bytes: None,
             include_form_params: true,
             form_param_names: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -1050,6 +1063,7 @@ async fn form_request_parameters_are_extracted_and_redacted() {
             context_bytes: None,
             include_form_params: false,
             form_param_names: vec!["page".to_string(), "missing".to_string()],
+            decode: None,
         },
     )
     .await
@@ -1078,6 +1092,7 @@ async fn form_request_parameters_are_extracted_and_redacted() {
             context_bytes: None,
             include_form_params: true,
             form_param_names: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -1109,6 +1124,7 @@ async fn form_request_parameters_are_extracted_and_redacted() {
             context_bytes: None,
             include_form_params: true,
             form_param_names: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -1131,6 +1147,7 @@ async fn form_request_parameters_are_extracted_and_redacted() {
             context_bytes: None,
             include_form_params: true,
             form_param_names: vec!["page".to_string()],
+            decode: None,
         },
     )
     .await
@@ -1167,6 +1184,7 @@ async fn body_extraction_reports_non_json_and_invalid_paths() {
             context_bytes: None,
             include_form_params: false,
             form_param_names: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -1189,6 +1207,7 @@ async fn body_extraction_reports_non_json_and_invalid_paths() {
             context_bytes: None,
             include_form_params: false,
             form_param_names: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -1206,6 +1225,7 @@ async fn body_extraction_reports_non_json_and_invalid_paths() {
             part: BodyPart::Response,
             json_paths: vec!["$.ab.ab_test".to_string()],
             redaction_mode: BodyRedactionMode::RedactedText,
+            decode: None,
         },
     )
     .await
@@ -1221,10 +1241,11 @@ async fn body_extraction_reports_non_json_and_invalid_paths() {
             right_session_id: "plain-text-session-2".to_string(),
             include_body: true,
             body_part: Some(BodyPart::Response),
-            redaction_mode: RedactionMode::RedactedText,
+            redaction_mode: BodyRedactionMode::RedactedText,
             json_paths: Vec::new(),
             diff_mode: DiffMode::Json,
             ignore_headers: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -1289,6 +1310,7 @@ async fn custom_sensitive_keys_and_disabled_hashing_apply_from_config() {
             context_bytes: None,
             include_form_params: false,
             form_param_names: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -1354,10 +1376,11 @@ async fn raw_session_and_compare_require_and_honor_raw_permission() {
             right_session_id: "right".to_string(),
             include_body: true,
             body_part: Some(BodyPart::Response),
-            redaction_mode: RedactionMode::Raw,
+            redaction_mode: BodyRedactionMode::Raw,
             json_paths: Vec::new(),
             diff_mode: DiffMode::Auto,
             ignore_headers: Vec::new(),
+            decode: None,
         },
     )
     .await
@@ -1374,6 +1397,7 @@ async fn raw_session_and_compare_require_and_honor_raw_permission() {
             part: BodyPart::Response,
             json_paths: vec!["$.token".to_string()],
             redaction_mode: BodyRedactionMode::Raw,
+            decode: None,
         },
     )
     .await
@@ -2347,6 +2371,8 @@ fn insert_both_body_session(
         trailers: None,
         h2_stream_id: None,
         via_upstream_proxy: None,
+        request_body_state: None,
+        response_body_state: None,
         failure_message: None,
     };
     upsert_session(&connection, &summary, &detail).unwrap();
@@ -2466,10 +2492,11 @@ async fn compare_sessions_ignore_headers_filters_only_the_named_headers() {
         right_session_id: "right".to_string(),
         include_body: false,
         body_part: None,
-        redaction_mode: RedactionMode::RedactedText,
+        redaction_mode: BodyRedactionMode::RedactedText,
         json_paths: Vec::new(),
         diff_mode: DiffMode::Auto,
         ignore_headers: ignore,
+        decode: None,
     };
     let (defaults, _) = compare_sessions(&context, request(Vec::new()))
         .await
@@ -2687,6 +2714,7 @@ async fn body_and_fields_reads_share_readsessions_and_readbodies_matrix() {
         part: BodyPart::Response,
         json_paths: vec!["$.token".to_string()],
         redaction_mode: mode,
+        decode: None,
     };
 
     // Session access disabled: every body/field mode is denied even though
@@ -3176,6 +3204,7 @@ async fn corrupt_body_references_return_structured_errors_without_dropping_batch
             part: BodyPart::Response,
             json_paths: vec!["$.ab.ab_test".to_string()],
             redaction_mode: BodyRedactionMode::RedactedText,
+            decode: None,
         },
     )
     .await
@@ -3206,6 +3235,7 @@ async fn get_session_fields_stops_at_response_budget_and_reports_continuation() 
             part: BodyPart::Response,
             json_paths: vec!["$.payload".to_string()],
             redaction_mode: BodyRedactionMode::RedactedText,
+            decode: None,
         },
     )
     .await
@@ -3235,6 +3265,7 @@ async fn get_session_fields_stops_at_response_budget_and_reports_continuation() 
                 part: BodyPart::Response,
                 json_paths: vec!["$.payload".to_string()],
                 redaction_mode: BodyRedactionMode::RedactedText,
+                decode: None,
             },
         )
         .await
@@ -3287,6 +3318,7 @@ async fn get_session_fields_bounds_large_multi_path_items_and_keeps_result_limit
             part: BodyPart::Response,
             json_paths,
             redaction_mode: BodyRedactionMode::RedactedText,
+            decode: None,
         },
     )
     .await
@@ -3323,6 +3355,7 @@ async fn get_session_fields_bounds_large_multi_path_items_and_keeps_result_limit
             part: BodyPart::Response,
             json_paths: vec!["$.ab.ab_test".to_string()],
             redaction_mode: BodyRedactionMode::RedactedText,
+            decode: None,
         },
     )
     .await

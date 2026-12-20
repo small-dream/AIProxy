@@ -29,6 +29,10 @@ use tokio::{
 use url::Url;
 use uuid::Uuid;
 
+/// Re-exported so capture/store consumers can name the recorded outer HTTP
+/// encoding provenance without depending on the protobuf crate directly.
+pub use aiproxy_protobuf::BodyLayerSource;
+
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const READ_BUFFER_BYTES: usize = 8 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
@@ -146,9 +150,10 @@ pub use ssl_proxying::{
 pub use ssl_proxying_defaults::default_ssl_proxying_exclusions;
 pub use timing_connector::{ConnectionTiming, TimingConnector};
 pub use types::{
-    get_local_ip_addresses, infer_protocol_metadata, ProxyBodyReference, ProxyHeaderEntry,
-    ProxyProtocolMetadata, ProxyRuntimeConfig, ProxyServerHandle, ProxySessionDetail,
-    ProxySessionSummary, ProxyTimingBreakdown, SessionFailure, StartedProxyServer, TlsManager,
+    get_local_ip_addresses, infer_protocol_metadata, BodyCaptureState, ProxyBodyReference,
+    ProxyHeaderEntry, ProxyProtocolMetadata, ProxyRuntimeConfig, ProxyServerHandle,
+    ProxySessionDetail, ProxySessionSummary, ProxyTimingBreakdown, SessionFailure,
+    StartedProxyServer, TlsManager,
 };
 pub use upstream_proxy::{
     bypass_matches, default_bypass_patterns, probe_upstream_proxy, UpstreamProxyConfig,

@@ -25,6 +25,10 @@ pub struct SessionBodyPayload {
     base64_deferred: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     base64_text: Option<String>,
+    /// Provenance of any outer HTTP Content-Encoding removal. Omitted for
+    /// legacy rows and unchanged bodies, matching the shared optional field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_layer_source: Option<aiproxy_protobuf::BodyLayerSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     encoding: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -332,6 +336,7 @@ fn log_session_not_found(command_name: &str, session_id: &str, state: &AppState)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aiproxy_proxy_core::ProxyBodyReference;
 
     #[test]
     fn session_not_found_error_uses_structured_app_error_payload() {
@@ -359,8 +364,10 @@ mod tests {
             raw_request_head: None,
             raw_response_head: None,
             request_body: None,
+            request_body_state: None,
             request_headers: Vec::new(),
             response_body: None,
+            response_body_state: None,
             response_headers: Vec::new(),
             map_traces: Vec::new(),
             rewrite_traces: Vec::new(),
@@ -508,6 +515,44 @@ mod tests {
         assert!(
             json.get("viaUpstreamProxy").is_none(),
             "viaUpstreamProxy must be omitted when the routing decision is unknown"
+        );
+    }
+
+    // The shared BodyReference carries optional outer Content-Encoding
+    // provenance; the desktop IPC payload must forward it for the Inspector
+    // and omit it for legacy/unknown references.
+    #[test]
+    fn build_session_detail_payload_forwards_body_layer_source() {
+        let mut detail = make_session_detail(None);
+        let payload = build_session_detail_payload(&detail);
+        let json = serde_json::to_value(&payload).expect("serializable payload");
+        assert!(json.get("responseBody").is_none());
+
+        detail.response_body = Some(ProxyBodyReference::from_decoded_bytes(
+            vec![0, 0, 0, 0, 0],
+            Some("application/grpc".to_string()),
+            5,
+            false,
+            false,
+            Some(aiproxy_protobuf::BodyLayerSource::Decoded),
+        ));
+        let payload = build_session_detail_payload(&detail);
+        let json = serde_json::to_value(&payload).expect("serializable payload");
+        assert_eq!(json["responseBody"]["bodyLayerSource"], "decoded");
+
+        detail.response_body = Some(ProxyBodyReference::from_decoded_bytes(
+            b"legacy".to_vec(),
+            Some("application/grpc".to_string()),
+            6,
+            false,
+            false,
+            None,
+        ));
+        let payload = build_session_detail_payload(&detail);
+        let json = serde_json::to_value(&payload).expect("serializable payload");
+        assert!(
+            json["responseBody"].get("bodyLayerSource").is_none(),
+            "legacy references without provenance must omit bodyLayerSource"
         );
     }
 
@@ -821,6 +866,7 @@ mod tests {
             8,
             false,
             true,
+            None,
         ));
         detail.response_body = Some(ProxyBodyReference::from_decoded_bytes(
             vec![0, 1],
@@ -828,6 +874,7 @@ mod tests {
             2,
             true,
             false,
+            None,
         ));
 
         tauri::async_runtime::block_on(state.upsert_session_async(detail));
@@ -1253,6 +1300,7 @@ fn build_lightweight_body_payload(
     SessionBodyPayload {
         base64_deferred: Some(true),
         base64_text: None,
+        body_layer_source: body.body_layer_source,
         encoding: body.encoding.clone(),
         inline_text: include_inline_text.then(|| body.inline_text()).flatten(),
         mime_type: body.mime_type.clone(),

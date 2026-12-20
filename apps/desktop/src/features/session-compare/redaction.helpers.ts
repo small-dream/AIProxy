@@ -132,6 +132,14 @@ function redactSection(section: SessionDiffSection): SessionDiffSection {
   return {
     ...section,
     entries: section.entries.map(redactEntry),
+    ...(section.protobuf
+      ? {
+          protobuf: {
+            ...section.protobuf,
+            metadataEntries: section.protobuf.metadataEntries.map(redactEntry),
+          },
+        }
+      : {}),
   };
 }
 

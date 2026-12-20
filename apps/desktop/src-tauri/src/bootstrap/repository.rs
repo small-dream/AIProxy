@@ -3,6 +3,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use aiproxy_db::body_store::BodyStore;
+use aiproxy_db::protobuf::{
+    delete_descriptor_set, delete_session_binding, get_descriptor_set,
+    get_descriptor_set_by_sha256, get_session_binding, insert_descriptor_set,
+    list_all_session_bindings, list_descriptor_sets, list_session_bindings, upsert_session_binding,
+    DescriptorSetRow, SessionBindingRow,
+};
 use aiproxy_db::rules::{
     MapRunRow, RewriteRunEntryRow, RewriteRunRow, ScriptRunEntryRow, ScriptRunRow, ThrottleRunRow,
 };
@@ -10,6 +16,7 @@ use aiproxy_proxy_core::{
     MapTrace, ProxySessionSummary, RewriteTrace, ScriptLogLevel, ScriptRunEntryKind,
     ScriptRunOutcome, ScriptTrace, ScriptTraceStage, ThrottleTrace,
 };
+use serde::Serialize;
 
 use crate::bootstrap::lock_recovery::{
     lock_db_best_effort as lock_best_effort_helper, lock_db_for_ipc as lock_for_ipc_helper,
@@ -47,6 +54,24 @@ pub(crate) struct DeleteSessionsStorageResult {
     pub deleted_count: usize,
     pub missing_session_ids: Vec<String>,
     pub body_delete_failures: Vec<BodyDeleteFailure>,
+}
+
+/// One committed `session_completions` row: the authoritative signal that a
+/// session's terminal summary + detail transaction has committed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCompletionRecord {
+    pub session_id: String,
+    pub sequence: i64,
+}
+
+/// Result of persisting one session. `completion_sequence` is read back from
+/// `session_completions` only after the upsert transaction committed, so it is
+/// `None` when the write failed or the session is not terminal yet.
+#[derive(Debug, Clone)]
+pub(crate) struct PersistedSessionOutcome {
+    pub detail: ProxySessionDetail,
+    pub completion_sequence: Option<i64>,
 }
 
 impl Repository {
@@ -115,6 +140,110 @@ impl Repository {
     /// Access the body store.
     pub fn body_store(&self) -> &Arc<BodyStore> {
         &self.body_store
+    }
+
+    // ------------------------------------------------------------------
+    // Protobuf descriptor sets, session bindings and completion records
+    //
+    // Every method acquires the same DB mutex as the rest of the desktop
+    // persistence layer through `lock_for_ipc`; DB errors are mapped to the
+    // structured IPC error contract instead of leaking a bare string.
+    // ------------------------------------------------------------------
+
+    fn protobuf_db_error(context: &str, error: aiproxy_db::DbError) -> String {
+        persistence_error("INTERNAL_ERROR", format!("{context}: {error}"))
+    }
+
+    pub fn list_protobuf_descriptor_sets(&self) -> Result<Vec<DescriptorSetRow>, String> {
+        let conn = self.lock_for_ipc()?;
+        list_descriptor_sets(&conn)
+            .map_err(|error| Self::protobuf_db_error("list protobuf descriptor sets", error))
+    }
+
+    pub fn get_protobuf_descriptor_set(
+        &self,
+        descriptor_set_id: &str,
+    ) -> Result<Option<DescriptorSetRow>, String> {
+        let conn = self.lock_for_ipc()?;
+        get_descriptor_set(&conn, descriptor_set_id)
+            .map_err(|error| Self::protobuf_db_error("get protobuf descriptor set", error))
+    }
+
+    pub fn get_protobuf_descriptor_set_by_sha256(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<DescriptorSetRow>, String> {
+        let conn = self.lock_for_ipc()?;
+        get_descriptor_set_by_sha256(&conn, sha256).map_err(|error| {
+            Self::protobuf_db_error("get protobuf descriptor set by sha256", error)
+        })
+    }
+
+    pub fn insert_protobuf_descriptor_set(
+        &self,
+        row: &DescriptorSetRow,
+    ) -> Result<DescriptorSetRow, String> {
+        let conn = self.lock_for_ipc()?;
+        insert_descriptor_set(&conn, row)
+            .map_err(|error| Self::protobuf_db_error("insert protobuf descriptor set", error))
+    }
+
+    pub fn delete_protobuf_descriptor_set(&self, descriptor_set_id: &str) -> Result<bool, String> {
+        let conn = self.lock_for_ipc()?;
+        delete_descriptor_set(&conn, descriptor_set_id)
+            .map_err(|error| Self::protobuf_db_error("delete protobuf descriptor set", error))
+    }
+
+    pub fn list_protobuf_session_bindings(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<SessionBindingRow>, String> {
+        let conn = self.lock_for_ipc()?;
+        let result = match session_id {
+            Some(session_id) => list_session_bindings(&conn, session_id),
+            None => list_all_session_bindings(&conn),
+        };
+        result.map_err(|error| Self::protobuf_db_error("list protobuf session bindings", error))
+    }
+
+    #[allow(dead_code)] // confirm/decode read the binding inside their single atomic lock
+    pub fn get_protobuf_session_binding(
+        &self,
+        session_id: &str,
+        part: &str,
+    ) -> Result<Option<SessionBindingRow>, String> {
+        let conn = self.lock_for_ipc()?;
+        get_session_binding(&conn, session_id, part)
+            .map_err(|error| Self::protobuf_db_error("get protobuf session binding", error))
+    }
+
+    #[allow(dead_code)] // confirm writes the binding inside its single atomic lock
+    pub fn upsert_protobuf_session_binding(
+        &self,
+        binding: &SessionBindingRow,
+    ) -> Result<SessionBindingRow, String> {
+        let conn = self.lock_for_ipc()?;
+        upsert_session_binding(&conn, binding)
+            .map_err(|error| Self::protobuf_db_error("upsert protobuf session binding", error))
+    }
+
+    pub fn delete_protobuf_session_binding(
+        &self,
+        session_id: &str,
+        part: &str,
+    ) -> Result<bool, String> {
+        let conn = self.lock_for_ipc()?;
+        delete_session_binding(&conn, session_id, part)
+            .map_err(|error| Self::protobuf_db_error("delete protobuf session binding", error))
+    }
+
+    /// List committed completion records ordered by their durable sequence.
+    /// Databases created before `session_completions` existed simply have no
+    /// records; they must not fail the desktop startup history load.
+    pub fn list_session_completion_records(&self) -> Result<Vec<SessionCompletionRecord>, String> {
+        let conn = self.lock_for_ipc()?;
+        read_session_completion_records(&conn)
+            .map_err(|error| Self::protobuf_db_error("list session completion records", error))
     }
 
     // ------------------------------------------------------------------
@@ -821,7 +950,7 @@ impl Repository {
         &self,
         mut detail: ProxySessionDetail,
         workspace_id: &str,
-    ) -> ProxySessionDetail {
+    ) -> PersistedSessionOutcome {
         let db = Arc::clone(&self.db);
         let body_store = Arc::clone(&self.body_store);
         let wid = workspace_id.to_string();
@@ -861,16 +990,39 @@ impl Repository {
                 "session_persist_full",
             ) {
                 Ok(conn) => conn,
-                Err(()) => return detail,
+                Err(()) => {
+                    return PersistedSessionOutcome {
+                        detail,
+                        completion_sequence: None,
+                    };
+                }
             };
-            if let Err(e) = aiproxy_db::sessions::upsert_session(&conn, &summary_row, &detail_row) {
-                tracing::error!(
-                    component = "desktop.persistence",
-                    event = "session_upsert_db_failed",
-                    error = %e,
-                    "session_upsert_db_failed"
-                );
-            }
+            let completion_sequence =
+                match aiproxy_db::sessions::upsert_session(&conn, &summary_row, &detail_row) {
+                    Ok(()) => match session_completion_sequence(&conn, &detail.id) {
+                        Ok(sequence) => sequence,
+                        Err(error) => {
+                            tracing::error!(
+                                component = "desktop.persistence",
+                                event = "session_completion_sequence_read_failed",
+                                session_id = %detail.id,
+                                error = %error,
+                                "session_completion_sequence_read_failed"
+                            );
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        tracing::error!(
+                            component = "desktop.persistence",
+                            event = "session_upsert_db_failed",
+                            session_id = %detail.id,
+                            error = %e,
+                            "session_upsert_db_failed"
+                        );
+                        None
+                    }
+                };
 
             persist_all_traces(
                 &conn,
@@ -883,11 +1035,14 @@ impl Repository {
                 &detail.throttle_traces,
             );
 
-            detail
+            PersistedSessionOutcome {
+                detail,
+                completion_sequence,
+            }
         })
         .await
         {
-            Ok(detail) => detail,
+            Ok(outcome) => outcome,
             Err(error) => {
                 tracing::error!(
                     component = "desktop.persistence",
@@ -895,7 +1050,10 @@ impl Repository {
                     error = %error,
                     "persist_session_full spawn_blocking failed; returning unpersisted session"
                 );
-                fallback
+                PersistedSessionOutcome {
+                    detail: fallback,
+                    completion_sequence: None,
+                }
             }
         }
     }
@@ -906,7 +1064,7 @@ impl Repository {
         &self,
         mut sessions: Vec<ProxySessionDetail>,
         workspace_id: &str,
-    ) -> Vec<ProxySessionDetail> {
+    ) -> Vec<PersistedSessionOutcome> {
         let db = Arc::clone(&self.db);
         let body_store = Arc::clone(&self.body_store);
         let wid = workspace_id.to_string();
@@ -936,24 +1094,49 @@ impl Repository {
                 "session_persist_batch",
             ) {
                 Ok(conn) => conn,
-                Err(()) => return sessions,
+                Err(()) => {
+                    return sessions
+                        .into_iter()
+                        .map(|detail| PersistedSessionOutcome {
+                            detail,
+                            completion_sequence: None,
+                        })
+                        .collect();
+                }
             };
-            for session in sessions.iter() {
+            let mut outcomes = Vec::with_capacity(sessions.len());
+            for session in sessions {
                 let summary_row =
                     crate::bootstrap::converters::proxy_summary_to_row(&session.summary);
                 let detail_row =
-                    crate::bootstrap::converters::proxy_detail_to_row(session, &body_store);
+                    crate::bootstrap::converters::proxy_detail_to_row(&session, &body_store);
 
-                if let Err(e) =
-                    aiproxy_db::sessions::upsert_session(&conn, &summary_row, &detail_row)
-                {
-                    tracing::error!(
-                        component = "desktop.persistence",
-                        event = "session_upsert_db_failed",
-                        error = %e,
-                        "session_upsert_db_failed"
-                    );
-                }
+                let completion_sequence =
+                    match aiproxy_db::sessions::upsert_session(&conn, &summary_row, &detail_row) {
+                        Ok(()) => match session_completion_sequence(&conn, &session.id) {
+                            Ok(sequence) => sequence,
+                            Err(error) => {
+                                tracing::error!(
+                                    component = "desktop.persistence",
+                                    event = "session_completion_sequence_read_failed",
+                                    session_id = %session.id,
+                                    error = %error,
+                                    "session_completion_sequence_read_failed"
+                                );
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            tracing::error!(
+                                component = "desktop.persistence",
+                                event = "session_upsert_db_failed",
+                                session_id = %session.id,
+                                error = %e,
+                                "session_upsert_db_failed"
+                            );
+                            None
+                        }
+                    };
 
                 persist_all_traces(
                     &conn,
@@ -965,13 +1148,18 @@ impl Repository {
                     &session.map_traces,
                     &session.throttle_traces,
                 );
+
+                outcomes.push(PersistedSessionOutcome {
+                    detail: session,
+                    completion_sequence,
+                });
             }
 
-            sessions
+            outcomes
         })
         .await
         {
-            Ok(sessions) => sessions,
+            Ok(outcomes) => outcomes,
             Err(error) => {
                 tracing::error!(
                     component = "desktop.persistence",
@@ -980,6 +1168,12 @@ impl Repository {
                     "persist_session_batch_full spawn_blocking failed; returning unpersisted sessions"
                 );
                 fallback
+                    .into_iter()
+                    .map(|detail| PersistedSessionOutcome {
+                        detail,
+                        completion_sequence: None,
+                    })
+                    .collect()
             }
         }
     }
@@ -1200,6 +1394,64 @@ fn persistence_error(code: &str, message: impl AsRef<str>) -> String {
         "message": message.as_ref(),
     })
     .to_string()
+}
+
+fn completion_table_exists(
+    conn: &aiproxy_db::rusqlite::Connection,
+) -> Result<bool, aiproxy_db::DbError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_completions')",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+    .map_err(|error| aiproxy_db::DbError::query("inspect session_completions table", error))
+}
+
+fn read_session_completion_records(
+    conn: &aiproxy_db::rusqlite::Connection,
+) -> Result<Vec<SessionCompletionRecord>, aiproxy_db::DbError> {
+    if !completion_table_exists(conn)? {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn
+        .prepare(
+            "SELECT session_id, sequence FROM session_completions
+             ORDER BY sequence ASC, session_id ASC",
+        )
+        .map_err(|error| aiproxy_db::DbError::query("prepare list session completions", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(SessionCompletionRecord {
+                session_id: row.get(0)?,
+                sequence: row.get(1)?,
+            })
+        })
+        .map_err(|error| aiproxy_db::DbError::query("query session completions", error))?;
+    rows.map(|row| {
+        row.map_err(|error| aiproxy_db::DbError::query("decode session completion row", error))
+    })
+    .collect()
+}
+
+/// Read the committed completion sequence for one session. The caller invokes
+/// this only after `upsert_session` committed successfully, so `Some` is the
+/// authoritative post-commit completion signal for that write.
+fn session_completion_sequence(
+    conn: &aiproxy_db::rusqlite::Connection,
+    session_id: &str,
+) -> Result<Option<i64>, aiproxy_db::DbError> {
+    use aiproxy_db::rusqlite::OptionalExtension;
+    if !completion_table_exists(conn)? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT sequence FROM session_completions WHERE session_id = ?1",
+        [session_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .map_err(|error| aiproxy_db::DbError::query("read session completion sequence", error))
 }
 
 /// Persist all four trace categories for a session, logging each failure

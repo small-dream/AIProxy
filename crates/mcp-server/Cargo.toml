@@ -11,6 +11,7 @@ path = "src/bin/aiproxy-mcp.rs"
 [dependencies]
 aiproxy-agent-control = { version = "0.16.0", path = "../agent-control" }
 aiproxy-db = { path = "../db" }
+aiproxy-protobuf = { path = "../protobuf" }
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4", features = ["derive"] }
@@ -29,3 +30,5 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 tempfile = "3"
+prost = { version = "0.14", features = ["derive"] }
+prost-types = "0.14"

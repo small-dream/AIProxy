@@ -8,6 +8,7 @@ version.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+aiproxy-protobuf = { path = "../protobuf" }
 aiproxy-rule-engine = { path = "../rule-engine" }
 aiproxy-sys-util = { path = "../sys-util" }
 aiproxy-tls-manager = { path = "../tls-manager" }

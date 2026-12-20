@@ -20,13 +20,19 @@ use crate::protocol::{ToolError, ToolMeta};
 use crate::redaction::Redactor;
 
 use super::body::{
-    decode_inline_reference, load_body_reference, parse_json_paths, render_json_path,
-    require_session_details, BodyPart, StoredBodyReference, MAX_BATCH_JSON_SCAN_BYTES,
+    confirm_body_read_config, decode_inline_reference, load_body_reference, parse_json_paths,
+    render_json_path, require_session_details, BodyPart, BodyRedactionMode, StoredBodyReference,
+    MAX_BATCH_JSON_SCAN_BYTES,
 };
 use super::body_stream::MAX_JSON_PATH_SCAN_BYTES;
 use super::field_search_stream::{
-    scan_json, FieldCondition, FieldTarget, JsonMatches, MAX_MATCHES_PER_SESSION,
-    MAX_SEARCH_STRING_BYTES,
+    scan_json, scan_projected_json, FieldCondition, FieldTarget, JsonMatches,
+    MAX_MATCHES_PER_SESSION, MAX_SEARCH_STRING_BYTES,
+};
+use super::protobuf::{
+    decode_record, feature_not_available_error, headless_protobuf_blocked, invalid_combination,
+    is_protobuf_requested, load_record_sync, protobuf_state_digest, require_protobuf_schema,
+    DecodeKind, ProtobufDecodeOptions, PROTOBUF_BATCH_DECODE_BUDGET_BYTES,
 };
 use super::sessions::parse_since_duration;
 
@@ -117,6 +123,15 @@ pub struct SearchSessionFieldsRequest {
     limit: Option<usize>,
     /// The opaque meta.nextCursor from the same field search.
     cursor: Option<String>,
+    /// Optional decoded view. `protobuf` searches the projected canonical
+    /// `{"frames":[...]}` structure of confirmed Protobuf/gRPC sessions
+    /// instead of raw body JSON. Omitting it keeps the historical behaviour.
+    #[serde(default)]
+    pub decode: Option<DecodeKind>,
+    /// Output representation for decode=protobuf: redactedText (default) or
+    /// raw (requires readRawBodies). Ignored unless decode=protobuf.
+    #[serde(default)]
+    pub redaction_mode: BodyRedactionMode,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -125,6 +140,10 @@ struct FieldSearchCursor {
     started_after: Option<String>,
     started_before: String,
     before_sequence: i64,
+    /// Descriptor snapshot + binding snapshot digest. Present for Protobuf
+    /// searches only; old cursors decode with `None`.
+    #[serde(default)]
+    snapshot: Option<String>,
 }
 
 impl FieldSearchCursor {
@@ -171,14 +190,38 @@ pub async fn search_session_fields(
     mut request: SearchSessionFieldsRequest,
     caller: ControlCaller<'_>,
 ) -> Result<(Value, ToolMeta), ToolError> {
-    let config = state.config()?;
-    if !config.permissions.read_sessions {
+    if headless_protobuf_blocked(state, request.decode) {
+        return Err(feature_not_available_error());
+    }
+    let is_protobuf = is_protobuf_requested(request.decode);
+    let raw = is_protobuf && request.redaction_mode == BodyRedactionMode::Raw;
+    if is_protobuf {
+        if request.redaction_mode == BodyRedactionMode::Base64 {
+            return Err(invalid_combination(
+                "search_session_fields does not support redactionMode=base64 with decode=protobuf; use redacted-text or raw.",
+            ));
+        }
+        if request.redaction_mode == BodyRedactionMode::Metadata {
+            return Err(ToolError::invalid(
+                "search_session_fields with decode=protobuf supports redactionMode=redacted-text or raw, not metadata.",
+            ));
+        }
+    } else if request.redaction_mode != BodyRedactionMode::RedactedText {
+        return Err(ToolError::invalid(
+            "redactionMode is only supported with decode=protobuf for search_session_fields.",
+        ));
+    }
+    let initial = state.config()?;
+    if !initial.permissions.read_sessions {
         return Err(ToolError::permission_denied(
             "Session reading is disabled. Enable readSessions in AIProxy Settings > Agent Access.",
         ));
     }
+    if is_protobuf {
+        require_protobuf_schema(state)?;
+    }
     require_session_details(state)?;
-    let redactor = Redactor::from_config(&config, &state.paths.data_dir)
+    let redactor = Redactor::from_config(&initial, &state.paths.data_dir)
         .map_err(|message| ToolError::new("INVALID_REDACTION_CONFIG", message))?;
 
     let (target, target_key) = match request.target {
@@ -196,9 +239,22 @@ pub async fn search_session_fields(
     };
     let lookback = request.filter.normalize(&redactor)?;
     // Bind the normalized query without including its raw inputs in the cursor.
-    let query = json!([request.filter, request.part, target_key, request.condition])
+    let query = if is_protobuf {
+        json!([
+            request.filter,
+            request.part,
+            target_key,
+            request.condition,
+            "protobuf",
+            request.redaction_mode
+        ])
         .to_string()
-        .into_bytes();
+        .into_bytes()
+    } else {
+        json!([request.filter, request.part, target_key, request.condition])
+            .to_string()
+            .into_bytes()
+    };
     let condition = match request.condition {
         FieldSearchCondition::Exists => FieldCondition::Exists,
         FieldSearchCondition::Equals { value } => {
@@ -221,6 +277,7 @@ pub async fn search_session_fields(
         .map(|token| FieldSearchCursor::decode(token, &query, &redactor))
         .transpose()?;
     let before_sequence = prior.as_ref().map(|cursor| cursor.before_sequence);
+    let prior_snapshot = prior.as_ref().and_then(|cursor| cursor.snapshot.clone());
     let now = Utc::now();
     let mut bounds = match prior {
         Some(cursor) => cursor,
@@ -235,13 +292,14 @@ pub async fn search_session_fields(
                 .clone()
                 .unwrap_or_else(|| timestamp(now)),
             before_sequence: 0,
+            snapshot: None,
         },
     };
     let mut filter = SessionSearchFilter::from(request.filter);
     filter.started_after.clone_from(&bounds.started_after);
     filter.started_before = Some(bounds.started_before.clone());
 
-    let (snapshot, page) = state
+    let db_result = state
         .with_db(move |connection| {
             let tx = connection
                 .unchecked_transaction()
@@ -254,14 +312,27 @@ pub async fn search_session_fields(
             } else {
                 CompletionCursor::parse(&bounds.watermark)?.resolve(&latest)?
             };
-            let page = search_completion_snapshot(
-                &tx,
-                &filter,
-                MAX_CANDIDATES,
-                snapshot.sequence(),
-                before_sequence,
-            )?;
-            Ok(Some((snapshot, page)))
+            let (protobuf_snapshot, stale) = if is_protobuf {
+                let current = protobuf_state_digest(&tx)?;
+                let stale = prior_snapshot
+                    .as_deref()
+                    .is_some_and(|previous| previous != current);
+                (Some(current), stale)
+            } else {
+                (None, false)
+            };
+            let page = if stale {
+                None
+            } else {
+                Some(search_completion_snapshot(
+                    &tx,
+                    &filter,
+                    MAX_CANDIDATES,
+                    snapshot.sequence(),
+                    before_sequence,
+                )?)
+            };
+            Ok(Some((snapshot, page, protobuf_snapshot, stale)))
         })
         .await?
         .ok_or_else(|| {
@@ -270,7 +341,16 @@ pub async fn search_session_fields(
                 "Open the current AIProxy desktop app to upgrade session completion storage.",
             )
         })?;
+    let (snapshot, page, protobuf_snapshot, stale) = db_result;
+    if stale {
+        return Err(ToolError::new(
+            "CURSOR_STALE",
+            "A Protobuf descriptor set or session binding changed during pagination. Start a new search without cursor.",
+        ));
+    }
+    let page = page.expect("a non-stale search has a candidate page");
     bounds.watermark = snapshot.encode();
+    bounds.snapshot = protobuf_snapshot;
 
     // The temporary read grant covers only the concrete candidates on this page.
     let session_ids = page
@@ -283,7 +363,7 @@ pub async fn search_session_fields(
             AgentCapability::ReadBodies,
             format!("Search JSON fields in {} session bodies", session_ids.len()),
             AgentGrantScope {
-                session_ids,
+                session_ids: session_ids.clone(),
                 ..Default::default()
             },
             "Field search reads captured bodies and returns only visible matching fields."
@@ -291,6 +371,28 @@ pub async fn search_session_fields(
             caller,
         )
         .await?;
+    if raw {
+        state
+            .ensure_capability(
+                AgentCapability::ReadRawBodies,
+                format!(
+                    "Search unredacted decoded Protobuf fields in {} sessions",
+                    session_ids.len()
+                ),
+                AgentGrantScope {
+                    session_ids,
+                    ..Default::default()
+                },
+                "Raw field search can expose credentials and personal data.".to_string(),
+                caller,
+            )
+            .await?;
+    }
+    let config = if is_protobuf {
+        confirm_body_read_config(state, &initial, raw)?
+    } else {
+        config
+    };
     let part = request.part;
     let limit = request
         .limit
@@ -299,22 +401,44 @@ pub async fn search_session_fields(
         .min(config.limits.max_sessions);
     let store = state.body_store.clone();
     let response_budget = config.limits.max_response_bytes;
+    let projection = if raw {
+        aiproxy_protobuf::ProjectionMode::Raw
+    } else {
+        aiproxy_protobuf::ProjectionMode::RedactedText
+    };
     state
         .with_db(move |connection| {
-            let (data, mut meta) = scan_page(
-                page,
-                |id, remaining| {
-                    let reference = load_body_reference(connection, id, part)?;
-                    Ok(reference
-                        .as_ref()
-                        .map_or(BodyOutcome::Unavailable, |reference| {
-                            scan_body(&store, reference, remaining, &target, &condition, &redactor)
-                        }))
-                },
-                limit,
-                MAX_BATCH_JSON_SCAN_BYTES,
-                response_budget,
-            )?;
+            let (data, mut meta) = if is_protobuf {
+                scan_page(
+                    page,
+                    |id, remaining| {
+                        scan_protobuf_body(
+                            connection, &store, id, part, remaining, &target, &condition,
+                            projection, &redactor,
+                        )
+                    },
+                    limit,
+                    PROTOBUF_BATCH_DECODE_BUDGET_BYTES,
+                    response_budget,
+                )?
+            } else {
+                scan_page(
+                    page,
+                    |id, remaining| {
+                        let reference = load_body_reference(connection, id, part)?;
+                        Ok(reference
+                            .as_ref()
+                            .map_or(BodyOutcome::Unavailable, |reference| {
+                                scan_body(
+                                    &store, reference, remaining, &target, &condition, &redactor,
+                                )
+                            }))
+                    },
+                    limit,
+                    MAX_BATCH_JSON_SCAN_BYTES,
+                    response_budget,
+                )?
+            };
             if let Some(sequence) = data.resume_after {
                 bounds.before_sequence = sequence;
                 meta.next_cursor = Some(bounds.encode(&query, &redactor));
@@ -441,6 +565,8 @@ struct Skipped {
     body_too_large: usize,
     depth_limit: usize,
     redacted: usize,
+    unconfirmed_type: usize,
+    protobuf_failed: usize,
 }
 
 enum BodyOutcome {
@@ -448,7 +574,78 @@ enum BodyOutcome {
     CaptureTruncated,
     TooLarge,
     Deferred,
-    Scanned(Result<JsonMatches, serde_json::Error>, u64),
+    Unconfirmed,
+    DecodeFailed,
+    Scanned {
+        result: Result<JsonMatches, serde_json::Error>,
+        bytes: u64,
+        protobuf: Option<Value>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_protobuf_body(
+    connection: &aiproxy_db::rusqlite::Connection,
+    store: &BodyStore,
+    session_id: &str,
+    part: BodyPart,
+    remaining: u64,
+    target: &FieldTarget,
+    condition: &FieldCondition,
+    projection: aiproxy_protobuf::ProjectionMode,
+    redactor: &Redactor,
+) -> Result<BodyOutcome, DbError> {
+    let record = load_record_sync(connection, session_id, part, None, None)?;
+    if !record.completed {
+        return Ok(BodyOutcome::DecodeFailed);
+    }
+    let options = ProtobufDecodeOptions {
+        projection_mode: projection,
+        requested_descriptor_set_id: None,
+        requested_message_type: None,
+        output_budget_bytes: aiproxy_protobuf::MAX_OUTPUT_BYTES,
+        allow_unconfirmed: false,
+    };
+    let side = match decode_record(record, part, options, store, redactor) {
+        Ok(side) => side,
+        Err(error) if error.code == "PROTOBUF_TYPE_UNCONFIRMED" => {
+            return Ok(BodyOutcome::Unconfirmed);
+        }
+        Err(_) => return Ok(BodyOutcome::DecodeFailed),
+    };
+    let result = side
+        .result
+        .as_ref()
+        .expect("confirmed decode carries a result");
+    if side.decoded_body_bytes > remaining {
+        return Ok(BodyOutcome::Deferred);
+    }
+    if result.body_availability == aiproxy_protobuf::BodyAvailability::BodyUnavailable {
+        return Ok(BodyOutcome::Unavailable);
+    }
+    let canonical = side.canonical();
+    let bytes = serde_json::to_vec(&canonical).map_err(|error| {
+        DbError::Validation(format!(
+            "decoded Protobuf structure could not be serialized: {error}"
+        ))
+    })?;
+    let search = scan_projected_json(Cursor::new(bytes), target, condition);
+    let extra = json!({
+        "resolution": "confirmed",
+        "selection": result.selection,
+        "bodyAvailability": result.body_availability,
+        "bodyAvailabilityReason": result.body_availability_reason,
+        "bodyCoverage": result.body_coverage,
+        "termination": result.termination,
+        "partial": result.partial,
+        "truncatedReasons": super::protobuf::coverage_reasons_list(&result.body_coverage.reasons),
+        "omittedFields": result.omitted_fields,
+    });
+    Ok(BodyOutcome::Scanned {
+        result: search,
+        bytes: side.decoded_body_bytes,
+        protobuf: Some(extra),
+    })
 }
 
 fn scan_body(
@@ -475,7 +672,11 @@ fn scan_body(
         }
         let mut reader = file.take(size);
         let result = scan_json(&mut reader, target, condition, redactor);
-        return BodyOutcome::Scanned(result, size - reader.limit());
+        return BodyOutcome::Scanned {
+            result,
+            bytes: size - reader.limit(),
+            protobuf: None,
+        };
     }
 
     let declared_size = if let Some(text) = &reference.base64_text {
@@ -500,10 +701,11 @@ fn scan_body(
     if let Some(outcome) = check_body_budget(size, remaining) {
         return outcome;
     }
-    BodyOutcome::Scanned(
-        scan_json(Cursor::new(bytes), target, condition, redactor),
-        size,
-    )
+    BodyOutcome::Scanned {
+        result: scan_json(Cursor::new(bytes), target, condition, redactor),
+        bytes: size,
+        protobuf: None,
+    }
 }
 
 fn check_body_budget(size: u64, remaining: u64) -> Option<BodyOutcome> {
@@ -555,7 +757,13 @@ fn scan_page(
                 stop_reason = Some("byteBudget");
                 break;
             }
-            BodyOutcome::Scanned(result, bytes) => {
+            BodyOutcome::Unconfirmed => skipped.unconfirmed_type += 1,
+            BodyOutcome::DecodeFailed => skipped.protobuf_failed += 1,
+            BodyOutcome::Scanned {
+                result,
+                bytes,
+                protobuf,
+            } => {
                 scanned_sessions += 1;
                 scanned_bytes += bytes;
                 match result {
@@ -575,6 +783,13 @@ fn scan_page(
                                 "matches": matches.items,
                                 "matchesTruncated": matches.limited,
                             });
+                            if let Some(extra) = &protobuf
+                                && let Some(extra) = extra.as_object()
+                            {
+                                for (key, value) in extra {
+                                    item[key] = value.clone();
+                                }
+                            }
                             let bytes = item.to_string().len() + 1;
                             if !items.is_empty() && item_bytes + bytes > items_budget {
                                 stop_reason = Some("responseBudget");
@@ -692,6 +907,7 @@ mod tests {
             encoding: None,
             size_bytes: 1,
             truncated: false,
+            body_layer_source: None,
         };
         let first = r#"{"flag":true}"#;
         let second = r#"{"flag":false}"#;

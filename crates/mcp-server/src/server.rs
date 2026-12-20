@@ -27,7 +27,8 @@ use crate::tools::automation::{
     verify_automation_change, ApplyAutomationPlanRequest,
 };
 use crate::tools::body::{
-    get_session_body, get_session_fields, GetSessionBodyRequest, GetSessionFieldsRequest,
+    get_session_body, get_session_fields, BodyRedactionMode, GetSessionBodyRequest,
+    GetSessionFieldsRequest,
 };
 use crate::tools::compare::{compare_sessions, CompareSessionsRequest};
 use crate::tools::control::{
@@ -39,6 +40,10 @@ use crate::tools::control::{
 use crate::tools::curl::{export_session_as_curl, ExportSessionAsCurlRequest};
 use crate::tools::diagnostics::{diagnose_issue, DiagnoseIssueRequest};
 use crate::tools::insights::{get_insights, GetInsightsRequest};
+use crate::tools::protobuf::{
+    decode_session_protobuf, list_protobuf_descriptors, DecodeSessionProtobufRequest,
+    ListProtobufDescriptorsRequest,
+};
 use crate::tools::session_field_search::{search_session_fields, SearchSessionFieldsRequest};
 use crate::tools::session_json_rewrite::{
     create_session_patch, extend_session_patch, wait_for_session_patch, CreateSessionPatchRequest,
@@ -438,7 +443,7 @@ impl AiProxyMcpServer {
         title = "Get session body",
         annotations(read_only_hint = true, open_world_hint = false),
         output_schema = crate::protocol::envelope_output_schema(),
-        description = "Read a request or response body. Requires readSessions and readBodies; raw and base64 also require the explicit high-risk readRawBodies permission. `part` is required: request | response. When a field is known, you MUST use jsonPaths (for example $.preferences.local_premade_wizard_config_rc) with part=response instead of paging the full body. jsonPaths uses streaming JSON extraction so a target field can be read from bodies up to 64 MiB. If a large target returns truncated=true with valueSummary, inspect its direct keys and request a deeper jsonPath; do not download the full body to discover keys. If a path returns omittedByResultLimit=true, split the paths into smaller calls. Use formParamNames or includeFormParams with part=request for POST form fields (file parts return metadata only). textQuery searches redacted text with streaming redaction and is limited to 16 MiB; for larger bodies, use jsonPaths to read the specific fields you need. Default mode redacts known secrets before extraction or pagination. Modes: metadata, redacted-text, base64, raw. compare wireSizeBytes, decodedSizeBytes, and viewSizeBytes; use hasMore and truncatedReasons rather than inferring truncation from returnedBytes."
+        description = "Read a request or response body. Requires readSessions and readBodies; raw and base64 also require the explicit high-risk readRawBodies permission. `part` is required: request | response. When a field is known, you MUST use jsonPaths (for example $.preferences.local_premade_wizard_config_rc) with part=response instead of paging the full body. jsonPaths uses streaming JSON extraction so a target field can be read from bodies up to 64 MiB. If a large target returns truncated=true with valueSummary, inspect its direct keys and request a deeper jsonPath; do not download the full body to discover keys. If a path returns omittedByResultLimit=true, split the paths into smaller calls. Use formParamNames or includeFormParams with part=request for POST form fields (file parts return metadata only). textQuery searches redacted text with streaming redaction and is limited to 16 MiB; for larger bodies, use jsonPaths to read the specific fields you need. Default mode redacts known secrets before extraction or pagination. Modes: metadata, redacted-text, base64, raw. Optional `decode: \"protobuf\"` returns the canonical decoded `{\"frames\":[...]}` view of a completed, confirmed Protobuf/gRPC session instead of raw body text (jsonPaths/findKeys run on frames[]; part=both supported; unconfirmed returns PROTOBUF_TYPE_UNCONFIRMED; response includes bodyAvailability/bodyCoverage/termination/partial; raw/redacted-text/metadata as above; base64 rejected; textQuery/form/pagination unavailable). Headless MCP rejects decode=protobuf before any permission or body read. compare wireSizeBytes, decodedSizeBytes, and viewSizeBytes; use hasMore and truncatedReasons rather than inferring truncation from returnedBytes."
     )]
     async fn get_session_body_tool(
         &self,
@@ -475,7 +480,7 @@ impl AiProxyMcpServer {
         title = "Search session JSON fields",
         annotations(read_only_hint = true, open_world_hint = false),
         output_schema = crate::protocol::envelope_output_schema(),
-        description = "Find completed sessions by an exact JSON property name or JSONPath in a request or response body. Narrow with filter (defaults to the last 10 minutes). Use exists or typed scalar equals. Searches only visible values. If scan.hasMore, continue the same query with meta.nextCursor, even when items is empty."
+        description = "Find completed sessions by an exact JSON property name or JSONPath in a request or response body. Narrow with filter (defaults to the last 10 minutes). Use exists or typed scalar equals. Searches only visible values. If scan.hasMore, continue the same query with meta.nextCursor, even when items is empty. Optional `decode: \"protobuf\"` searches the projected canonical `{\"frames\":[...]}` structure of sessions with confirmed bindings (redactionMode redacted-text default, or raw with readRawBodies); unconfirmed sessions are skipped and counted, items and coverage flags report partial results, and cursors bind to the descriptor/binding snapshot so changes return CURSOR_STALE. Headless MCP rejects decode=protobuf before any permission or body read."
     )]
     async fn search_session_fields_tool(
         &self,
@@ -518,7 +523,7 @@ impl AiProxyMcpServer {
         title = "Extract session fields",
         annotations(read_only_hint = true, open_world_hint = false),
         output_schema = crate::protocol::envelope_output_schema(),
-        description = "Extract the same streaming JSON paths from up to 20 sessions in one call. Requires readSessions and readBodies; raw also requires the explicit high-risk readRawBodies permission. `part` is required: request | response. Use this to compare experiment groups, flags, or status fields without reading each full body. Each JSON body may be up to 64 MiB and the batch JSON scan budget is 256 MiB; a session that exceeds either budget returns its own BODY_TOO_LARGE error. The assembled page is bounded by maxResponseBytes: when the page budget is reached, meta.truncated=true with truncatedReason=responseBudget and data.hasMore=true, data.nextSessionIndex is the index of the first omitted sessionIds entry to retry; paths that no longer fit are marked omittedByResultLimit=true. Values are redacted by default."
+        description = "Extract the same streaming JSON paths from up to 20 sessions in one call. Requires readSessions and readBodies; raw also requires the explicit high-risk readRawBodies permission. `part` is required: request | response. Use this to compare experiment groups, flags, or status fields without reading each full body. Each JSON body may be up to 64 MiB and the batch JSON scan budget is 256 MiB; a session that exceeds either budget returns its own BODY_TOO_LARGE error. The assembled page is bounded by maxResponseBytes: when the page budget is reached, meta.truncated=true with truncatedReason=responseBudget and data.hasMore=true, data.nextSessionIndex is the index of the first omitted sessionIds entry to retry; paths that no longer fit are marked omittedByResultLimit=true. Values are redacted by default. Optional `decode: \"protobuf\"` lazily decodes each completed session with its confirmed binding and extracts jsonPaths from the canonical `{\"frames\":[...]}` structure (single part only); each item reports resolution, bodyAvailability, bodyCoverage, termination and partial, unconfirmed sessions return per-item PROTOBUF_TYPE_UNCONFIRMED, and the batch shares a bounded decode budget. Headless MCP rejects decode=protobuf before any permission or body read."
     )]
     async fn get_session_fields_tool(
         &self,
@@ -659,7 +664,7 @@ impl AiProxyMcpServer {
         title = "Compare sessions",
         annotations(read_only_hint = true, open_world_hint = false),
         output_schema = crate::protocol::envelope_output_schema(),
-        description = "Compare two persisted sessions as structured evidence: status, size, headers, query, cookies, timing, and optionally one body. Use jsonPaths to compare only relevant fields and diffMode=auto|json|text to control structured vs text diff. Body diff requires readBodies."
+        description = "Compare two persisted sessions as structured evidence: status, size, headers, query, cookies, timing, and optionally one body. Use jsonPaths to compare only relevant fields and diffMode=auto|json|text to control structured vs text diff. Body diff requires readBodies. Optional `decode: \"protobuf\"` (requires includeBody=true; diffMode=text and redactionMode=base64 rejected) compares the projected canonical `{\"frames\":[...]}` structures of two confirmed Protobuf/gRPC sessions: differences are reported as visibleFieldsEqual only, with comparison.omittedFields, schemaComparison, partial/reasons and uncompared frames; differing schemas never imply business equality, and raw requires readRawBodies. Headless MCP rejects decode=protobuf before any permission or body read."
     )]
     async fn compare_sessions_tool(
         &self,
@@ -667,7 +672,7 @@ impl AiProxyMcpServer {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let started = Instant::now();
-        let sensitive = request.include_body || request.redaction_mode == RedactionMode::Raw;
+        let sensitive = request.include_body || request.redaction_mode == BodyRedactionMode::Raw;
         let (client_name, client_version) = client_identity(&context);
         match compare_sessions(
             &self.state,
@@ -689,6 +694,82 @@ impl AiProxyMcpServer {
                 sensitive,
             ),
             Err(error) => finish_error(&self.state, &context, "compare_sessions", error, started),
+        }
+    }
+
+    #[tool(
+        name = "list_protobuf_descriptors",
+        title = "List Protobuf descriptors and confirmed bindings",
+        annotations(read_only_hint = true, open_world_hint = false),
+        output_schema = crate::protocol::envelope_output_schema(),
+        description = "List imported Protobuf descriptor-set summaries and confirmed session-level type bindings. Requires readSessions. Returns bounded fileNames, packageNames and RPC method pages plus descriptor metadata and binding summaries; it never returns raw descriptor bytes, decoded values or unconfirmed automatic matches. `limit`/`offset` page descriptors, `bindingLimit`/`bindingOffset` page bindings, and `fileNames*`, `packageNames*`, `methods*` page each summary list. The final serialized response is capped by maxResponseBytes: pages may end early with next*Offset/truncatedReasons and meta.truncatedReason=responseBudget, or skip an individually oversized list entry with *Omitted>0. Check hasMore*/next*Offset rather than assuming this page is complete. Inputs must be confirmed in the AIProxy desktop app before decoding."
+    )]
+    async fn list_protobuf_descriptors_tool(
+        &self,
+        Parameters(request): Parameters<ListProtobufDescriptorsRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let started = Instant::now();
+        match list_protobuf_descriptors(&self.state, request).await {
+            Ok((data, meta)) => finish_success(
+                &self.state,
+                &context,
+                "list_protobuf_descriptors",
+                data,
+                meta,
+                started,
+                false,
+            ),
+            Err(error) => finish_error(
+                &self.state,
+                &context,
+                "list_protobuf_descriptors",
+                error,
+                started,
+            ),
+        }
+    }
+
+    #[tool(
+        name = "decode_session_protobuf",
+        title = "Decode completed session Protobuf/gRPC frames",
+        annotations(read_only_hint = true, open_world_hint = false),
+        output_schema = crate::protocol::envelope_output_schema(),
+        description = "Decode the request or response of a completed Protobuf/gRPC session with its confirmed session-level type binding. Requires readSessions and readBodies; redactionMode=raw also requires raw readRawBodies (with the usual temporary-grant flow). redactionMode defaults to redacted-text, which applies type-aware projection (bytes/opaque fields omitted with length markers, dynamic map keys masked, strings and grpc-message redacted); metadata returns frame structure/status/coverage only with no decoded values, Hex, grpc-message text or status-details-bin; raw restores real values, bytes base64 and real map keys within the response budget. Only a binding for this exact session and part whose descriptor sha256 matches can return confirmed fields; an unconfirmed or mismatched request returns resolution=unconfirmedType with candidate summaries and no field values. Only sessions committed in session_completions decode (otherwise SESSION_NOT_COMPLETED). Output always reports bodyAvailability/bodyCoverage/termination/partial and stops frames at maxResponseBytes with reasons.outputTruncated=true. Headless MCP does not expose Protobuf field decoding."
+    )]
+    async fn decode_session_protobuf_tool(
+        &self,
+        Parameters(request): Parameters<DecodeSessionProtobufRequest>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let started = Instant::now();
+        let (client_name, client_version) = client_identity(&context);
+        match decode_session_protobuf(
+            &self.state,
+            request,
+            ControlCaller {
+                name: &client_name,
+                version: &client_version,
+            },
+        )
+        .await
+        {
+            Ok((data, meta)) => finish_success(
+                &self.state,
+                &context,
+                "decode_session_protobuf",
+                data,
+                meta,
+                started,
+                true,
+            ),
+            Err(error) => finish_error(
+                &self.state,
+                &context,
+                "decode_session_protobuf",
+                error,
+                started,
+            ),
         }
     }
 
@@ -2039,7 +2120,7 @@ fn create_agent_rule_summary(request: &CreateAgentRuleRequest) -> String {
     format!("Create temporary Agent rule {name}")
 }
 
-pub(crate) const HEADLESS_TOOLS: &[&str] = &[
+pub const HEADLESS_TOOLS: &[&str] = &[
     "get_app_status",
     "search_sessions",
     "wait_for_sessions",
@@ -2049,6 +2130,16 @@ pub(crate) const HEADLESS_TOOLS: &[&str] = &[
     "get_session_fields",
     "get_websocket_messages",
     "get_insights",
+    "compare_sessions",
+];
+
+/// Existing read tools that gained an optional `decode: "protobuf"` parameter.
+/// Headless MCP must reject that parameter before any permission check, grant,
+/// body read or session lookup; the tools themselves stay available without it.
+pub(crate) const PROTOBUF_EXTENDED_READ_TOOLS: &[&str] = &[
+    "get_session_body",
+    "get_session_fields",
+    "search_session_fields",
     "compare_sessions",
 ];
 
@@ -2078,6 +2169,24 @@ impl ServerHandler for AiProxyMcpServer {
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let started = Instant::now();
         let name = request.name.clone();
+        if self.state.is_headless()
+            && PROTOBUF_EXTENDED_READ_TOOLS.contains(&name.as_ref())
+            && request
+                .arguments
+                .as_ref()
+                .and_then(|arguments| arguments.get("decode"))
+                .and_then(|value| value.as_str())
+                == Some("protobuf")
+        {
+            return Ok(finish_error(
+                &self.state,
+                &context,
+                &name,
+                crate::tools::protobuf::feature_not_available_error(),
+                started,
+            )
+            .into());
+        }
         if self.state.is_headless() && !HEADLESS_TOOLS.contains(&name.as_ref()) {
             return Ok(finish_error(
                 &self.state,

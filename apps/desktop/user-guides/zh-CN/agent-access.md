@@ -21,6 +21,8 @@ aiproxy-capture --data-dir DIR run --port 0
 
 Agent 接入默认关闭。启用后只读会话元数据、脱敏正文和 WebSocket 消息，不能读取原文、启停代理、重放或改规则。运行 `aiproxy-capture --data-dir DIR agent-access disable` 可在抓包期间撤销，下一次调用生效。**本地文件可能含原始凭据，模型服务商会收到所查询的内容。** 限制目录访问，测试结束后妥善清理，不要上传抓包目录或私钥。以下桌面入口、自动启动与审批说明不适用于此模式。
 
+首版 headless 模式**不开放 Protobuf / gRPC 字段解码**：`list_protobuf_descriptors` 与 `decode_session_protobuf` 不在无界面工具清单中；`get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 在 headless 下带 `decode: "protobuf"` 时，会在读取正文、申请临时授权或解析会话之前直接返回 `FEATURE_NOT_AVAILABLE`；不传 `decode` 行为不变。详见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md)。
+
 **Windows 目录权限：** `init` 不会自动将数据目录限制为当前用户。SQLite 数据库、Body 文件和 CA 私钥默认继承目录权限。首次抓包前请在文件夹“属性 → 安全”中确认访问权限，避免使用共享目录。`agent-access disable` 仅关闭 MCP 访问，不会改变文件权限。
 
 ## 功能定位
@@ -151,6 +153,17 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 - 知道字段名时，用 `target={"key":"hide_user_name"}` 查出具体路径。知道结构时，用 `target={"jsonPath":"$.data[*].hide_user_name"}` 限定位置。
 - `condition={"operator":"exists"}` 查找可见字段。`condition={"operator":"equals","value":0}` 匹配数字 0，字符串 `"0"` 需传字符串。工具需要 `readSessions` 和 `readBodies`，敏感字段和被脱敏的值均不会参与匹配。
 - 每页最多扫描 100 个候选会话、256 MiB 解码内容，单个消息体上限为 64 MiB。若 `scan.hasMore=true`，即使本页没有匹配，也可传入 `meta.nextCursor` 继续相同查询。续查沿用首次查询的时间范围和完成水位，新完成的会话需重新查询。
+
+## 读取 Protobuf / gRPC 字段
+
+已完成并已落库的 Protobuf / gRPC / gRPC-Web 会话，在桌面 Inspector 确认类型后可以通过 MCP 读取解码字段；完整流程、类型确认、状态判读与限制见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md)。
+
+- `list_protobuf_descriptors`：只列出描述符摘要与已确认会话绑定摘要，不返回描述符原始字节，也不返回未确认的自动解码结果。名称和 RPC 方法摘要可分页续查；最终响应受 `maxResponseBytes` 预算裁剪，超限时按 `next*Offset` 续查并检查 `*Truncated` / `*Omitted`。
+- `decode_session_protobuf`：入参 `{ sessionId, part, descriptorSetId?, messageType?, redactionMode? }`。只对当前会话、当前方向精确匹配且描述符 SHA-256 一致的已确认绑定返回字段；未确认、参数与绑定不一致或裸 Protobuf 未绑定时返回 `resolution: "unconfirmedType"` 与候选摘要（不含解码值），提示用户在桌面端确认。结果分别包含 `bodyAvailability`、`bodyCoverage` 与 `termination`；`bodyUnavailable`（如正文被捕获预算丢弃）不会伪装成零帧完整结果。
+- 既有工具 `get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 支持可选的 `decode: "protobuf"`，省略时行为与旧版完全一致：`get_session_body` 返回固定的 `frames[]` 结构（数组下标与协议帧 `index` 恒等，trailer 与失败帧占位）；`get_session_fields` / `search_session_fields` 只接受单侧 `part`，未确认时返回 `PROTOBUF_TYPE_UNCONFIRMED`；`compare_sessions` 要求 `includeBody=true` 并使用单个 `bodyPart`。兼容矩阵与参数限制见[通过 MCP 使用](./protobuf-grpc.md#7-通过-mcp-使用)。
+- `list_protobuf_descriptors` 只需 **读取会话元数据**（`readSessions`）；其余 Protobuf 解码工具沿用 **读取会话元数据 + 读取消息体**（`readSessions` + `readBodies`，保留临时授权询问）；`raw` 模式（真实字段值、`bytes` Base64、真实 map 键）另需 **读取未脱敏消息体**（`readRawBodies`）。默认 `redacted-text` 在生成 diff、JSONPath、搜索匹配和脱敏记录之前先做类型感知投影：`bytes` / `Any` 只保留类型与长度，map 等动态键遮蔽，字符串与状态消息脱敏；`metadata` 模式不含解码值、Hex、`grpc-message` 文本或 `grpc-status-details-bin`。
+- 只处理已落库完成的会话，未完成返回 `SESSION_NOT_COMPLETED`，不读取进行中的部分正文；HTTP 状态码为 `0` 但已提交终态失败的会话可以读取。旧数据库缺少描述符/绑定表时返回 `SCHEMA_INCOMPATIBLE`，请先打开新版桌面应用完成迁移。
+- 字段搜索游标绑定描述符快照与会话绑定版本；翻页期间导入或删除描述符、修改绑定会返回 `CURSOR_STALE`，重新搜索即可。默认输出不包含合成敏感值的明文、Base64 或 map key 形式。
 
 ## 控制权限
 
@@ -398,7 +411,15 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 | `APPROVAL_DENIED` / `APPROVAL_TIMEOUT` / `APPROVAL_CANCELLED` | 用户拒绝、30 秒内未审批，或授权被撤销。不要自动循环重试；让用户重新决定。 |
 | `CONTROL_UNAVAILABLE` | 抓包期间若本地控制入口或描述文件丢失，桌面端会自动恢复。几秒后用 `get_app_status` 检查；如仍不可用，检查桌面日志及桌面端与 MCP 版本。若应用已关闭，请先打开。 |
 | `AUDIT_UNAVAILABLE` | 审计日志不可写，敏感操作已被拒绝。检查数据目录权限，不要反复重试。 |
-| `FEATURE_NOT_AVAILABLE` | 自动化计划不支持远程映射、DNS、脚本、弱网、断点、全局作用域或 activation。弱网请使用本指南的独立工具。 |
+| `FEATURE_NOT_AVAILABLE` | 自动化计划不支持远程映射、DNS、脚本、弱网、断点、全局作用域或 activation；弱网请使用本指南的独立工具。headless 模式下 Protobuf 字段解码（含旧工具的 `decode: "protobuf"`）同样返回此错误。 |
+| `SESSION_NOT_COMPLETED` | 会话尚未落库完成（仅有 pending 或终态记录未提交）。解码只对已完成会话开放；等待会话真正结束并提交后重试，不要用摘要时间判断。 |
+| `PROTOBUF_TYPE_UNCONFIRMED` | 旧工具带 `decode: "protobuf"` 时，没有与当前会话、方向精确匹配的已确认类型绑定，或调用参数与绑定不一致。先到桌面 Inspector 的 **Protobuf** 标签页确认类型；`decode_session_protobuf` 会用 `resolution: "unconfirmedType"` 返回不含字段值的候选摘要。 |
+| `PROTOBUF_TYPE_AMBIGUOUS` / `PROTOBUF_MISSING_DESCRIPTOR` / `PROTOBUF_MISSING_TYPE` | RPC 路径命中多个候选、缺少描述符集或消息类型。先在桌面端导入含依赖的描述符集并确认当前会话的类型。 |
+| `PROTOBUF_NOT_APPLICABLE` | 会话不是 Protobuf / gRPC 类型，或请求方向不参与终止状态判定。不要对普通 JSON / 文本会话请求 Protobuf 解码。 |
+| `PROTOBUF_DESCRIPTOR_INVALID` / `PROTOBUF_DESCRIPTOR_TOO_LARGE` | 导入的 `.pb` / `.protoset` 不是合法 FileDescriptorSet（可能缺少 imports、被截断）或超过 4 MiB。用 `--include_imports` / `--as-file-descriptor-set` 重新生成。 |
+| `HTTP_LAYER_UNRESOLVED` | 无法证明外层 HTTP `Content-Encoding` 已完整移除（多条/合并编码头或旧数据）。不会二次解压或猜测；可读取原始正文，详见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md)。 |
+| `PROTOBUF_DECODE_LIMIT` / `PROTOBUF_DECODE_FAILED` | 单帧/累计解压、复杂度、帧数或输出预算超限，或某帧解码失败。查看 `bodyCoverage` 原因、`partial` 与失败帧 `error`，不要把不完整结果当作字段不存在。 |
+| `CURSOR_STALE` | Protobuf 字段搜索翻页期间描述符集或会话绑定发生变化。重新发起搜索并从头分页。 |
 | `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT` | 计划或作用域已经变化。重新读取资源、执行 `validate_automation_plan`，不要手工沿用旧哈希。 |
 | `IDEMPOTENCY_CONFLICT` | 同一 `idempotencyKey` 已用于另一份计划。读取返回的 `changeId`，使用新的 key 或复用原计划。 |
 | `PLAN_HANDLE_EXPIRED` | `planId` 已过期、被淘汰、来自其他 sidecar/客户端，或 sidecar 已重启。把原计划和原 `idempotencyKey` 重新交给 validate；已生效会返回 `alreadyApplied=true`。 |
@@ -437,6 +458,10 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 ### Q: Agent 只能看到状态码，看不到响应内容？
 
 通常是消息体读取关闭。到 **设置 → Agent 接入 → 权限设置** 把 **读取消息体** 设为 **始终允许** 并保存，或重新连接时选择 **只读分析（默认值）**。保持 **请求时询问** 时，Agent 会为具体会话弹出一次审批卡。
+
+### Q: Agent 能读取 Protobuf / gRPC 的解码字段吗？
+
+可以，但只限**已落库完成**的会话，并且需要先在桌面 Inspector 对当前会话方向确认消息类型。Agent 可调用 `decode_session_protobuf`，或给 `get_session_body` 等旧工具加 `decode: "protobuf"`；默认只返回脱敏投影，`raw` 模式另需 **读取未脱敏消息体**。未确认绑定不会返回字段，只会给出候选摘要；裸 Protobuf 不会自动猜类型。无界面（headless）模式不支持字段解码。详见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md)。
 
 ### Q: 为什么 Skill 显示“需更新”？
 

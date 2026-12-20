@@ -12,6 +12,21 @@ pub(crate) fn emit_session_upsert(handle: &tauri::AppHandle, summary: ProxySessi
     let _ = handle.emit("session-upsert", summary);
 }
 
+/// Payload of the authoritative `session-completed` signal. It is derived only
+/// from a committed `session_completions` row (never from `finished_at` alone),
+/// so the frontend can enable Protobuf decoding for this exact sequence.
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionCompletedPayload {
+    pub session_id: String,
+    pub sequence: i64,
+}
+
+/// Emit a `session-completed` event to the frontend.
+pub(crate) fn emit_session_completed(handle: &tauri::AppHandle, payload: SessionCompletedPayload) {
+    let _ = handle.emit("session-completed", payload);
+}
+
 /// Emit a `session-remove` event to the frontend for a single session.
 pub(crate) fn emit_session_remove(handle: &tauri::AppHandle, session_id: &str) {
     let _ = handle.emit("session-remove", session_id);

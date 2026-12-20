@@ -1308,6 +1308,7 @@ mod tests {
             encoding: None,
             size_bytes: text.len() as u64,
             truncated: false,
+            body_layer_source: None,
         }
     }
 
@@ -1321,6 +1322,7 @@ mod tests {
             encoding: None,
             size_bytes: text.len() as u64,
             truncated: false,
+            body_layer_source: None,
         }
     }
 
@@ -1531,6 +1533,7 @@ mod tests {
             encoding: None,
             size_bytes: 20,
             truncated: true,
+            body_layer_source: None,
         };
         let error = extract_json_paths(
             &store,
@@ -1555,6 +1558,7 @@ mod tests {
             encoding: None,
             size_bytes: 24,
             truncated: false,
+            body_layer_source: None,
         };
         let error = extract_json_paths(
             &store,

@@ -8,8 +8,9 @@ use aiproxy_db::rules::{
 };
 use aiproxy_db::sessions::{SessionDetailRow, SessionSummaryRow};
 use aiproxy_db::workspaces::WorkspaceRow;
+use aiproxy_protobuf::BodyLayerSource;
 use aiproxy_proxy_core::{
-    BreakpointRule, BreakpointStage, CompiledScriptRule, DnsMappingRule, MapRule,
+    BodyCaptureState, BreakpointRule, BreakpointStage, CompiledScriptRule, DnsMappingRule, MapRule,
     ProxyBodyReference, ProxyHeaderEntry, ProxySessionDetail, ProxySessionSummary,
     ProxyTimingBreakdown, RewriteRule, RewriteRuleMatch, ScriptEntrypoints, ScriptRule,
     ScriptRuleLanguage, ScriptRuleSourceType, SessionFailure, ThrottleProfileData,
@@ -256,6 +257,11 @@ struct SerializedBodyReference {
     base64_text: Option<String>,
     mime_type: Option<String>,
     encoding: Option<String>,
+    /// Written by capture-store as snake_case `body_layer_source`; accept the
+    /// camelCase spelling too for older/forward-compatible JSON. Missing or
+    /// unknown values stay `None`, which the shared decoder treats as `unknown`.
+    #[serde(default, alias = "bodyLayerSource")]
+    body_layer_source: Option<BodyLayerSource>,
 }
 
 /// JSON shape written by `capture-store::proxy_detail_to_row` for timing:
@@ -298,6 +304,7 @@ fn body_ref_from_json(
         parsed.size_bytes as usize,
         parsed.truncated,
         file_path,
+        parsed.body_layer_source,
     )
     .map(Some)
     .ok_or_else(|| {
@@ -306,6 +313,33 @@ fn body_ref_from_json(
             "body reference has no file path and no decodable inline/base64 payload",
         )
     })
+}
+
+/// Parse the optional persisted capture-body state column. Old databases have
+/// no such column (NULL) and unrecognised values degrade to "unknown" instead
+/// of failing the whole detail read.
+fn parse_body_capture_state(
+    field: &str,
+    session_id: &str,
+    value: Option<&str>,
+) -> Option<BodyCaptureState> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match BodyCaptureState::parse(raw) {
+        Some(state) => Some(state),
+        None => {
+            tracing::warn!(
+                component = "desktop.converters",
+                event = "session_body_state_unknown",
+                field = %field,
+                session_id = %session_id,
+                "unrecognised persisted body capture state; treating as unknown"
+            );
+            None
+        }
+    }
 }
 
 /// Convert a stored detail row into the domain model.
@@ -347,6 +381,16 @@ pub(crate) fn detail_row_to_proxy(
         None => None,
     };
     let failure = summary.failure.clone();
+    let request_body_state = parse_body_capture_state(
+        "request_body_state",
+        &row.session_summary_id,
+        row.request_body_state.as_deref(),
+    );
+    let response_body_state = parse_body_capture_state(
+        "response_body_state",
+        &row.session_summary_id,
+        row.response_body_state.as_deref(),
+    );
 
     Ok(ProxySessionDetail {
         client_address: row.client_address.clone(),
@@ -363,6 +407,7 @@ pub(crate) fn detail_row_to_proxy(
             row.request_body_ref.as_deref(),
             body_store,
         )?,
+        request_body_state,
         request_headers: decode_json_field::<Vec<ProxyHeaderEntry>>(
             "request_headers",
             &row.request_headers,
@@ -372,6 +417,7 @@ pub(crate) fn detail_row_to_proxy(
             row.response_body_ref.as_deref(),
             body_store,
         )?,
+        response_body_state,
         response_headers: decode_json_field::<Vec<ProxyHeaderEntry>>(
             "response_headers",
             &row.response_headers,
@@ -484,4 +530,12 @@ pub(crate) fn estimate_session_detail_row_text_bytes(row: &SessionDetailRow) -> 
             .map_or(0, |value| value.len())
         + row.timing.as_ref().map_or(0, |value| value.len())
         + row.trailers.as_ref().map_or(0, |value| value.len())
+        + row
+            .request_body_state
+            .as_ref()
+            .map_or(0, |value| value.len())
+        + row
+            .response_body_state
+            .as_ref()
+            .map_or(0, |value| value.len())
 }

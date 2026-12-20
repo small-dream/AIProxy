@@ -3,10 +3,10 @@
 ## 1. 文档信息
 
 - 文档类型：技术方案与总体架构
-- 文档状态：`Current v4.1（读取 + 受控操作 + 复现闭环 + 代理内构造请求 + 自动化实验 + 仅句柄的计划应用与统一 Patch；v1 只读基线保留为历史背景）`
+- 文档状态：`Current v4.2（读取 + 受控操作 + 复现闭环 + 代理内构造请求 + 自动化实验 + Protobuf / gRPC 只读解码；v1 只读基线保留为历史背景）`
 
 > 历史说明：本文最初记录 v1 只读架构。v3.0 通过 ADR-007 引入受权限约束的本地 IPC 控制，v3.1 通过 ADR-008 引入受限诊断，v3.2 通过 ADR-009 引入直连重放、结构化失败原因与内存临时 Agent 规则，v3.3 通过 ADR-010 引入数据库权威自动化状态、统一运行时快照、资源级回滚与三级证据。当前工具契约、权限与错误码以 `docs/API_SPEC.md`、ADR-007、ADR-008、ADR-009 与 `docs/DECISIONS/ADR-010-automation-runtime-and-evidence.md` 为准；下文的“只读”“写操作后置”等描述仅保留为历史基线。
-> 实现说明：2026-10-18 已落地 schema 2.1、字段提取、批量字段读取、结构化比较与可配置脱敏；2026-10-29 已落地 schema 3.1、受控诊断工具与白名单日志读取；2026-10-30 已落地 schema 3.2、`wait_for_sessions`、cURL 导出、失败原因、请求重放、临时 Agent 规则，以及 Skill 3.3 的大 JSON 流式按需提取；2026-11-04 已落地 schema 3.3、8 个自动化工具、Rewrite + Map Local 实验闭环、资源级回滚，以及加入三态权限与限时授权语义的 Skill 3.5；2026-11-05 已将 `textQuery` 升级为 16 MiB 流式脱敏搜索并发布 Skill 3.6。实际模块、命令、客户端路径与验证结果见文末「实现状态」。
+> 实现说明：2026-12-20 已落地工具契约 4.2（Skill 4.5），additive 新增 `list_protobuf_descriptors`、`decode_session_protobuf`，并为 `get_session_body` / `get_session_fields` / `search_session_fields` / `compare_sessions` 增加可选 `decode: "protobuf"`；只读已确认绑定的已完成会话，默认脱敏投影，headless 不开放字段解码，旧库返回 `SCHEMA_INCOMPATIBLE`；详细契约以 `API_SPEC.md` 为准。2026-10-18 已落地 schema 2.1、字段提取、批量字段读取、结构化比较与可配置脱敏；2026-10-29 已落地 schema 3.1、受控诊断工具与白名单日志读取；2026-10-30 已落地 schema 3.2、`wait_for_sessions`、cURL 导出、失败原因、请求重放、临时 Agent 规则，以及 Skill 3.3 的大 JSON 流式按需提取；2026-11-04 已落地 schema 3.3、8 个自动化工具、Rewrite + Map Local 实验闭环、资源级回滚，以及加入三态权限与限时授权语义的 Skill 3.5；2026-11-05 已将 `textQuery` 升级为 16 MiB 流式脱敏搜索并发布 Skill 3.6。实际模块、命令、客户端路径与验证结果见文末「实现状态」。
 - 更新日期：`2026-11-04`
 - 适用范围：AIProxy Desktop、Rust 核心、`aiproxy-mcp` sidecar、Codex / Claude Code / Cursor / Google Antigravity / DeepSeek Harness 等 Agent 客户端
 - 关联事实源：
@@ -257,7 +257,7 @@ crates/mcp-server/
 - 每个工具提供 JSON Schema，`additionalProperties: false`。
 - 工具描述必须包含：什么时候使用、什么时候不要使用、返回什么、是否会截断。
 - 工具列表按领域稳定排序，避免 Agent 每次看到不同顺序。
-- `meta.schemaVersion` 使用工具契约版本；当前为 `4.1`。MCP 协议版本由 SDK 协商，不硬编码日期。
+- `meta.schemaVersion` 使用工具契约版本；当前为 `4.2`。MCP 协议版本由 SDK 协商，不硬编码日期。
 - MVP 只声明 tools；Resources 与 Prompts 在 Phase 2 评估，避免过早扩大协议面。
 - 工具列表按能力裁剪：缺少某个可选表时，不向 Agent 宣告依赖它的工具；直接调用未宣告工具返回 `SCHEMA_INCOMPATIBLE`。
 - 权限状态不改变工具 schema：权限关闭的工具仍然出现在工具列表中，调用时返回 `PERMISSION_DENIED`，便于 Agent 告诉用户开启哪个开关。
@@ -500,7 +500,7 @@ MCP `tools/call` 的结果映射：
   "ok": true,
   "data": {},
   "meta": {
-    "schemaVersion": "4.1",
+    "schemaVersion": "4.2",
     "dataFreshness": "persisted",
     "latestSessionAt": "2026-10-17T10:12:00Z",
     "captureStatus": "running",
@@ -524,7 +524,7 @@ MCP `tools/call` 的结果映射：
     "message": "Body reading is disabled. Enable readBodies in AIProxy Settings > Agent Access.",
     "retryable": false
   },
-  "meta": {"schemaVersion": "4.1", "tookMs": 2}
+  "meta": {"schemaVersion": "4.2", "tookMs": 2}
 }
 ```
 
@@ -613,7 +613,7 @@ Agent 规则只存在于桌面进程内存，应用重启即失效；它们不�
     ]
   },
   "meta": {
-    "schemaVersion": "4.1",
+    "schemaVersion": "4.2",
     "dataFreshness": "persisted",
     "truncated": false,
     "redacted": true,
@@ -674,7 +674,7 @@ Agent 规则只存在于桌面进程内存，应用重启即失效；它们不�
     "hash": { "algorithm": "sha256", "value": "…", "scope": "decodedBody" }
   },
   "meta": {
-    "schemaVersion": "4.1",
+    "schemaVersion": "4.2",
     "dataFreshness": "persisted",
     "redacted": true,
     "truncated": false,
@@ -947,8 +947,8 @@ Skill 不存放用户数据、API key 或抓包样本；示例只使用合成的
 ---
 name: aiproxy
 description: Analyze captured HTTP/WebSocket traffic and diagnose AIProxy failures through MCP. Use when the user mentions AIProxy, packet capture, proxy traffic, failing requests, latency regressions, header/body differences, Timing, WebSocket, AB experiment cohorts, setup/certificate/control-channel failures, or asks for evidence by sessionId. 当用户提到 AIProxy、抓包、网络请求、接口调试、Timing、WebSocket、AB 实验分组，或需要以 sessionId 为证据分析流量、排查 AIProxy 设置与连接故障时使用。
-version: 4.4
-mcpSchemaMin: 4.1
+version: 4.5
+mcpSchemaMin: 4.2
 ---
 
 # AIProxy traffic analysis

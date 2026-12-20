@@ -53,6 +53,12 @@ export const docsEntries: DocsEntry[] = [
     order: 2,
   },
   {
+    slug: "protobuf-grpc",
+    titleKey: "docsPage.entries.protobufGrpc",
+    group: "capture",
+    order: 3,
+  },
+  {
     slug: "rewrite-rules",
     titleKey: "docsPage.entries.rewriteRules",
     group: "rules",

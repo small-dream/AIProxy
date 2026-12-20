@@ -464,8 +464,10 @@ mod tests {
                     bytes.len(),
                     false,
                     false,
+                    None,
                 )
             }),
+            request_body_state: None,
             request_headers: vec![
                 ProxyHeaderEntry {
                     name: "Host".to_string(),
@@ -479,6 +481,7 @@ mod tests {
                 },
             ],
             response_body: None,
+            response_body_state: None,
             response_headers: Vec::new(),
             map_traces: Vec::new(),
             rewrite_traces: Vec::new(),

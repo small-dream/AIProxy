@@ -318,6 +318,52 @@ enum ProxyBodyStorage {
     FilePath(String),
 }
 
+/// Capture-level availability of one request or response body direction.
+///
+/// This is independent of the outer HTTP `Content-Encoding` provenance carried
+/// by [`ProxyBodyReference::body_layer_source`]: a body can be `present` while
+/// its encoding layer is `unknown` or `undecoded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BodyCaptureState {
+    /// The capture observed no body bytes for this direction.
+    Empty,
+    /// A body reference (inline, base64 or spilled file) is attached.
+    Present,
+    /// A body existed, but the captured terminal detail no longer carries its
+    /// reference (for example capture-budget degradation cleared it, or a
+    /// cancelled request's terminal skipped copying a known body).
+    Dropped,
+}
+
+impl BodyCaptureState {
+    /// Stable lowercase string used by the database state columns and JSON.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Present => "present",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    /// Parse the lowercase database/JSON representation. Unknown or empty
+    /// values return `None` so legacy/corrupt inputs are never guessed at.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "empty" => Some(Self::Empty),
+            "present" => Some(Self::Present),
+            "dropped" => Some(Self::Dropped),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for BodyCaptureState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyBodyReference {
     storage: ProxyBodyStorage,
@@ -326,6 +372,10 @@ pub struct ProxyBodyReference {
     pub size_bytes: usize,
     pub truncated: bool,
     render_as_text: bool,
+    /// Provenance of any outer HTTP `Content-Encoding` removal performed while
+    /// building this reference. `None` means "not recorded" (legacy rows and
+    /// manually built references), which readers must treat as `unknown`.
+    pub body_layer_source: Option<BodyLayerSource>,
 }
 
 impl ProxyBodyReference {
@@ -335,6 +385,7 @@ impl ProxyBodyReference {
         size_bytes: usize,
         truncated: bool,
         render_as_text: bool,
+        body_layer_source: Option<BodyLayerSource>,
     ) -> Self {
         Self {
             storage: ProxyBodyStorage::InMemory(Arc::<[u8]>::from(bytes)),
@@ -343,6 +394,7 @@ impl ProxyBodyReference {
             size_bytes,
             truncated,
             render_as_text,
+            body_layer_source,
         }
     }
 
@@ -353,6 +405,7 @@ impl ProxyBodyReference {
         size_bytes: usize,
         truncated: bool,
         render_as_text: bool,
+        body_layer_source: Option<BodyLayerSource>,
     ) -> Self {
         Self {
             storage: ProxyBodyStorage::FilePath(file_path),
@@ -361,9 +414,11 @@ impl ProxyBodyReference {
             size_bytes,
             truncated,
             render_as_text,
+            body_layer_source,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_serialized_fields(
         inline_text: Option<String>,
         base64_text: Option<String>,
@@ -372,6 +427,7 @@ impl ProxyBodyReference {
         size_bytes: usize,
         truncated: bool,
         file_path: Option<String>,
+        body_layer_source: Option<BodyLayerSource>,
     ) -> Option<Self> {
         if let Some(path) = file_path {
             return Some(Self::from_file_path(
@@ -381,6 +437,7 @@ impl ProxyBodyReference {
                 size_bytes,
                 truncated,
                 encoding.is_some(),
+                body_layer_source,
             ));
         }
 
@@ -396,6 +453,7 @@ impl ProxyBodyReference {
             size_bytes,
             truncated,
             encoding.is_some(),
+            body_layer_source,
         ))
     }
 
@@ -493,11 +551,15 @@ impl Serialize for ProxyBodyReference {
             + usize::from(self.mime_type.is_some())
             + usize::from(self.truncated)
             + usize::from(inline_text.is_some())
-            + usize::from(base64_text.is_some());
+            + usize::from(base64_text.is_some())
+            + usize::from(self.body_layer_source.is_some());
         let mut state = serializer.serialize_struct("ProxyBodyReference", field_count)?;
 
         if let Some(base64_text) = base64_text {
             state.serialize_field("base64Text", &base64_text)?;
+        }
+        if let Some(body_layer_source) = &self.body_layer_source {
+            state.serialize_field("bodyLayerSource", body_layer_source)?;
         }
         if let Some(encoding) = &self.encoding {
             state.serialize_field("encoding", encoding)?;
@@ -548,8 +610,10 @@ pub struct ProxySessionDetail {
     pub raw_request_head: Option<String>,
     pub raw_response_head: Option<String>,
     pub request_body: Option<ProxyBodyReference>,
+    pub request_body_state: Option<BodyCaptureState>,
     pub request_headers: Vec<ProxyHeaderEntry>,
     pub response_body: Option<ProxyBodyReference>,
+    pub response_body_state: Option<BodyCaptureState>,
     pub response_headers: Vec<ProxyHeaderEntry>,
     pub map_traces: Vec<MapTrace>,
     pub rewrite_traces: Vec<RewriteTrace>,
@@ -1102,8 +1166,10 @@ mod types_tests {
             raw_request_head: None,
             raw_response_head: None,
             request_body: None,
+            request_body_state: None,
             request_headers: Vec::new(),
             response_body: None,
+            response_body_state: None,
             response_headers: Vec::new(),
             map_traces: Vec::new(),
             rewrite_traces: vec![RewriteTrace {
@@ -1173,8 +1239,10 @@ mod types_tests {
             raw_request_head: None,
             raw_response_head: None,
             request_body: None,
+            request_body_state: None,
             request_headers: Vec::new(),
             response_body: None,
+            response_body_state: None,
             response_headers: Vec::new(),
             map_traces: vec![MapTrace {
                 duration_ms: 0,
@@ -1247,5 +1315,51 @@ mod types_tests {
             "estimate must count trailer, timing_source and trace string bytes; \
              counted heap bytes alone are {counted_heap_bytes}, estimate was {estimate}"
         );
+    }
+
+    #[test]
+    fn body_capture_state_uses_lowercase_wire_and_database_values() {
+        assert_eq!(
+            serde_json::to_value(BodyCaptureState::Empty).unwrap(),
+            "empty"
+        );
+        assert_eq!(
+            serde_json::to_value(BodyCaptureState::Present).unwrap(),
+            "present"
+        );
+        assert_eq!(
+            serde_json::to_value(BodyCaptureState::Dropped).unwrap(),
+            "dropped"
+        );
+        assert_eq!(BodyCaptureState::Empty.as_str(), "empty");
+        assert_eq!(BodyCaptureState::Present.as_str(), "present");
+        assert_eq!(BodyCaptureState::Dropped.as_str(), "dropped");
+        assert_eq!(BodyCaptureState::Dropped.to_string(), "dropped");
+        assert_eq!(
+            BodyCaptureState::parse(" dropped "),
+            Some(BodyCaptureState::Dropped)
+        );
+        assert_eq!(
+            BodyCaptureState::parse("PRESENT"),
+            Some(BodyCaptureState::Present)
+        );
+        assert_eq!(
+            BodyCaptureState::parse("empty"),
+            Some(BodyCaptureState::Empty)
+        );
+        // Legacy/unknown values are never guessed at.
+        assert_eq!(BodyCaptureState::parse(""), None);
+        assert_eq!(BodyCaptureState::parse("unknown"), None);
+
+        let body = ProxyBodyReference::from_decoded_bytes(
+            b"hello".to_vec(),
+            Some("text/plain".to_string()),
+            5,
+            false,
+            true,
+            Some(BodyLayerSource::Decoded),
+        );
+        let value = serde_json::to_value(&body).unwrap();
+        assert_eq!(value["bodyLayerSource"], "decoded");
     }
 }

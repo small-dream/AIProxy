@@ -8,14 +8,17 @@ import {
   DialogActions,
   DialogContent,
   DialogTitle,
+  FormControlLabel,
   Paper,
   Stack,
+  Switch,
   Typography,
 } from "@mui/material";
 import type { ExportScope, SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 
 import { useI18n } from "@/i18n";
+import { decodeSessionProtobuf } from "@/services/commands";
 import { exportHarSessions } from "../session-export.helpers";
 
 export type SessionExportDialogScope = ExportScope | "host";
@@ -50,6 +53,7 @@ export function SessionExportDialog({
     initialScope ?? (selectedSession ? "selected" : "filtered"),
   );
   const [isExporting, setIsExporting] = useState(false);
+  const [includeProtobufDecoded, setIncludeProtobufDecoded] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState<string>();
   const [errorMessage, setErrorMessage] = useState<string>();
 
@@ -68,6 +72,7 @@ export function SessionExportDialog({
     );
     setFeedbackMessage(undefined);
     setErrorMessage(undefined);
+    setIncludeProtobufDecoded(false);
   }, [hostScope, initialScope, open, selectedSession]);
 
   const scopeCount = useMemo(() => {
@@ -118,6 +123,8 @@ export function SessionExportDialog({
         selectedSessionDetail?.id === selectedSession.id
           ? { initialDetails: [selectedSessionDetail] }
           : {}),
+        includeProtobufDecoded,
+        ...(includeProtobufDecoded ? { decodeProtobuf: decodeSessionProtobuf } : {}),
       });
       setFeedbackMessage(t("sessionsExport.messages.exportedHar"));
       onClose();
@@ -198,6 +205,31 @@ export function SessionExportDialog({
               format: t("sessionsExport.formats.har"),
             })}
           </Alert>
+
+          <Stack spacing={1}>
+            <FormControlLabel
+              control={
+                <Switch
+                  size="small"
+                  checked={includeProtobufDecoded}
+                  onChange={(event) => setIncludeProtobufDecoded(event.target.checked)}
+                />
+              }
+              label={
+                <Typography variant="body2">
+                  {t("sessionsExport.includeProtobufDecoded")}
+                </Typography>
+              }
+            />
+            <Typography variant="body2" color="text.secondary">
+              {t("sessionsExport.includeProtobufDecodedDescription")}
+            </Typography>
+            {includeProtobufDecoded ? (
+              <Alert severity="warning" variant="outlined">
+                {t("sessionsExport.includeProtobufDecodedWarning")}
+              </Alert>
+            ) : null}
+          </Stack>
 
           {feedbackMessage ? (
             <Alert severity="success" variant="outlined">

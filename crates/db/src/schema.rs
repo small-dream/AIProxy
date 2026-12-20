@@ -177,6 +177,8 @@ CREATE TABLE IF NOT EXISTS session_details (
     h2_stream_id       INTEGER DEFAULT NULL,
     via_upstream_proxy INTEGER DEFAULT NULL,
     failure_message    TEXT DEFAULT NULL,
+    request_body_state TEXT DEFAULT NULL,
+    response_body_state TEXT DEFAULT NULL,
     FOREIGN KEY (session_summary_id) REFERENCES session_summaries(id) ON DELETE CASCADE
 );
 -- M7: every sibling child table of session_summaries has an index on its FK
@@ -185,6 +187,36 @@ CREATE TABLE IF NOT EXISTS session_details (
 -- cascade-delete path (DELETE ... WHERE session_summary_id IN (...)) both
 -- full-scanned it on large DBs.
 CREATE INDEX IF NOT EXISTS idx_session_details_session ON session_details(session_summary_id);
+
+-- Protobuf descriptor sets are global to the data directory and deduplicated
+-- by the SHA-256 of their raw FileDescriptorSet bytes. Session bindings store
+-- the confirmed type for one session direction and are cleaned up together
+-- with either parent (session or descriptor set).
+CREATE TABLE IF NOT EXISTS protobuf_descriptor_sets (
+    id               TEXT NOT NULL PRIMARY KEY,
+    name             TEXT NOT NULL,
+    file_name        TEXT NOT NULL,
+    sha256           TEXT NOT NULL UNIQUE,
+    size_bytes       INTEGER NOT NULL DEFAULT 0,
+    descriptor_bytes BLOB NOT NULL,
+    created_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS protobuf_session_bindings (
+    session_id        TEXT NOT NULL,
+    part              TEXT NOT NULL CHECK (part IN ('request', 'response')),
+    descriptor_set_id TEXT NOT NULL,
+    descriptor_sha256 TEXT NOT NULL,
+    message_type      TEXT NOT NULL,
+    service_name      TEXT,
+    method_name       TEXT,
+    confirmed_at      TEXT NOT NULL,
+    PRIMARY KEY (session_id, part),
+    FOREIGN KEY (session_id) REFERENCES session_summaries(id) ON DELETE CASCADE,
+    FOREIGN KEY (descriptor_set_id) REFERENCES protobuf_descriptor_sets(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_protobuf_session_bindings_descriptor
+    ON protobuf_session_bindings(descriptor_set_id);
 
 CREATE TABLE IF NOT EXISTS ws_messages (
     id              TEXT NOT NULL PRIMARY KEY,
@@ -561,6 +593,21 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
         conn,
         "session_details",
         "failure_message",
+        "TEXT DEFAULT NULL",
+    )?;
+    // Per-direction body capture state: empty / present / dropped. NULL means
+    // "not recorded" (pending records and rows written before this column
+    // existed), which callers must not confuse with a confirmed empty body.
+    migrate_add_column(
+        conn,
+        "session_details",
+        "request_body_state",
+        "TEXT DEFAULT NULL",
+    )?;
+    migrate_add_column(
+        conn,
+        "session_details",
+        "response_body_state",
         "TEXT DEFAULT NULL",
     )?;
     // Case markers gained optional metadata for batch regression pairing.
@@ -1067,6 +1114,8 @@ mod tests {
             "dns_mappings",
             "map_rules",
             "map_runs",
+            "protobuf_descriptor_sets",
+            "protobuf_session_bindings",
             "script_run_entries",
             "script_runs",
             "script_rules",

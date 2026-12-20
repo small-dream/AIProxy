@@ -7,6 +7,7 @@ members = [
   "crates/db",
   "crates/mcp-server",
   "crates/proxy-core",
+  "crates/protobuf",
   "crates/rule-engine",
   "crates/sys-util",
   "crates/tls-manager",

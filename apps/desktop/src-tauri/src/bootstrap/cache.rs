@@ -314,8 +314,10 @@ mod tests {
             raw_request_head: Some("GET / HTTP/1.1".to_string()),
             raw_response_head: Some("HTTP/1.1 200 OK".to_string()),
             request_body: None,
+            request_body_state: None,
             request_headers: Vec::new(),
             response_body,
+            response_body_state: None,
             response_headers: Vec::new(),
             map_traces: Vec::new(),
             rewrite_traces: Vec::new(),
@@ -355,6 +357,7 @@ mod tests {
                 11,
                 false,
                 true,
+                None,
             )),
         );
         cache.refresh_detail_if_cached(&summary.id, fresh);
@@ -376,6 +379,7 @@ mod tests {
                 2,
                 false,
                 true,
+                None,
             )),
         );
 

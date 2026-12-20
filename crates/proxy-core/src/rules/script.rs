@@ -22,10 +22,9 @@ fn script_headers_from_map(headers: &HeaderMap) -> Vec<ScriptHeader> {
 
 fn body_text_and_base64(
     body: &[u8],
-    content_type: Option<&HeaderValue>,
-    content_encoding: Option<&HeaderValue>,
+    headers: &HeaderMap,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    match build_body_reference(body, content_type, content_encoding, body.len(), false) {
+    match build_body_reference(body, headers, body.len(), false) {
         Some(reference) => (
             reference.inline_text(),
             reference.base64_text(),
@@ -40,11 +39,7 @@ fn build_script_request(
     stage: ScriptTraceStage,
     request: &ParsedProxyRequest,
 ) -> (ScriptSessionInfo, ScriptRequest) {
-    let (body_text, body_base64, mime_type) = body_text_and_base64(
-        &request.body,
-        request.headers.get(CONTENT_TYPE),
-        request.headers.get(CONTENT_ENCODING),
-    );
+    let (body_text, body_base64, mime_type) = body_text_and_base64(&request.body, &request.headers);
 
     (
         ScriptSessionInfo {
@@ -68,11 +63,8 @@ fn build_script_request(
 }
 
 fn build_script_response(response: &UpstreamResponse) -> ScriptResponse {
-    let (body_text, body_base64, mime_type) = body_text_and_base64(
-        &response.response_body,
-        response.response_headers.get(CONTENT_TYPE),
-        response.response_headers.get(CONTENT_ENCODING),
-    );
+    let (body_text, body_base64, mime_type) =
+        body_text_and_base64(&response.response_body, &response.response_headers);
 
     ScriptResponse {
         body_base64,

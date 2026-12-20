@@ -26,6 +26,7 @@ import {
   onSessionsRemoved,
   onSessionsRestored,
 } from "@/services/events";
+import { useSessionCompletionSync } from "@/hooks/protobuf/use-session-completion";
 
 const FLUSH_INTERVAL_MS = 100;
 
@@ -59,6 +60,7 @@ export function rememberRemovedSessionIds(tombstones: Set<string>, newIds: Itera
 
 export function useSessionEvents() {
   const queryClient = useQueryClient();
+  useSessionCompletionSync();
 
   useEffect(() => {
     let cancelled = false;

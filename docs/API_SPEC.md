@@ -4,11 +4,12 @@
 
 - 产品代号：`AIProxy`
 - 文档类型：接口规范文档
-- 当前阶段：`P3 / 持续改进完成后的契约同步`
-- 文档状态：`Living Spec v1.4`
+- 当前阶段：`P3 / 持续改进完成后的契约同步（Protobuf / gRPC 解码已同步）`
+- 文档状态：`Living Spec v1.5`
 - 关联文档：
   - `docs/PRD.md`
   - `docs/ARCHITECTURE.md`
+  - `docs/PROTOBUF_GRPC_DECODE_PLAN.md`（Protobuf / gRPC 解码的范围、可信字段证据与验收基线）
 
 ## 2. 设计原则
 
@@ -85,6 +86,7 @@ type AppError = {
 - `RULE_CONFLICT`
 - `EXPORT_FAILED`
 - `INTERNAL_ERROR`
+- Protobuf / gRPC：`PROTOBUF_DESCRIPTOR_INVALID`、`PROTOBUF_DESCRIPTOR_TOO_LARGE`、`PROTOBUF_DESCRIPTOR_NOT_FOUND`、`PROTOBUF_MISSING_DESCRIPTOR`、`PROTOBUF_MISSING_TYPE`、`PROTOBUF_TYPE_AMBIGUOUS`、`PROTOBUF_TYPE_UNCONFIRMED`、`PROTOBUF_METHOD_INVALID`、`PROTOBUF_NOT_APPLICABLE`、`PROTOBUF_DECODE_LIMIT`、`PROTOBUF_UNSUPPORTED_ENCODING`、`PROTOBUF_DECOMPRESS_LIMIT`、`PROTOBUF_DECODE_FAILED`、`PROTOBUF_INVALID_FRAME`、`PROTOBUF_TRUNCATED_FRAME`、`BODY_TOO_LARGE`、`HTTP_LAYER_UNRESOLVED`、`SESSION_NOT_COMPLETED`、`SESSION_NOT_FOUND`、`INVALID_COMBINATION`、`CURSOR_STALE`（完整含义见 6.15 与 MCP 契约）
 
 ## 4.3 时间与 ID 规范
 
@@ -236,6 +238,13 @@ type BodyReference = {
   textDeferred?: boolean;
   truncated?: boolean;
   sizeBytes: number;
+  // 外层 HTTP Content-Encoding 处理来源（可核验但不改现有正文）：
+  // - "decoded"：捕获路径证明完整移除了声明的编码链（单条不含逗号的非 identity 头且解码成功）
+  // - "identity"：无外层非 identity 编码
+  // - "undecoded"：外层解码失败并保留原始字节
+  // - "unknown"：旧数据，或无法证明完整链（多条 Content-Encoding 头、逗号合并链、不可读头等）
+  // 缺省等同 "unknown"；保护规则见 5.13 与 6.15。
+  bodyLayerSource?: "decoded" | "identity" | "undecoded" | "unknown";
 };
 
 type TimingBreakdown = {
@@ -323,6 +332,12 @@ type SessionDetailContentPatch = {
 //   with `isPseudo: true` in the HeaderEntry.
 // - HTTP/2 responses may include `trailers` (returned in SessionDetail).
 ```
+
+Protobuf / gRPC 相关补充约定：
+
+- `BodyReference.bodyLayerSource` 由捕获层写入、随 body 引用 JSON 持久化（存储 JSON 键为 `body_layer_source`，Rust `ProxyBodyReference` 序列化为 camelCase `bodyLayerSource`）；旧行缺省时不报错，按 `unknown` 处理。`build_body_reference` / `decode_body_bytes` 的正文结果保持不变。
+- 数据库 `session_details` 另存可空 `request_body_state` / `response_body_state`（`empty` / `present` / `dropped`），Rust `ProxySessionDetail` 对应 `request_body_state` / `response_body_state: Option<BodyCaptureState>`（serde lowercase）。这两个字段是解码链路的持久化元数据，不加入前端 `SessionDetail` 载荷；旧库缺列读取为 `NULL`。`capture_budget::degrade_terminal_detail` 清空正文引用时按方向记录 `dropped`。
+- `SessionSummary` / `SessionDetail` 的 `failure` 等既有字段语义不变；完成判定只认 `session_completions`（见 5.13 `SessionCompletionRecord`），`SessionSummary.finishedAt` 非空不代表完成。
 
 ## 5.5 Rule Models — `BreakpointRule 已实现`
 
@@ -666,6 +681,214 @@ type EncryptedTunnelSummary = {
 - `connectMs` 只对成功拨号的连接出现；拨号失败的连接缺省，Overview 的平均连接时间也只统计有测量值的连接。
 - `lastActivityAt` 是最后一次成功建立上游连接或成功转发字节的时间；空闲超时、转发结束或停止代理只更新 `finishedAt`，不得把“结束采集”当作隧道活动。
 - 新记录不进入普通请求计数、Insights、HAR 导出或 MCP 会话检索；记录仅在本应用运行期间保留，清空会话时同步清除，退出应用后丢弃。
+
+## 5.13 Protobuf / gRPC 共享类型 — `已实现`
+
+权威 TypeScript 定义与运行时 guard / parser 位于 `packages/shared-types/src/protobuf.ts`（`index.ts` 重导出），Rust 侧由 `aiproxy-protobuf` 与桌面 / MCP 命令序列化结果对应（camelCase）。完整语义见 `docs/PROTOBUF_GRPC_DECODE_PLAN.md`。
+
+```ts
+type BodyLayerSource = "decoded" | "identity" | "undecoded" | "unknown";
+type ProtobufPart = "request" | "response";
+type ProjectionMode = "metadata" | "redacted-text" | "raw";
+type TypeResolution =
+  | "confirmed"        // 与已提交绑定精确匹配且描述符 SHA-256 一致
+  | "candidate"        // 未确认候选预览（仅桌面 allowUnconfirmedPreview）
+  | "ambiguous"        // 多个描述符集/方法命中
+  | "missingDescriptor"
+  | "missingType"
+  | "unsupported"
+  | "unconfirmedType"; // MCP 未确认结果 / 错误 details.resolution
+
+type ProtobufMethodSummary = {
+  service: string;
+  method: string;
+  path: string;                // "/package.Service/Method"
+  inputType: string;
+  outputType: string;
+  clientStreaming: boolean;
+  serverStreaming: boolean;
+};
+
+type ProtobufDescriptorSetSummary = {
+  id: string;
+  name: string;                // 导入文件名 stem；无 stem 回退原文件名
+  fileName: string;            // 原始文件名
+  sha256: string;              // 64 位小写十六进制内容摘要
+  sizeBytes: number;           // 原始字节数，≤ 4 MiB
+  createdAt: string;           // RFC 3339
+  fileCount: number;
+  messageCount: number;
+  serviceCount: number;
+  packageNames: string[];
+  fileNames: string[];
+  methods: ProtobufMethodSummary[];
+};
+
+type ProtobufMessageTypes = { descriptorSetId: string; messageTypes: string[] }; // 最多 5000 条
+
+type ProtobufSessionBinding = {
+  sessionId: string;
+  part: ProtobufPart;
+  descriptorSetId: string;
+  descriptorSha256: string;    // 确认当时记录的摘要
+  messageType: string;         // 完整消息全名
+  serviceName?: string;
+  methodName?: string;
+  confirmedAt: string;         // RFC 3339
+  bindingVersion: string;      // 由 confirmedAt + descriptorSha256 派生的稳定 64 位十六进制版本
+};
+
+type ProtobufSelection = {
+  descriptorSetId?: string;
+  sha256?: string;
+  messageType?: string;
+  service?: string;
+  method?: string;
+  source?: string;
+};
+
+type ProtobufError = { code: string; message: string; offset?: number };
+
+type ProtobufFrame = {
+  index: number;               // 恒等于 frames[] 数组下标与协议帧 index
+  kind: "data" | "trailer";
+  offset: number;              // 依 framing.offsetBasis 解释
+  length: number;              // 该帧长度
+  compressed: boolean;
+  decoded: unknown | null;     // trailer 帧 / 失败帧为 null
+  error?: ProtobufError;       // 帧级失败原因
+};
+
+type StatusState = "ok" | "error" | "absent" | "invalid";
+type GrpcStatus = {
+  state: StatusState;
+  code?: number;
+  name?: string;
+  message?: string;            // grpc-message 百分号解码后的文本（默认经脱敏投影）
+  rawMessage?: string;         // 仅显式 raw 保留原始编码文本
+  detailsBin?: string;         // 仅显式 raw 恢复；默认省略
+  detailsPresent?: boolean;    // 默认视图只给存在性 / 长度
+  detailsLength?: number;
+  source?: string;
+  reason?: string;
+};
+
+type BodyAvailability = "present" | "provablyEmpty" | "bodyUnavailable";
+type ProtobufBodyCoverageReasons = {
+  captureTruncated?: boolean;      // 抓包正文按 20 MB 上限截断
+  decodeLimit?: boolean;           // wire 复杂度 / 解码 / 解压 / 帧数限额
+  outputTruncated?: boolean;       // 输出预算早停（MCP 响应预算等）
+  httpLayerUnresolved?: boolean;   // 外层编码来源无法证实
+  decodeErrorFrames?: boolean;     // 存在失败帧
+  unknownFields?: boolean;         // 当前 descriptor 未定义的不透明字段（schema 漂移）
+  bodyUnavailable?: boolean;       // 正文不可用
+};
+type ProtobufBodyCoverage = {
+  complete: boolean;               // 仅描述正文解码覆盖，不要求存在终止状态
+  decodedDataFrameIndexes: number[];
+  reasons: ProtobufBodyCoverageReasons;
+};
+type TerminationTrust = "valid" | "absent" | "invalid" | "conflicting";
+type ProtobufTermination =
+  | { applicability: "notApplicable" }  // 请求与裸 Protobuf；没有 trust 字段
+  | {
+      applicability: "responseRpc";
+      trust: TerminationTrust;
+      source?: string;
+      code?: number;
+      reason?: string;
+    };
+
+type ProtobufRedactionRecord = { path: string; rule: string; action: string };
+type OmittedField = { path: string; reason: string; count: number };
+
+type ProtobufFramingInfo = {
+  kind: "grpc" | "grpcWebBinary" | "grpcWebText" | "rawProtobuf";
+  offsetBasis: "body" | "decoded"; // gRPC-Web 文本为 decoded（Base64 解码后的字节层）
+  encodingLayer: string;
+  bodyLayerSource: BodyLayerSource;
+  originalBodySizeBytes: number;
+  decodedTransportSizeBytes: number;
+};
+
+type ProtobufDecodeResult = {
+  resolution: TypeResolution;
+  selection?: ProtobufSelection;
+  frames: ProtobufFrame[];
+  status: GrpcStatus;
+  bodyAvailability: BodyAvailability;
+  bodyAvailabilityReason?: string; // 如 captureBodyDropped / bodyReadFailed / captureStateUnknown
+  bodyCoverage: ProtobufBodyCoverage;
+  termination: ProtobufTermination;
+  partial: boolean;                // bodyAvailability=bodyUnavailable 或 bodyCoverage.complete=false
+  framing?: ProtobufFramingInfo;
+  redactions?: ProtobufRedactionRecord[];
+  omittedFields?: OmittedField[];
+};
+
+type DecodeSessionProtobufInput = {
+  sessionId: string;
+  part: ProtobufPart;
+  descriptorSetId?: string;
+  messageType?: string;
+  allowUnconfirmedPreview?: boolean; // 仅桌面候选预览；MCP 不提供
+};
+type ConfirmProtobufSessionBindingInput = {
+  sessionId: string;
+  part: ProtobufPart;
+  descriptorSetId: string;
+  messageType: string;
+  serviceName?: string;
+  methodName?: string;
+};
+type ImportProtobufDescriptorSetResult = {
+  descriptorSet: ProtobufDescriptorSetSummary;
+  duplicate: boolean;               // 内容 SHA-256 已存在，返回已有记录
+};
+
+// Compare / AI：正文完整覆盖与可见字段相等分开表达
+type ProtobufSchemaComparison = {
+  sameSchema: boolean;
+  sameMessageType: boolean;
+  sameDescriptorSet: boolean;
+  sameDescriptorSha256: boolean;
+  sameRpcMethod: boolean;
+  differences: string[];
+};
+type ProtobufComparison = {
+  visibleFieldsEqual: boolean;      // 默认投影下“可见字段无差异”
+  coverageComplete: boolean;
+  partial: boolean;
+  omittedFields: OmittedField[];
+  schemaComparison: ProtobufSchemaComparison;
+  uncomparedFrameIndexes?: number[];
+};
+type ProtobufCompareCoverage = {
+  complete: boolean;
+  leftComplete: boolean;
+  rightComplete: boolean;
+  partial: boolean;
+  reasons: string[];
+  uncomparedFrameIndexes: number[];
+};
+type ProtobufCompareComparison = {
+  visibleFieldsEqual: boolean;
+  omittedFields: OmittedField[];
+  partial: boolean;
+};
+
+// 完成信号只来自已提交的 session_completions
+type SessionCompletionRecord = { sessionId: string; sequence: number };
+```
+
+语义约束：
+
+- **结构稳定**：`frames[]` 按协议帧顺序逐帧占位（DATA 与 TRAILER 都在数组内），`index` 恒等于数组下标；trailer 帧 `decoded: null`；失败帧保留 `error` 不丢帧、不移动后续索引。单帧、多帧与裸 Protobuf 使用同一结构。
+- **三组独立信号**：`bodyAvailability` 只表达正文引用 / 捕获状态（`present` = 引用可读；`provablyEmpty` = 证实未发送正文，仅此时可视为零帧完整；`bodyUnavailable` = 不可读、被预算丢弃或缺少引用且无法证实为空）；`bodyCoverage` 只表达可证实正文的解码覆盖；`termination` 只表达响应终止证据可信度。请求与裸 Protobuf 的 `termination` 为 `notApplicable`，不因此置 `partial`；响应正文完整但缺状态时 `bodyCoverage.complete=true` 且 `termination.trust="absent"`，不得判成功；`bodyUnavailable` 时 `partial=true`，不得宣称为零帧完整。
+- **覆盖原因**：`partial=true` 当且仅当 `bodyAvailability === "bodyUnavailable"` 或 `bodyCoverage.complete === false`。任一原因（含 `outputTruncated`）使 `complete=false`；完整结果要求 `complete=true` 且无原因。
+- **脱敏输出约束**：默认 `redacted-text` 在投影后才进行 diff / JSONPath / 搜索匹配 / 脱敏记录：`bytes` 与 `google.protobuf.Any` 仅保留类型与长度标记（如 `{"$type":"bytes","length":32,"omitted":true}`），map 等动态键替换为不回显的稳定占位（如 `<key#1>`），字符串字段与状态文本经 `Redactor` 脱敏并写入 `redactions[]`；`grpc-status-details-bin` 仅暴露存在性与长度；Hex 预览不属于任何 MCP / AI / 导出结构。`metadata` 模式不含解码值、状态消息文本、`detailsBin` 或不透明二进制。`raw` 模式（需 `readRawBodies`）恢复真实值、`bytes` 标准 Base64 与真实 map 键，仍受预算与限额约束。
+- **数值与枚举**：解码 JSON 使用 proto 的 `json_name`（默认 lowerCamelCase）；64 位整数以十进制字符串输出；枚举输出名称，未知数值保留数字；`proto3` 未出现在 wire 上的默认值字段不补出。
+- **Schema 差异**：`schemaComparison` 独立于投影后的 JSON 相等性；两侧描述符 SHA-256、消息类型、描述符集或 RPC 方法不同须显式呈现，不得暗示业务含义相等。
 
 ## 6. Command Specification
 
@@ -2503,7 +2726,7 @@ type GetUpdateProxyOutput = string | null; // 例如 "http://127.0.0.1:7897"；n
 - 代理 URL 含凭据时，日志只记录脱敏后的值。
 - 探测失败（注册表 / `scutil` / 环境变量不可读）返回 `null`，不得阻塞或报错中断更新流程。
 
-## 6.14 Agent Access / MCP Commands — `已实现（读取 + 受控操作 + 限时授权 + 受控诊断 + 代理内发送 + 自动化实验，工具契约 4.1）`
+## 6.14 Agent Access / MCP Commands — `已实现（读取 + 受控操作 + 限时授权 + 受控诊断 + 代理内发送 + 自动化实验 + Protobuf 只读解码，工具契约 4.2）`
 
 Agent Access 让 Codex、Claude Code、Cursor、Google Antigravity、DeepSeek Harness 等本地 Agent 通过 `aiproxy-mcp` stdio sidecar 读取已持久化流量，并按权限分组执行桌面控制。配置和审计文件位于 `aiproxy_db::connection::resolve_db_dir()`：
 
@@ -2763,7 +2986,7 @@ type AgentAccessTestResult = {
 
 说明：
 
-- 先运行 `aiproxy-mcp --doctor`，检查 sidecar、配置是否启用、数据库可读性与列级 schema。
+- 先运行 `aiproxy-mcp --doctor`，检查 sidecar、配置是否启用、数据库可读性与列级 schema。`data.capabilities` 由 `SchemaCapabilities` 序列化而来，新增 `protobufDescriptors`（会话完成表与 Protobuf 描述符 / 绑定表能力分别探测，缺失只报告 `false`，不导致探针崩溃）。
 - `agentAccessEnabled=true` 时再由桌面端执行一次真实 MCP stdio 会话：`initialize` → `tools/list` → `search_sessions(limit=1)`，确认 Agent 使用的同一条链路可用。
 - `bodyAccess` 为 warning 表示 Body 读取关闭，Agent 无法分析响应体。
 - `controlChannel` 先检查描述文件与协议版本，再通过真实 `getStatus` 控制请求探活并确认 `controlAvailable=true`；描述文件存在但端点失效或版本不匹配时分别返回 warning/error。`controlPermissions` 汇总当前启用的控制权限分组，全关时为 warning，不代表错误。
@@ -2789,6 +3012,11 @@ type DoctorResult = {
       webSocketMessages: boolean;
       ruleTraces: boolean;
       workspaces: boolean;
+      sessionCompletions: boolean;
+      testTimelines: boolean;
+      // Rust SchemaCapabilities.protobuf_descriptors；旧库（未迁移出描述符/绑定表）为 false。
+      // 为 false 时不崩溃；依赖 Protobuf 的工具返回 SCHEMA_INCOMPATIBLE。
+      protobufDescriptors: boolean;
     } | null;
     permissions: {
       readSessions: boolean;
@@ -3001,15 +3229,17 @@ type AgentAuditLog = {
 | `ca init` | 生成或复用专用根证书，输出 `certPath`，不修改系统信任。 |
 | `run [--port 8888] [--intercept-host HOST]...` | 仅绑定 `127.0.0.1`，端口 0 由 OS 分配。默认 CONNECT 透传；仅解密明确列出的主机，内置排除优先，校验上游证书。就绪输出 `{"event":"ready","proxyUrl":"http://127.0.0.1:8888","dataDir":"/absolute/path"}`。Ctrl+C、Unix SIGTERM 或 Windows Ctrl+Break 停止监听并限时排空写入。 |
 
-`aiproxy-mcp --data-dir <同一目录>` 在独立模式下仅接受该目录内的权限配置。`tools/list` 与 `tools/call` 使用同一清单：`get_app_status`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`compare_sessions`、`get_insights`。未授权返回 `AGENT_ACCESS_DISABLED`，清单外工具返回 `FEATURE_NOT_AVAILABLE`。始终禁止原文权限、临时授权和控制写入，沿用 4.1 的输出预算、脱敏与元数据审计。
+`aiproxy-mcp --data-dir <同一目录>` 在独立模式下仅接受该目录内的权限配置。`tools/list` 与 `tools/call` 使用同一清单：`get_app_status`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`compare_sessions`、`get_insights`。未授权返回 `AGENT_ACCESS_DISABLED`，清单外工具返回 `FEATURE_NOT_AVAILABLE`。始终禁止原文权限、临时授权和控制写入，沿用 4.2 的输出预算、脱敏与元数据审计。
+
+**headless 与 Protobuf**：`list_protobuf_descriptors`、`decode_session_protobuf` 不加入 headless 清单；`get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 在 headless 模式下带 `decode: "protobuf"` 时，在读取正文、申请临时授权、解析会话或检查权限之前直接返回 `FEATURE_NOT_AVAILABLE`。不带 `decode`（或 `decode` 不是 `"protobuf"`）时保持原行为。首版没有独立目录描述符供给方式，因此不开放 headless 字段解码。
 
 独立模式 `get_app_status.data`：`runtimeKind: "headless"`、`appRunning: false`（无桌面）、`controlAvailable: false`，`capture` 含 `status`、`updatedAt` 和 `proxyUrl`（停止或过期时为 null）。每 30 秒更新心跳；正常停止为 `stopped`，缺失、无效或超过 120 秒的心跳为 `unknown`，历史会话仍可查询。下文关于自动拉起、审批和控制的约定只适用于桌面模式。
 
 ### MCP stdio tool contract
 
-`aiproxy-mcp` 当前工具契约版本为 `4.1`。下列分组对应[桌面模式工具注册](../crates/mcp-server/src/server.rs)，独立模式仅开放[只读子集](#独立抓包-cli-与-mcp-只读契约)。
+`aiproxy-mcp` 当前工具契约版本为 `4.2`。下列分组对应[桌面模式工具注册](../crates/mcp-server/src/server.rs)，独立模式仅开放[只读子集](#独立抓包-cli-与-mcp-只读契约)。
 
-- 11 个读取工具：`list_workspaces`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`get_insights`、`compare_sessions`、`export_session_as_curl`。
+- 13 个读取工具：`list_workspaces`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`get_insights`、`compare_sessions`、`export_session_as_curl`、`list_protobuf_descriptors`、`decode_session_protobuf`。后两个仅桌面模式注册，不进入 `HEADLESS_TOOLS`；详见下文「Protobuf / gRPC MCP 工具与 `decode: "protobuf"`」。
 - 2 个只读诊断工具：`get_app_status`、`diagnose_ai_proxy_issue`。
 - 1 个受 `manageRules` 保护的 legacy 临时规则只读工具：`list_agent_rules`。
 - 13 个受权限保护的控制工具：`configure_workspace`、`start_capture`、`stop_capture`、`set_system_proxy`、`generate_certificate`、`open_certificate_installer`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`replay_session`、`send_request`、`create_agent_rule`、`remove_agent_rules`。
@@ -3017,7 +3247,7 @@ type AgentAuditLog = {
 - 3 个弱网工具：`get_throttle_status`、`set_throttle_profile`、`set_throttle_endpoint`。
 - [测试时间线](#测试时间线mcp)的读取工具为 `list_test_timelines`、`list_test_case_markers`、`list_test_case_requests`，写入工具为 `create_test_timeline`、`mark_test_case`、`finish_test_timeline`。
 
-`v4.0` 是同步升级的破坏性工具合约：`apply_automation_plan` 只接受 `{planId}`，`create_session_patch` 同时承担单字段与多字段改写，`extend_session_patch` 与 `wait_for_session_patch` 取代旧续期 / 等待工具，退役的三个旧工具名不再注册。`get_session_body` 的 `findKeys` / `part="both"` 与 `compare_sessions.ignoreHeaders` 保持 v3.4 形态。`v4.1` 是 additive 升级，只新增 `send_request`，不改变既有工具参数与结果。
+`v4.0` 是同步升级的破坏性工具合约：`apply_automation_plan` 只接受 `{planId}`，`create_session_patch` 同时承担单字段与多字段改写，`extend_session_patch` 与 `wait_for_session_patch` 取代旧续期 / 等待工具，退役的三个旧工具名不再注册。`get_session_body` 的 `findKeys` / `part="both"` 与 `compare_sessions.ignoreHeaders` 保持 v3.4 形态。`v4.1` 是 additive 升级，只新增 `send_request`，不改变既有工具参数与结果。`v4.2` 是 additive 升级：新增只读工具 `list_protobuf_descriptors`、`decode_session_protobuf`，并给 `get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 增加可选 `decode: "protobuf"`（以及仅在 Protobuf 解码时生效的 `redactionMode`）；省略新参数时旧工具的参数与结果不变。Schema 版本常量 `MCP_TOOL_SCHEMA_VERSION = "4.2"`，所有 `meta.schemaVersion` 为 `"4.2"`；随包 Skill 版本为 `4.5`、`mcpSchemaMin: 4.2`（`AGENT_SKILL_VERSION` 同步），旧 sidecar 无法识别 4.2 工具时由客户端报告并按升级提示处理。
 
 所有工具都声明 `title`、`description` 与 MCP annotations。读取工具为只读；配置、抓包、系统代理、证书和自动化写入关闭 `openWorldHint`；`generate_certificate`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`remove_agent_rules`、`rollback_automation_change` 与 `clear_agent_automation` 标记为破坏性；`replay_session` 与 `send_request` 标记为 `openWorldHint=true` 且非幂等，客户端应据此提示用户确认。`apply_automation_plan` 为幂等写操作，`verify_automation_change` 为非幂等写操作（代理模式会发起真实受控请求），但它不是破坏性操作。
 
@@ -3041,7 +3271,7 @@ type AgentAuditLog = {
 
 接口 URL 为不含凭证、通配符、查询参数和片段的绝对 HTTP(S) URL，按原始请求的协议、主机、端口、路径和可选方法匹配。路径精确匹配，查询参数不参与。指定方法的规则优先于同接口的全方法规则。接口规则优先于全局预设和桌面端的普通弱网规则，且在全局关闭时仍可独立生效。延迟范围为 0–2000 毫秒，带宽为非负整数 kbps（`0` 不限速），丢包率范围为 0–100%。延迟与丢包按请求和响应阶段应用。接口规则最多同时生效 20 条，TTL 为 1–3600 秒，默认 900 秒，退出时清除。同一目标再次启用会更新配置并重置有效期。会话证据使用 `get_session` 的 `timing`、`ruleTraces.throttle`。
 
-所有工具成功时返回 `{ok:true,data,meta}`，业务失败时返回 `{ok:false,error,meta}`。`error` 包含 `code`、`message`、`retryable` 和可选的 `details`。两者的 `meta` 均包含 `schemaVersion="4.1"` 和非负耗时 `tookMs`。已注册工具的参数不符合 Schema 时返回工具错误 `INVALID_ARGUMENT`；未知工具名返回 JSON-RPC 错误。成功响应的 `meta` 包含 `schemaVersion`、`dataFreshness`、`latestSessionAt`、`captureStatus`、`captureUpdatedAt`、`truncated`、`redacted`、`nextCursor`、`tookMs`、`readAt`、`auditDegraded`；会话是全局的，不再返回恒为 `null` 的 `workspaceId`。稳定排序：
+所有工具成功时返回 `{ok:true,data,meta}`，业务失败时返回 `{ok:false,error,meta}`。`error` 包含 `code`、`message`、`retryable` 和可选的 `details`。两者的 `meta` 均包含 `schemaVersion="4.2"` 和非负耗时 `tookMs`。已注册工具的参数不符合 Schema 时返回工具错误 `INVALID_ARGUMENT`；未知工具名返回 JSON-RPC 错误。成功响应的 `meta` 包含 `schemaVersion`、`dataFreshness`、`latestSessionAt`、`captureStatus`、`captureUpdatedAt`、`truncated`、`redacted`、`nextCursor`、`tookMs`、`readAt`、`auditDegraded`；会话是全局的，不再返回恒为 `null` 的 `workspaceId`。稳定排序：
 
 - `latestSessionAt`：最新持久化会话的 `startedAt`，无会话时为 `null`；Agent 应据此说明数据截止时间。
 - `captureStatus`：`running` | `stopped` | `unknown`。来自 `agent-status.json` 心跳；文件缺失、解析失败或超过 120 秒未刷新时为 `unknown`，不得据此声称正在实时抓包。
@@ -3168,7 +3398,7 @@ Body 与字段提取：
 
 - **权限矩阵（O-1）**：所有正文/字段读取模式（`get_session_body` 的 `metadata`/`redacted-text`/`base64`/`raw`/`findKeys`/`jsonPaths`/`textQuery`/表单、`part="both"`，以及 `get_session_fields`）统一要求 `readSessions` + `readBodies`；读取 raw/base64 另要求 `readRawBodies`（并保留既有临时授权 Ask 流程）。`get_websocket_messages` 仍只要求 `readWebSocket`，不额外要求 `readSessions`/`readBodies`。
 - `get_session_fields` 必须提供单侧 `part`（`request` | `response`）；`get_session_body` 额外接受 `part="both"`。缺少 `part` 时 MCP 客户端会收到参数反序列化错误。
-- `get_session_body` 支持 `metadata`、`redacted-text`、`base64`、`raw`；`jsonPaths` 支持 `$`、点号 key、方括号 key、数组索引和 `*` 通配符，不支持过滤表达式、递归下降或脚本。
+- `get_session_body` 支持 `metadata`、`redacted-text`、`base64`、`raw`；`jsonPaths` 支持 `$`、点号 key、方括号 key、数组索引和 `*` 通配符，不支持过滤表达式、递归下降或脚本。可选 `decode: "protobuf"` 将视图切换为规范化解码结构（兼容矩阵与字段见下文「Protobuf / gRPC 解码」）。
 - `get_session_body` 的 `findKeys`（1-5 个大小写精确键名）在单侧 JSON 中定位所有可见同名字段，返回 `data.matches[]`（`jsonPath`、`valueType`，必要时 `value`），最多 20 项，超出置 `resultLimit=true`；敏感字段与敏感子树不参与发现，规则与 `search_session_fields` 一致。单 Body 扫描上限 `64 MiB`。
 - `part="both"` 只接受 `requestJsonPaths` 与 `responseJsonPaths`（各 1-20 条），一次返回 `data.request` / `data.response` 的字段与完整性；单侧为空、非 JSON 或超限时该项返回结构化 `error`，另一侧照常返回。每侧扫描上限 `64 MiB`，根路径 `$` 仍为 `8 MiB`，两侧共享单次响应预算。
 - `findKeys`、`part="both"` 与 `jsonPaths`、`textQuery`、分页（`offset` / `maxBytes`）、表单参数、`raw` / `base64` / `metadata` 互斥，混用时返回 `INVALID_ARGUMENT`；`findKeys` 与 `jsonPaths` 也互斥。
@@ -3195,7 +3425,7 @@ Body 与字段提取：
 
 - `get_insights` 支持 `since`（相对时长，例如 `2h`）或 `startedAfter` / `startedBefore`；两者互斥。另支持 `pathContains`、`queryParams` 和 `groupBy=host|path|queryParam`；`queryParam` 需提供 `groupQueryParam`。每组返回 `key`、`requestCount`、`errorCount`、`errorRate`、`avgDurationMs`、`p50DurationMs`、`p95DurationMs`、`totalBytes`。
 - `compare_sessions` 支持 `jsonPaths` 与 `diffMode=auto|json|text`。`diffMode=json` 对非 JSON 返回 `BODY_NOT_JSON`；任一侧 Body 扫描超过 8 MiB 返回 `BODY_TOO_LARGE`，不比较不完整内容。比较路径仍沿用 8 MiB 完整解析上限，错误提示不得建议改用 `jsonPaths` 绕过该上限。
-- `compare_sessions` 可选 `ignoreHeaders`（最多 30 项，大小写不敏感的完整 Header 名称）只过滤请求/响应 Header 差异；未传或传 `[]` 时保持原结果（包含 `ETag`、`Content-Length`、`Date` 与追踪头）。Body 比较仍由 `includeBody` / `bodyPart` / `jsonPaths` / `diffMode` 控制。
+- `compare_sessions` 可选 `ignoreHeaders`（最多 30 项，大小写不敏感的完整 Header 名称）只过滤请求/响应 Header 差异；未传或传 `[]` 时保持原结果（包含 `ETag`、`Content-Length`、`Date` 与追踪头）。Body 比较仍由 `includeBody` / `bodyPart` / `jsonPaths` / `diffMode` 控制。可选 `decode: "protobuf"`（要求 `includeBody=true`）只比较两侧已确认绑定的投影解码结构，结果分离可见字段、省略字段、schema 差异与覆盖范围，见下文「Protobuf / gRPC 解码」。
 - `list_workspaces` 是可选工具，不是检索入口：会话全局存储、不能按 workspace 过滤。它额外返回全局 `sessionCount`、`latestSessionAt`、`latestSessionId`、`sessionScope="global"`；控制通道可用时，当前激活工作区返回真实 `runtimeStatus`，否则为 `unknown`。数据库缺少工作区列时返回 `SCHEMA_INCOMPATIBLE`。
 #### 按 JSON 字段搜索会话
 
@@ -3208,7 +3438,9 @@ Body 与字段提取：
 | `target` | 必填，二选一。`{"key":"hide_user_name"}` 按大小写精确查找任意深度的属性。`{"jsonPath":"$.data[*].hide_user_name"}` 使用属性、数组下标或数组通配符 `[*]`，兼容已有 Body 工具的 JSONPath 语法。 |
 | `condition` | 必填。`{"operator":"exists"}` 匹配可见字段，包括 `null`、对象和数组。`{"operator":"equals","value":0}` 只接受 JSON 标量，按类型比较。数字按数值匹配，`0`、`"0"`、`false` 和 `null` 分别处理。显式 `null` 可匹配，缺字段不会匹配。 |
 | `limit` | 每页最多返回的匹配会话数，默认 20，范围 1–100，同时受 `limits.maxSessions` 约束。 |
-| `cursor` | 下一页传入本工具返回的 `meta.nextCursor`，保持相同的筛选条件、`part`、`target` 和 `condition`。可调整 `limit`。 |
+| `cursor` | 下一页传入本工具返回的 `meta.nextCursor`，保持相同的筛选条件、`part`、`target` 和 `condition`。可调整 `limit`。`decode: "protobuf"` 时游标同时绑定描述符 / 绑定快照摘要，变化返回 `CURSOR_STALE`。 |
+| `decode` | 可选 `"protobuf"`：只搜索已确认绑定的已完成会话的规范化解码结构（`frames[]` 为根）；缺省行为不变。未确认会话跳过并计入 `scan.skipped.unconfirmedType`。 |
+| `redactionMode` | 仅 `decode: "protobuf"` 时接受：`redacted-text`（默认）或 `raw`（需 `readRawBodies`）；`base64` 返回 `INVALID_COMBINATION`，其它取值 / 未带 `decode` 时返回 `INVALID_ARGUMENT`。 |
 
 ```json
 {
@@ -3221,11 +3453,57 @@ Body 与字段提取：
 ```
 
 - `data.items[]` 按完成序号从新到旧返回 `sessionId`、`statusCode`、`startedAt`、`finishedAt`、`matches[]` 和 `matchesTruncated`。每个匹配包含具体 `jsonPath` 和 `valueType`。可见标量带 `value`，超过 512 字节的可见字符串只带 `valueTruncated=true`。容器只返回类型。敏感字段、其子树和命中内容脱敏规则的值均从匹配中排除。单会话最多返回 20 个路径，单路径最多 1 KiB，单会话匹配载荷最多 6 KiB。超过 64 KiB 的目标字符串不参与匹配，返回截断提示。
-- `data.scan` 返回 `status`（`noCandidates`、`noMatch`、`matched` 或 `partial`）、`hasMore`、`stopReason`、`processedSessions`、`scannedSessions`、`scannedBytes` 和预算上限。`skipped` 按会话统计 `bodyUnavailable`、`nonJson`、`captureTruncated`、`bodyTooLarge`、`depthLimit` 与 `redacted`。同一会话可以包含可见匹配和被脱敏排除的字段。
+- `data.scan` 返回 `status`（`noCandidates`、`noMatch`、`matched` 或 `partial`）、`hasMore`、`stopReason`、`processedSessions`、`scannedSessions`、`scannedBytes` 和预算上限。`skipped` 按会话统计 `bodyUnavailable`、`nonJson`、`captureTruncated`、`bodyTooLarge`、`depthLimit` 与 `redacted`；`decode: "protobuf"` 时另统计 `unconfirmedType` 与 `protobufFailed`，匹配项的 `protobuf` 元信息包含 `resolution`、`selection`、`bodyAvailability`、`bodyAvailabilityReason`、`bodyCoverage`、`termination`、`partial`、`truncatedReasons`、`omittedFields` 与 `bindingVersion`，不完整结果不得当作字段不存在。同一会话可以包含可见匹配和被脱敏排除的字段。
 - 每页最多处理 100 个候选、扫描 256 MiB 解码内容，每个消息体最多 64 MiB。单体超限或抓包已截断时跳过并继续。单体可扫描但放不进本页剩余字节预算时，保留给下一页。达到结果、候选数、字节或响应大小预算时，`scan.stopReason` 分别为 `resultLimit`、`candidateBudget`、`byteBudget` 或 `responseBudget`。即使 `items` 为空，只要 `hasMore=true`，就可用下一页游标继续。
 - 首次查询在同一读事务固定数据库、最高完成序号和绝对时间范围。游标记录最后处理的候选位置，由带密钥的校验绑定规范化查询，且不包含字段值或 Query 参数。首次查询后才完成的会话通过开启新查询获取。跨查询、跨数据库或篡改游标返回 `CURSOR_INVALID`。此游标独立于历史列表分页和 `wait_for_sessions` 的 `w1` / `w2` 水位。
 
-- 数据库 schema 滞后（更新 AIProxy 后尚未启动应用）时，`get_session`、`get_session_fields`、`search_session_fields`、`get_session_body`、`compare_sessions`、`get_websocket_messages`、`list_workspaces` 返回 `SCHEMA_INCOMPATIBLE`，`message` 明确要求先打开一次 AIProxy 完成迁移；`search_sessions`、`get_insights`、`get_session(summary)` 仍可用。
+- 数据库 schema 滞后（更新 AIProxy 后尚未启动应用）时，`get_session`、`get_session_fields`、`search_session_fields`、`get_session_body`、`compare_sessions`、`get_websocket_messages`、`list_workspaces` 返回 `SCHEMA_INCOMPATIBLE`，`message` 明确要求先打开一次 AIProxy 完成迁移；`search_sessions`、`get_insights`、`get_session(summary)` 仍可用。Protobuf 能力另行要求 `capabilities.protobufDescriptors=true`：缺失描述符 / 绑定表时 `list_protobuf_descriptors`、`decode_session_protobuf` 与使用 `decode: "protobuf"` 的旧工具返回 `SCHEMA_INCOMPATIBLE`（见 `--doctor` 的 `capabilities.protobufDescriptors`）。
+
+#### Protobuf / gRPC 解码 — `已实现（工具契约 4.2）`
+
+实现位于 `crates/mcp-server/src/tools/protobuf.rs`：所有 Protobuf 消费端共用完成判定、绑定校验、有界读取、`InputMetadata` 构造、`aiproxy_protobuf::decode_protobuf()` 调用、投影脱敏与覆盖映射；`get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 的 `decode: "protobuf"` 分支复用同一模块，不各自选类型或跳过失败帧。`meta.schemaVersion="4.2"`。
+
+通用规则：
+
+- **完成判定只认 `session_completions`**：未提交完成记录（含仅 pending 且 `finishedAt` 非空）返回 `SESSION_NOT_COMPLETED`；HTTP 状态码为 `0` 但已提交终态失败的会话可读取。不会读取进行中的部分正文。
+- **仅已确认绑定可产出字段**：绑定必须属于当前会话与方向，描述符集 ID、消息类型（若传入）必须与绑定一致，且当前描述符字节解析出的 SHA-256 等于 `descriptor_sha256`；任何不一致、缺失绑定或裸 Protobuf 未绑定都不会返回 `confirmed` 字段。候选摘要只含描述符 ID / SHA-256 / 消息类型 / service / method，不含解码值；参数永远不能把未确认输入提升为 confirmed。裸 Protobuf 不会从请求路径自动产生候选，未显式传参时 `candidates[]` 可为空；显式参数只产出候选摘要。
+- **权限**：`list_protobuf_descriptors` 只需要 `readSessions`；`decode_session_protobuf` 与 `get_session_body(decode=protobuf)` 需要 `readSessions` + `readBodies`（既有 `ensure_capability` 临时授权流程），`raw` 另需 `readRawBodies`；`get_session_fields` / `search_session_fields` / `compare_sessions` 的 Protobuf 分支沿用各自 `readSessions` + `readBodies`（`raw` 需 `readRawBodies` 及临时授权）。不新增权限枚举。
+- **有界读取**：正文引用文件只用 `BodyStore::read_body_range` 按上限读取，最大 16 MiB（`MAX_PROTOBUF_BODY_BYTES`）；超过返回 `BODY_TOO_LARGE`（`details.reason="bodyTooLarge"`、`decodedSizeBytes`、`limitBytes`、`part`）。引用不可读→`bodyUnavailable`（`bodyReadFailed`）；无引用且状态 `dropped`→`bodyUnavailable`（`captureBodyDropped`）；无引用但状态 `present` 且引用缺失→`bodyUnavailable`（`bodyRefMissing`）；无状态未知→`bodyUnavailable`（`captureStateUnknown`）；无引用且状态 `empty`→`provablyEmpty`。`captureTruncated` 来自正文引用 `truncated`，外层编码来源来自 `bodyLayerSource`（缺省 `unknown`）。以上判定与桌面共用同一解码库，区别仅在读入路径与预算。
+- **输出投影**：`redacted-text`（默认）在生成 diff / JSONPath / 匹配 / 脱敏记录前做类型感知投影：`bytes` / `google.protobuf.Any` 仅保留类型与长度标记，map 等动态键遮蔽，字符串与状态消息经 MCP `Redactor` 脱敏并写入 `redactions[]`，`grpc-status-details-bin` 只给存在性 / 长度；`metadata` 只含帧结构（index/kind/offset/length/compressed）、状态码/来源/可信度、`bodyAvailability`、resolution/selection、`bodyCoverage`/`termination` 与限额标记，不含解码值、Hex、`grpc-message` 文本、`grpc-status-details-bin` 或不透明二进制；`raw` 需 `readRawBodies`，恢复真实值、`bytes` 标准 Base64 与真实 map 键，仍在响应预算与解码限额内。任何默认输出都不得包含合成敏感值的明文、Base64 形式或作为 map key 出现的路径 / 脱敏记录。Hex 预览不会进入 MCP 输出。**未知字段不是可投影字段**：三种模式都会递归扫描 descriptor 已知的嵌套消息 / map / 列表值上的 `DynamicMessage` 未知字段，在 `omittedFields` 中按 `path`（如 `$.#99`、`$.nested.#42`，map 键保持遮蔽占位）、`reason="unknownField"`、`count` 记录字段号与出现次数，并置 `bodyCoverage.reasons.unknownFields=true`、`bodyCoverage.complete=false`、`partial=true`；未知字段值不进入 JSON，也不能被当作完整字段比较。
+- **gRPC 状态**：`status.state`（`ok`/`error`/`absent`/`invalid`）与 `termination`（`notApplicable` 或 `responseRpc.trust` = `valid`/`absent`/`invalid`/`conflicting`）沿用共享解码器判定。`bodyCoverage.complete=true` 不代表 RPC 成功；`trust` 非 `valid` 不得表述为成功；请求与裸 Protobuf 的 `notApplicable` 不置 `partial`。
+- **预算与部分结果**：解码输出预算为 `maxResponseBytes` 扣除响应保留字节；投影按当前帧剩余输出预算有界写入紧凑 JSON，超出时在构造完整 `JsonValue` 树前中止且不保留该帧，并标记 `outputTruncated=true`、`bodyCoverage.complete=false`、`partial=true`、`meta.truncated=true`、`truncatedReason` 为首个覆盖原因；若组装后的响应仍超过 `maxResponseBytes`，以更小输出预算有界重试，仍无法容纳则返回 `RESULT_TOO_LARGE`。批量字段提取的共享解码预算为 32 MiB（`PROTOBUF_BATCH_DECODE_BUDGET_BYTES`），超出的单项返回 `BODY_TOO_LARGE`（`details.reason="batchDecodeBudget"`）且不影响已完成项。`list_protobuf_descriptors` 同样按最终序列化结果执行 `maxResponseBytes` 预算控制（见该工具）。
+- **单次解码限额**（`DecodeLimits::default()`）：帧 ≤ 4 MiB、单帧解压后 ≤ 4 MiB、累计解压 ≤ 16 MiB、最多 4096 帧、100,000 wire 字段、50,000 repeated 元素、20,000 消息节点、嵌套 64 层、单个解码字符串 ≤ 8 MiB（`max_decoded_string_bytes`，超限记 `decodeLimit` 并保留失败帧占位）、单次 JSON 输出 1 MiB；解压只支持 `identity` / `gzip`。超限返回 `PROTOBUF_DECODE_LIMIT` / `PROTOBUF_DECOMPRESS_LIMIT` / `PROTOBUF_UNSUPPORTED_ENCODING` 等结构化错误或结果内 `decodeLimit` 原因。
+
+##### `list_protobuf_descriptors`
+
+- 权限：`readSessions`；要求 `capabilities.protobufDescriptors=true`，否则 `SCHEMA_INCOMPATIBLE`。只读。不需要 `readBodies`。
+- 入参（`deny_unknown_fields`）：`{ limit?: 1..100（默认 100）, offset?: ≥0（默认 0）, bindingLimit?: 1..200（默认 200）, bindingOffset?: ≥0（默认 0）, fileNamesLimit?: 1..1000（默认 100）, fileNamesOffset?: ≥0（默认 0）, packageNamesLimit?: 1..1000（默认 100）, packageNamesOffset?: ≥0（默认 0）, methodsLimit?: 1..1000（默认 50）, methodsOffset?: ≥0（默认 0） }`。
+- `data`：`{ descriptors[], bindings[], descriptorOffset, descriptorLimit, totalDescriptors, nextDescriptorOffset, bindingOffset, bindingLimit, totalBindings, nextBindingOffset, hasMoreDescriptors, hasMoreBindings, truncatedReasons }`。调用方用 `nextDescriptorOffset` / `nextBindingOffset` 续查整体页，用每个 descriptor 的 `nextFileNamesOffset` / `nextPackageNamesOffset` / `nextMethodsOffset` 续查摘要列表。
+  - `descriptors[]`：`id`、`name`、`fileName`、`sha256`、`sizeBytes`、`createdAt`、`fileCount`、`messageCount`、`serviceCount`、分页后的 `fileNames` / `packageNames` / `methods[]`，以及每个列表的 `*Offset`、`*Limit`、`*Total`、`*Truncated`、`*Omitted`、`next*Offset`。`*Omitted > 0` 表示响应预算连该页首项都无法容纳时跳过了一个源条目，下个 offset 已前进且仍会保留截断标记；常规分页截断只置 `*Truncated=true` 并给出可继续的 `next*Offset`。不返回 `descriptor_bytes` 或任何解码值；已存描述符损坏或摘要不一致返回 `PROTOBUF_DESCRIPTOR_INVALID`（`details.descriptorSetId`、`stage="list"`）。
+  - `bindings[]`：`sessionId`、`part`、`descriptorSetId`、`descriptorSha256`、`messageType`、`serviceName`、`methodName`、`confirmedAt`、`bindingVersion`；仅已确认绑定，不含未确认候选。
+  - 最终 `data` 序列化大小始终不超过 `maxResponseBytes`；先按请求的页大小组装，再比较完整响应，超限时从尾部裁剪名称 / 方法摘要或停止添加描述符 / 绑定。预算裁剪置 `truncatedReasons` 含 `responseBudget` 且 `meta.truncatedReason="responseBudget"`（优先于 `resultLimit`）；仅由调用方分页上限产生剩余时置 `resultLimit`。若空页骨架本身或首条描述符/绑定在裁剪后仍无法容纳，返回 `RESULT_TOO_LARGE`（`details.reason="responseBudget"`、`stage`、`maxResponseBytes`）。`meta.redacted=true`（不含正文）。
+
+##### `decode_session_protobuf`
+
+- 权限：`readSessions` + `readBodies`（临时授权）；`redactionMode="raw"` 另需 `readRawBodies`（临时授权）。headless 直接 `FEATURE_NOT_AVAILABLE`。要求 `capabilities.protobufDescriptors=true`，否则 `SCHEMA_INCOMPATIBLE`。
+- 入参（`deny_unknown_fields`）：`{ sessionId: string, part: "request"|"response", descriptorSetId?: string, messageType?: string, redactionMode?: "metadata"|"redacted-text"|"raw" }`（默认 `redacted-text`；`base64` 返回 `INVALID_COMBINATION`）。`sessionId` 支持精确或 ≥8 字符唯一前缀（`SESSION_NOT_FOUND` / `SESSION_ID_AMBIGUOUS`）。
+- 处理：`redactionMode` 校验 → `readSessions` → 能力检查 → 会话 ID 解析 → `readBodies` / `raw` 时 `readRawBodies` 授权 → 确认配置（`confirm_body_read_config`）→ 读记录与绑定 → 未完成 `SESSION_NOT_COMPLETED` → 确认 / 候选 → 有界读正文 → 共享解码 → 预算检查。
+- 已确认结果 `data`：`ProtobufDecodeResult` 全部字段（`resolution="confirmed"`、`selection`、`frames[]`、`status`、`bodyAvailability`、`bodyAvailabilityReason?`、`bodyCoverage`、`termination`、`partial`、`framing?`、`redactions?`、`omittedFields?`），另加 `sessionId`、`part`、`redactionMode`、`bindingVersion`、`truncatedReasons`（覆盖原因的有序数组）与 `truncated`（等于 `partial`）。`meta.truncated=partial`、`meta.redacted=(redactionMode !== "raw")`、`meta.truncatedReason` 为 `bodyCoverage.reasons` 中首个原因（按 `captureTruncated`、`decodeLimit`、`outputTruncated`、`httpLayerUnresolved`、`decodeErrorFrames`、`unknownFields`、`bodyUnavailable` 顺序）。
+- 未确认 / 绑定不一致 / 未绑定：`data = { sessionId, part, redactionMode, resolution: "unconfirmedType", selection?, candidates[], frames: [], truncated: false, message }`；`candidates[]` 最多 10 项，每项只含 `descriptorSetId`、`sha256`、`messageType`、可选 `service` / `method`、`source`，**不含解码值**，且 `frames` 为空；`meta.truncated=false`。MCP 不提供候选预览字段；候选类型必须由用户在桌面端 Inspector 确认后重试。**裸 Protobuf（`application/x-protobuf` 等）不会从请求路径自动产生候选**：未显式传参时 `candidates: []`；只有显式传入 `descriptorSetId` / `messageType` 时才会得到不含解码值的候选摘要，仍为 `unconfirmedType`，不返回字段；确认仍只能来自会话级绑定。
+- 错误：`SESSION_NOT_COMPLETED`、`SESSION_NOT_FOUND`、`SESSION_ID_AMBIGUOUS`、`SCHEMA_INCOMPATIBLE`、`PROTOBUF_TYPE_UNCONFIRMED`（旧工具）、`PROTOBUF_TYPE_AMBIGUOUS`（旧工具/比较）、`PROTOBUF_DESCRIPTOR_INVALID`、`PROTOBUF_DECODE_LIMIT`、`BODY_TOO_LARGE`、`RESULT_TOO_LARGE`、`FEATURE_NOT_AVAILABLE`、`INVALID_COMBINATION` 等，经 `ToolError.details` 携带 `part`、`offset`、`limitBytes` 等上下文。
+
+##### 旧工具的 `decode: "protobuf"` 扩展
+
+四个既有工具新增可选 `decode: "protobuf"`（JSON Schema enum，仅该值；省略时行为与原契约完全一致）；`decode: "protobuf"` 与 `redactionMode` 相关限制如下：
+
+| 工具 | 契约 |
+|---|---|
+| `get_session_body` | 仅消费已确认绑定，未确认返回 `PROTOBUF_TYPE_UNCONFIRMED`（`details.part`、`candidates[]`、`requestedDescriptorSetId` / `requestedMessageType`，不返回字段）。`part` 为 `request` 或 `response` 时返回该侧对象：解码结果字段（不含 `frames` 顶层后重新放入），加 `sessionId`、`part`、`redactionMode`、`contentType`、`contentEncoding`、`truncatedReasons`、`truncated`（=`partial`）、`frameCount`；`redacted-text` / `raw` 时 `encoding="json"`、`isUtf8=true`、`decodedFormat="protobuf"`、`text` 为规范化解码 JSON 字符串（默认）或 `jsonPaths[]` / `matches[]`（提供 `jsonPaths` / `findKeys` 时，`text=null`）；`frames[]` 始终是固定占位结构（数组下标 = 协议帧 `index`，trailer / 失败帧 `decoded:null`）。`metadata` 时 `encoding="metadata"`、`isUtf8=null`、`text=null`、`frames[]` 仅含元数据。`part=both` 返回 `{ sessionId, part:"both", redactionMode, request: <单侧对象>, response: <单侧对象>, partial, truncatedReasons }`；两侧都须已有已确认绑定（可分别绑定不同描述符集 / 消息类型），任一侧未确认则整次调用返回 `PROTOBUF_TYPE_UNCONFIRMED`，不使用字段值。`jsonPaths` 在 `{"frames":[...]}` 上运行；`findKeys` 仅 `redacted-text` 且不能与 `jsonPaths` 混用；`metadata` 不能与 `jsonPaths` 混用。`textQuery`、表单参数提取、`offset` / `maxBytes` / `contextBytes` 返回 `INVALID_ARGUMENT`；`base64` 返回 `INVALID_COMBINATION`。 |
+| `get_session_fields` | 单侧 `part`；`redactionMode` 仅支持 `redacted-text`（默认）或 `raw`（需 `readRawBodies`）：`metadata` 返回 `INVALID_ARGUMENT`；`base64` 在 `decode=protobuf` 下返回 `INVALID_COMBINATION`（不带 `decode` 的非 Protobuf 调用保持原有 `INVALID_ARGUMENT`）。对每个 `sessionIds` 逐项懒解码（并发 1，共享 32 MiB 批次预算），从规范化解码结构抽取 `jsonPaths`。每项：`requestedSessionId`、`sessionId?`、`part`、`values[]`（每项含 `path`、`found`、`value`、`valueType`、`truncated` 等，与既有 `jsonPaths` 项语义一致）、`resolution:"confirmed"`、`selection`、`bodyAvailability`、`bodyAvailabilityReason?`、`bodyCoverage`、`termination`、`partial`、`truncatedReasons`、`omittedFields?`、`bindingVersion?`；单项错误为 `{ requestedSessionId, sessionId?, error: { code, message, details? } }`（`SESSION_NOT_COMPLETED` / `PROTOBUF_TYPE_UNCONFIRMED` / `SESSION_NOT_FOUND` / `SESSION_ID_AMBIGUOUS` / `BODY_TOO_LARGE`（`batchDecodeBudget`）等）。批次响应受 `maxResponseBytes` 约束：剩余预算不足时返回 `data.hasMore=true`、`data.nextSessionIndex`、`meta.truncated=true`、`truncatedReason="responseBudget"`；部分结果同时使 `meta.truncatedReason="partial"`。 |
+| `search_session_fields` | 单侧 `part`；只搜索已确认绑定会话的投影解码结构（`redacted-text` 默认或 `raw` 需 `readRawBodies`）；未确认会话跳过并计入 `scan.skipped.unconfirmedType`，解码失败计入 `protobufFailed`。`items[].protobuf` 携带 `resolution`、`selection`、`bodyAvailability`、`bodyAvailabilityReason?`、`bodyCoverage`、`termination`、`partial`、`truncatedReasons`、`omittedFields`、`bindingVersion?`。游标绑定“描述符集 + 绑定快照摘要”（`protobuf_state_digest`）；翻页期间导入 / 删除描述符或改变绑定返回 `CURSOR_STALE`，需重新搜索。`redactionMode` 仅支持 `redacted-text`（默认）或 `raw`：`base64` 返回 `INVALID_COMBINATION`，`metadata` 返回 `INVALID_ARGUMENT`；未带 `decode` 时传非默认 `redactionMode` 也返回 `INVALID_ARGUMENT`（保持旧行为）。 |
+| `compare_sessions` | 需要 `includeBody=true`（否则 `INVALID_ARGUMENT`）；使用单个 `bodyPart`。两侧必须均已提交完成（否则 `SESSION_NOT_COMPLETED`，附 `sessionId`）且各自存在已确认绑定（否则 `PROTOBUF_TYPE_UNCONFIRMED`）。`redactionMode` 只接受 `redacted-text`（默认）或 `raw`：`base64` → `INVALID_COMBINATION`；`metadata` → `INVALID_ARGUMENT`；`diffMode="text"` → `INVALID_ARGUMENT`。结果在既有比较结构上增加：`partial`、`comparison { mode, visibleFieldsEqual, rawCompleteComparison, coverageComplete, partial, omittedFields[], schemaComparison, uncomparedFrameIndexes[], uncomparedFrames{left,right}, visibleFieldsNote }`、`schemaComparison`、`protobuf { left, right }`（每侧 `selection`、`bindingVersion`、`bodyAvailability`、`bodyAvailabilityReason?`、`bodyCoverage`、`termination`、`partial`）；`bodyDiff` 带 `protobuf:true`、`truncated`、`truncatedReasons`、`differences`。`visibleFieldsEqual` 仅在默认投影下可见字段无差异且未触发结果上限时为真，不得表述为原始值或业务含义相等；schema 不同必须显式呈现；任一侧覆盖不完整（含 `outputTruncated`、`resultLimit`）时 `partial=true` 并列出原因与未比较帧。只有 `raw` 且两侧覆盖完整时 `rawCompleteComparison=true`，仍单独报告 schema 差异。 |
+
+补充：`get_session_body` / `get_session_fields` 的 `decode=protobuf` 均把失败帧与 trailer 保留在 `frames[]` 占位；`bodyUnavailable`、`unknownFields` 或 `bodyCoverage.complete=false` 的项 `partial=true` / `truncated=true`，不得被解释为字段不存在或完整相等。`metadata` 投影与 `raw` 模式仍遵守 `aiproxy-protobuf` 的同一预算与覆盖语义。
 
 控制工具：
 
@@ -3484,6 +3762,119 @@ type ApplyAutomationPlanRequest = { planId: string }; // 只有这一个字段
 
 stdio 模式下 stdout 只输出协议消息；日志固定写 stderr。
 
+## 6.15 Protobuf / gRPC Commands — `已实现`
+
+实现位于 `apps/desktop/src-tauri/src/commands/protobuf.rs`，经 `commands/mod.rs` 导出并在 `main.rs` 的 `generate_handler![]` 注册；持久化封装在 `bootstrap/repository.rs` 的 `Repository`（统一走 DB mutex），所有命令通过 `run_blocking_command` 在阻塞线程执行，不阻塞 IPC。前端客户端在 `apps/desktop/src/services/commands/protobuf.ts`，返回值使用 `packages/shared-types/src/protobuf.ts` 的 parser 校验，错误经 `coerceAppError` 解析为 `AppError`。
+
+通用约定：
+
+- 入参使用 camelCase 字段；带 `input` 结构的命令由前端调用 `invoke(command, { input })`。`list_protobuf_descriptor_sets`、`import_protobuf_descriptor_set`、`list_session_completion_records` 无入参。`list_protobuf_session_bindings` 的 `input` 可省略或为 `{}` / `{ sessionId? }`。
+- **完成判定只认 `session_completions`**：`confirm_protobuf_session_binding`、`decode_session_protobuf` 均调用 `aiproxy_db::session_completion::is_session_completed`；pending 即使 `finished_at` 非空也返回 `SESSION_NOT_COMPLETED`；HTTP 状态码为 `0` 但已记录终态失败并提交 completion 的会话视为已完成。
+- 描述符集全局存储、不按 workspace 隔离，按 `sha256` 唯一去重；会话绑定主键 `(session_id, part)`，删除会话或描述符集时外键级联清除绑定。
+- `bindingVersion = hex(sha256(confirmedAt + "\n" + descriptorSha256))`（64 位小写十六进制）；`confirmedAt` 为 RFC 3339 时间。绑定 SHA-256 记录**确认当时**的描述符摘要，解码时与当前描述符字节重新解析的 SHA-256 比对，不一致不得返回 `confirmed`。
+- 结构化错误统一为 `app_error_with_details(code, message, details)`；`details` 常用字段：`descriptorSetId`、`rpcPath`、`messageType`、`candidates[]`（`descriptorSetId`、`sha256`、`messageType`、可选 `service`/`method`）、`direction`、`expectedType`、`actualType`、`sessionId`、`part`、`sizeBytes`、`maxBytes`、`offset`、`resolution`。
+
+### `list_protobuf_descriptor_sets`
+
+- 入参：无。
+- 返回：`ProtobufDescriptorSetSummary[]`（按 `created_at DESC, id DESC`），每项重新解析 `descriptor_bytes` 并与记录的 `sha256` / `size_bytes` 核对，生成 `fileCount`、`messageCount`（不含 map entry）、`serviceCount`、`packageNames`、`fileNames`、`methods[]`（`service`、`method`、`path`、`inputType`、`outputType`、`clientStreaming`、`serverStreaming`）。不返回原始 `descriptor_bytes`。
+- 已存描述符损坏或摘要不一致时返回 `PROTOBUF_DESCRIPTOR_INVALID`（`details.descriptorSetId`、`cause`）；存储读取失败返回 `INTERNAL_ERROR`。
+- 前端：`listProtobufDescriptorSets()`。
+
+### `import_protobuf_descriptor_set`
+
+- 入参：无。后端以系统文件选择器拉起导入对话框（标题 `Import Protobuf descriptor set`，过滤 `.pb` / `.protoset`）。
+- 返回：`ImportProtobufDescriptorSetResult | null`。用户取消选择返回 `null`（不报错）；成功返回 `{ descriptorSet, duplicate }`。
+- 校验与规则：
+  - 仅接受本地可解析文件；扩展名必须为 `.pb` 或 `.protoset`（大小写不敏感），否则 `INVALID_INPUT`。不可解析 / 路径异常同样返回 `INVALID_INPUT`。
+  - 先在元数据阶段拒绝大于 **4 MiB（4,194,304 字节）** 的文件（`PROTOBUF_DESCRIPTOR_TOO_LARGE`，`details.sizeBytes`、`maxBytes`），读取后再校验一次；空文件、非 FileDescriptorSet、截断或缺少 imports 的集合返回 `PROTOBUF_DESCRIPTOR_INVALID`（来自 `ParsedDescriptorSet::parse`，可能带 `details.offset`）。
+  - `fileName` 取原文件名（去空白；为空回退 `descriptor.pb`）；`name` 取文件名 stem（`echo.pb` → `echo`），无可用 stem 时回退原文件名；`id` 为新 UUID，`createdAt` 为当前 RFC 3339 时间。
+  - 内容 SHA-256 已存在时返回已有描述符集摘要且 `duplicate=true`，不新建记录；并发插入遇到唯一约束冲突同样返回已有记录并标记 `duplicate=true`。
+- 前端：`importProtobufDescriptorSet()`。
+
+### `delete_protobuf_descriptor_set`
+
+- 入参：`{ descriptorSetId: string }`；空 / 全空白返回 `INVALID_INPUT`。
+- 返回：`boolean`（是否确实删除了一条记录；不存在返回 `false`）。删除会使引用该描述符集的全部会话绑定级联失效；不删除会话本身。
+- 前端：`deleteProtobufDescriptorSet(descriptorSetId)`。
+
+### `list_protobuf_message_types`
+
+- 入参：`{ descriptorSetId: string }`。
+- 返回：`{ descriptorSetId, messageTypes: string[] }`，列出集合内全部消息全名（按名称排序），最多 **5000** 条（`MAX_PROTOBUF_MESSAGE_TYPES`，超出截断）。不包含 map entry 伪消息。
+- 描述符集不存在返回 `PROTOBUF_DESCRIPTOR_NOT_FOUND`；存储损坏返回 `PROTOBUF_DESCRIPTOR_INVALID`。
+- 前端：`listProtobufMessageTypes(descriptorSetId)`（校验返回的 `descriptorSetId` 与请求一致）。
+
+### `list_protobuf_session_bindings`
+
+- 入参：可选 `{ sessionId?: string }`；省略、`null` 或空白 `sessionId` 列出全部绑定。
+- 返回：`ProtobufSessionBinding[]`；每项附带派生 `bindingVersion`。
+- 前端：`listProtobufSessionBindings(sessionId?)`。
+
+### `confirm_protobuf_session_binding`
+
+- 入参：`ConfirmProtobufSessionBindingInput`（`sessionId`、`part`、`descriptorSetId`、`messageType`，可选 `serviceName` + `methodName`）。
+- 返回：保存后的 `ProtobufSessionBinding`（含 `bindingVersion`）。
+- 校验顺序与规则：
+  1. `sessionId` 非空、`part` 为 `request` / `response`（大小写不敏感规范化）、`descriptorSetId` 非空、`messageType` 去除前导 `.` 后非空，否则 `INVALID_INPUT`。
+  2. 会话不存在返回 `SESSION_NOT_FOUND`；未提交完成记录返回 `SESSION_NOT_COMPLETED`。
+  3. 描述符集不存在返回 `PROTOBUF_DESCRIPTOR_NOT_FOUND`；损坏返回 `PROTOBUF_DESCRIPTOR_INVALID`；消息类型不存在返回 `PROTOBUF_MISSING_TYPE`。
+  4. 若会话路径能在该描述符集中解析为 RPC 方法，所选消息类型必须等于该方向的类型（请求用 input、响应用 output），否则 `PROTOBUF_METHOD_INVALID`（`details.direction`、`expectedType`、`actualType`、`service`、`method`）。
+  5. `serviceName` 与 `methodName` 必须同时提供或同时省略；同时提供时方法必须存在、方向类型匹配，并且若会话路径可解析为 RPC 方法则必须与之一致，否则 `PROTOBUF_METHOD_INVALID`（`details.descriptorSetId` / `rpcPath` 等）。
+  6. 两者均省略时，若会话路径可解析为 RPC 方法则自动填入并校验方向；否则仅保存消息类型（`serviceName` / `methodName` 省略）。
+  7. 以 `(session_id, part)` upsert：覆盖同一会话同一方向的旧绑定（重新确认），不影响另一方向或其他会话。
+- 前端：`confirmProtobufSessionBinding(input)`。
+
+### `delete_protobuf_session_binding`
+
+- 入参：`{ sessionId: string, part: "request" | "response" }`；空 `sessionId` 或非法 `part` 返回 `INVALID_INPUT`。
+- 返回：`boolean`（是否删除了现有绑定；不存在返回 `false`）。仅移除绑定，不删除描述符集或会话。
+- 前端：`deleteProtobufSessionBinding(input)`。
+
+### `decode_session_protobuf`
+
+- 入参：`DecodeSessionProtobufInput`：`{ sessionId, part, descriptorSetId?, messageType?, allowUnconfirmedPreview? }`（`part` 大小写不敏感规范化；`descriptorSetId` / `messageType` 空白视为省略；`messageType` 去掉前导 `.`）。
+- 返回：`ProtobufDecodeResult`（桌面始终以 `ProjectionMode::RedactedText` + `SensitiveKeyRedactor` 输出；响应正文解码失败不抛异常，而是帧级 `error`；正文不可用按可用性模型返回）。
+- 处理顺序：
+  1. 校验 `sessionId` / `part`；会话不存在 `SESSION_NOT_FOUND`；未完成 `SESSION_NOT_COMPLETED`；详情读取失败返回 `INTERNAL_ERROR`。
+  2. 会话不是 Protobuf / gRPC 返回 `PROTOBUF_NOT_APPLICABLE`。判定依据：`applicationProtocol` 或 `protocol` 为 `grpc` / `grpc-web`，或响应 / 请求的 MIME 属于 `application/grpc[+proto]`、`application/grpc-web[+proto]`、`application/grpc-web-text[+proto]`；裸 Protobuf 为 `application/x-protobuf`、`application/protobuf`、`application/vnd.google.protobuf`（请求带 RPC MIME 时也参与 RPC 路径推导）。
+  3. **已确认**：仅当 `(session_id, part)` 存在绑定、请求参数（若有）与绑定完全一致（`descriptorSetId == binding.descriptorSetId`、`messageType == binding.messageType`）、且当前描述符字节重新解析的 SHA-256 等于绑定记录的 `descriptorSha256` 时，`resolution` 才是 `confirmed`；否则进入候选分支。
+  4. **候选分支**（不返回已确认）：按以下优先级取候选描述符：
+     - 显式 `descriptorSetId`：不存在 `PROTOBUF_DESCRIPTOR_NOT_FOUND`；指定 `messageType` 必须存在；未指定时若 RPC 路径在该集合中唯一命中则用方向类型，否则 `PROTOBUF_MISSING_TYPE`。
+     - 存在旧绑定（参数不一致或描述符已变化）且未显式指定另一集合：优先用旧绑定的描述符集与请求/绑定消息类型，仍校验类型存在。
+     - RPC 路径跨所有已导入描述符集查找：指定消息类型时要求「路径 + 方向类型」或「消息类型」命中唯一；多个命中返回 `PROTOBUF_TYPE_AMBIGUOUS`（`details.resolution="ambiguous"`、`candidates[]`、`rpcPath`）；无命中返回 `PROTOBUF_MISSING_TYPE`。未指定消息类型时，路径唯一命中给出方向类型；多个命中 `PROTOBUF_TYPE_AMBIGUOUS`；无命中 `PROTOBUF_MISSING_DESCRIPTOR`。
+     - 裸 Protobuf（无 RPC 路径）永不自动猜类型：必须显式提供 `descriptorSetId` 与 `messageType`，否则 `PROTOBUF_MISSING_DESCRIPTOR`（`details.required=["descriptorSetId","messageType"]`）。
+     - `allowUnconfirmedPreview != true` 时，以上候选不进入解码，返回 `PROTOBUF_TYPE_UNCONFIRMED`（`details.resolution="unconfirmedType"`、`details.candidates=[该候选]`）。`allowUnconfirmedPreview=true` 时仅用于桌面候选预览，返回 `resolution` 为候选/未确认的 `ProtobufDecodeResult`，永不标记 `confirmed`，且不得被 Compare / 字段搜索 / HAR 扩展 / MCP 复用。
+  5. **正文读取与有界预算**：按方向取正文引用与 `request_body_state` / `response_body_state`：
+     - 有引用：`size_bytes > 16 MiB` 或分块读取发现超出 → `BODY_TOO_LARGE`（`details.sessionId`、`part`、`maxBytes=16777216`、`sizeBytes`）；文件或内存引用不可读 → 返回结果且 `bodyAvailability="bodyUnavailable"`、`bodyAvailabilityReason="bodyReadFailed"`；可读 → `present`。文件引用只用 `BodyStore::read_body_range` 以 1 MiB 分块顺序读取（不使用 `read_bytes` 无界读取），每块检查上限。
+     - 无引用且状态 `empty` → `provablyEmpty`（传空字节走正常分帧，可产生合法零帧 / trailers-only 结果）。
+     - 无引用且状态 `dropped` → `bodyUnavailable`、原因 `captureBodyDropped`；无状态（旧库 / 缺列 / 未知值）→ `bodyUnavailable`、原因 `captureStateUnknown`。
+  6. 输入元数据：方向 MIME（正文引用 MIME → 方向头 `Content-Type` → 响应 `responseMimeType`）、该方向 headers、响应 trailers、`bodyLayerSource`（引用缺省为 `unknown`）、`captureTruncated = bodyRef.truncated`、`originalBodySizeBytes = bodyRef.sizeBytes`、RPC 路径。随后调用 `aiproxy_protobuf::decode_protobuf(request, &SensitiveKeyRedactor)`。
+- 解码错误映射：`ProtobufError.code` 直接作为 `AppError.code`（`ProtobufErrorCode::as_str`）：`PROTOBUF_DESCRIPTOR_INVALID`、`PROTOBUF_DESCRIPTOR_TOO_LARGE`、`PROTOBUF_MISSING_DESCRIPTOR`、`PROTOBUF_MISSING_TYPE`、`PROTOBUF_TYPE_AMBIGUOUS`、`PROTOBUF_UNSUPPORTED_MESSAGE`、`BODY_TOO_LARGE`、`PROTOBUF_DECODE_LIMIT`、`HTTP_LAYER_UNRESOLVED`、`PROTOBUF_INVALID_FRAME`、`PROTOBUF_TRUNCATED_FRAME`、`PROTOBUF_UNSUPPORTED_ENCODING`、`PROTOBUF_DECOMPRESS_LIMIT`、`PROTOBUF_DECODE_FAILED`、`PROTOBUF_OUTPUT_LIMIT`、`SESSION_NOT_COMPLETED`、`PROTOBUF_TYPE_UNCONFIRMED`、`PROTOBUF_NOT_APPLICABLE`、`INVALID_ARGUMENT`、`SCHEMA_INCOMPATIBLE`；`ProtobufError.offset` 放入 `details.offset`；`TypeUnconfirmed` 额外带 `details.resolution="unconfirmedType"`。
+- 前端：`decodeSessionProtobuf(input)`；查询层仅在有权威完成记录且存在已确认绑定（或用户显式请求候选预览）时调用。
+
+### `list_session_completion_records`
+
+- 入参：无。
+- 返回：`SessionCompletionRecord[]`（`{ sessionId, sequence }`，按 `sequence ASC, session_id ASC`）。读取已提交的 `session_completions` 全量记录，供前端历史初始化完成状态仓库。
+- 旧库无 `session_completions` 表时返回空数组（不报错）；数据库读取失败返回 `INTERNAL_ERROR`。
+- 与实时事件 `session-completed` 配合：前端首次加载用本命令初始化，之后只接受 `session-completed` 更新；`session-upsert`、详情缓存或普通摘要更新不改变完成状态。实现见 `bootstrap/repository.rs` 与 `bootstrap/mod.rs`。
+- 前端：`listSessionCompletionRecords()`。
+
+### 错误码与状态映射速查
+
+| 场景 | 结果 |
+|---|---|
+| 描述符集不存在 / 损坏 / 超 4 MiB | `PROTOBUF_DESCRIPTOR_NOT_FOUND` / `PROTOBUF_DESCRIPTOR_INVALID` / `PROTOBUF_DESCRIPTOR_TOO_LARGE` |
+| 选择的消息类型 / 方法不合法或方向不匹配 | `PROTOBUF_MISSING_TYPE` / `PROTOBUF_METHOD_INVALID` |
+| 绑定参数不一致、未确认且未开启预览、裸 Protobuf 未指定集合/类型 | 旧式工具：`PROTOBUF_TYPE_UNCONFIRMED`（含候选）；桌面 `allowUnconfirmedPreview=true`：返回候选 `ProtobufDecodeResult`；MCP 单会话：`resolution="unconfirmedType"`；裸 Protobuf 缺显式选择：`PROTOBUF_MISSING_DESCRIPTOR` |
+| 多个集合 / 方法 / 类型命中 | `PROTOBUF_TYPE_AMBIGUOUS`（`details.candidates[]`） |
+| 会话未完成 / 不存在 / 非 Protobuf | `SESSION_NOT_COMPLETED` / `SESSION_NOT_FOUND` / `PROTOBUF_NOT_APPLICABLE` |
+| 正文 > 16 MiB | `BODY_TOO_LARGE`（桌面）/ 对应有界读取上限错误（MCP） |
+| 正文引用不可读 / 预算丢弃 / 状态未知 | 返回 `bodyUnavailable`，原因分别为 `bodyReadFailed` / `captureBodyDropped` / `captureStateUnknown`（不伪造空正文） |
+| 外层 HTTP 编码来源无法证实 | `bodyAvailability` 可为 `present`，`bodyCoverage.complete=false`、`reasons.httpLayerUnresolved=true`、`partial=true`；不二次解压 |
+| 帧损坏 / trailer 位置或内容无效 / 压缩不支持 / 解压或复杂度超限 / 输出超限 | 帧级 `error` 或结果内 `decodeLimit` / `outputTruncated` 等原因；结构化错误码见上表；不崩溃、不伪造字段 |
+
 ## 7. Event Specification
 
 ## 7.1 会话事件
@@ -3493,6 +3884,25 @@ stdio 模式下 stdout 只输出协议消息；日志固定写 stderr。
 ```ts
 type SessionUpsertEvent = SessionSummary;
 ```
+
+### `session-completed`
+
+权威完成信号（`已实现`）。载荷是该会话已提交的 `session_completions` 记录：
+
+```ts
+type SessionCompletedEvent = {
+  sessionId: string;
+  sequence: number; // 单调递增的持久化完成序号，与 list_session_completion_records 一致
+};
+```
+
+语义与顺序：
+
+- **仅当事务提交成功**：该会话的终态 `session_details`（含正文 / 正文状态）与 `session_completions` 记录在同一持久化操作成功后，桌面端才在对应的 `session-upsert` 之后发出 `session-completed`；单条落库失败（例如批量写入中的某条）不为其发出信号，也不影响同批其他已成功会话的事件。
+- 重试提交成功后补发该会话的 `session-completed`；历史会话首次加载由 `list_session_completion_records` 初始化，不依赖回放事件。
+- `session-upsert`、摘要 / 详情缓存更新、`finishedAt` 非空或普通列表刷新**不能替代**该信号。状态码为 `0` 但已记录终态失败并提交完成记录的会话也必须发出，并可被 Protobuf 解码；只有 pending 行的会话不得发出。
+- 前端订阅 `onSessionCompleted`，parser 失败只记录开发日志且不调用回调；完成状态仓库按 `sequence` 单调、同会话保留最新。Protobuf 解码查询键包含完成状态版本，收到信号后同 ID 已打开的 Inspector 自动启用 / 刷新；Compare / HAR 仅在权威完成记录存在时请求解码。
+- 事件不携带正文或摘要内容；`session-completed` 不对应新的「会话创建 / 更新」事件语义，不能由通用 `session-upsert` 处理器推导。
 
 ### `session-remove`
 

@@ -401,24 +401,24 @@ pub(crate) fn build_session_detail(
         } else {
             build_body_reference(
                 &request.body,
-                request.headers.get(CONTENT_TYPE),
-                request.headers.get(CONTENT_ENCODING),
+                &request.headers,
                 request.body_size_bytes,
                 request.body_truncated,
             )
         },
+        request_body_state: None,
         request_headers: request.request_headers.clone(),
         response_body: if skip_bodies {
             None
         } else {
             build_body_reference(
                 response_body,
-                response_headers.get(CONTENT_TYPE),
-                response_headers.get(CONTENT_ENCODING),
+                response_headers,
                 response_body_size_bytes,
                 response_body_truncated,
             )
         },
+        response_body_state: None,
         response_headers: response_header_entries,
         map_traces: Vec::new(),
         rewrite_traces: Vec::new(),
@@ -455,13 +455,14 @@ pub(crate) fn build_pending_session_detail(
         raw_response_head: None,
         request_body: build_body_reference(
             &request.body,
-            request.headers.get(CONTENT_TYPE),
-            request.headers.get(CONTENT_ENCODING),
+            &request.headers,
             request.body_size_bytes,
             request.body_truncated,
         ),
+        request_body_state: None,
         request_headers: request.request_headers.clone(),
         response_body: None,
+        response_body_state: None,
         response_headers: Vec::new(),
         map_traces: Vec::new(),
         rewrite_traces: Vec::new(),
@@ -562,10 +563,50 @@ pub(crate) fn build_cookie_entries(
         .collect()
 }
 
+/// Decide whether the existing decode attempt proved that the complete outer
+/// `Content-Encoding` chain was removed.
+///
+/// The legacy decoder receives only the first `Content-Encoding` header line
+/// (its value may itself be a comma-separated chain, which it splits). That
+/// behavior is intentionally preserved so captured body bytes do not change.
+/// The provenance is therefore only `decoded` when there is exactly one header
+/// line without a comma, its token is non-identity, and the decode attempt
+/// succeeded:
+/// - no header, an empty value or a single `identity` token -> `identity`;
+/// - one comma-free non-identity token, decode succeeded -> `decoded`;
+/// - one comma-free non-identity token, decode failed and raw bytes kept ->
+///   `undecoded`;
+/// - multiple header lines, any comma-merged chain, or an unreadable header
+///   value -> `unknown` (the single-layer attempt cannot prove the whole chain
+///   was removed, even when the bytes happen to stay unchanged).
+fn body_layer_source_for(headers: &HeaderMap, decode_succeeded: bool) -> BodyLayerSource {
+    let mut values = headers.get_all(CONTENT_ENCODING).iter();
+    let Some(first) = values.next() else {
+        return BodyLayerSource::Identity;
+    };
+    if values.next().is_some() {
+        return BodyLayerSource::Unknown;
+    }
+    let Ok(text) = first.to_str() else {
+        return BodyLayerSource::Unknown;
+    };
+    if text.contains(',') {
+        return BodyLayerSource::Unknown;
+    }
+    let token = text.trim().to_ascii_lowercase();
+    if token.is_empty() || token == "identity" {
+        return BodyLayerSource::Identity;
+    }
+    if decode_succeeded {
+        BodyLayerSource::Decoded
+    } else {
+        BodyLayerSource::Undecoded
+    }
+}
+
 pub(crate) fn build_body_reference(
     body: &[u8],
-    content_type_header: Option<&HeaderValue>,
-    content_encoding_header: Option<&HeaderValue>,
+    headers: &HeaderMap,
     size_bytes: usize,
     truncated: bool,
 ) -> Option<ProxyBodyReference> {
@@ -578,18 +619,23 @@ pub(crate) fn build_body_reference(
         return None;
     }
 
-    let mime_type = content_type_header
+    let mime_type = headers
+        .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
         .filter(|value| !value.is_empty());
-    let content_encoding = content_encoding_header
+    // Preserve the historical single-header decode input exactly: only the
+    // first `Content-Encoding` line is passed to `decode_body_bytes`.
+    let content_encoding = headers
+        .get(CONTENT_ENCODING)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty());
 
     // Decode the full body before generating text so compressed streams are never broken.
-    let decoded_body =
-        decode_body_bytes(body, content_encoding.as_deref()).unwrap_or_else(|| body.to_vec());
+    let decoded = decode_body_bytes(body, content_encoding.as_deref());
+    let body_layer_source = body_layer_source_for(headers, decoded.is_some());
+    let decoded_body = decoded.unwrap_or_else(|| body.to_vec());
 
     let render_as_text = should_render_body_as_text(&decoded_body);
 
@@ -599,6 +645,7 @@ pub(crate) fn build_body_reference(
         size_bytes,
         truncated,
         render_as_text,
+        Some(body_layer_source),
     ))
 }
 
@@ -626,6 +673,7 @@ pub(crate) fn build_body_reference_from_decoded(
         size_bytes,
         truncated,
         render_as_text,
+        None,
     ))
 }
 
@@ -1562,5 +1610,213 @@ mod tests {
 
         let decoded = decode_body_bytes(&encoded, Some("gzip")).expect("gzip decodes");
         assert_eq!(decoded, plain);
+    }
+
+    // -----------------------------------------------------------------------
+    // Body layer provenance (HTTP Content-Encoding removal)
+    // -----------------------------------------------------------------------
+
+    fn body_headers(encodings: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        for encoding in encodings {
+            headers.append(
+                CONTENT_ENCODING,
+                HeaderValue::from_str(encoding).expect("valid test header"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn build_body_reference_marks_missing_or_identity_encoding_as_identity() {
+        let plain = b"plain body";
+
+        let reference = build_body_reference(plain, &body_headers(&[]), plain.len(), false)
+            .expect("non-empty body yields a reference");
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Identity));
+        assert_eq!(reference.inline_text().as_deref(), Some("plain body"));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+
+        let reference =
+            build_body_reference(plain, &body_headers(&["  IDENTITY "]), plain.len(), false)
+                .expect("non-empty body yields a reference");
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Identity));
+        assert_eq!(reference.inline_text().as_deref(), Some("plain body"));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+
+        // An empty body still means "no body reference" even with a declared
+        // encoding; the state column, not the reference, records emptiness.
+        assert!(build_body_reference(b"", &body_headers(&["gzip"]), 0, false).is_none());
+    }
+
+    #[test]
+    fn build_body_reference_marks_successful_single_encoding_decode_as_decoded() {
+        let plain = b"{\"grpc\":true}";
+        let encoded = encode_gzip(plain);
+        let reference =
+            build_body_reference(&encoded, &body_headers(&["gzip"]), encoded.len(), false)
+                .expect("non-empty body yields a reference");
+
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Decoded));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+        assert_eq!(reference.inline_text().as_deref(), Some("{\"grpc\":true}"));
+        // Byte output still matches the legacy decoder exactly.
+        assert_eq!(
+            reference.read_bytes().unwrap(),
+            decode_body_bytes(&encoded, Some("gzip")).unwrap()
+        );
+    }
+
+    #[test]
+    fn build_body_reference_marks_failed_decode_undecoded_and_keeps_raw_bytes() {
+        // A single non-identity encoding whose decode attempt fails keeps the
+        // raw bytes, and the source says so instead of claiming decoded.
+        let corrupt_gzip = b"\x1f\x8bnot-a-gzip-stream";
+        let reference = build_body_reference(
+            corrupt_gzip,
+            &body_headers(&["gzip"]),
+            corrupt_gzip.len(),
+            false,
+        )
+        .expect("non-empty body yields a reference");
+        assert_eq!(
+            reference.body_layer_source,
+            Some(BodyLayerSource::Undecoded)
+        );
+        assert_eq!(reference.read_bytes().unwrap(), corrupt_gzip);
+        assert!(reference.inline_text().is_none());
+
+        let unsupported_plain = b"not actually zstd";
+        let reference = build_body_reference(
+            unsupported_plain,
+            &body_headers(&["zstd"]),
+            unsupported_plain.len(),
+            false,
+        )
+        .expect("non-empty body yields a reference");
+        assert_eq!(
+            reference.body_layer_source,
+            Some(BodyLayerSource::Undecoded)
+        );
+        assert_eq!(reference.read_bytes().unwrap(), unsupported_plain);
+        // Text rendering of the preserved raw UTF-8 bytes is unchanged.
+        assert_eq!(
+            reference.inline_text().as_deref(),
+            Some("not actually zstd")
+        );
+    }
+
+    #[test]
+    fn build_body_reference_marks_merged_or_multi_line_encoding_unknown() {
+        let plain = b"{\"token\":\"synthetic\"}";
+        let encoded = encode_gzip(plain);
+
+        // One comma-merged header: the legacy decoder splits and decodes it,
+        // so the bytes must stay decoded, but the source is not proven.
+        let merged = body_headers(&["identity, gzip"]);
+        let reference = build_body_reference(&encoded, &merged, encoded.len(), false).unwrap();
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Unknown));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+        assert_eq!(
+            reference.read_bytes().unwrap(),
+            decode_body_bytes(&encoded, Some("identity, gzip")).unwrap()
+        );
+
+        // Two header lines where the first is gzip: the legacy path only passes
+        // the first line down, so the bytes stay decoded, but the full declared
+        // chain (gzip + br) was not proven to be removed -> unknown.
+        let multi = body_headers(&["gzip", "br"]);
+        let reference = build_body_reference(&encoded, &multi, encoded.len(), false).unwrap();
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Unknown));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+
+        // Two header lines where the first is identity: the legacy path leaves
+        // the compressed bytes untouched. Unknown marks that the declared gzip
+        // layer was not removed; the body bytes themselves must be unchanged.
+        let identity_first = body_headers(&["identity", "gzip"]);
+        let reference =
+            build_body_reference(&encoded, &identity_first, encoded.len(), false).unwrap();
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Unknown));
+        assert_eq!(reference.read_bytes().unwrap(), encoded);
+        assert!(reference.inline_text().is_none());
+
+        // A comma chain that is entirely identity is still unproven.
+        let identity_chain = body_headers(&["identity, identity"]);
+        let reference = build_body_reference(plain, &identity_chain, plain.len(), false).unwrap();
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Unknown));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+    }
+
+    #[test]
+    fn body_layer_source_serialization_and_legacy_serialized_fields() {
+        let encoded = encode_gzip(b"payload");
+        let decoded =
+            build_body_reference(&encoded, &body_headers(&["gzip"]), encoded.len(), false)
+                .expect("reference");
+        let value = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(value["bodyLayerSource"], "decoded");
+        assert_eq!(value["inlineText"], "payload");
+
+        // Constructors used by legacy callers keep accepting `None`; the
+        // serialized field is then omitted entirely.
+        let legacy = ProxyBodyReference::from_decoded_bytes(
+            b"legacy".to_vec(),
+            Some("text/plain".to_string()),
+            6,
+            false,
+            true,
+            None,
+        );
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert!(value.get("bodyLayerSource").is_none());
+
+        // `from_serialized_fields` stays compatible with old field sets and
+        // can carry the provenance when it is present.
+        let restored = ProxyBodyReference::from_serialized_fields(
+            Some("legacy".to_string()),
+            None,
+            Some("text/plain".to_string()),
+            Some("utf-8".to_string()),
+            6,
+            false,
+            None,
+            Some(BodyLayerSource::Identity),
+        )
+        .expect("legacy inline text decodes");
+        assert_eq!(restored.body_layer_source, Some(BodyLayerSource::Identity));
+        assert_eq!(restored.inline_text().as_deref(), Some("legacy"));
+
+        let old_row = ProxyBodyReference::from_serialized_fields(
+            Some("old row".to_string()),
+            None,
+            None,
+            Some("utf-8".to_string()),
+            7,
+            false,
+            None,
+            None,
+        )
+        .expect("old rows without body_layer_source still decode");
+        assert_eq!(old_row.body_layer_source, None);
+        assert_eq!(old_row.inline_text().as_deref(), Some("old row"));
+        let value = serde_json::to_value(&old_row).unwrap();
+        assert!(value.get("bodyLayerSource").is_none());
+
+        // A legacy row whose fields include file metadata still round-trips.
+        let file_row = ProxyBodyReference::from_serialized_fields(
+            None,
+            Some("aGVsbG8=".to_string()),
+            Some("application/octet-stream".to_string()),
+            Some("utf-8".to_string()),
+            5,
+            false,
+            Some("/tmp/not-used-in-unit-test.bin".to_string()),
+            Some(BodyLayerSource::Undecoded),
+        )
+        .expect("file path row");
+        assert_eq!(file_row.body_layer_source, Some(BodyLayerSource::Undecoded));
+        assert_eq!(file_row.file_path(), Some("/tmp/not-used-in-unit-test.bin"));
+        assert_eq!(file_row.encoding.as_deref(), Some("utf-8"));
     }
 }

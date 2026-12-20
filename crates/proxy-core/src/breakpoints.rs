@@ -545,8 +545,6 @@ impl BreakpointManager {
 
 /// Build a BreakpointHit for the request stage from a parsed request.
 fn build_request_stage_hit(request: &ParsedProxyRequest) -> BreakpointHit {
-    let content_type = request.headers.get(CONTENT_TYPE);
-    let content_encoding = request.headers.get("content-encoding");
     BreakpointHit {
         session_id: request.request_id.clone(),
         stage: BreakpointStage::Request,
@@ -557,8 +555,7 @@ fn build_request_stage_hit(request: &ParsedProxyRequest) -> BreakpointHit {
         request_headers: request.request_headers.clone(),
         request_body: build_body_reference(
             &request.body,
-            content_type,
-            content_encoding,
+            &request.headers,
             request.body_size_bytes,
             request.body_truncated,
         ),
@@ -575,10 +572,6 @@ fn build_response_stage_hit(
     response_headers: &HeaderMap,
     response_body: &[u8],
 ) -> BreakpointHit {
-    let req_content_type = request.headers.get(CONTENT_TYPE);
-    let req_content_encoding = request.headers.get("content-encoding");
-    let resp_content_type = response_headers.get(CONTENT_TYPE);
-    let resp_content_encoding = response_headers.get("content-encoding");
     BreakpointHit {
         session_id: request.request_id.clone(),
         stage: BreakpointStage::Response,
@@ -589,8 +582,7 @@ fn build_response_stage_hit(
         request_headers: request.request_headers.clone(),
         request_body: build_body_reference(
             &request.body,
-            req_content_type,
-            req_content_encoding,
+            &request.headers,
             request.body_size_bytes,
             request.body_truncated,
         ),
@@ -607,8 +599,7 @@ fn build_response_stage_hit(
         ),
         response_body: build_body_reference(
             response_body,
-            resp_content_type,
-            resp_content_encoding,
+            response_headers,
             response_body.len(),
             false,
         ),

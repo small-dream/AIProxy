@@ -8,6 +8,7 @@ import {
   isScriptSessionTrace,
 } from "./rules";
 import { isThrottleSessionTrace, type ThrottleSessionTrace } from "./throttling";
+import type { BodyLayerSource } from "./protobuf";
 
 export type SessionSummary = {
   id: string;
@@ -50,6 +51,8 @@ export type BodyReference = {
   sizeBytes: number;
   textDeferred?: boolean;
   truncated?: boolean;
+  /** Provenance of any outer HTTP Content-Encoding removal (legacy rows omit it). */
+  bodyLayerSource?: BodyLayerSource;
 };
 
 export type TimingBreakdown = {

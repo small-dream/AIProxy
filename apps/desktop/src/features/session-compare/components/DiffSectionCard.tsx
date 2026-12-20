@@ -160,6 +160,13 @@ export function DiffSectionCard({
             {section.truncationReason ?? t("comparePage.diffTruncated")}
           </Alert>
         ) : null}
+        {section.partial ? (
+          <Alert severity="warning" sx={{ borderRadius: 0 }}>
+            {t("comparePage.protobufPartial", {
+              reasons: (section.partialReasons ?? []).join(", ") || "partial",
+            })}
+          </Alert>
+        ) : null}
         {canToggleBodyDiff ? (
           <Box sx={{ px: 1.25, py: 1 }}>
             <Button

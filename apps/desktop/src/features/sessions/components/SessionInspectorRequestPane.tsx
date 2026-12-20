@@ -3,7 +3,7 @@ import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import { Alert, Box, Button, Divider, Stack, Tab, Tabs, Typography } from "@mui/material";
 import { alpha } from "@mui/material/styles";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useState } from "react";
-import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
+import { isProtobufSession, type SessionDetail, type SessionSummary } from "@aiproxy/shared-types";
 
 import { useI18n } from "@/i18n";
 import {
@@ -24,6 +24,7 @@ import {
   type SearchMatcher,
 } from "./session-inspector.helpers";
 import { SearchBar } from "./SearchBar";
+import { SessionInspectorProtobufPane } from "./SessionInspectorProtobufPane";
 import { useSearchController } from "./use-search-controller";
 
 export type RequestPaneHandle = {
@@ -64,13 +65,22 @@ export const SessionInspectorRequestPane = forwardRef<
   const { t } = useI18n();
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const searchController = useSearchController();
+  const showProtobufTab = isProtobufSession(session, detail);
+  const activeRequestTab: RequestInspectorTab =
+    requestTab === "protobuf" && !showProtobufTab ? "query" : requestTab;
 
   const searchableTabs: ReadonlySet<RequestInspectorTab> = new Set(["body", "raw"]);
-  const isSearchable = searchableTabs.has(requestTab);
+  const isSearchable = searchableTabs.has(activeRequestTab);
 
   useEffect(() => {
     setIsSearchOpen(false);
   }, [session.id]);
+
+  useEffect(() => {
+    if (requestTab === "protobuf" && !showProtobufTab) {
+      onRequestTabChange("query");
+    }
+  }, [onRequestTabChange, requestTab, showProtobufTab]);
 
   useEffect(() => {
     if (!isSearchable) {
@@ -125,12 +135,15 @@ export const SessionInspectorRequestPane = forwardRef<
           onChange={(_event, nextTab) => onRequestTabChange(nextTab as RequestInspectorTab)}
           scrollButtons="auto"
           sx={inspectorTabsSx}
-          value={requestTab}
+          value={activeRequestTab}
           variant="scrollable"
         >
           <Tab label={t("inspector.request.tabs.query")} value="query" />
           <Tab label={t("inspector.request.tabs.form")} value="form" />
           <Tab label={t("inspector.request.tabs.body")} value="body" />
+          {showProtobufTab ? (
+            <Tab label={t("inspector.request.tabs.protobuf")} value="protobuf" />
+          ) : null}
           <Tab label={t("inspector.request.tabs.headers")} value="headers" />
           <Tab label={t("inspector.request.tabs.raw")} value="raw" />
         </Tabs>
@@ -164,19 +177,23 @@ export const SessionInspectorRequestPane = forwardRef<
               {t("inspector.sessionInspector.bodyTruncatedWarning")}
             </Alert>
           )}
-          <RequestTabContent
-            detail={detail}
-            isRequestBodyLoading={isRequestBodyLoading}
-            isRequestFormLoading={isRequestFormLoading}
-            isRequestRawLoading={isRequestRawLoading}
-            onSearchWithText={handleSearchWithText}
-            requestBodyDisplayText={requestBodyDisplayText}
-            requestFormEntries={requestFormEntries}
-            requestTab={requestTab}
-            searchMatcher={isSearchOpen ? searchController.matcher : null}
-            currentMatchIndex={isSearchOpen ? searchController.currentMatchIndex : undefined}
-            onMatchCountChange={isSearchOpen ? searchController.setMatchCount : undefined}
-          />
+          {activeRequestTab === "protobuf" ? (
+            <SessionInspectorProtobufPane detail={detail} part="request" session={session} />
+          ) : (
+            <RequestTabContent
+              detail={detail}
+              isRequestBodyLoading={isRequestBodyLoading}
+              isRequestFormLoading={isRequestFormLoading}
+              isRequestRawLoading={isRequestRawLoading}
+              onSearchWithText={handleSearchWithText}
+              requestBodyDisplayText={requestBodyDisplayText}
+              requestFormEntries={requestFormEntries}
+              requestTab={activeRequestTab}
+              searchMatcher={isSearchOpen ? searchController.matcher : null}
+              currentMatchIndex={isSearchOpen ? searchController.currentMatchIndex : undefined}
+              onMatchCountChange={isSearchOpen ? searchController.setMatchCount : undefined}
+            />
+          )}
         </Box>
       )}
       {isSearchOpen && !requestCollapsed ? (

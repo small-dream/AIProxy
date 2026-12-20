@@ -24,10 +24,13 @@ use encrypted_tunnels::{
     merge_clear_rollback_snapshot, EncryptedTunnelCache, EncryptedTunnelClearState,
 };
 use events::{
-    emit_encrypted_tunnel_upsert, emit_encrypted_tunnels_removed, emit_session_remove,
-    emit_session_upsert, emit_sessions_cleared, emit_sessions_removed, emit_sessions_restored,
+    emit_encrypted_tunnel_upsert, emit_encrypted_tunnels_removed, emit_session_completed,
+    emit_session_remove, emit_session_upsert, emit_sessions_cleared, emit_sessions_removed,
+    emit_sessions_restored, SessionCompletedPayload,
 };
-use repository::{DeleteSessionsStorageResult, Repository};
+use repository::{DeleteSessionsStorageResult, PersistedSessionOutcome, Repository};
+
+pub use repository::SessionCompletionRecord;
 
 use aiproxy_proxy_core::{
     format_timestamp, paired_rule_managers, BreakpointManager, DnsManager, EncryptedTunnelSummary,
@@ -128,6 +131,7 @@ pub(crate) enum SessionEventRecord {
     SessionUpsert(String),
     SessionRemove(String),
     SessionsRemoved(Vec<String>),
+    SessionCompleted { session_id: String, sequence: i64 },
 }
 
 #[derive(Debug)]
@@ -788,11 +792,11 @@ impl AppState {
             .active_workspace_id
             .unwrap_or_else(|| "default".to_string());
 
-        let detail = self
+        let outcome = self
             .repository
             .persist_session_full(detail, &active_workspace_id)
             .await;
-        self.update_session_cache_and_emit(std::slice::from_ref(&detail))
+        self.update_session_cache_and_emit(std::slice::from_ref(&outcome))
             .await;
     }
 
@@ -810,11 +814,11 @@ impl AppState {
             .active_workspace_id
             .unwrap_or_else(|| "default".to_string());
 
-        let sessions = self
+        let outcomes = self
             .repository
             .persist_session_batch_full(sessions, &active_workspace_id)
             .await;
-        self.update_session_cache_and_emit(&sessions).await;
+        self.update_session_cache_and_emit(&outcomes).await;
     }
 
     /// Persist a WebSocket message only if the session generation that produced
@@ -890,10 +894,23 @@ impl AppState {
     ///
     /// Runs while the caller holds `session_lifecycle_lock`, so evictions are
     /// serialized with other upserts/deletes.
-    async fn update_session_cache_and_emit(&self, session_details: &[ProxySessionDetail]) {
-        if session_details.is_empty() {
+    async fn update_session_cache_and_emit(&self, outcomes: &[PersistedSessionOutcome]) {
+        if outcomes.is_empty() {
             return;
         }
+        // Completion signals are derived exclusively from completion rows read
+        // back after each session's upsert transaction committed. A failed
+        // write (or a non-terminal pending row) has no sequence here, so the
+        // ordinary session-upsert may still be announced without ever enabling
+        // Protobuf decoding for that session.
+        let completion_sequences: HashMap<String, i64> = outcomes
+            .iter()
+            .filter_map(|outcome| {
+                outcome
+                    .completion_sequence
+                    .map(|sequence| (outcome.detail.id.clone(), sequence))
+            })
+            .collect();
         let focused_hosts = self.read_focused_hosts();
         let mut latest: HashMap<String, ProxySessionSummary> = self
             .cache
@@ -905,7 +922,8 @@ impl AppState {
         let mut evicted_summaries: Vec<ProxySessionSummary> = Vec::new();
         let mut upserted_summaries: Vec<ProxySessionSummary> = Vec::new();
 
-        for session_detail in session_details {
+        for outcome in outcomes {
+            let session_detail = &outcome.detail;
             let session_summary = session_detail.summary.clone();
             let removed_ids = self
                 .cache
@@ -957,7 +975,7 @@ impl AppState {
 
         if evicted_ids.is_empty() {
             for summary in upserted_summaries {
-                self.emit_session_upsert_event(summary);
+                self.emit_session_upsert_and_completion(summary, &completion_sequences);
             }
             return;
         }
@@ -1003,7 +1021,7 @@ impl AppState {
                     if removed_set.contains(&summary.id) {
                         continue;
                     }
-                    self.emit_session_upsert_event(summary);
+                    self.emit_session_upsert_and_completion(summary, &completion_sequences);
                 }
             }
             Err(error) => {
@@ -1044,7 +1062,7 @@ impl AppState {
                     if restored_ids.contains(&summary.id) {
                         continue;
                     }
-                    self.emit_session_upsert_event(summary);
+                    self.emit_session_upsert_and_completion(summary, &completion_sequences);
                 }
             }
         }
@@ -1062,6 +1080,67 @@ impl AppState {
         &self,
     ) -> Result<std::sync::MutexGuard<'_, aiproxy_db::rusqlite::Connection>, String> {
         self.repository.lock_for_ipc()
+    }
+
+    /// Shared body store used by bounded Protobuf body reads.
+    pub(crate) fn body_store(&self) -> &Arc<aiproxy_db::body_store::BodyStore> {
+        self.repository.body_store()
+    }
+
+    // ── Protobuf descriptors, session bindings and completion records ──
+
+    pub fn list_protobuf_descriptor_sets(
+        &self,
+    ) -> Result<Vec<aiproxy_db::protobuf::DescriptorSetRow>, String> {
+        self.repository.list_protobuf_descriptor_sets()
+    }
+
+    pub fn get_protobuf_descriptor_set(
+        &self,
+        descriptor_set_id: &str,
+    ) -> Result<Option<aiproxy_db::protobuf::DescriptorSetRow>, String> {
+        self.repository
+            .get_protobuf_descriptor_set(descriptor_set_id)
+    }
+
+    pub fn get_protobuf_descriptor_set_by_sha256(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<aiproxy_db::protobuf::DescriptorSetRow>, String> {
+        self.repository
+            .get_protobuf_descriptor_set_by_sha256(sha256)
+    }
+
+    pub fn insert_protobuf_descriptor_set(
+        &self,
+        row: &aiproxy_db::protobuf::DescriptorSetRow,
+    ) -> Result<aiproxy_db::protobuf::DescriptorSetRow, String> {
+        self.repository.insert_protobuf_descriptor_set(row)
+    }
+
+    pub fn delete_protobuf_descriptor_set(&self, descriptor_set_id: &str) -> Result<bool, String> {
+        self.repository
+            .delete_protobuf_descriptor_set(descriptor_set_id)
+    }
+
+    pub fn list_protobuf_session_bindings(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<aiproxy_db::protobuf::SessionBindingRow>, String> {
+        self.repository.list_protobuf_session_bindings(session_id)
+    }
+
+    pub fn delete_protobuf_session_binding(
+        &self,
+        session_id: &str,
+        part: &str,
+    ) -> Result<bool, String> {
+        self.repository
+            .delete_protobuf_session_binding(session_id, part)
+    }
+
+    pub fn list_session_completion_records(&self) -> Result<Vec<SessionCompletionRecord>, String> {
+        self.repository.list_session_completion_records()
     }
 
     /// M17: returns the lock that serializes system-proxy enable/disable/restart.
@@ -1296,6 +1375,40 @@ impl AppState {
         }
         if let Some(handle) = self.read_app_handle() {
             emit_session_upsert(&handle, summary);
+        }
+    }
+
+    /// Announce a persisted session and, only when this exact write committed a
+    /// completion record, follow it with the authoritative `session-completed`
+    /// signal carrying that record's durable sequence.
+    fn emit_session_upsert_and_completion(
+        &self,
+        summary: ProxySessionSummary,
+        completion_sequences: &HashMap<String, i64>,
+    ) {
+        let session_id = summary.id.clone();
+        self.emit_session_upsert_event(summary);
+        if let Some(sequence) = completion_sequences.get(&session_id) {
+            self.emit_session_completed_event(&session_id, *sequence);
+        }
+    }
+
+    fn emit_session_completed_event(&self, session_id: &str, sequence: i64) {
+        #[cfg(test)]
+        {
+            self.record_session_event(SessionEventRecord::SessionCompleted {
+                session_id: session_id.to_string(),
+                sequence,
+            });
+        }
+        if let Some(handle) = self.read_app_handle() {
+            emit_session_completed(
+                &handle,
+                SessionCompletedPayload {
+                    session_id: session_id.to_string(),
+                    sequence,
+                },
+            );
         }
     }
 
@@ -1806,8 +1919,10 @@ mod tests {
             raw_request_head: Some("GET / HTTP/1.1".to_string()),
             raw_response_head: Some("HTTP/1.1 200 OK".to_string()),
             request_body: None,
+            request_body_state: None,
             request_headers: Vec::new(),
             response_body: None,
+            response_body_state: None,
             response_headers: Vec::new(),
             map_traces: Vec::new(),
             rewrite_traces: Vec::new(),
@@ -1846,6 +1961,7 @@ mod tests {
                         300 * 1024,
                         false,
                         true,
+                        None,
                     ));
                 }
                 state.upsert_session_async(detail).await;
@@ -1909,6 +2025,7 @@ mod tests {
             300 * 1024,
             false,
             true,
+            None,
         ));
         detail
     }
@@ -1931,6 +2048,22 @@ mod tests {
             row.get::<_, i64>(0)
         })
         .unwrap() as usize
+    }
+
+    fn completion_sequence(state: &AppState, session_id: &str) -> Option<i64> {
+        use aiproxy_db::rusqlite::OptionalExtension;
+        let conn = state
+            .repository
+            .db()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        conn.query_row(
+            "SELECT sequence FROM session_completions WHERE session_id = ?1",
+            [session_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .unwrap()
     }
 
     /// Inject a real SQLite error for matching DELETE statements without
@@ -2316,12 +2449,18 @@ mod tests {
             assert!(state.read_session_detail("s-2").unwrap().is_none());
             assert!(state.read_session_detail("s-3").unwrap().is_some());
             assert!(state.read_session_detail("s-4").unwrap().is_some());
+            let s4_sequence =
+                completion_sequence(&state, "s-4").expect("s-4 has a committed completion record");
             assert_eq!(
                 state.take_session_events(),
                 vec![
                     SessionEventRecord::SessionRemove("s-1".to_string()),
                     SessionEventRecord::SessionRemove("s-2".to_string()),
                     SessionEventRecord::SessionUpsert("s-4".to_string()),
+                    SessionEventRecord::SessionCompleted {
+                        session_id: "s-4".to_string(),
+                        sequence: s4_sequence,
+                    },
                 ]
             );
 

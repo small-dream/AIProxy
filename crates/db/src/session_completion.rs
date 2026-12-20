@@ -97,6 +97,28 @@ pub(crate) fn completion_schema_available(conn: &Connection) -> Result<bool, DbE
     .map_err(|error| DbError::query("detect session completion schema", error))
 }
 
+/// Whether a session has a committed completion record.
+///
+/// Only an existing row in `session_completions` counts. A non-empty
+/// `finished_at` is not evidence of completion because pending session rows are
+/// created with `finished_at` set to their start time, and a legacy database
+/// without the completion tables reports `false` rather than guessing.
+/// HTTP status 0 sessions that recorded a terminal failure are completed by the
+/// same trigger rules as any other terminal row (`status_code != 0` or
+/// `failure_kind IS NOT NULL`).
+pub fn is_session_completed(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    if !completion_schema_available(conn)? {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_completions WHERE session_id = ?1)",
+        [session_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+    .map_err(|error| DbError::query("check session completion", error))
+}
+
 /// Read the latest committed sequence, including IDs assigned to deleted
 /// sessions. Clearing sessions must not make a valid watermark move backwards.
 pub fn read_completion_watermark(
@@ -167,4 +189,229 @@ pub(crate) fn migrate_session_completions(conn: &Connection) -> Result<(), DbErr
     .map_err(migrate_error)?;
     tx.commit().map_err(migrate_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn test_conn() -> Connection {
+        crate::connection::open_in_memory().expect("open in-memory database")
+    }
+
+    fn insert_summary(
+        conn: &Connection,
+        id: &str,
+        finished_at: &str,
+        status_code: u16,
+        failure_kind: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO session_summaries
+                (id, method, host, path, protocol, scheme, http_version,
+                 transport_protocol, application_protocol, started_at, finished_at,
+                 duration_ms, size_bytes, status_code, url, response_mime_type,
+                 failure_origin, failure_kind)
+             VALUES (?1, 'POST', 'grpc.example.com', '/test.Sample/Unary', 'HTTP/2',
+                     'https', '2', 'tcp', 'grpc', '2026-12-20T10:00:00Z', ?2,
+                     100, 64, ?3, 'https://grpc.example.com/test.Sample/Unary',
+                     'application/grpc', ?4, ?5)",
+            params![
+                id,
+                finished_at,
+                status_code as i32,
+                failure_kind.map(|_| "proxy"),
+                failure_kind
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pending_row_with_non_empty_finished_at_is_not_completed() {
+        let conn = test_conn();
+        // Pending records set finished_at to the start time and keep status 0
+        // with no failure marker; only the completion row may mark completion.
+        insert_summary(&conn, "pending-1", "2026-12-20T10:00:00Z", 0, None);
+
+        assert!(!is_session_completed(&conn, "pending-1").unwrap());
+        let completion_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_completions WHERE session_id = 'pending-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(completion_rows, 0, "pending rows must not be backfilled");
+    }
+
+    #[test]
+    fn pending_row_completes_once_terminal_fields_are_written() {
+        let conn = test_conn();
+        insert_summary(&conn, "pending-2", "2026-12-20T10:00:00Z", 0, None);
+        assert!(!is_session_completed(&conn, "pending-2").unwrap());
+
+        conn.execute(
+            "UPDATE session_summaries
+                SET status_code = 200, finished_at = '2026-12-20T10:00:01Z'
+              WHERE id = 'pending-2'",
+            [],
+        )
+        .unwrap();
+        assert!(is_session_completed(&conn, "pending-2").unwrap());
+    }
+
+    #[test]
+    fn status_zero_terminal_failure_with_completion_is_completed() {
+        let conn = test_conn();
+        insert_summary(
+            &conn,
+            "failed-1",
+            "2026-12-20T10:00:02Z",
+            0,
+            Some("connect_failed"),
+        );
+        let completion_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_completions WHERE session_id = 'failed-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(completion_rows, 1);
+        assert!(is_session_completed(&conn, "failed-1").unwrap());
+    }
+
+    #[test]
+    fn missing_session_and_unknown_id_are_not_completed() {
+        let conn = test_conn();
+        assert!(!is_session_completed(&conn, "does-not-exist").unwrap());
+
+        // A legacy database without completion tables must answer false rather
+        // than failing the lookup.
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE session_summaries (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    method TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    status_code INTEGER NOT NULL DEFAULT 0,
+                    url TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        legacy
+            .execute(
+                "INSERT INTO session_summaries
+                    (id, method, host, path, protocol, started_at, duration_ms, status_code, url)
+                 VALUES ('legacy-1', 'GET', 'example.com', '/', 'HTTP/1.1',
+                         '2026-12-20T10:00:00Z', 0, 200, 'https://example.com/')",
+                [],
+            )
+            .unwrap();
+        assert!(!is_session_completed(&legacy, "legacy-1").unwrap());
+    }
+
+    #[test]
+    fn deleting_a_session_removes_its_completion() {
+        let conn = test_conn();
+        insert_summary(&conn, "deleted-1", "2026-12-20T10:00:00Z", 200, None);
+        assert!(is_session_completed(&conn, "deleted-1").unwrap());
+        conn.execute("DELETE FROM session_summaries WHERE id = 'deleted-1'", [])
+            .unwrap();
+        assert!(!is_session_completed(&conn, "deleted-1").unwrap());
+    }
+
+    #[test]
+    fn upsert_session_commits_completion_only_for_terminal_rows() {
+        use crate::sessions::{upsert_session, SessionDetailRow, SessionSummaryRow};
+
+        fn summary(id: &str) -> SessionSummaryRow {
+            SessionSummaryRow {
+                id: id.to_string(),
+                method: "POST".to_string(),
+                host: "grpc.example.com".to_string(),
+                path: "/test.Sample/Unary".to_string(),
+                protocol: "HTTP/2".to_string(),
+                scheme: "https".to_string(),
+                http_version: "2".to_string(),
+                transport_protocol: "tcp".to_string(),
+                application_protocol: "grpc".to_string(),
+                // Pending rows are created with finished_at == started_at.
+                started_at: "2026-12-20T10:00:00Z".to_string(),
+                finished_at: "2026-12-20T10:00:00Z".to_string(),
+                duration_ms: 0,
+                size_bytes: 0,
+                status_code: 0,
+                url: "https://grpc.example.com/test.Sample/Unary".to_string(),
+                response_mime_type: None,
+                failure_origin: None,
+                failure_kind: None,
+                failure_message: None,
+            }
+        }
+
+        fn detail(id: &str, failure_message: Option<&str>) -> SessionDetailRow {
+            SessionDetailRow {
+                id: format!("{id}-detail"),
+                session_summary_id: id.to_string(),
+                query_params: "[]".to_string(),
+                cookies: "[]".to_string(),
+                request_headers: "[]".to_string(),
+                response_headers: "[]".to_string(),
+                raw_request: None,
+                raw_response: None,
+                client_address: None,
+                server_ip: None,
+                tls_cipher_suite: None,
+                tls_protocol: None,
+                request_body_ref: None,
+                response_body_ref: None,
+                timing: None,
+                trailers: None,
+                h2_stream_id: None,
+                via_upstream_proxy: None,
+                failure_message: failure_message.map(str::to_string),
+                request_body_state: None,
+                response_body_state: None,
+            }
+        }
+
+        let conn = test_conn();
+        upsert_session(&conn, &summary("flow-1"), &detail("flow-1", None)).unwrap();
+        assert!(
+            !is_session_completed(&conn, "flow-1").unwrap(),
+            "a pending row with finished_at set is not completed"
+        );
+
+        // The terminal update (status 0 + failure_kind) fires the completion
+        // trigger in the same transaction as the session upsert.
+        let mut failed = summary("flow-1");
+        failed.failure_origin = Some("proxy".to_string());
+        failed.failure_kind = Some("connect_failed".to_string());
+        upsert_session(
+            &conn,
+            &failed,
+            &detail("flow-1", Some("upstream refused the connection")),
+        )
+        .unwrap();
+        assert!(is_session_completed(&conn, "flow-1").unwrap());
+
+        // Re-upserting a completed session keeps its original completion row.
+        upsert_session(&conn, &failed, &detail("flow-1", Some("retry"))).unwrap();
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_completions WHERE session_id = 'flow-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
 }

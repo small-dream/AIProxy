@@ -3073,6 +3073,15 @@ impl Drop for PendingRequestCancellationGuard {
         detail.map_traces = self.map_traces.clone();
         detail.timing_source = Some("proxy".to_string());
         detail.set_failure(Some(self.failure.clone()));
+        // `skip_bodies` intentionally builds a bodyless terminal, but the
+        // pending capture already had (or was tracking) a request body. Record
+        // it as dropped so persistence does not report a confirmed empty body;
+        // the response direction never arrived and stays unset here.
+        if !self.request.body.is_empty()
+            || (self.request.body_truncated && self.request.body_size_bytes > 0)
+        {
+            detail.request_body_state = Some(crate::BodyCaptureState::Dropped);
+        }
 
         let request_id = self.request.request_id.clone();
         let host = self.request.host.clone();
@@ -3616,6 +3625,11 @@ mod tests {
         // more auxiliary metadata, but the terminal marker and id survive.
         assert!(terminal.request_body.is_none());
         assert!(terminal.response_body.is_none());
+        assert_eq!(
+            terminal.request_body_state,
+            Some(crate::BodyCaptureState::Dropped),
+            "a skipped request body must not be reported as confirmed empty"
+        );
         assert!(rx.try_recv().is_err(), "no duplicate terminal records");
 
         drop(held_outside_reserve);

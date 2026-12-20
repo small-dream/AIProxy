@@ -630,13 +630,8 @@ pub(crate) async fn handle_ws_upgrade_via_hyper(
         // were forwarded on the wire, so the Inspector never showed what the
         // upstream answered. read_full_response_body caps at
         // MAX_CAPTURED_BODY_BYTES, so this is bounded.
-        detail.response_body = build_body_reference(
-            &body_for_session,
-            upstream_header_map.get(CONTENT_TYPE),
-            upstream_header_map.get(CONTENT_ENCODING),
-            body_length,
-            false,
-        );
+        detail.response_body =
+            build_body_reference(&body_for_session, &upstream_header_map, body_length, false);
         detail.summary.size_bytes = body_length;
 
         crate::capture_budget::log_capture_send_result(

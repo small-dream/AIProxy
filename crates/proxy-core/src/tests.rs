@@ -312,6 +312,7 @@ fn serializes_body_references_on_demand() {
         11,
         false,
         true,
+        None,
     );
 
     let actual = serde_json::to_value(&body).unwrap();
@@ -353,7 +354,9 @@ fn serializes_raw_messages_from_heads_and_body_references() {
             17,
             false,
             true,
+            None,
         )),
+        request_body_state: None,
         request_headers: vec![ProxyHeaderEntry {
             name: "Content-Type".to_string(),
             value: "application/json".to_string(),
@@ -365,7 +368,9 @@ fn serializes_raw_messages_from_heads_and_body_references() {
             11,
             false,
             true,
+            None,
         )),
+        response_body_state: None,
         response_headers: vec![ProxyHeaderEntry {
             name: "Content-Type".to_string(),
             value: "application/json".to_string(),
@@ -3952,12 +3957,14 @@ fn build_test_session_detail() -> ProxySessionDetail {
             }],
         )),
         request_body: None,
+        request_body_state: None,
         request_headers: vec![ProxyHeaderEntry {
             name: "Host".to_string(),
             value: "example.com".to_string(),
             is_pseudo: None,
         }],
         response_body: None,
+        response_body_state: None,
         response_headers: vec![ProxyHeaderEntry {
             name: "Content-Type".to_string(),
             value: "text/plain".to_string(),

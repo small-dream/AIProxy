@@ -8,6 +8,7 @@ pub mod curl;
 pub mod diagnostics;
 mod field_search_stream;
 pub mod insights;
+pub mod protobuf;
 pub mod session_field_search;
 pub mod session_json_rewrite;
 pub mod sessions;

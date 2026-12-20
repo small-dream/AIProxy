@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 const SKILL_MARKER: &str = "<!-- aiproxy-managed-skill: v1 -->";
-const AGENT_SKILL_VERSION: &str = "4.4";
+const AGENT_SKILL_VERSION: &str = "4.5";
 const SKILL_CONTENT: &str = include_str!("../../resources/agent-skill/aiproxy/SKILL.md");
 const MAX_AUDIT_ENTRIES: usize = 200;
 const DEEPSEEK_HARNESS_MCP_ID: &str = "mcp-aiproxy";
@@ -2432,6 +2432,14 @@ mod tests {
             Some("9.9".to_string())
         );
         assert_eq!(skill_version("# no frontmatter"), None);
+    }
+
+    #[test]
+    fn skill_declares_protobuf_schema_and_headless_limitation() {
+        assert!(SKILL_CONTENT.contains("mcpSchemaMin: 4.2"));
+        assert!(SKILL_CONTENT.contains("decode_session_protobuf"));
+        assert!(SKILL_CONTENT.contains("list_protobuf_descriptors"));
+        assert!(SKILL_CONTENT.contains("FEATURE_NOT_AVAILABLE"));
     }
 
     #[test]

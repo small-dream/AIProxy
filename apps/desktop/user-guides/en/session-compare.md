@@ -46,6 +46,17 @@ Each dimension shows a count above (added / removed / changed / unchanged) and t
 - Non-JSON content goes through **line-level text diff**
 - If the two bodies' combined text exceeds 256,000 chars, the detailed diff is skipped entirely with a notice; when it does compute, display is capped at the first 240 entries
 
+### Protobuf / gRPC body differences
+
+Protobuf, gRPC, and gRPC-Web sessions can be compared field by field, but only through bindings for **completed sessions whose type has been confirmed in the session Inspector**. Unconfirmed candidate previews, arguments that disagree with the binding, and unfinished sessions are not field evidence. If no type is confirmed yet, go back to the session's **Protobuf** tab and complete [session-level type confirmation](./protobuf-grpc.md).
+
+- **Semantic comparison after typed projection**: both sides go through the type-aware projection before comparison. Opaque fields such as `bytes` and `google.protobuf.Any` keep only type/length markers, dynamic keys such as map keys are masked, and sensitive strings and status messages are redacted.
+- **"No visible field differences" is not complete equality**: the default result distinguishes `visibleFieldsEqual` (whether visible fields agree) from complete equality. Omitted or masked fields are listed in `omittedFields`; equal visible fields do not mean those masked values are equal, nor that the business meaning is the same.
+- **Schema differences are reported separately**: `schemaComparison` checks the bound descriptor SHA-256, message type, descriptor set, and RPC method on both sides. Even when projected fields look identical, a schema difference is shown explicitly.
+- **Partial results are display-only**: if either side's body coverage is incomplete (`captureTruncated`, `decodeLimit`, `outputTruncated`, `httpLayerUnresolved`, `decodeErrorFrames`, `unknownFields`, or `bodyUnavailable` — for example a body truncated past the 20 MB capture cap, exhausted decode/output budget, a descriptor missing fields from a newer message, or unprovable outer encoding), the result is marked `partial` with reasons and uncompared frame indexes. You can inspect decoded differences, but they are not a complete diff and cannot prove a field is absent. Complete comparison is reported only when both sides have complete `bodyCoverage`.
+- **gRPC termination is shown separately**: responses also show whether termination evidence is trustworthy — a `valid` non-zero status means RPC failure; `absent` means status unknown; `invalid` / `conflicting` mean the termination structure is invalid or its sources disagree, and are never shown as success. Termination is "not applicable" for requests and raw Protobuf and does not block their body coverage display.
+- **AI diff summary**: the AI summary uses the same default projection and coverage markers and never sends Hex previews, raw `grpc-message`, `grpc-status-details-bin`, or unredacted raw values. With **Include body content in AI payload** off, neither the AI preview nor the payload contains decoded values, `frames[i]` field paths, or body-derived status text, even if the Protobuf tab was viewed earlier. Use an explicit raw read (MCP `raw` mode, requires `readRawBodies`) when real field values are needed; do not put them in AI payloads.
+
 ## Session Compare
 
 ### Pick two groups
@@ -109,6 +120,14 @@ You need at least two containers created on the Sessions page via **New Session 
 ### Q: The body diff is incomplete for large bodies?
 
 When the two bodies' combined text exceeds 256,000 chars the detailed diff is skipped with a message showing the actual size; computed diffs show at most the first 240 entries. For a full compare, reduce the request body size or focus on key fields.
+
+### Q: Why are no field differences shown for a Protobuf / gRPC session?
+
+Protobuf comparison only consumes confirmed type bindings of completed sessions. First import a descriptor set in the **Protobuf** tab of the [session Inspector](./sessions.md) and confirm each direction of the session (one confirmation for the request and one for the response); unconfirmed candidates do not take part in Compare field matching. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md) for the full rules.
+
+### Q: Does "no visible field differences" mean both sides are identical?
+
+Not necessarily. The default view applies type-aware projection to `bytes`, `Any`, dynamic map keys, and so on; omitted or masked fields are listed in `omittedFields`, so the accurate wording is "no visible field differences", not raw equality. If the two sides bind different schemas, the schema difference is shown separately even when projected JSON is identical.
 
 ### Q: Can I share a compare state?
 

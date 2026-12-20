@@ -62,7 +62,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
-use crate::{ProxySessionDetail, TimeoutKind};
+use crate::{BodyCaptureState, ProxySessionDetail, TimeoutKind};
 
 /// Default total captured payload bytes admitted to the per-server capture
 /// queues. Large enough for one maximum-size decoded Detail (request +
@@ -932,7 +932,16 @@ fn degrade_terminal_detail(
     }
 
     // 1. Bodies are the largest and least essential part: a terminal summary
-    //    with status/failure is what closes the pending record.
+    //    with status/failure is what closes the pending record. Record that a
+    //    body existed but was discarded so decoders can tell a budget drop
+    //    apart from a confirmed empty body. Directions without a body are left
+    //    untouched; the persistence layer fills those from the terminal state.
+    if detail.request_body.is_some() {
+        detail.request_body_state = Some(BodyCaptureState::Dropped);
+    }
+    if detail.response_body.is_some() {
+        detail.response_body_state = Some(BodyCaptureState::Dropped);
+    }
     detail.request_body = None;
     detail.response_body = None;
     if capture_cost_session(&detail) <= reserve_bytes {
@@ -1050,8 +1059,10 @@ fn minimal_terminal_detail(source: &ProxySessionDetail) -> ProxySessionDetail {
         raw_request_head: None,
         raw_response_head: None,
         request_body: None,
+        request_body_state: source.request_body_state,
         request_headers: Vec::new(),
         response_body: None,
+        response_body_state: source.response_body_state,
         response_headers: Vec::new(),
         map_traces: Vec::new(),
         rewrite_traces: Vec::new(),
@@ -1325,6 +1336,7 @@ mod tests {
             bytes,
             false,
             false,
+            None,
         )
     }
 
@@ -1348,8 +1360,10 @@ mod tests {
                 format!("HTTP/1.1 {status_code} OK\r\nContent-Length: {response_body_bytes}\r\n\r\n")
             }),
             request_body: (request_body_bytes > 0).then(|| test_body(request_body_bytes, b'x')),
+            request_body_state: None,
             request_headers: vec![test_header("host", "example.com")],
             response_body: (response_body_bytes > 0).then(|| test_body(response_body_bytes, b'y')),
+            response_body_state: None,
             response_headers: if status_code > 0 {
                 vec![test_header("content-type", "text/plain")]
             } else {
@@ -1844,6 +1858,16 @@ mod tests {
         assert_eq!(degraded.summary.size_bytes, 1024 * 1024);
         assert!(degraded.request_body.is_none());
         assert!(degraded.response_body.is_none());
+        assert_eq!(
+            degraded.request_body_state,
+            Some(BodyCaptureState::Dropped),
+            "a discarded request body must be recorded as dropped"
+        );
+        assert_eq!(
+            degraded.response_body_state,
+            Some(BodyCaptureState::Dropped),
+            "a discarded response body must be recorded as dropped"
+        );
         assert!(degraded.request_headers.is_empty());
         assert!(degraded.response_headers.is_empty());
 
@@ -1855,6 +1879,63 @@ mod tests {
         );
         assert_eq!(minimal.id, "sess-min");
         assert_eq!(minimal.summary.status_code, 200);
+        // The source detail never recorded states, so the minimal clone keeps
+        // them unset rather than inventing a marker.
+        assert_eq!(minimal.request_body_state, None);
+        assert_eq!(minimal.response_body_state, None);
+
+        // When minimal_terminal_detail is reached through degradation, the
+        // dropped markers recorded by degrade_terminal_detail survive.
+        let minimal_of_degraded = minimal_terminal_detail(&degraded);
+        assert_eq!(
+            minimal_of_degraded.request_body_state,
+            Some(BodyCaptureState::Dropped),
+            "the minimal terminal record must keep the dropped marker"
+        );
+        assert_eq!(
+            minimal_of_degraded.response_body_state,
+            Some(BodyCaptureState::Dropped),
+            "the minimal terminal record must keep the dropped marker"
+        );
+    }
+
+    #[test]
+    fn degraded_terminal_only_marks_directions_that_had_bodies() {
+        // Request body present, response confirmed empty: only the request
+        // direction may be marked dropped. The response state stays as it was
+        // so persistence can record it as empty.
+        let detail = test_detail("sess-request-only", 200, 512 * 1024, 0);
+        let degraded = degrade_terminal_detail(detail, MIN_TERMINAL_RESERVE_BYTES);
+        assert!(degraded.request_body.is_none());
+        assert!(degraded.response_body.is_none());
+        assert_eq!(degraded.request_body_state, Some(BodyCaptureState::Dropped));
+        assert_eq!(degraded.response_body_state, None);
+
+        let minimal = minimal_terminal_detail(&degraded);
+        assert_eq!(minimal.request_body_state, Some(BodyCaptureState::Dropped));
+        assert_eq!(minimal.response_body_state, None);
+    }
+
+    #[test]
+    fn terminal_fitting_the_reserve_keeps_body_states_untouched() {
+        let detail = test_detail("sess-full", 200, 16, 16);
+        let cost = capture_cost_session(&detail);
+        assert!(cost <= MIN_TERMINAL_RESERVE_BYTES);
+        let unchanged = degrade_terminal_detail(detail.clone(), MIN_TERMINAL_RESERVE_BYTES);
+        assert!(unchanged.request_body.is_some());
+        assert!(unchanged.response_body.is_some());
+        assert_eq!(unchanged.request_body_state, None);
+        assert_eq!(unchanged.response_body_state, None);
+
+        // Existing explicit markers survive the minimal fallback as well.
+        let mut explicit = detail;
+        explicit.request_body = None;
+        explicit.request_body_state = Some(BodyCaptureState::Dropped);
+        explicit.response_body = None;
+        explicit.response_body_state = Some(BodyCaptureState::Empty);
+        let minimal = minimal_terminal_detail(&explicit);
+        assert_eq!(minimal.request_body_state, Some(BodyCaptureState::Dropped));
+        assert_eq!(minimal.response_body_state, Some(BodyCaptureState::Empty));
     }
 
     /// A status-0 terminal (e.g. breakpoint drop / CONNECT failure) is only a

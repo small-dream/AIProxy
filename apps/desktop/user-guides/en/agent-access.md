@@ -23,6 +23,8 @@ Agent Access is off by default. Enabling it allows session metadata, redacted bo
 
 **Windows folder permissions:** `init` does not automatically restrict the data directory to the current user. The SQLite database, body files and CA private key inherit folder permissions by default. Check **Properties → Security** before capturing and avoid shared folders. `agent-access disable` revokes MCP access only; it does not change file permissions.
 
+This release does **not** offer Protobuf / gRPC field decoding in headless mode: `list_protobuf_descriptors` and `decode_session_protobuf` are not in the headless tool list, and in headless mode `get_session_body`, `get_session_fields`, `search_session_fields`, and `compare_sessions` with `decode: "protobuf"` return `FEATURE_NOT_AVAILABLE` before reading bodies, requesting temporary grants, or resolving the session. Without `decode`, behavior is unchanged. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md).
+
 ## What it does
 
 - The MCP service runs as a local stdio sidecar and does not open a network port.
@@ -152,6 +154,17 @@ Use `search_session_fields` to find completed sessions by a request or response 
 - Use `target={"key":"hide_user_name"}` to discover concrete paths for a known key. Use `target={"jsonPath":"$.data[*].hide_user_name"}` to restrict the search to a known structure.
 - Use `condition={"operator":"exists"}` for visible fields or `condition={"operator":"equals","value":0}` for numeric zero. Pass a string to match `"0"`. The tool requires `readSessions` and `readBodies` and skips sensitive fields and redacted values.
 - Each page scans up to 100 candidates and 256 MiB of decoded content, with a 64 MiB per-body limit. If `scan.hasMore=true`, pass `meta.nextCursor` with the same search even when the current page is empty. The original time range and completion watermark stay fixed. Start a fresh search to see later completions.
+
+## Read Protobuf / gRPC fields
+
+Completed, stored Protobuf / gRPC / gRPC-Web sessions can expose decoded fields to MCP after their type is confirmed in the desktop Inspector. For the full flow, type confirmation, status interpretation, and limits, see the [Protobuf / gRPC decoding guide](./protobuf-grpc.md).
+
+- `list_protobuf_descriptors` lists descriptor summaries and confirmed session-binding summaries only; it never returns raw descriptor bytes or automatic decoded results for unconfirmed types. File/package names and RPC method summaries have independent continuation offsets, and the final response is trimmed to `maxResponseBytes`; follow the returned `next*Offset` and inspect `*Truncated` / `*Omitted`.
+- `decode_session_protobuf` takes `{ sessionId, part, descriptorSetId?, messageType?, redactionMode? }` and returns fields only for an exact confirmed binding of the current session and direction whose descriptor SHA-256 matches. Unconfirmed bindings, arguments that disagree with the binding, or an unbound raw Protobuf message return `resolution: "unconfirmedType"` with a candidate summary (no decoded values), asking the user to confirm in the desktop app. Results carry `bodyAvailability`, `bodyCoverage`, and `termination`; `bodyUnavailable` (for example a body dropped by the capture budget) is never disguised as a complete zero-frame result.
+- Existing tools `get_session_body`, `get_session_fields`, `search_session_fields`, and `compare_sessions` accept an optional `decode: "protobuf"`; omitting it preserves the old behavior exactly. `get_session_body` returns the fixed `frames[]` structure (array indexes equal protocol frame `index`, with trailer and failed-frame placeholders); `get_session_fields` / `search_session_fields` accept a single `part` only and return `PROTOBUF_TYPE_UNCONFIRMED` when the type is unconfirmed; `compare_sessions` requires `includeBody=true` and a single `bodyPart`. See the compatibility matrix under [Using MCP](./protobuf-grpc.md#7-using-mcp).
+- `list_protobuf_descriptors` requires only **Read sessions** (`readSessions`); the other Protobuf decoding tools reuse **Read sessions** + **Read bodies** (`readSessions` + `readBodies`, with the temporary-grant approval flow). `raw` mode (real field values, Base64 `bytes`, real map keys) additionally requires **Read raw bodies** (`readRawBodies`). Default `redacted-text` applies type-aware projection before diffing, JSONPath, search matching, and redaction records: `bytes` / `Any` keep only type and length, dynamic map keys are masked, and strings and status messages are redacted; `metadata` mode contains no decoded values, Hex, `grpc-message` text, or `grpc-status-details-bin`.
+- Only stored, completed sessions are processed; unfinished ones return `SESSION_NOT_COMPLETED` without reading partial bodies. A session with HTTP status `0` whose terminal failure was committed can be read. Older databases without the descriptor/binding tables return `SCHEMA_INCOMPATIBLE`; open the new desktop app once to migrate.
+- Field-search cursors bind the descriptor snapshot and session binding version; importing/deleting descriptors or changing bindings mid-pagination returns `CURSOR_STALE` — start a new search. Default output contains neither plaintext nor Base64 forms of synthetic sensitive values, nor their map-key form.
 
 ## Control permissions
 
@@ -399,7 +412,15 @@ If the Agent says it cannot see response bodies, confirm that you connected with
 | `APPROVAL_DENIED` / `APPROVAL_TIMEOUT` / `APPROVAL_CANCELLED` | The user denied the action, the 30-second approval window expired, or the grant was revoked. Do not retry in a loop; let the user decide again. |
 | `CONTROL_UNAVAILABLE` | When capture is running, AIProxy automatically restores a missing local control endpoint or descriptor. Check `get_app_status` again after a few seconds. If control stays unavailable, check the desktop log and that the desktop and MCP versions match. Open AIProxy if it is closed. |
 | `AUDIT_UNAVAILABLE` | The audit log is not writable, so the sensitive action was rejected. Fix data-directory permissions; do not retry in a loop. |
-| `FEATURE_NOT_AVAILABLE` | Automation plans do not support Map Remote, DNS, Script, Throttle, Breakpoint, global scope, or activation. Use the dedicated tools documented here for throttling. |
+| `FEATURE_NOT_AVAILABLE` | Automation plans do not support Map Remote, DNS, Script, Throttle, Breakpoint, global scope, or activation; use the dedicated throttling tools documented here. Headless mode also returns this error for Protobuf field decoding, including `decode: "protobuf"` on existing tools. |
+| `SESSION_NOT_COMPLETED` | The session has not completed and been stored (only pending, or its terminal record is not yet committed). Decoding is available only for completed sessions; wait for the session to finish and commit, and do not judge by summary timestamps. |
+| `PROTOBUF_TYPE_UNCONFIRMED` | With `decode: "protobuf"`, an existing tool found no exact confirmed type binding for the current session and direction, or the arguments disagree with the binding. Confirm the type in the desktop Inspector's **Protobuf** tab first; `decode_session_protobuf` returns a value-free candidate summary with `resolution: "unconfirmedType"`. |
+| `PROTOBUF_TYPE_AMBIGUOUS` / `PROTOBUF_MISSING_DESCRIPTOR` / `PROTOBUF_MISSING_TYPE` | The RPC path matched several candidates, or the descriptor set or message type is missing. Import a descriptor set with dependencies and confirm the type for the current session in the desktop app. |
+| `PROTOBUF_NOT_APPLICABLE` | The session is not Protobuf / gRPC, or the direction has no applicable termination status. Do not request Protobuf decoding for ordinary JSON or text sessions. |
+| `PROTOBUF_DESCRIPTOR_INVALID` / `PROTOBUF_DESCRIPTOR_TOO_LARGE` | The imported `.pb` / `.protoset` is not a valid FileDescriptorSet (possibly missing imports or truncated) or exceeds 4 MiB. Regenerate with `--include_imports` / `--as-file-descriptor-set`. |
+| `HTTP_LAYER_UNRESOLVED` | The complete removal of the outer HTTP `Content-Encoding` cannot be proven (multiple/merged encoding headers or legacy data). No guessing or second decompression occurs; the raw body stays readable. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md). |
+| `PROTOBUF_DECODE_LIMIT` / `PROTOBUF_DECODE_FAILED` | A per-frame/cumulative decompression, complexity, frame, or output limit was hit, or a frame failed to decode. Read the `bodyCoverage` reasons, `partial`, and failed-frame `error`; do not treat incomplete results as proof that fields are absent. |
+| `CURSOR_STALE` | Descriptor sets or session bindings changed while paginating a Protobuf field search. Start a new search from the first page. |
 | `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT` | The plan or scope changed. Re-read resources and run `validate_automation_plan` again instead of reusing stale hashes. |
 | `PLAN_HANDLE_EXPIRED` | The `planId` expired, was evicted, came from another sidecar/client, or the sidecar restarted. Re-validate with the original plan and `idempotencyKey`; an already-applied change returns `alreadyApplied=true`. |
 | `IDEMPOTENCY_CONFLICT` | The same `idempotencyKey` was used for a different plan. Inspect the returned `changeId`, then use a new key or the original plan. |
@@ -439,6 +460,10 @@ Restart or reload the client first, then run **Verify connection**. If the hands
 ### Q: The Agent sees status codes but no response content.
 
 Body access is probably off. Set **Read bodies** to **Always allow** under **Settings → Agent Access → Permission settings** and save, or reconnect with **Read-only analysis (default)**. With **Ask**, approve the specific session when prompted.
+
+### Q: Can the Agent read decoded Protobuf / gRPC fields?
+
+Yes, but only for **stored, completed** sessions, and the message type must first be confirmed for the current session and direction in the desktop Inspector. The Agent can call `decode_session_protobuf`, or add `decode: "protobuf"` to existing tools such as `get_session_body`. Default output is the redacted projection; `raw` mode additionally requires **Read raw bodies**. Unconfirmed bindings return no fields, only a candidate summary, and raw Protobuf is never guessed. Headless mode does not support field decoding. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md).
 
 ### Q: Why does the Skill say "Update needed"?
 

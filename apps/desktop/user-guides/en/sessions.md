@@ -88,6 +88,7 @@ With a session selected, the right side splits into **Request** and **Response**
 | Body | Request body, searchable |
 | Headers | Request headers as key/value pairs |
 | Raw | Raw HTTP request text |
+| Protobuf | Shown only for Protobuf / gRPC sessions: session-level type confirmation, frames and decoded fields, gRPC termination status, and coverage. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md) |
 
 ### Response tabs
 
@@ -105,6 +106,7 @@ Tabs appear dynamically based on the response type:
 | Messages | WebSocket message inspector (see the [WebSocket guide](./websocket-inspector.md)) |
 | Automation | Trace of matched [Rewrite](./rewrite-rules.md) / [script](./script-rules.md) / [throttle](./throttling.md) rules |
 | Trailers | HTTP response trailers such as `grpc-status` (when present). HTTP/2 forwards them directly; HTTP/1.1 forwards them only when the client sent `TE: trailers` and upstream declared `Trailer`, otherwise they remain capture-only. Illegal fields and stale integrity/signature fields after a body rewrite are removed |
+| Protobuf | Shown only for Protobuf / gRPC responses: frame list, decoded fields, and gRPC termination status. Decoding is an offline check limited to stored, completed sessions; confirm the message type at session level first, and unconfirmed candidates are clearly marked. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md) |
 
 Timing expands into phases such as connection-pool wait, DNS, connection setup, TLS, send, wait, and download. When an established connection is reused, DNS / connect / TLS may show **Connection reused**. If another request is still dialing the same host, a separate **Connection wait** row accounts for the queue time instead of folding it into DNS or TCP.
 
@@ -145,7 +147,7 @@ Right-clicking an Encrypted entry offers **Add to Include list**, **Copy Host** 
 
 AIProxy supports the **HAR** format:
 
-- **Export**: choose a scope — All Sessions / Filtered Sessions / Selected Domain / Selected Session — and export a `.har` file
+- **Export**: choose a scope — All Sessions / Filtered Sessions / Selected Domain / Selected Session — and export a `.har` file. The export dialog also has an **off-by-default** "Include decoded Protobuf results" option: when explicitly enabled, completed sessions with confirmed bindings get an additional `_aiproxy.protobuf` decode extension in their HAR entries while the original bodies stay unchanged. Enabling it adds sensitive content; see the [Protobuf / gRPC decoding guide](./protobuf-grpc.md)
 - **Import**: load a HAR file into the current workspace to keep viewing, filtering, and re-exporting
 
 HAR export loads details batch by batch without filling the query cache, using only one text or base64 representation per body, and writes compact JSON. Each exported body has a **20 MB** budget: bodies past that (or already capture-truncated) are cut on a safe text/base64 boundary and marked with a HAR `comment`; a captured binary body is exported from its base64 representation, not from a lossy text conversion.

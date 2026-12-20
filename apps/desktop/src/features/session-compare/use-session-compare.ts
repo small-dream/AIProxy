@@ -2,6 +2,9 @@ import {
   coerceAppError,
   type CompareAiPayload,
   type CompareMode,
+  isProtobufSession,
+  type ProtobufDecodeResult,
+  type ProtobufSessionBinding,
   type SessionDetail,
   type SessionSummary,
 } from "@aiproxy/shared-types";
@@ -16,6 +19,7 @@ import {
   type SessionCompareScopeInput,
 } from "@/features/session-compare/session-behavior-diff.helpers";
 import { ensureSessionDetailContent } from "@/features/sessions/session-detail-content";
+import { useProtobufDecodeQuery, useProtobufSessionBindings } from "@/hooks/protobuf";
 import {
   type SessionCompareScope,
   useSessionCompareScopes,
@@ -206,6 +210,124 @@ export function useSessionCompare() {
 
   // --- Diff payloads ---
 
+  // Protobuf Compare only consumes confirmed, committed session bindings.
+  // Both body parts are independent; the Inspector and Compare share the
+  // same decode query hook/key space.
+  const protobufCompareReady =
+    compareMode === "request" &&
+    Boolean(detailState.left && detailState.right) &&
+    Boolean(
+      detailState.left &&
+      detailState.right &&
+      isProtobufSession(detailState.left.summary, detailState.left) &&
+      isProtobufSession(detailState.right.summary, detailState.right),
+    );
+  const leftBindingsQuery = useProtobufSessionBindings(
+    protobufCompareReady ? detailState.left?.id : undefined,
+  );
+  const rightBindingsQuery = useProtobufSessionBindings(
+    protobufCompareReady ? detailState.right?.id : undefined,
+  );
+  const leftBindings = leftBindingsQuery.data ?? [];
+  const rightBindings = rightBindingsQuery.data ?? [];
+  const findBinding = (bindings: ProtobufSessionBinding[], part: "request" | "response") =>
+    bindings.find((binding) => binding.part === part);
+  const leftRequestBinding = findBinding(leftBindings, "request");
+  const rightRequestBinding = findBinding(rightBindings, "request");
+  const leftResponseBinding = findBinding(leftBindings, "response");
+  const rightResponseBinding = findBinding(rightBindings, "response");
+  const leftRequestDecode = useProtobufDecodeQuery(
+    protobufCompareReady && leftRequestBinding && detailState.left
+      ? {
+          sessionId: detailState.left.id,
+          part: "request",
+          descriptorSetId: leftRequestBinding.descriptorSetId,
+          messageType: leftRequestBinding.messageType,
+        }
+      : null,
+  );
+  const rightRequestDecode = useProtobufDecodeQuery(
+    protobufCompareReady && rightRequestBinding && detailState.right
+      ? {
+          sessionId: detailState.right.id,
+          part: "request",
+          descriptorSetId: rightRequestBinding.descriptorSetId,
+          messageType: rightRequestBinding.messageType,
+        }
+      : null,
+  );
+  const leftResponseDecode = useProtobufDecodeQuery(
+    protobufCompareReady && leftResponseBinding && detailState.left
+      ? {
+          sessionId: detailState.left.id,
+          part: "response",
+          descriptorSetId: leftResponseBinding.descriptorSetId,
+          messageType: leftResponseBinding.messageType,
+        }
+      : null,
+  );
+  const rightResponseDecode = useProtobufDecodeQuery(
+    protobufCompareReady && rightResponseBinding && detailState.right
+      ? {
+          sessionId: detailState.right.id,
+          part: "response",
+          descriptorSetId: rightResponseBinding.descriptorSetId,
+          messageType: rightResponseBinding.messageType,
+        }
+      : null,
+  );
+  const protobufCompare = (() => {
+    if (!protobufCompareReady) return undefined;
+    const pair = (
+      leftBinding: ProtobufSessionBinding | undefined,
+      rightBinding: ProtobufSessionBinding | undefined,
+      leftQuery: typeof leftRequestDecode,
+      rightQuery: typeof rightRequestDecode,
+    ):
+      | {
+          left?: ProtobufDecodeResult | undefined;
+          right?: ProtobufDecodeResult | undefined;
+        }
+      | undefined => {
+      if (!leftBinding && !rightBinding) return undefined;
+      if ((leftBinding && leftQuery.isLoading) || (rightBinding && rightQuery.isLoading)) {
+        return undefined;
+      }
+      return {
+        left: leftBinding ? leftQuery.data : undefined,
+        right: rightBinding ? rightQuery.data : undefined,
+      };
+    };
+    const request = pair(
+      leftRequestBinding,
+      rightRequestBinding,
+      leftRequestDecode,
+      rightRequestDecode,
+    );
+    const response = pair(
+      leftResponseBinding,
+      rightResponseBinding,
+      leftResponseDecode,
+      rightResponseDecode,
+    );
+    if (!request && !response) return undefined;
+    return { request, response };
+  })();
+  const someProtobufBindingMissing =
+    protobufCompareReady &&
+    (!leftRequestBinding || !rightRequestBinding || !leftResponseBinding || !rightResponseBinding);
+  const someProtobufDecodeFailed =
+    protobufCompareReady &&
+    [leftRequestDecode, rightRequestDecode, leftResponseDecode, rightResponseDecode].some(
+      (query) => query.isError,
+    );
+  const protobufCompareNotice: "typeUnconfirmed" | "decodeFailed" | undefined =
+    someProtobufBindingMissing
+      ? "typeUnconfirmed"
+      : someProtobufDecodeFailed
+        ? "decodeFailed"
+        : undefined;
+
   const requestDisplayPayload = useMemo(() => {
     if (compareMode !== "request" || !detailState.left || !detailState.right) {
       return undefined;
@@ -217,6 +339,7 @@ export function useSessionCompare() {
       maxBodyEntries: BODY_DIFF_DISPLAY_ENTRY_LIMIT,
       messages: (locale === "zh-CN" ? zhCNMessages : enMessages).comparePage.diffText,
       redact: true,
+      ...(protobufCompare ? { protobuf: protobufCompare } : {}),
     });
   }, [
     compareMode,
@@ -225,6 +348,7 @@ export function useSessionCompare() {
     expandedBodySections,
     includeBodyForAi,
     locale,
+    protobufCompare,
   ]);
 
   const sessionPayload = useMemo(() => {
@@ -265,6 +389,7 @@ export function useSessionCompare() {
       bodyDiffMode: "diff",
       includeBodyForAi,
       redact: true,
+      ...(protobufCompare ? { protobuf: protobufCompare } : {}),
     });
   }
 
@@ -372,6 +497,7 @@ export function useSessionCompare() {
     requestDisplayPayload,
     sessionPayload,
     displayPayload,
+    protobufCompareNotice,
     previewText,
     isSameSelection,
 

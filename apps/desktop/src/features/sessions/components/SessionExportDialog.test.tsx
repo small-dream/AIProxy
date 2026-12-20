@@ -59,6 +59,36 @@ function createSessionDetail(overrides: Partial<SessionDetail> = {}): SessionDet
 }
 
 describe("SessionExportDialog", () => {
+  it("keeps decoded Protobuf export off by default and warns only when enabled", () => {
+    const selectedSession = createSessionSummary();
+    render(
+      <AppProviders>
+        <SessionExportDialog
+          allSessions={[selectedSession]}
+          filteredSessions={[selectedSession]}
+          onClose={vi.fn()}
+          open
+          selectedSession={selectedSession}
+          selectedSessionDetail={createSessionDetail()}
+        />
+      </AppProviders>,
+    );
+    const toggle = screen.getByRole("switch", {
+      name: "Include decoded Protobuf results",
+    });
+    expect(toggle).not.toBeChecked();
+    expect(
+      screen.queryByText(
+        "Exported files will include decoded values and therefore sensitive data.",
+      ),
+    ).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+    expect(
+      screen.getByText("Exported files will include decoded values and therefore sensitive data."),
+    ).toBeInTheDocument();
+  });
+
   it("renders a compact selected-session preview and supports host scope", () => {
     const selectedSession = createSessionSummary();
 

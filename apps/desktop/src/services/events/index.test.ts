@@ -35,6 +35,7 @@ import {
   onAgentGrantRequested,
   onAutomationChanged,
   onMenuEvent,
+  onSessionCompleted,
   onSessionsCleared,
   onSystemProxyWarning,
   onWsConnectionStatus,
@@ -264,5 +265,30 @@ describe("Tauri event payload runtime guards (P1-8)", () => {
     expect(clearedCallback).toHaveBeenNthCalledWith(2, "");
     expect(clearedCallback).toHaveBeenNthCalledWith(3, "");
     expect(logDevWarn).toHaveBeenCalledTimes(2);
+  });
+
+  it("delivers committed session-completed records and skips malformed payloads", async () => {
+    const callback = vi.fn();
+    await onSessionCompleted(callback);
+    expect(listenState.eventName).toBe("session-completed");
+    const send = (payload: unknown) => listenState.handler?.({ payload });
+
+    send({ sessionId: "session-failed", sequence: 0 });
+    send({ sessionId: "session-1", sequence: 4 });
+    send({ sessionId: "session-1" });
+    send({ sessionId: "session-1", sequence: -1 });
+    send({ sessionId: "session-1", sequence: 1.5 });
+    send(null);
+
+    expect(callback).toHaveBeenCalledTimes(2);
+    expect(callback).toHaveBeenNthCalledWith(1, { sessionId: "session-failed", sequence: 0 });
+    expect(callback).toHaveBeenNthCalledWith(2, { sessionId: "session-1", sequence: 4 });
+    expect(logDevWarn).toHaveBeenCalledTimes(4);
+    expect(logDevWarn).toHaveBeenNthCalledWith(
+      1,
+      "events",
+      "session_completed_parse_failed",
+      expect.objectContaining({ payload: expect.any(String) }),
+    );
   });
 });

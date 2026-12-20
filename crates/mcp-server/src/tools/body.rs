@@ -78,7 +78,7 @@ pub enum SessionBodyPart {
 }
 
 impl SessionBodyPart {
-    fn single(self) -> Option<BodyPart> {
+    pub(crate) fn single(self) -> Option<BodyPart> {
         match self {
             Self::Request => Some(BodyPart::Request),
             Self::Response => Some(BodyPart::Response),
@@ -87,7 +87,7 @@ impl SessionBodyPart {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum BodyRedactionMode {
     /// Return only size, type, encoding, and capture status metadata.
@@ -142,6 +142,11 @@ pub struct GetSessionBodyRequest {
     /// At most 20 form field names to extract. Cannot be combined with includeFormParams.
     #[serde(default)]
     pub form_param_names: Vec<String>,
+    /// Optional decoded view. `protobuf` decodes the completed session with its
+    /// confirmed session-level type binding instead of reading raw body text;
+    /// omitting it keeps the historical body behaviour unchanged.
+    #[serde(default)]
+    pub decode: Option<crate::tools::protobuf::DecodeKind>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -156,6 +161,11 @@ pub struct GetSessionFieldsRequest {
     /// Output representation. Defaults to redactedText; raw requires readRawBodies.
     #[serde(default)]
     pub redaction_mode: BodyRedactionMode,
+    /// Optional decoded view. `protobuf` extracts jsonPaths from the
+    /// canonical `{"frames":[...]}` structure decoded with the confirmed
+    /// session-level type binding; omitting it keeps the historical behaviour.
+    #[serde(default)]
+    pub decode: Option<crate::tools::protobuf::DecodeKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +177,9 @@ pub(crate) struct StoredBodyReference {
     pub encoding: Option<String>,
     pub size_bytes: u64,
     pub truncated: bool,
+    /// Capture-proven outer HTTP encoding source. `None` for old rows and
+    /// treated by the decoder as `unknown`.
+    pub body_layer_source: Option<aiproxy_protobuf::BodyLayerSource>,
 }
 
 #[derive(Debug)]
@@ -197,7 +210,7 @@ struct BodySizes {
 /// Every body/field read tool requires session access. `readSessions` is a
 /// hard boolean (never temporarily grantable), so check it up front for all
 /// body modes instead of only for `findKeys` / `part=both`.
-fn ensure_session_read_permission(config: &AgentAccessConfig) -> Result<(), ToolError> {
+pub(crate) fn ensure_session_read_permission(config: &AgentAccessConfig) -> Result<(), ToolError> {
     if !config.permissions.read_sessions {
         return Err(ToolError::permission_denied(
             "Session reading is disabled. Enable readSessions in AIProxy Settings > Agent Access.",
@@ -212,7 +225,7 @@ fn ensure_session_read_permission(config: &AgentAccessConfig) -> Result<(), Tool
 /// represents a consumed temporary grant, so the live flag may legitimately
 /// remain false under the `Ask` policy. Revocation after that returns
 /// `PERMISSION_DENIED` for every body mode.
-fn confirm_body_read_config(
+pub(crate) fn confirm_body_read_config(
     state: &AppContext,
     initial: &AgentAccessConfig,
     raw_required: bool,
@@ -250,6 +263,9 @@ pub async fn get_session_body(
     request: GetSessionBodyRequest,
     caller: ControlCaller<'_>,
 ) -> Result<(Value, ToolMeta), ToolError> {
+    if request.decode.is_some() {
+        return super::protobuf::get_session_body_protobuf(state, request, caller).await;
+    }
     let mode = parse_body_read_mode(&request)?;
     require_session_details(state)?;
     let initial = state.config()?;
@@ -607,7 +623,7 @@ fn parse_body_read_mode(request: &GetSessionBodyRequest) -> Result<BodyReadMode,
     })
 }
 
-fn validate_find_keys(keys: &[String]) -> Result<Vec<String>, ToolError> {
+pub(crate) fn validate_find_keys(keys: &[String]) -> Result<Vec<String>, ToolError> {
     if keys.is_empty() || keys.len() > MAX_FIND_KEYS {
         return Err(ToolError::invalid(
             "findKeys requires between 1 and 5 exact key names.",
@@ -888,12 +904,12 @@ fn side_tool_error(part: BodyPart, error: &ToolError) -> Value {
     value
 }
 
-fn serialized_len(value: &Value) -> usize {
+pub(crate) fn serialized_len(value: &Value) -> usize {
     serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
 }
 
 /// Append one fields item if it fits the remaining per-item response budget.
-fn try_push_fields_item(
+pub(crate) fn try_push_fields_item(
     items: &mut Vec<Value>,
     used_bytes: &mut usize,
     remaining_for_item: usize,
@@ -914,9 +930,21 @@ pub async fn get_session_fields(
     request: GetSessionFieldsRequest,
     caller: ControlCaller<'_>,
 ) -> Result<(Value, ToolMeta), ToolError> {
+    if super::protobuf::headless_protobuf_blocked(state, request.decode) {
+        return Err(super::protobuf::feature_not_available_error());
+    }
+    let is_protobuf = super::protobuf::is_protobuf_requested(request.decode);
     require_session_details(state)?;
     let initial = state.config()?;
     ensure_session_read_permission(&initial)?;
+    if is_protobuf {
+        super::protobuf::require_protobuf_schema(state)?;
+    }
+    if is_protobuf && request.redaction_mode == BodyRedactionMode::Base64 {
+        return Err(super::protobuf::invalid_combination(
+            "get_session_fields does not support redactionMode=base64 with decode=protobuf; use redacted-text or raw.",
+        ));
+    }
     if !matches!(
         request.redaction_mode,
         BodyRedactionMode::RedactedText | BodyRedactionMode::Raw
@@ -972,6 +1000,10 @@ pub async fn get_session_fields(
     let max_response_bytes = config.limits.max_response_bytes;
     let redactor = Redactor::from_config(&config, &state.paths.data_dir)
         .map_err(|message| ToolError::new("INVALID_REDACTION_CONFIG", message))?;
+    if is_protobuf {
+        return super::protobuf::get_session_fields_protobuf(state, request, &config, &redactor)
+            .await;
+    }
     let requested_ids = request.session_ids.clone();
     let lookups = state
         .with_db(move |connection| {
@@ -2119,6 +2151,12 @@ fn extract_fields_from_reference(
     Ok((extraction.values, extraction.truncated))
 }
 
+pub(crate) fn parse_stored_body_reference(raw: &str) -> Option<StoredBodyReference> {
+    serde_json::from_str::<StoredBodyReferenceJson>(raw)
+        .ok()
+        .map(StoredBodyReference::from)
+}
+
 pub(crate) fn load_required_body_reference<'a>(
     state: &'a AppContext,
     session_id: &'a str,
@@ -2161,9 +2199,7 @@ pub(crate) fn load_body_reference(
         .optional()
         .map_err(|error| aiproxy_db::DbError::query("load body reference", error))?
         .flatten();
-    Ok(value
-        .and_then(|value| serde_json::from_str::<StoredBodyReferenceJson>(&value).ok())
-        .map(StoredBodyReference::from))
+    Ok(value.and_then(|value| parse_stored_body_reference(&value)))
 }
 
 pub(crate) fn read_body_bytes(
@@ -2680,7 +2716,7 @@ fn add_body_error_context(mut error: ToolError, part: BodyPart) -> ToolError {
     error
 }
 
-fn field_item_error(
+pub(crate) fn field_item_error(
     requested: &str,
     session_id: Option<&str>,
     code: &str,
@@ -2698,7 +2734,7 @@ fn field_item_error(
     output
 }
 
-async fn run_blocking<T, F>(operation: F) -> Result<T, ToolError>
+pub(crate) async fn run_blocking<T, F>(operation: F) -> Result<T, ToolError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ToolError> + Send + 'static,
@@ -2757,7 +2793,7 @@ fn charge_batch_scan_budget(scanned_bytes: u64, decoded_size_bytes: u64) -> Resu
     Ok(next_scanned)
 }
 
-fn part_label(part: BodyPart) -> &'static str {
+pub(crate) fn part_label(part: BodyPart) -> &'static str {
     match part {
         BodyPart::Request => "request",
         BodyPart::Response => "response",
@@ -2785,6 +2821,8 @@ struct StoredBodyReferenceJson {
     size_bytes: u64,
     #[serde(default)]
     truncated: bool,
+    #[serde(default, alias = "bodyLayerSource")]
+    body_layer_source: Option<aiproxy_protobuf::BodyLayerSource>,
 }
 
 impl From<StoredBodyReferenceJson> for StoredBodyReference {
@@ -2797,6 +2835,7 @@ impl From<StoredBodyReferenceJson> for StoredBodyReference {
             encoding: value.encoding,
             size_bytes: value.size_bytes,
             truncated: value.truncated,
+            body_layer_source: value.body_layer_source,
         }
     }
 }
@@ -2815,6 +2854,7 @@ mod tests {
             encoding: None,
             size_bytes: inline_text.len() as u64,
             truncated: false,
+            body_layer_source: None,
         }
     }
 
@@ -2971,6 +3011,7 @@ mod tests {
             encoding: None,
             size_bytes: 5,
             truncated: false,
+            body_layer_source: None,
         };
         let range = read_body_bytes(&store, &reference, 3, 4).unwrap();
         assert_eq!(range.bytes, b"3456");

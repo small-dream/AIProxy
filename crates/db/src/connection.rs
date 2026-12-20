@@ -108,6 +108,10 @@ pub struct SchemaCapabilities {
     pub session_failures: bool,
     pub session_completions: bool,
     pub test_timelines: bool,
+    /// Protobuf descriptor sets and confirmed session bindings. Databases
+    /// created before protobuf support report this as false until a writable
+    /// launch runs the additive migration.
+    pub protobuf_descriptors: bool,
 }
 
 /// Inspect the database schema without mutating it.
@@ -231,6 +235,33 @@ pub fn inspect_schema(conn: &Connection) -> Result<SchemaCapabilities, DbError> 
         ],
     )?;
 
+    let protobuf_descriptors = table_has_columns(
+        conn,
+        "protobuf_descriptor_sets",
+        &[
+            "id",
+            "name",
+            "file_name",
+            "sha256",
+            "size_bytes",
+            "descriptor_bytes",
+            "created_at",
+        ],
+    )? && table_has_columns(
+        conn,
+        "protobuf_session_bindings",
+        &[
+            "session_id",
+            "part",
+            "descriptor_set_id",
+            "descriptor_sha256",
+            "message_type",
+            "service_name",
+            "method_name",
+            "confirmed_at",
+        ],
+    )?;
+
     Ok(SchemaCapabilities {
         core_sessions,
         session_details,
@@ -241,6 +272,7 @@ pub fn inspect_schema(conn: &Connection) -> Result<SchemaCapabilities, DbError> 
         session_failures,
         session_completions: crate::session_completion::completion_schema_available(conn)?,
         test_timelines,
+        protobuf_descriptors,
     })
 }
 

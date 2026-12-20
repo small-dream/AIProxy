@@ -86,7 +86,7 @@ export function buildSearchMatcher(query: string, options: SearchOptions): Searc
   };
 }
 
-export type RequestInspectorTab = "query" | "headers" | "body" | "form" | "raw";
+export type RequestInspectorTab = "query" | "headers" | "body" | "form" | "raw" | "protobuf";
 
 export type ResponseInspectorTab =
   | "overview"
@@ -94,6 +94,7 @@ export type ResponseInspectorTab =
   | "headers"
   | "messages"
   | "preview"
+  | "protobuf"
   | "text"
   | "json"
   | "jsonText"

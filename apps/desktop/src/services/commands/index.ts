@@ -3,6 +3,7 @@ export * from "./errors";
 export * from "./port-manager";
 export * from "./app";
 export * from "./sessions";
+export * from "./protobuf";
 export * from "./certificates";
 export * from "./compose";
 export * from "./files";

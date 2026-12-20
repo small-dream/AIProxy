@@ -59,6 +59,11 @@ pub struct SessionDetailRow {
     /// the configured upstream proxy. NULL when unknown/not applicable.
     pub via_upstream_proxy: Option<bool>,
     pub failure_message: Option<String>,
+    /// Per-direction body capture state: `empty`, `present` or `dropped`.
+    /// NULL means the state was never recorded (legacy rows or a pending
+    /// record); callers must not mistake NULL for a confirmed empty body.
+    pub request_body_state: Option<String>,
+    pub response_body_state: Option<String>,
 }
 
 fn u128_to_i64_saturating(value: u128) -> i64 {
@@ -163,55 +168,121 @@ pub fn upsert_session(
     // row's own `id` is left untouched so the documented "{summary_id}-detail"
     // convention stays stable. (session_details has no child tables, so a plain
     // upsert cannot cascade-delete anything.)
-    tx.execute(
-        "INSERT INTO session_details
-            (id, session_summary_id, query_params, cookies,
-             request_headers, response_headers, raw_request, raw_response,
-             client_address, server_ip, tls_cipher_suite, tls_protocol,
-             request_body_ref, response_body_ref, timing,
-             trailers, h2_stream_id, via_upstream_proxy, failure_message)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-         ON CONFLICT(session_summary_id) DO UPDATE SET
-             query_params=excluded.query_params,
-             cookies=excluded.cookies,
-             request_headers=excluded.request_headers,
-             response_headers=excluded.response_headers,
-             raw_request=excluded.raw_request,
-             raw_response=excluded.raw_response,
-             client_address=excluded.client_address,
-             server_ip=excluded.server_ip,
-             tls_cipher_suite=excluded.tls_cipher_suite,
-             tls_protocol=excluded.tls_protocol,
-             request_body_ref=excluded.request_body_ref,
-             response_body_ref=excluded.response_body_ref,
-             timing=excluded.timing,
-             trailers=excluded.trailers,
-             h2_stream_id=excluded.h2_stream_id,
-             via_upstream_proxy=excluded.via_upstream_proxy,
-             failure_message=excluded.failure_message",
-        params![
-            detail.id,
-            detail.session_summary_id,
-            detail.query_params,
-            detail.cookies,
-            detail.request_headers,
-            detail.response_headers,
-            detail.raw_request,
-            detail.raw_response,
-            detail.client_address,
-            detail.server_ip,
-            detail.tls_cipher_suite,
-            detail.tls_protocol,
-            detail.request_body_ref,
-            detail.response_body_ref,
-            detail.timing,
-            detail.trailers,
-            detail.h2_stream_id,
-            detail.via_upstream_proxy,
-            detail.failure_message,
-        ],
-    )
-    .map_err(|e| DbError::query("upsert session detail", e))?;
+    // A database opened read-only or migrated by an older build may still lack
+    // the optional body-state columns. Writable opens always migrate first, so
+    // this fallback only keeps unmigrated/legacy callers working instead of
+    // failing their upsert; the state is then simply not recorded.
+    let body_states_available = crate::connection::table_has_columns(
+        conn,
+        "session_details",
+        &["request_body_state", "response_body_state"],
+    )?;
+    if body_states_available {
+        tx.execute(
+            "INSERT INTO session_details
+                (id, session_summary_id, query_params, cookies,
+                 request_headers, response_headers, raw_request, raw_response,
+                 client_address, server_ip, tls_cipher_suite, tls_protocol,
+                 request_body_ref, response_body_ref, timing,
+                 trailers, h2_stream_id, via_upstream_proxy, failure_message,
+                 request_body_state, response_body_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+             ON CONFLICT(session_summary_id) DO UPDATE SET
+                 query_params=excluded.query_params,
+                 cookies=excluded.cookies,
+                 request_headers=excluded.request_headers,
+                 response_headers=excluded.response_headers,
+                 raw_request=excluded.raw_request,
+                 raw_response=excluded.raw_response,
+                 client_address=excluded.client_address,
+                 server_ip=excluded.server_ip,
+                 tls_cipher_suite=excluded.tls_cipher_suite,
+                 tls_protocol=excluded.tls_protocol,
+                 request_body_ref=excluded.request_body_ref,
+                 response_body_ref=excluded.response_body_ref,
+                 timing=excluded.timing,
+                 trailers=excluded.trailers,
+                 h2_stream_id=excluded.h2_stream_id,
+                 via_upstream_proxy=excluded.via_upstream_proxy,
+                 failure_message=excluded.failure_message,
+                 request_body_state=excluded.request_body_state,
+                 response_body_state=excluded.response_body_state",
+            params![
+                detail.id,
+                detail.session_summary_id,
+                detail.query_params,
+                detail.cookies,
+                detail.request_headers,
+                detail.response_headers,
+                detail.raw_request,
+                detail.raw_response,
+                detail.client_address,
+                detail.server_ip,
+                detail.tls_cipher_suite,
+                detail.tls_protocol,
+                detail.request_body_ref,
+                detail.response_body_ref,
+                detail.timing,
+                detail.trailers,
+                detail.h2_stream_id,
+                detail.via_upstream_proxy,
+                detail.failure_message,
+                detail.request_body_state,
+                detail.response_body_state,
+            ],
+        )
+        .map_err(|e| DbError::query("upsert session detail", e))?;
+    } else {
+        tx.execute(
+            "INSERT INTO session_details
+                (id, session_summary_id, query_params, cookies,
+                 request_headers, response_headers, raw_request, raw_response,
+                 client_address, server_ip, tls_cipher_suite, tls_protocol,
+                 request_body_ref, response_body_ref, timing,
+                 trailers, h2_stream_id, via_upstream_proxy, failure_message)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             ON CONFLICT(session_summary_id) DO UPDATE SET
+                 query_params=excluded.query_params,
+                 cookies=excluded.cookies,
+                 request_headers=excluded.request_headers,
+                 response_headers=excluded.response_headers,
+                 raw_request=excluded.raw_request,
+                 raw_response=excluded.raw_response,
+                 client_address=excluded.client_address,
+                 server_ip=excluded.server_ip,
+                 tls_cipher_suite=excluded.tls_cipher_suite,
+                 tls_protocol=excluded.tls_protocol,
+                 request_body_ref=excluded.request_body_ref,
+                 response_body_ref=excluded.response_body_ref,
+                 timing=excluded.timing,
+                 trailers=excluded.trailers,
+                 h2_stream_id=excluded.h2_stream_id,
+                 via_upstream_proxy=excluded.via_upstream_proxy,
+                 failure_message=excluded.failure_message",
+            params![
+                detail.id,
+                detail.session_summary_id,
+                detail.query_params,
+                detail.cookies,
+                detail.request_headers,
+                detail.response_headers,
+                detail.raw_request,
+                detail.raw_response,
+                detail.client_address,
+                detail.server_ip,
+                detail.tls_cipher_suite,
+                detail.tls_protocol,
+                detail.request_body_ref,
+                detail.response_body_ref,
+                detail.timing,
+                detail.trailers,
+                detail.h2_stream_id,
+                detail.via_upstream_proxy,
+                detail.failure_message,
+            ],
+        )
+        .map_err(|e| DbError::query("upsert session detail", e))?;
+    }
 
     tx.commit()
         .map_err(|e| DbError::query("commit upsert session transaction", e))?;
@@ -306,12 +377,23 @@ pub fn load_session_detail(
     } else {
         "NULL AS failure_message"
     };
+    let body_states_available = crate::connection::table_has_columns(
+        conn,
+        "session_details",
+        &["request_body_state", "response_body_state"],
+    )?;
+    let (request_state_column, response_state_column) = if body_states_available {
+        ("request_body_state", "response_body_state")
+    } else {
+        ("NULL AS request_body_state", "NULL AS response_body_state")
+    };
     let query = format!(
         "SELECT id, session_summary_id, query_params, cookies,
                 request_headers, response_headers, raw_request, raw_response,
                 client_address, server_ip, tls_cipher_suite, tls_protocol,
                 request_body_ref, response_body_ref, timing,
-                trailers, h2_stream_id, via_upstream_proxy, {failure_column}
+                trailers, h2_stream_id, via_upstream_proxy, {failure_column},
+                {request_state_column}, {response_state_column}
          FROM session_details WHERE session_summary_id=?1"
     );
     let result = conn.query_row(&query, params![id], |row| {
@@ -335,6 +417,8 @@ pub fn load_session_detail(
             h2_stream_id: row.get::<_, Option<i64>>(16)?.map(|v| v as u32),
             via_upstream_proxy: row.get::<_, Option<i64>>(17)?.map(|v| v != 0),
             failure_message: row.get(18)?,
+            request_body_state: row.get(19)?,
+            response_body_state: row.get(20)?,
         })
     });
 
@@ -966,6 +1050,8 @@ mod tests {
             h2_stream_id: None,
             via_upstream_proxy: None,
             failure_message: None,
+            request_body_state: None,
+            response_body_state: None,
         }
     }
 
@@ -1598,5 +1684,56 @@ mod tests {
         assert_eq!(loaded.duration_ms, 0);
         assert_eq!(loaded.size_bytes, 0);
         assert_eq!(loaded.status_code, 65535);
+    }
+
+    #[test]
+    fn body_capture_state_columns_round_trip() {
+        let conn = test_conn();
+        let mut detail = test_detail("s-state");
+        detail.request_body_state = Some("dropped".into());
+        detail.response_body_state = Some("present".into());
+        upsert_session(&conn, &test_summary("s-state", "a.com"), &detail).unwrap();
+
+        let loaded = load_session_detail(&conn, "s-state").unwrap().unwrap();
+        assert_eq!(loaded.request_body_state.as_deref(), Some("dropped"));
+        assert_eq!(loaded.response_body_state.as_deref(), Some("present"));
+
+        // A re-upsert replaces the recorded states (NULL clears them).
+        detail.request_body_state = Some("empty".into());
+        detail.response_body_state = None;
+        upsert_session(&conn, &test_summary("s-state", "a.com"), &detail).unwrap();
+        let loaded = load_session_detail(&conn, "s-state").unwrap().unwrap();
+        assert_eq!(loaded.request_body_state.as_deref(), Some("empty"));
+        assert_eq!(loaded.response_body_state, None);
+    }
+
+    #[test]
+    fn legacy_session_detail_without_state_columns_reads_null_and_upserts() {
+        let conn = test_conn();
+        // Simulate a database written before the body-state columns existed.
+        conn.execute_batch(
+            "ALTER TABLE session_details DROP COLUMN request_body_state;
+             ALTER TABLE session_details DROP COLUMN response_body_state;",
+        )
+        .unwrap();
+
+        let mut detail = test_detail("s-legacy");
+        detail.request_body_state = Some("dropped".into());
+        detail.response_body_state = Some("present".into());
+        upsert_session(&conn, &test_summary("s-legacy", "a.com"), &detail)
+            .expect("upsert must tolerate a legacy session_details schema");
+
+        let loaded = load_session_detail(&conn, "s-legacy")
+            .expect("load must tolerate a legacy session_details schema")
+            .unwrap();
+        assert_eq!(loaded.request_body_state, None);
+        assert_eq!(loaded.response_body_state, None);
+        // The remaining columns are still read normally.
+        assert_eq!(loaded.server_ip.as_deref(), Some("1.2.3.4"));
+
+        // The summary path keeps working against the same legacy schema.
+        let summaries = load_recent_summaries(&conn, 10).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, "s-legacy");
     }
 }

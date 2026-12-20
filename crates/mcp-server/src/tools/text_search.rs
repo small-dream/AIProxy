@@ -752,6 +752,7 @@ mod tests {
             encoding: None,
             size_bytes: text.len() as u64,
             truncated: false,
+            body_layer_source: None,
         }
     }
 
@@ -953,6 +954,7 @@ mod tests {
             encoding: None,
             size_bytes: body.len() as u64,
             truncated: false,
+            body_layer_source: None,
         };
         let outcome = search_text(
             &fixture.store,

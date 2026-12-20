@@ -10,6 +10,7 @@ import {
   parseAutomationChangedEvent,
   parseBreakpointHit,
   parseBreakpointReleased,
+  parseSessionCompletionRecord,
   parseSessionSummary,
   parseWsConnectionStatusEvent,
   parseWsMessage,
@@ -19,6 +20,7 @@ import {
   type BreakpointReleased,
   type EncryptedTunnelSummary,
   type SessionRemoveEvent,
+  type SessionCompletionRecord,
   type SessionUpsertEvent,
   type WsConnectionStatusEvent,
   type WsMessage,
@@ -140,6 +142,30 @@ export function onSessionRemove(
     } else {
       // L6: a silently-dropped remove leaves a ghost session in the tree.
       logDevWarn("events", "session_remove_parse_failed", {
+        payload: payloadPreview(event.payload),
+      });
+    }
+  });
+}
+
+/**
+ * Fired only after a session's terminal detail and its `session_completions`
+ * row have been committed. The payload is the committed record itself; callers
+ * must not infer completion from `session-upsert` or `finished_at` instead.
+ */
+export function onSessionCompleted(
+  callback: (record: SessionCompletionRecord) => void,
+): Promise<Unlisten> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {});
+  }
+
+  return listen<unknown>("session-completed", (event) => {
+    try {
+      callback(parseSessionCompletionRecord(event.payload));
+    } catch (error) {
+      logDevWarn("events", "session_completed_parse_failed", {
+        error: failureReason(error),
         payload: payloadPreview(event.payload),
       });
     }

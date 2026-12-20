@@ -145,6 +145,13 @@ export function ComparePage() {
       {cmp.compareMode === "request" && cmp.detailState.error ? (
         <Alert severity="error">{cmp.detailState.error}</Alert>
       ) : null}
+      {cmp.compareMode === "request" && cmp.protobufCompareNotice ? (
+        <Alert severity="warning">
+          {cmp.protobufCompareNotice === "typeUnconfirmed"
+            ? t("comparePage.protobufTypeUnconfirmed")
+            : t("comparePage.protobufDecodeFailed")}
+        </Alert>
+      ) : null}
       <Box
         sx={{
           display: "grid",

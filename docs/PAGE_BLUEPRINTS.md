@@ -400,6 +400,8 @@ User double clicks a token in the JSON Text view
 - `Breakpoints...` 与 `Map Rules...` 当前都跳转到 `/rules`，尚未做规则页 tab 深链。
 - 复制请求、复制响应、保存响应、Compose、Repeat 会在需要时按需调用 `get_session_detail`。
 - `Cmd+F / Ctrl+F` 会把搜索焦点交给当前激活的 Inspector 面板。
+- Protobuf / gRPC 会话的请求区与响应区各增加 **Protobuf** 标签页（仅 `isProtobufSession` 为真时显示），原有 Raw / Trailers 等标签保持；面板与描述符管理对话框详见 §4.11。
+- Protobuf 解码查询只在会话存在权威完成记录时发起；已打开的 Inspector 在收到 `session-completed`（包括 HTTP 状态码 `0` 的已落库终态失败、重试提交成功）后刷新。普通 `session-upsert` 仅更新摘要/详情，不启用 Protobuf 查询；没有完成记录时不发起解码请求。
 
 ### 4.9 后续扩展位
 
@@ -471,6 +473,89 @@ UI 布局：
 **WS 重组截断标记（P2 4.1-7）：** 分片消息重组超过 20 MiB 捕获上限时，捕获负载仅为原始消息的精确前缀，`WsMessage.truncated` 置为 `true`；列表行显示 warning Chip「已截断」，详情视图顶部显示 Alert 提示。该标志经持久化（`ws_messages.truncated` 列）与实时 `ws-message` 事件全链路贯通，旧数据库通过迁移补列。
 
 **Body 截断提示（M1）：** 当请求/响应 Body 在 20MB 处被截断时，Inspector 各面板会显示 MUI Alert 警告，提示用户 Body 已被截断。该提示文案通过 i18n 系统维护（`en.ts` / `zh-CN.ts`）。
+
+### 4.11 Protobuf / gRPC Inspector 面板 — `已实现`
+
+仅对 Protobuf / gRPC / gRPC-Web 会话（`isProtobufSession`，依据 protocol / applicationProtocol、响应与请求 Content-Type 或 MIME）在请求区与响应区各增加一个 **Protobuf** 标签页；普通 JSON / 文本 / WebSocket 会话不显示该标签页。入口只挂在 Inspector，不新增一级导航。
+
+范围：只对**已落库完成**的会话离线解码（完成判定只认 `session_completions` 完成记录，不看 `finishedAt`）；支持原始 Protobuf、gRPC-Web unary、native gRPC unary 预览；不提供实时流式检视、字段改写、`.proto` 解析或 headless 字段解码。
+
+低保真线框：
+
+```text
+┌─ Request / Response Inspector ───────────────────────────────────────────────┐
+│ [Overview] [Headers] [Protobuf] [Raw] ...                                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Protobuf 解码                          [管理描述符集并确认类型 / 管理描述符集] │
+│ [已确认类型] 或 [未确认（仅供查看） + 说明]                                   │
+│ resolution · descriptor name · sha256 摘要 · messageType · service/method     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 响应 gRPC 状态 Alert（仅 response）：ok / error(code,name,message,source) /    │
+│ absent / invalid / conflicting                                                │
+│ [部分结果] 正文覆盖不完整原因 · [正文内容不可用] · [未发送正文内容。]           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ ┌ Frame #0  data  offset=0  length=128  compressed=false ──────────────────┐ │
+│ │ decoded JSON tree（折叠 / 搜索）或 error: code / message / offset        │ │
+│ │ [显示十六进制预览]  仅本地显示原始字节前 1 KiB。 / 已在 1 KiB 处截断        │ │
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+│ ┌ Frame #1  trailer  offset=128  length=12 ─ 占位：decoded=null ───────────┐ │
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+组件树与文件映射：
+
+| 文件 | 职责 |
+|------|------|
+| `features/sessions/components/SessionInspectorRequestPane.tsx` / `SessionInspectorResponsePane.tsx` | 仅对 Protobuf 会话追加 `protobuf` 标签；传递会话、方向、查询与确认状态，保留已有标签与搜索行为 |
+| `features/sessions/components/SessionInspectorProtobufPane.tsx` | 展示 resolution / selection、描述符摘要、确认入口、候选警示、帧列表、gRPC 状态 Alert、bodyAvailability / bodyCoverage / partial 与加载 / 错误状态；打开描述符管理对话框 |
+| `features/sessions/components/ProtobufFrameCard.tsx` | 帧卡片：`index` / `kind` / `offset` / `length` / `compressed`、解码 JSON 复用 `SessionInspectorJsonTree`、失败帧 `error` 占位、可折叠的本地 Hex 预览（前 1 KiB、截断标记） |
+| `features/sessions/components/ProtobufDescriptorManagerDialog.tsx` | 描述符集列表、导入 / 重复导入提示、删除二次确认、加载消息类型（上限提示）、当前会话方向绑定与 `确认用于此会话` / `移除绑定` |
+| `features/sessions/session-inspector.helpers.ts` | `RequestInspectorTab` / `ResponseInspectorTab` 增加 `"protobuf"` 及标签可见性纯函数 |
+| `hooks/protobuf/session-completion.store.ts`、`use-session-completion.ts` | 权威完成状态仓库：历史初始化与 `session-completed` 更新合并，`sequence` 单调、同会话保留最新；提供 `useSessionCompletion(sessionId)` / 版本 selector，测试可重置 |
+| `hooks/protobuf/protobuf-version.store.ts`、`protobuf-query-keys.ts`、`use-protobuf-queries.ts`、`protobuf-helpers.ts` | 描述符 / 绑定查询与失效版本；解码查询键覆盖全部输入与完成版本；导入、删除、确认、移除后的失效与候选切换隔离（共享层，供 Inspector、Compare 与 HAR 导出复用，避免跨 feature 引用） |
+| `services/commands/protobuf.ts`、`services/commands/index.ts` | 命令客户端：`listProtobufDescriptorSets`、`importProtobufDescriptorSet`（取消返回 `null`）、`deleteProtobufDescriptorSet`、`listProtobufMessageTypes`、`listProtobufSessionBindings`、`confirmProtobufSessionBinding`、`deleteProtobufSessionBinding`、`decodeSessionProtobuf`、`listSessionCompletionRecords`；统一 parser 与 `coerceAppError` |
+| `services/events/index.ts`、`features/sessions/use-session-events.ts` | `onSessionCompleted` 订阅 `session-completed`；parser 失败记日志且不调用回调；与完成状态仓库和查询失效联动 |
+
+状态模型：
+
+```ts
+interface ProtobufInspectorState {
+  // 完成信号：只来自已提交的完成记录 / 实时 session-completed，不来自 finishedAt 或 statusCode 推断
+  completionBySessionId: Map<string, { sessionId: string; sequence: number }>;
+  // 查询键包含全部输入与版本；不同参数 / 候选使用不同键
+  decodeQueryKey: [
+    "protobuf-decode",
+    sessionId, part, descriptorSetId?, messageType?, allowUnconfirmedPreview,
+    bindingVersion, descriptorsVersion, completionVersion,
+  ];
+  // 主查询：仅 completed &&（已确认绑定 或 用户显式点击候选预览 allowUnconfirmedPreview=true）
+  // 未确认绑定时不自动发起预览请求；裸 Protobuf 在选择并确认前不查询
+  selectedFrameIndex: number | null;
+  hexPreviewOpen: Record<number, boolean>;
+  managerOpen: boolean;
+}
+```
+
+查询与事件流：
+
+1. 应用启动订阅 `session-completed`；历史会话首次加载调用 `list_session_completion_records` 初始化同一完成状态仓库（旧库无完成记录时为空，不报错）。
+2. 打开 Protobuf 标签页：加载描述符列表与当前会话绑定；只有 `useSessionCompletion(sessionId)` 为真且（存在已确认绑定或用户选择预览）时才请求 `decode_session_protobuf`。
+3. 实时 `session-completed` 到达 → 更新完成仓库并递增完成版本 → 同 ID 已打开面板的解码查询启用 / 刷新（包括 `statusCode=0` 的已落库终态失败）；普通 `session-upsert`、详情缓存更新或非持久化更新不触发。
+4. 同批写入中单条落库失败时后端不发该会话信号（同批其他成功会话正常）；重试提交成功后收到信号并刷新。切换会话后旧查询缓存按 key 隔离。
+5. 用户切换候选或快速更换消息类型时，每个参数组合有独立查询键与请求令牌；只接受当前键的结果，乱序响应不渲染到当前候选。
+6. 描述符管理对话框：导入成功后刷新列表（重复导入显示提示）；删除确认后刷新列表与绑定；确认 / 移除当前方向绑定后提升绑定与描述符版本，使解码查询按新绑定刷新或失效。
+7. 解码错误以结构化错误展示（例如缺描述符、类型歧义、未完成、`HTTP_LAYER_UNRESOLVED`、`BODY_TOO_LARGE`、`PROTOBUF_DECODE_LIMIT`），不用空 JSON 冒充结果。
+
+界面状态规则：
+
+- **未确认候选预览**必须显著标注 `未确认（仅供查看）` 及说明；不显示“已确认”。候选预览不改变绑定状态，不进入 Compare / 字段搜索 / HAR 扩展 / MCP。
+- **裸 Protobuf**：只提供显式类型选择入口，提示“裸 Protobuf 不会自动猜测类型，请选择并确认该会话的消息类型。”，不自动解码。
+- **未完成**：显示“该会话尚未完成，终态数据落库后才能解码。”，不发起解码请求。
+- **帧稳定结构**：`frames[]` 下标等于协议帧 `index`；trailer 帧和失败帧占位不重排；失败帧显示 `index`、offset、`error.code` / `message`。
+- **Hex 预览**：仅桌面本地，读取帧原始载荷前 1 KiB 并显示截断标记；不进入 MCP、AI 载荷或导出。若无法取得原始帧载荷则不显示伪造的 Hex。
+- **gRPC 状态 Alert**：`ok` 显示成功；`error` 显示 `grpc-status` 代码、名称、消息与来源；`absent` 显示状态未知；`invalid` / `conflicting` 明确提示不能视为成功；`trust != "valid"` 一律不显示成功（包括 code 为 0 的 invalid / conflicting）。`notApplicable` 对请求与裸 Protobuf 不视为错误、不置 `partial`。
+- **部分 / 不可用**：`bodyCoverage.complete=false` 显示 `部分结果` 徽标、原因与“不能据此断言字段不存在”；`bodyUnavailable` 显示“正文内容不可用”及原因，不显示空 JSON 或零字段完整；只有 `provablyEmpty` 才显示“未发送正文内容。”。响应已有 Trailers 标签保持原始尾部字段展示，与 Protobuf 标签并存。
 
 ## 5. Compose Page — `已实现`
 
@@ -1001,6 +1086,8 @@ User wants to inspect impact
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Scope: [Selected Session] [Filtered Sessions] [All Sessions]                │
 │ Format: [Session Snapshot] [HAR] [cURL]                                     │
+│ [ ] Include decoded Protobuf results (default off)                          │
+│     └ warning shown when on: exported file may contain sensitive content    │
 │ Summary: Ready to export N sessions as ...                                  │
 │ Feedback / Error                                                            │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -1013,8 +1100,8 @@ User wants to inspect impact
 | 文件 | 职责 |
 |------|------|
 | `pages/sessions/index.tsx` | 在 Sessions 页头部提供导出入口，并挂载导出对话框 |
-| `features/sessions/components/SessionExportDialog.tsx` | 范围选择、格式选择、导出反馈 |
-| `features/sessions/session-export.helpers.ts` | 生成会话快照 JSON、HAR、cURL bundle |
+| `features/sessions/components/SessionExportDialog.tsx` | 范围选择、格式选择、导出反馈；**包含解码后的 Protobuf 结果**开关默认关闭，开启时显示敏感内容警告，并把 `decodeSessionProtobuf` 作为批量解码器传入 helper |
+| `features/sessions/session-export.helpers.ts` | 生成会话快照 JSON、HAR、cURL bundle；显式开启且存在已确认绑定结果时写入 `_aiproxy.protobuf` 扩展（快照为 `protobuf` 字段），原始 `postData` / `content` 不变；未确认 / 解码失败只写错误占位；批量解码受并发与预算约束，部分结果带 `partial` / `bodyCoverage` / `termination` |
 
 ### 6.7.4 页面事件流
 
@@ -1023,6 +1110,10 @@ User clicks Export in Sessions header
 -> dialog opens
 -> user chooses scope: selected / filtered / all
 -> user chooses format: snapshot / HAR / cURL
+-> optional (snapshot/HAR): user explicitly enables "Include decoded Protobuf results"
+   -> only completed sessions with confirmed bindings are batch-decoded (bounded concurrency / budget / cancel)
+   -> results are attached to `_aiproxy.protobuf` (HAR) or `protobuf` (snapshot) using the default typed projection
+   -> failed/over-limit parts carry error placeholders / partial + coverage + termination; original bodies stay unchanged
 -> selected scope sessions are resolved into details
 -> snapshot or HAR downloads as a file
 -> cURL copies to clipboard as a bundle of commands
@@ -1403,9 +1494,10 @@ Compare Page 是面向 AI 的会话对比工作台，用于回答“这两次请
 
 | 文件 | 职责 |
 |------|------|
-| `pages/compare/index.tsx` | ComparePage 主页面，管理会话选择、payload 预览、AI 总结（Markdown 渲染）、Body diff 按需展开和截断提示 |
-| `features/session-compare/session-diff.helpers.ts` | 生成 summary / query / headers / body / timing diff；提供 lazy body diff、size guard、binary 状态和截断元数据 |
-| `features/session-compare/redaction.helpers.ts` | 对 AI payload 做默认脱敏 |
+| `pages/compare/index.tsx` | ComparePage 主页面，管理会话选择、payload 预览、AI 总结（Markdown 渲染）、Body diff 按需展开和截断提示；Protobuf 类型未确认 / 解码失败时显示告警 |
+| `features/session-compare/session-diff.helpers.ts` | 生成 summary / query / headers / body / timing diff；提供 lazy body diff、size guard、binary 状态和截断元数据；对已确认的 Protobuf 解码结果生成可见字段 diff、`omittedFields`、`schemaComparison`、`partial` 与未比较帧，并保持 `includeBodyForAi=false` 时不带入解码值、帧路径或正文派生状态 |
+| `features/session-compare/use-session-compare.ts` | 仅对已确认绑定且已完成的 Protobuf 会话复用 Inspector 的 `useProtobufDecodeQuery` 与查询键；有界并发、取消与乱序隔离 |
+| `features/session-compare/redaction.helpers.ts` | 对 AI payload 做默认脱敏，并覆盖 Protobuf 新增元信息（类型、描述符摘要、终止状态、schema 差异说明） |
 | `services/commands/ai.ts` | AI settings、连接测试、diff 总结命令包装 |
 | `pages/compare.test.tsx` | Compare 页面集成测试，覆盖 lazy Body diff、binary body 状态和截断展开 |
 
@@ -1416,6 +1508,7 @@ Body diff 行为：
 - 单次 Body diff 有字符数 guard；超过 guard 时不计算详细 entries，并显示跳过原因。
 - 详细 Body diff entries 有上限；被截断时 section 展示 warning，并通过 `Show all changes` 展开当前已装载 entries。
 - 非文本 / binary body 明确显示 `Non-text or binary`，不再误报为未捕获 body。
+- **Protobuf / gRPC 对比**（`已实现`）：只消费两侧已完成会话中已确认的类型绑定（`useProtobufDecodeQuery`，未确认候选不参与）；默认走类型感知投影后比较，结果显式区分“可见字段无差异”（`comparison.visibleFieldsEqual`）与完整相等，列出 `omittedFields`，并单独呈现 `schemaComparison`（描述符 SHA-256 / 消息类型 / 描述符集 / RPC 方法）；schema 不同即使投影相同也显示差异，不暗示业务含义相等。任一侧 `bodyCoverage.complete=false`（含 `outputTruncated`、`decodeLimit`、`captureTruncated`、`httpLayerUnresolved`、`decodeErrorFrames`、`unknownFields`、`bodyUnavailable`）时标记 `partial`、给出原因与未比较帧；`bodyUnavailable` 不显示为零帧完整；descriptor 未定义的未知字段按字段号列在 `omittedFields`（`unknownField`），不进入 JSON 也不得被视为完整字段证据。响应 `termination.trust` 非 `valid` 时单独展示状态缺失 / 无效 / 冲突，不显示成功；请求与裸 Protobuf 的 `notApplicable` 不阻止正文覆盖展示。AI 摘要沿用同一默认投影与覆盖标记；`includeBodyForAi` 关闭时预览与实际发送载荷都不含解码值、`frames[i]` 路径或正文派生状态。显式 raw 视图（需授权）才恢复原始字段值、bytes Base64 与真实 map 键，且不进入默认 AI 载荷。
 
 事件流：
 
@@ -1424,9 +1517,11 @@ Sessions 右键 Set as Compare Base
 -> Sessions 右键 Compare with...
 -> navigate /compare?left=<base>&right=<current>
 -> ComparePage 按需加载两个 Session detail/body
+-> Protobuf 会话：仅当两侧已完成且对应方向存在已确认绑定 → 复用 useProtobufDecodeQuery 解码；候选 / 未确认不请求
 -> buildSessionDiffPayload(redacted, bodyDiffMode="summary") 生成默认工作台视图
+-> Protobuf：payload 附带 coverage / comparison / schemaComparison；partial 或 schema 差异显式呈现
 -> 用户展开 Body section 时 buildSessionDiffPayload(redacted, expandedBodySections=...)
--> 用户预览 payload 或手动 Generate Summary 时生成 bounded AI payload
+-> 用户预览 payload 或手动 Generate Summary 时生成 bounded AI payload（includeBodyForAi 关闭时不含 Protobuf 解码值 / 路径 / 状态文本）
 -> summarize_session_diff 返回 AI 总结
 ```
 
@@ -1830,7 +1925,7 @@ nextAction        = [certGenerated, certTrusted, proxyRunning, systemProxyOrManu
 
 ### 15.1 页面目标
 
-- 离线提供覆盖主要功能的用户指南，按四组组织（快速上手 / 抓包与检视 / 规则与改写 / 进阶），含证书安装、会话检视、DNS 映射、WebSocket、Rewrite、脚本、限速、断点、映射（本地/远程）、集合与环境变量、Compose、Insights、会话对比、设置、Agent 接入等，无需维护独立文档站。
+- 离线提供覆盖主要功能的用户指南，按四组组织（快速上手 / 抓包与检视 / 规则与改写 / 进阶），含证书安装、会话检视、DNS 映射、WebSocket、Protobuf / gRPC 解码、Rewrite、脚本、限速、断点、映射（本地/远程）、集合与环境变量、Compose、Insights、会话对比、设置、Agent 接入等，无需维护独立文档站。
 - 文档源单一：`apps/desktop/user-guides/*.md` 是应用内置指南的事实源，经 Vite `@docs` 别名 + `import.meta.glob ?raw` eager 内联进前端 bundle。
 
 ### 15.2 低保真线框

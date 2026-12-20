@@ -27,6 +27,7 @@ vi.mock("@/services/events", () => ({
   onSessionsCleared: vi.fn(async () => () => {}),
   onSessionsRemoved: vi.fn(async () => () => {}),
   onSessionsRestored: vi.fn(async () => () => {}),
+  onSessionCompleted: vi.fn(async () => () => {}),
 }));
 
 function createWrapper(queryClient: QueryClient) {

@@ -1,4 +1,10 @@
 import { AppError, isNullableString } from "./common";
+import type {
+  OmittedField,
+  ProtobufCompareCoverage,
+  ProtobufCompareComparison,
+  ProtobufSchemaComparison,
+} from "./protobuf";
 
 export type AiProviderType = "openai-compatible";
 
@@ -52,6 +58,18 @@ export type SessionDiffSection = {
   totalEntries?: number | undefined;
   truncated?: boolean | undefined;
   truncationReason?: string | undefined;
+  /** True when any decoded body contributing to this section was partial. */
+  partial?: boolean | undefined;
+  /** Machine-readable partial reasons (captureTruncated, outputTruncated, ...). */
+  partialReasons?: string[] | undefined;
+  /** Protobuf metadata row group, kept separate from raw text diff entries. */
+  protobuf?:
+    | {
+        part: "request" | "response";
+        metadataEntries: SessionDiffEntry[];
+        omittedFields: OmittedField[];
+      }
+    | undefined;
 };
 
 export type SessionDiffPayload = {
@@ -77,6 +95,10 @@ export type SessionDiffPayload = {
   sections: SessionDiffSection[];
   redacted: boolean;
   bodyIncluded: boolean;
+  /** Protobuf coverage is reported independently from visible field equality. */
+  coverage?: ProtobufCompareCoverage | undefined;
+  comparison?: ProtobufCompareComparison | undefined;
+  schemaComparison?: ProtobufSchemaComparison | undefined;
 };
 
 export type SessionCompareScopeIdentity = {

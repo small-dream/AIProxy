@@ -431,6 +431,7 @@ fn capabilities_json(capabilities: SchemaCapabilities) -> Value {
         "workspaces": capabilities.workspaces,
         "sessionCompletions": capabilities.session_completions,
         "testTimelines": capabilities.test_timelines,
+        "protobufDescriptors": capabilities.protobuf_descriptors,
     })
 }
 
@@ -483,6 +484,8 @@ pub fn available_tools() -> Vec<&'static str> {
         "list_agent_rules",
         "remove_agent_rules",
         "create_session_patch",
+        "list_protobuf_descriptors",
+        "decode_session_protobuf",
     ]
 }
 

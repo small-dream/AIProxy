@@ -29,6 +29,7 @@ vi.mock("@/services/events", () => ({
   onEncryptedTunnelUpsert: vi.fn(async () => () => {}),
   onEncryptedTunnelsRemoved: vi.fn(async () => () => {}),
   onSessionRemove: vi.fn(async () => () => {}),
+  onSessionCompleted: vi.fn(async () => () => {}),
   onSessionUpsert: vi.fn(async () => () => {}),
   onSessionsCleared: vi.fn(async () => () => {}),
   onSessionsRemoved: vi.fn(async () => () => {}),

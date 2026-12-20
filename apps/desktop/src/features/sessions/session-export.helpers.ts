@@ -1,4 +1,9 @@
-import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
+import type {
+  ProtobufDecodeResult,
+  ProtobufPart,
+  SessionDetail,
+  SessionSummary,
+} from "@aiproxy/shared-types";
 import { mergeSessionDetailContent } from "@aiproxy/shared-types";
 
 import { generateCurlCommand } from "@/features/compose/curl-export";
@@ -10,6 +15,7 @@ import {
 } from "@/services/commands/sessions";
 
 import { getSessionProtocolMetadata } from "./session-protocol.helpers";
+import { isProtobufSession } from "@aiproxy/shared-types";
 
 /**
  * P1-6 export budgets and batching.
@@ -42,11 +48,37 @@ export const HAR_EXPORT_BODY_BUDGET_BYTES = 20 * 1024 * 1024;
 
 const HAR_EXPORT_BODY_BUDGET_LABEL = "20 MiB";
 
-export function buildSessionSnapshot(details: SessionDetail[]) {
+export function buildSessionSnapshot(
+  details: SessionDetail[],
+  protobufBySession?: Readonly<Record<string, HarProtobufEntryResults>>,
+) {
   return {
     exportedAt: new Date().toISOString(),
     sessionCount: details.length,
-    sessions: details,
+    sessions: details.map((detail) => {
+      const protobuf = protobufBySession?.[detail.id];
+      if (!protobuf) return detail;
+      const extension = buildProtobufHarExtension(protobuf);
+      // Snapshot extension follows the same confirmed-only default projection
+      // contract as the HAR extension; unconfirmed/error parts carry no values.
+      return {
+        ...detail,
+        ...(extension.request || extension.response || extension.errors.length > 0
+          ? {
+              protobuf: {
+                projection: extension.projection,
+                visibleFieldsOnly: extension.visibleFieldsOnly,
+                partial: extension.partial,
+                ...(extension.bodyCoverage ? { bodyCoverage: extension.bodyCoverage } : {}),
+                ...(extension.termination ? { termination: extension.termination } : {}),
+                ...(extension.request ? { request: extension.request } : {}),
+                ...(extension.response ? { response: extension.response } : {}),
+                errors: extension.errors,
+              },
+            }
+          : {}),
+      };
+    }),
   };
 }
 
@@ -79,6 +111,43 @@ export function buildCurlBundle(details: SessionDetail[]) {
 export interface BuildHarArchiveOptions {
   /** Per-body byte budget; exposed for tests. Defaults to 20 MiB. */
   bodyBytesBudget?: number | undefined;
+  /** Explicit opt-in: add `_aiproxy.protobuf` decoded extension. Default off. */
+  includeProtobufDecoded?: boolean | undefined;
+  /** Pre-decoded results for one entry (batch export supplies these). */
+  protobufResults?: HarProtobufEntryResults | undefined;
+}
+
+export type HarProtobufPartResult =
+  { result: ProtobufDecodeResult } | { error: { code: string; message: string } };
+
+export interface HarProtobufEntryResults {
+  request?: HarProtobufPartResult | undefined;
+  response?: HarProtobufPartResult | undefined;
+}
+
+export type HarProtobufDecoder = (input: {
+  sessionId: string;
+  part: ProtobufPart;
+}) => Promise<ProtobufDecodeResult>;
+
+export interface HarProtobufExportExtension {
+  projection: "redacted-text";
+  partial: boolean;
+  /** Only the type-aware default projection is exported; raw bytes/map keys stay out. */
+  visibleFieldsOnly: true;
+  bodyCoverage?: {
+    request?: ProtobufDecodeResult["bodyCoverage"];
+    response?: ProtobufDecodeResult["bodyCoverage"];
+    complete: boolean;
+    reasons: string[];
+  };
+  termination?: {
+    request?: ProtobufDecodeResult["termination"];
+    response?: ProtobufDecodeResult["termination"];
+  };
+  request?: HarProtobufPartResult | undefined;
+  response?: HarProtobufPartResult | undefined;
+  errors: Array<{ part: ProtobufPart; code: string; message: string }>;
 }
 
 export function buildHarEntry(detail: SessionDetail, options: BuildHarArchiveOptions = {}) {
@@ -92,6 +161,10 @@ function buildHarEntryObject(detail: SessionDetail, options: BuildHarArchiveOpti
     maxBytes: options.bodyBytesBudget ?? HAR_EXPORT_BODY_BUDGET_BYTES,
   };
 
+  const protobufExtension =
+    options.includeProtobufDecoded === true && options.protobufResults
+      ? buildProtobufHarExtension(options.protobufResults)
+      : undefined;
   return {
     startedDateTime: detail.summary.startedAt,
     time: detail.summary.durationMs,
@@ -146,6 +219,73 @@ function buildHarEntryObject(detail: SessionDetail, options: BuildHarArchiveOpti
       receive: detail.timing?.responseReadMs ?? 0,
       ssl: detail.timing?.tlsMs ?? 0,
     },
+    ...(protobufExtension ? { _aiproxy: { protobuf: protobufExtension } } : {}),
+  };
+}
+
+export function buildProtobufHarExtension(
+  results: HarProtobufEntryResults,
+): HarProtobufExportExtension {
+  const errors: HarProtobufExportExtension["errors"] = [];
+  const normalizePart = (
+    part: ProtobufPart,
+    value: HarProtobufPartResult | undefined,
+  ): HarProtobufPartResult | undefined => {
+    if (!value) return undefined;
+    if ("error" in value) {
+      errors.push({ part, ...value.error });
+      return value;
+    }
+    if (value.result.resolution !== "confirmed") {
+      const error = {
+        code: "PROTOBUF_TYPE_UNCONFIRMED",
+        message: "Only confirmed Protobuf bindings are included in exports.",
+      };
+      errors.push({ part, ...error });
+      return { error };
+    }
+    return value;
+  };
+  const requestPart = normalizePart("request", results.request);
+  const responsePart = normalizePart("response", results.response);
+  const requestResult = requestPart && "result" in requestPart ? requestPart.result : undefined;
+  const responseResult = responsePart && "result" in responsePart ? responsePart.result : undefined;
+  const reasons = new Set<string>();
+  for (const result of [requestResult, responseResult]) {
+    if (!result) continue;
+    for (const [key, enabled] of Object.entries(result.bodyCoverage.reasons)) {
+      if (enabled) reasons.add(key);
+    }
+    if (result.bodyAvailability === "bodyUnavailable") reasons.add("bodyUnavailable");
+    if (result.partial && reasons.size === 0) reasons.add("partial");
+  }
+  const complete =
+    errors.length === 0 &&
+    (!requestResult || requestResult.bodyCoverage.complete) &&
+    (!responseResult || responseResult.bodyCoverage.complete) &&
+    (!requestResult || !requestResult.partial) &&
+    (!responseResult || !responseResult.partial);
+  return {
+    projection: "redacted-text",
+    visibleFieldsOnly: true,
+    partial: !complete,
+    ...(requestResult || responseResult
+      ? {
+          bodyCoverage: {
+            ...(requestResult ? { request: requestResult.bodyCoverage } : {}),
+            ...(responseResult ? { response: responseResult.bodyCoverage } : {}),
+            complete,
+            reasons: Array.from(reasons),
+          },
+          termination: {
+            ...(requestResult ? { request: requestResult.termination } : {}),
+            ...(responseResult ? { response: responseResult.termination } : {}),
+          },
+        }
+      : {}),
+    ...(requestPart ? { request: requestPart } : {}),
+    ...(responsePart ? { response: responsePart } : {}),
+    errors,
   };
 }
 
@@ -506,6 +646,9 @@ export interface StreamHarArchiveOptions {
   onBatch?: ((completedSessions: number, totalSessions: number) => void) | undefined;
   loadDetail?: HarExportDetailLoader | undefined;
   bodyBytesBudget?: number | undefined;
+  includeProtobufDecoded?: boolean | undefined;
+  decodeProtobuf?: HarProtobufDecoder | undefined;
+  protobufBatchBudgetBytes?: number | undefined;
 }
 
 export interface HarArchiveStreamSummary {
@@ -532,6 +675,10 @@ export async function streamHarArchive(
       initialById.delete(session.id);
       return loadSessionDetailForHar(session, loaderSignal, initialDetail);
     });
+  const protobufDecoder = options.decodeProtobuf;
+  const protobufBudget = {
+    remaining: Math.max(0, Math.floor(options.protobufBatchBudgetBytes ?? 32 * 1024 * 1024)),
+  };
   // Avoid passing an explicit undefined through exactOptionalPropertyTypes when
   // no test budget was supplied.
   const entryOptions: BuildHarArchiveOptions =
@@ -549,9 +696,41 @@ export async function streamHarArchive(
     );
     throwIfAborted(signal);
 
+    const protobufByIndex = new Map<number, HarProtobufEntryResults>();
+    if (options.includeProtobufDecoded) {
+      await mapWithConcurrency(
+        details.map((_, index) => index),
+        2,
+        async (index) => {
+          throwIfAborted(signal);
+          const detail = details[index];
+          if (!detail) return;
+          const results = await loadHarProtobufResults(
+            detail,
+            protobufDecoder,
+            protobufBudget,
+            signal,
+          );
+          if (results) protobufByIndex.set(index, results);
+        },
+      );
+      throwIfAborted(signal);
+    }
+
     for (let index = 0; index < details.length; index += 1) {
       throwIfAborted(signal);
-      const serializedEntry = serializeAndReleaseEntry(details, index, entryOptions);
+      const protobufResults = protobufByIndex.get(index);
+      const serializedEntry = serializeAndReleaseEntry(
+        details,
+        index,
+        options.includeProtobufDecoded
+          ? {
+              ...entryOptions,
+              includeProtobufDecoded: true,
+              ...(protobufResults ? { protobufResults } : {}),
+            }
+          : entryOptions,
+      );
       if (!serializedEntry) continue;
       await options.onChunk(`${completedSessions === 0 ? "" : ","}${serializedEntry}`);
       completedSessions += 1;
@@ -600,6 +779,9 @@ export interface ExportHarSessionsOptions {
   loadDetail?: HarExportDetailLoader | undefined;
   saveFile?: ((input: { fileName: string; content: string }) => Promise<void>) | undefined;
   bodyBytesBudget?: number | undefined;
+  includeProtobufDecoded?: boolean | undefined;
+  decodeProtobuf?: HarProtobufDecoder | undefined;
+  protobufBatchBudgetBytes?: number | undefined;
 }
 
 export interface ExportHarSessionsResult {
@@ -637,6 +819,13 @@ export async function exportHarSessions(
     ...(options.initialDetails !== undefined ? { initialDetails: options.initialDetails } : {}),
     ...(options.loadDetail !== undefined ? { loadDetail: options.loadDetail } : {}),
     ...(options.bodyBytesBudget !== undefined ? { bodyBytesBudget: options.bodyBytesBudget } : {}),
+    ...(options.includeProtobufDecoded !== undefined
+      ? { includeProtobufDecoded: options.includeProtobufDecoded }
+      : {}),
+    ...(options.decodeProtobuf !== undefined ? { decodeProtobuf: options.decodeProtobuf } : {}),
+    ...(options.protobufBatchBudgetBytes !== undefined
+      ? { protobufBatchBudgetBytes: options.protobufBatchBudgetBytes }
+      : {}),
     onChunk: (chunk) => {
       chunks.push(chunk);
     },
@@ -654,5 +843,114 @@ export async function exportHarSessions(
     fileName: options.fileName,
     sessionCount: summary.sessionCount,
     contentLength: content.length,
+  };
+}
+
+async function mapWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  const runners = Array.from(
+    { length: Math.min(Math.max(1, concurrency), items.length) },
+    async () => {
+      while (next < items.length) {
+        const index = next;
+        next += 1;
+        const item = items[index];
+        if (item !== undefined) await worker(item);
+      }
+    },
+  );
+  await Promise.all(runners);
+}
+
+async function loadHarProtobufResults(
+  detail: SessionDetail,
+  decoder: HarProtobufDecoder | undefined,
+  budget: { remaining: number },
+  signal?: AbortSignal,
+): Promise<HarProtobufEntryResults | undefined> {
+  if (!isProtobufSession(detail.summary, detail)) return undefined;
+  if (!decoder) {
+    return {
+      request: {
+        error: {
+          code: "PROTOBUF_DECODER_UNAVAILABLE",
+          message: "Decoded Protobuf export is unavailable in this runtime.",
+        },
+      },
+      response: {
+        error: {
+          code: "PROTOBUF_DECODER_UNAVAILABLE",
+          message: "Decoded Protobuf export is unavailable in this runtime.",
+        },
+      },
+    };
+  }
+  const decodePart = async (part: ProtobufPart): Promise<HarProtobufPartResult> => {
+    throwIfAborted(signal);
+    if (budget.remaining <= 0) {
+      return {
+        error: {
+          code: "BATCH_DECODE_BUDGET_EXCEEDED",
+          message: "The Protobuf export decode budget was exhausted before this part was decoded.",
+        },
+      };
+    }
+    try {
+      const result = await decoder({ sessionId: detail.id, part });
+      throwIfAborted(signal);
+      if (result.resolution !== "confirmed") {
+        return {
+          error: {
+            code: "PROTOBUF_TYPE_UNCONFIRMED",
+            message: "Only confirmed Protobuf bindings can be exported.",
+          },
+        };
+      }
+      const size = new TextEncoder().encode(JSON.stringify(result)).length;
+      if (size > budget.remaining) {
+        budget.remaining = 0;
+        return {
+          error: {
+            code: "BATCH_DECODE_BUDGET_EXCEEDED",
+            message: "The decoded Protobuf result exceeded the remaining export budget.",
+          },
+        };
+      }
+      budget.remaining -= size;
+      return { result };
+    } catch (error) {
+      throwIfAborted(signal);
+      const appError = coerceProtobufExportError(error);
+      return {
+        error: {
+          code: appError.code,
+          message: appError.message,
+        },
+      };
+    }
+  };
+  const request = await decodePart("request");
+  const response = await decodePart("response");
+  return { request, response };
+}
+
+function coerceProtobufExportError(error: unknown): { code: string; message: string } {
+  if (typeof error === "object" && error !== null) {
+    const candidate = error as { code?: unknown; message?: unknown };
+    return {
+      code: typeof candidate.code === "string" ? candidate.code : "PROTOBUF_EXPORT_DECODE_FAILED",
+      message:
+        typeof candidate.message === "string"
+          ? candidate.message
+          : "Protobuf decoding failed during export.",
+    };
+  }
+  return {
+    code: "PROTOBUF_EXPORT_DECODE_FAILED",
+    message: typeof error === "string" ? error : "Protobuf decoding failed during export.",
   };
 }
