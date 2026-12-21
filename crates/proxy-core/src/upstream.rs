@@ -2077,7 +2077,13 @@ pub(crate) mod spool_test_support {
         bytes: &[u8],
         quota_limit_override: Option<u64>,
     ) -> Result<(), String> {
-        append_spooled_chunk(file, request_id, path, bytes, quota_limit_override).await
+        append_spooled_chunk(file, request_id, path, bytes, quota_limit_override).await?;
+        // `tokio::fs::File` copies small writes into an internal buffer and
+        // finishes them on the blocking pool after `write_all` returns. Flush
+        // so tests observe the bytes on disk as soon as the chunk is written.
+        file.flush()
+            .await
+            .map_err(|error| format!("flush spooled response chunk: {error}"))
     }
 
     pub(crate) async fn cleanup_expired() {
