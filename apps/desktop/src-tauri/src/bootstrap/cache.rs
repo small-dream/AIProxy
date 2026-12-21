@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn evicts_oldest_unfocused_session_before_focused_one() {
-        let sessions = vec![
+        let sessions = [
             build_summary("1", "api.example.com"),
             build_summary("2", "static.example.com"),
             build_summary("3", "api.example.com"),
@@ -655,7 +655,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_oldest_when_all_focused() {
-        let sessions = vec![
+        let sessions = [
             build_summary("1", "api.example.com"),
             build_summary("2", "api.example.com"),
         ];
@@ -665,7 +665,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_oldest_when_no_focus() {
-        let sessions = vec![
+        let sessions = [
             build_summary("1", "api.example.com"),
             build_summary("2", "static.example.com"),
         ];

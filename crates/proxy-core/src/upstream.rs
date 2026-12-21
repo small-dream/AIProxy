@@ -1955,11 +1955,11 @@ fn cleanup_response_spool_with(
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if !entry
+        if entry
             .file_name()
             .to_str()
             .and_then(|name| name.strip_prefix(SPOOL_INSTANCE_PREFIX))
-            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+            .is_none_or(|id| Uuid::parse_str(id).is_err())
             || SPOOL_INSTANCE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
