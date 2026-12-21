@@ -32,7 +32,7 @@ export async function openHarExport(fileName: string) {
 
   return {
     async append(text: string, signal?: AbortSignal) {
-      for (let offset = 0; offset < text.length; ) {
+      for (let offset = 0; offset < text.length;) {
         signal?.throwIfAborted();
         let end = Math.min(text.length, offset + HAR_CHUNK_UNITS - buffer.length);
         const last = text.charCodeAt(end - 1);

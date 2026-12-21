@@ -118,8 +118,7 @@ export interface BuildHarArchiveOptions {
 }
 
 export type HarProtobufPartResult =
-  | { result: ProtobufDecodeResult }
-  | { error: { code: string; message: string } };
+  { result: ProtobufDecodeResult } | { error: { code: string; message: string } };
 
 export interface HarProtobufEntryResults {
   request?: HarProtobufPartResult | undefined;

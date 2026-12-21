@@ -189,12 +189,7 @@ function buildImportedId(index: number) {
  * hardcode user-visible English text (review M-9).
  */
 export type HarImportErrorKind =
-  | "invalidJson"
-  | "invalidHar"
-  | "noEntries"
-  | "invalidEntry"
-  | "invalidUrl"
-  | "bodyTooLarge";
+  "invalidJson" | "invalidHar" | "noEntries" | "invalidEntry" | "invalidUrl" | "bodyTooLarge";
 
 export class HarImportError extends Error {
   readonly kind: HarImportErrorKind;

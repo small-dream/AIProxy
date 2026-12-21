@@ -71,8 +71,7 @@ type SessionExplorerPaneProps = {
   onContextMenuFolder?: ((node: SessionPathBranch, event: React.MouseEvent) => void) | undefined;
   onContextMenuHost?: ((host: string, event: React.MouseEvent) => void) | undefined;
   onContextMenuEncryptedTunnel?:
-    | ((group: EncryptedTunnelGroup, event: React.MouseEvent) => void)
-    | undefined;
+    ((group: EncryptedTunnelGroup, event: React.MouseEvent) => void) | undefined;
   onContextMenuSession?: ((session: SessionSummary, event: React.MouseEvent) => void) | undefined;
   onSaveSelectedResponses: () => void;
   onSelectSession: (sessionId: string, options?: { additive?: boolean; range?: boolean }) => void;
