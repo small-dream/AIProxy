@@ -3,6 +3,7 @@ import type { EncryptedTunnelSummary, SessionSummary } from "@aiproxy/shared-typ
 
 import {
   type SessionContainer,
+  type SessionClearSnapshot,
   type SessionContainerState,
   clearActiveSessionContainer as clearActiveContainerHelper,
   clearOtherSessionsInActiveContainer as clearOtherSessionsHelper,
@@ -10,9 +11,11 @@ import {
   createAdditionalSessionContainer as addContainerHelper,
   createInitialSessionContainerState,
   getSessionContainerById,
+  hideSessionRowsForClear,
   removeEncryptedTunnelSummaries as removeEncryptedTunnelsHelper,
   removeSessionContainerSummaries as removeSummariesHelper,
   removeSessionContainerSummary as removeSummaryHelper,
+  restoreSessionContainers,
   seedEncryptedTunnels as seedEncryptedTunnelsHelper,
   seedSessionContainers as seedHelper,
   selectEncryptedTunnelGroup as selectEncryptedTunnelGroupHelper,
@@ -156,6 +159,8 @@ export type SessionContainerStoreState = SessionContainerState & {
   selectContainer: (containerId: string) => void;
   updateActiveContainer: (updater: (container: SessionContainer) => SessionContainer) => void;
   clearSessions: (options?: InitOptions) => void;
+  hideSessionsForClear: (retained?: ReadonlySet<string>) => void;
+  restoreSessions: (snapshot: SessionClearSnapshot | null, summaries: SessionSummary[]) => void;
   clearOtherSessions: (keepSessionId: string) => void;
   clearActiveContainerSessions: () => void;
   seedEncryptedTunnels: (tunnels: EncryptedTunnelSummary[]) => void;
@@ -257,6 +262,16 @@ export const useSessionContainerStore = create<SessionContainerStoreState>((set,
 
     clearSessions(options?: InitOptions) {
       const next = createInitialSessionContainerState(options);
+      set({ ...next, ...deriveActiveData(next) });
+    },
+
+    hideSessionsForClear(retained) {
+      const next = hideSessionRowsForClear(get(), retained);
+      set({ ...next, ...deriveActiveData(next) });
+    },
+
+    restoreSessions(snapshot, summaries) {
+      const next = restoreSessionContainers(get(), snapshot, summaries);
       set({ ...next, ...deriveActiveData(next) });
     },
 

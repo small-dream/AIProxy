@@ -8,8 +8,8 @@ pub(super) use crate::system_proxy::{
 };
 pub(super) use crate::workspace::WorkspaceData;
 pub(super) use aiproxy_proxy_core::{
-    compile_script_rule, get_local_ip_addresses, global_ws_registry, send_direct_request,
-    send_direct_request_bytes, start_proxy_server, BreakpointEventEmitter, BreakpointResolution,
+    compile_script_rule, get_local_ip_addresses, global_ws_registry, prepare_proxy_server,
+    send_direct_request, send_direct_request_bytes, BreakpointEventEmitter, BreakpointResolution,
     BreakpointRule, BreakpointStage, DnsMappingRule, MapRule, ProxyConfig, ProxyHeaderEntry,
     ProxyManagers, ProxyRuntimeConfig, ProxySessionDetail, ProxySessionSummary,
     ProxyTimingBreakdown, RewriteRule, ScriptRule, ScriptRuleLanguage, ScriptRuleSourceType,

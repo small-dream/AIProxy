@@ -3,7 +3,7 @@ import PlayCircleRoundedIcon from "@mui/icons-material/PlayCircleRounded";
 import RadioButtonUncheckedRoundedIcon from "@mui/icons-material/RadioButtonUncheckedRounded";
 import { Alert, AlertTitle, Button, Paper, Stack, Typography } from "@mui/material";
 import { useNavigate } from "react-router-dom";
-import { coerceAppError, DEFAULT_PROXY_PORT } from "@aiproxy/shared-types";
+import { coerceAppError } from "@aiproxy/shared-types";
 
 import { useAppPreferencesStore } from "@/app/store/app-preferences.store";
 import { useNotificationStore } from "@/services/notification.store";
@@ -134,8 +134,9 @@ export function SetupChecklistCard() {
             <Button
               variant="contained"
               size="small"
-              disabled={startProxyMutation.isPending}
-              onClick={() =>
+              disabled={!startDefaults || startProxyMutation.isPending}
+              onClick={() => {
+                if (!startDefaults) return;
                 startProxyMutation.mutate(startDefaults, {
                   // The hook opts out of the global MutationCache toast, so
                   // non-port failures need this local push to stay visible.
@@ -144,8 +145,8 @@ export function SetupChecklistCard() {
                       .getState()
                       .push(coerceAppError(error).message || t("common.errors.generic"));
                   },
-                })
-              }
+                });
+              }}
             >
               {t("common.actions.startProxy")}
             </Button>
@@ -162,12 +163,11 @@ export function SetupChecklistCard() {
             <Button
               variant="outlined"
               size="small"
-              onClick={() =>
-                acknowledgeManualProxy(
-                  startDefaults.port ?? DEFAULT_PROXY_PORT,
-                  startDefaults.workspaceId,
-                )
-              }
+              disabled={!startDefaults}
+              onClick={() => {
+                if (startDefaults)
+                  acknowledgeManualProxy(startDefaults.port, startDefaults.workspaceId);
+              }}
             >
               {t("setupChecklist.manualProxyConfigured")}
             </Button>

@@ -8,9 +8,7 @@ const SELECTED_SESSION_ID_STORAGE_KEY = "aiproxy.sessions.selectedSessionId";
 
 export interface SessionSelectionState {
   selectedSession: SessionSummary | undefined;
-  selectedRawSession: SessionSummary | undefined;
   selectedSessionId: string | undefined;
-  isSelectedSessionLocallyTimedOut: boolean;
   multiSelectedSessionIds: Set<string>;
   sessionSelectionNonce: number;
   handleSelectedSessionChange: (
@@ -29,18 +27,14 @@ export interface UseSessionSelectionParams {
    * Shift+click range selection so the range matches what the user sees.
    */
   visibleSessionOrder: string[];
-  activeSessions: SessionSummary[];
   selectedSessionId: string | undefined;
-  locallyTimedOutSessionIds: Set<string>;
   updateContainer: (updater: (container: SessionContainer) => SessionContainer) => void;
 }
 
 export function useSessionSelection({
   visibleSessions,
   visibleSessionOrder,
-  activeSessions,
   selectedSessionId,
-  locallyTimedOutSessionIds,
   updateContainer,
 }: UseSessionSelectionParams): SessionSelectionState {
   const [sessionSelectionNonce, setSessionSelectionNonce] = useState(0);
@@ -67,18 +61,6 @@ export function useSessionSelection({
   const selectedSession = useMemo(
     () => visibleSessions.find((session) => session.id === selectedSessionId),
     [selectedSessionId, visibleSessions],
-  );
-
-  const selectedRawSession = useMemo(
-    () => activeSessions.find((session) => session.id === selectedSessionId),
-    [selectedSessionId, activeSessions],
-  );
-
-  const isSelectedSessionLocallyTimedOut = Boolean(
-    selectedRawSession &&
-    selectedRawSession.statusCode <= 0 &&
-    selectedSession &&
-    (selectedSession.statusCode > 0 || locallyTimedOutSessionIds.has(selectedRawSession.id)),
   );
 
   const handleSelectedSessionChange = useCallback(
@@ -137,9 +119,7 @@ export function useSessionSelection({
 
   return {
     selectedSession,
-    selectedRawSession,
     selectedSessionId: selectedSessionId,
-    isSelectedSessionLocallyTimedOut,
     multiSelectedSessionIds: effectiveMultiSelectedSessionIds,
     sessionSelectionNonce,
     handleSelectedSessionChange,

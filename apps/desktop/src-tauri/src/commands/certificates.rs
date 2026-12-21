@@ -530,12 +530,18 @@ pub(crate) async fn generate_root_certificate_impl(
     input: GenerateRootCertificateInput,
     state: Arc<AppState>,
 ) -> Result<CertificateStateSnapshot, String> {
+    // Only other CA mutations must wait for slow platform trust commands.
+    let _certificate_guard = state.certificate_op_lock().lock().await;
     let storage = CertStorage::resolve()
         .map_err(|e| app_error(ERR_INTERNAL, format!("failed to resolve cert storage: {e}")))?;
 
     // If already exists and not forcing regeneration, return existing status
     if storage.root_cert_exists() && !input.force_regenerate.unwrap_or(false) {
-        return get_certificate_status_impl(state);
+        let probe_state = Arc::clone(&state);
+        return run_blocking_command("existing_certificate_status", move || {
+            get_certificate_status_impl(probe_state)
+        })
+        .await;
     }
 
     // Forced rotation: revoke the OLD CA's system trust BEFORE its files are
@@ -572,37 +578,34 @@ pub(crate) async fn generate_root_certificate_impl(
         );
     }
 
-    // Generate new root CA
-    let root_ca = RootCaPair::generate()
-        .map_err(|e| app_error(ERR_INTERNAL, format!("failed to generate root CA: {e}")))?;
-
-    storage
-        .save_root_cert(root_ca.cert_pem(), root_ca.key_pem())
-        .map_err(|e| app_error(ERR_INTERNAL, format!("failed to save root CA: {e}")))?;
-
-    // Create server config for MITM
-    let h2 = true; // default on for cert generation; actual runtime setting used at proxy start
-    let alpn = if h2 {
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-    } else {
-        vec![b"http/1.1".to_vec()]
+    // Protect file replacement and the listener rebuild as a single operation.
+    let guard = state.proxy_op_lock().lock().await;
+    let h2 = state.read_status().http2_enabled;
+    let tls_manager = run_blocking_command("generate_root_certificate_files", move || {
+        generate_tls_manager(storage, h2)
+    })
+    .await;
+    let tls_manager = match tls_manager {
+        Ok(manager) => manager,
+        Err(error) => {
+            // A partial write can retire the old signing material even if
+            // the replacement failed. No new handshakes should use it.
+            state.clear_tls_manager();
+            let status = state.read_status();
+            if status.running && status.ssl_enabled {
+                super::proxy::stop_proxy_locked(
+                    &state,
+                    status
+                        .active_workspace_id
+                        .unwrap_or_else(|| "default".to_string()),
+                    "certificate_generation_failed",
+                    &guard,
+                )
+                .await;
+            }
+            return Err(error);
+        }
     };
-    let server_config = root_ca
-        .create_server_config(&storage, Some(alpn))
-        .map_err(|e| {
-            app_error(
-                ERR_INTERNAL,
-                format!("failed to create TLS server config: {e}"),
-            )
-        })?;
-
-    // Store TlsManager in AppState
-    let tls_manager = Arc::new(TlsManager {
-        root_ca,
-        storage: Arc::new(storage),
-        server_config,
-        http2_enabled: h2,
-    });
 
     // M8 + Finding #1: a root-CA rotation must invalidate certs the running
     // proxy can still serve. Two layers:
@@ -624,9 +627,7 @@ pub(crate) async fn generate_root_certificate_impl(
 
     state.set_tls_manager(tls_manager);
 
-    if state.read_status().running
-        && let Err(error) = super::proxy::restart_proxy_if_running(Arc::clone(&state)).await
-    {
+    if let Err(error) = super::proxy::restart_proxy_locked(&state, None, &guard).await {
         tracing::error!(
             component = "desktop.commands",
             event = "restart_proxy_after_root_rotation_failed",
@@ -636,7 +637,12 @@ pub(crate) async fn generate_root_certificate_impl(
         return Err(error);
     }
 
-    let status = get_certificate_status_impl(state)?;
+    drop(guard);
+    let probe_state = Arc::clone(&state);
+    let status = run_blocking_command("generated_certificate_status", move || {
+        get_certificate_status_impl(probe_state)
+    })
+    .await?;
 
     #[cfg(target_os = "macos")]
     if let Some(cert_path) = status.cert_path.as_deref()
@@ -651,6 +657,15 @@ pub(crate) async fn generate_root_certificate_impl(
     }
 
     Ok(status)
+}
+
+fn generate_tls_manager(storage: CertStorage, h2: bool) -> Result<Arc<TlsManager>, String> {
+    let root_ca = RootCaPair::generate()
+        .map_err(|e| app_error(ERR_INTERNAL, format!("failed to generate root CA: {e}")))?;
+    storage
+        .save_root_cert(root_ca.cert_pem(), root_ca.key_pem())
+        .map_err(|e| app_error(ERR_INTERNAL, format!("failed to save root CA: {e}")))?;
+    build_tls_manager(storage, root_ca, h2)
 }
 
 /// Remove the root CA end-to-end: revoke system trust, delete the files,
@@ -676,6 +691,7 @@ pub(crate) async fn generate_root_certificate_impl(
 pub(crate) async fn remove_certificate_trust_impl(
     state: Arc<AppState>,
 ) -> Result<RemoveCertificateTrustOutput, String> {
+    let _certificate_guard = state.certificate_op_lock().lock().await;
     let storage = CertStorage::resolve()
         .map_err(|e| app_error(ERR_INTERNAL, format!("failed to resolve cert storage: {e}")))?;
 
@@ -683,7 +699,7 @@ pub(crate) async fn remove_certificate_trust_impl(
     // update-ca-* subprocesses — offload so the IPC worker is not parked.
     // Requires the cert file to identify the target on every platform; when
     // the files are missing, skip revocation but keep cleaning runtime state.
-    let trust_removal = if storage.root_cert_exists() {
+    let trust_removal = if storage.root_cert_path().is_file() {
         let cert_path = storage.root_cert_path().to_path_buf();
         let report = run_blocking_command("remove_certificate_trust_revoke", move || {
             Ok(remove_cert_trust_on_platform(&cert_path, detect_platform()))
@@ -708,36 +724,58 @@ pub(crate) async fn remove_certificate_trust_impl(
         TrustRemovalReport::default()
     };
 
+    retire_certificate(&state, storage, trust_removal).await
+}
+
+async fn retire_certificate(
+    state: &Arc<AppState>,
+    storage: CertStorage,
+    trust_removal: TrustRemovalReport,
+) -> Result<RemoveCertificateTrustOutput, String> {
+    let guard = state.proxy_op_lock().lock().await;
     // (2) Flush cached leaf certs (shared via Arc with any in-flight clones),
     // delete the root CA files, drop the manager.
     if let Some(previous) = state.read_tls_manager() {
         previous.storage.clear_host_cache();
     }
-    storage
-        .remove_root_cert()
-        .map_err(|e| app_error(ERR_INTERNAL, format!("failed to remove root CA files: {e}")))?;
+    // Removal can fail after deleting the private key. Retire the signer,
+    // disable SSL and finish recovery before reporting a partial failure.
+    let file_removal_error = run_blocking_command("remove_certificate_files", move || {
+        storage
+            .remove_root_cert()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .err();
     state.clear_tls_manager();
 
     // (3) Demote the workspace to HTTP-only. In-memory manager first, then
     // the DB row; a DB failure only warns (M9 degraded semantics — the
     // removal itself is done and must not roll back).
+    // Serialize with update_workspace_impl's snapshot publication. Release
+    // this guard before calling disable_system_proxy_impl, which takes it too.
+    let workspace_guard = state.system_proxy_op_lock().lock().await;
     let workspace_id = state
         .read_status()
         .active_workspace_id
         .clone()
         .unwrap_or_else(|| "default".to_string());
-    if let Err(error) = state.read_workspace_manager().update(
-        &workspace_id,
-        None,
-        None,
-        Some(false),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    ) {
+    let manager = state.read_workspace_manager();
+    if let Err(error) = manager
+        .prepare_update(
+            &workspace_id,
+            None,
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .and_then(|workspace| manager.restore(&workspace))
+    {
         tracing::warn!(
             component = "desktop.commands",
             event = "remove_certificate_trust_workspace_update_failed",
@@ -746,7 +784,7 @@ pub(crate) async fn remove_certificate_trust_impl(
         );
     }
     let mut workspace_persist_warning = None;
-    let state_for_persist = Arc::clone(&state);
+    let state_for_persist = Arc::clone(state);
     let persist_workspace_id = workspace_id.clone();
     if let Err(error) = run_blocking_command("remove_certificate_trust_persist", move || {
         let conn = state_for_persist.lock_db_for_ipc()?;
@@ -759,12 +797,14 @@ pub(crate) async fn remove_certificate_trust_impl(
             component = "desktop.commands",
             event = "remove_certificate_trust_persist_failed",
             error = %error,
-            "remove_certificate_trust_persist_failed: cert removed but ssl_enabled was NOT persisted; UI is degraded"
+            "remove_certificate_trust_persist_failed: the SSL preference was not persisted"
         );
         workspace_persist_warning = Some(format!(
-            "The certificate was removed and SSL was disabled in memory, but the workspace setting could not be saved: {error}. After restarting AIProxy, SSL interception may be re-enabled without a valid certificate; turn SSL off again if needed."
+            "The workspace SSL preference could not be saved during certificate cleanup: {error}. After restarting AIProxy, check that SSL interception is off before starting capture."
         ));
     }
+
+    drop(workspace_guard);
 
     // (4) Hand the system proxy back while the proxy is still running, so the
     // restart below sees system_proxy_enabled=false and does not re-apply it.
@@ -776,7 +816,7 @@ pub(crate) async fn remove_certificate_trust_impl(
     // with a manual-disable hint), not just logged.
     let mut system_proxy_handback_error: Option<String> = None;
     if state.read_status().system_proxy_enabled {
-        match super::proxy::disable_system_proxy_impl(Arc::clone(&state)).await {
+        match super::proxy::disable_system_proxy_impl(Arc::clone(state)).await {
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(
@@ -792,20 +832,37 @@ pub(crate) async fn remove_certificate_trust_impl(
 
     // (5) Restart a running proxy HTTP-only — it holds an Arc to the deleted
     // TLS manager and cannot serve interception without the root CA anyway.
-    if state.read_status().running
-        && let Err(error) =
-            super::proxy::restart_proxy_with_ssl_override(Arc::clone(&state), Some(false)).await
-    {
+    let restart_error = super::proxy::restart_proxy_locked(state, Some(false), &guard)
+        .await
+        .err();
+    if let Some(error) = &restart_error {
         tracing::error!(
             component = "desktop.commands",
             event = "restart_proxy_after_cert_removal_failed",
             error = %error,
             "restart_proxy_after_cert_removal_failed"
         );
-        return Err(error);
     }
-
-    let status = get_certificate_status_impl(state)?;
+    if file_removal_error.is_some() || restart_error.is_some() {
+        let message = if file_removal_error.is_some() {
+            "Root certificate cleanup was incomplete. Check the certificate files and retry removal."
+        } else {
+            "Root certificate files were removed, but restarting the proxy without SSL failed."
+        };
+        return Err(app_error_with_details(
+            ERR_INTERNAL,
+            message,
+            serde_json::json!({
+                "fileRemovalError": file_removal_error,
+                "restartError": restart_error,
+                "trustRemoval": trust_removal,
+                "systemProxyHandbackError": system_proxy_handback_error,
+                "workspacePersistWarning": workspace_persist_warning,
+            }),
+        ));
+    }
+    let status = build_certificate_state_snapshot(None, None, detect_platform(), None);
+    state.update_cert_status(status.clone());
     Ok(RemoveCertificateTrustOutput {
         status,
         trust_removal,
@@ -2282,7 +2339,14 @@ pub(super) fn try_load_tls_manager(http2_enabled: Option<bool>) -> Result<Arc<Tl
     let root_ca = RootCaPair::load_from_pem(&cert_pem, &key_pem)
         .map_err(|e| app_error(ERR_INTERNAL, format!("load root CA: {e}")))?;
 
-    let h2 = http2_enabled.unwrap_or(true);
+    build_tls_manager(storage, root_ca, http2_enabled.unwrap_or(true))
+}
+
+fn build_tls_manager(
+    storage: CertStorage,
+    root_ca: RootCaPair,
+    h2: bool,
+) -> Result<Arc<TlsManager>, String> {
     let alpn = if h2 {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
@@ -2306,6 +2370,58 @@ pub(super) fn try_load_tls_manager(http2_enabled: Option<bool>) -> Result<Arc<Tl
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn partial_certificate_removal_retires_the_signer_and_disables_ssl() {
+        tauri::async_runtime::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+            aiproxy_db::schema::run_migrations(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO workspaces (id, name, proxy_port, ssl_enabled, system_proxy_enabled,
+                 storage_path, created_at, updated_at) VALUES ('default', 'Test', 8888, 1, 0, '', '', '')",
+                [],
+            ).unwrap();
+            let body_store = Arc::new(aiproxy_db::body_store::BodyStore::new(
+                directory.path().join("bodies"),
+            ));
+            let state = Arc::new(AppState::new(
+                Arc::new(std::sync::Mutex::new(conn)),
+                body_store,
+            ));
+            let storage = CertStorage::in_directory(directory.path().join("certs"));
+            let signer =
+                build_tls_manager(storage.clone(), RootCaPair::generate().unwrap(), false).unwrap();
+            state.set_tls_manager(signer);
+            // A directory at the copy path reliably fails remove_file even as
+            // root. Use synthetic files and never access the OS trust store.
+            std::fs::create_dir_all(storage.root_cert_install_path()).unwrap();
+            std::fs::write(storage.root_key_path(), b"test").unwrap();
+            std::fs::write(storage.root_cert_path(), b"test").unwrap();
+
+            let result =
+                retire_certificate(&state, storage.clone(), TrustRemovalReport::default()).await;
+
+            let error: serde_json::Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+            assert!(error["details"]["fileRemovalError"].is_string());
+            assert!(!storage.root_key_path().exists());
+            assert!(state.read_tls_manager().is_none());
+            assert!(
+                !state
+                    .read_workspace_manager()
+                    .load("default")
+                    .unwrap()
+                    .ssl_enabled
+            );
+            let db = state.lock_db_for_ipc().unwrap();
+            assert!(
+                !aiproxy_db::workspaces::load_workspace(&db, "default")
+                    .unwrap()
+                    .unwrap()
+                    .ssl_enabled
+            );
+        });
+    }
 
     #[test]
     fn is_safe_proxy_host_accepts_hostnames_and_ips() {

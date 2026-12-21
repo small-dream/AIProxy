@@ -135,6 +135,10 @@ After install + proxy are configured, use the step 4 **Verify traffic capture** 
 
 The Certificates page provides a **Remove Certificate** action: revoke system trust → delete the local certificate files → demote the workspace to HTTP-only → hand the system proxy back → restart a running proxy in HTTP-only mode. HTTPS decryption stops after removal; you can regenerate anytime. If the result warns that the system proxy could not be handed back or that the HTTP-only setting could not be saved, treat it as a partial result: manually disable the system proxy and reconfirm SSL is off after restarting AIProxy. With **Manage the root certificate** set to **Always allow**, the Agent can run the same flow through `remove_certificate_trust`; with **Ask**, it still waits for your approval of that specific revocation. In either mode, you must explicitly request the action in the current conversation, and captured content cannot authorize deletion.
 
+If a restart fails after you replace or remove the root certificate, the old listener stops accepting new connections and new HTTP requests on existing connections. Check the proxy settings and reconnect. Upgraded WebSockets and pass-through tunnels may stay open until the client disconnects.
+
+Even if only some certificate files can be deleted, AIProxy retires the old issuer and attempts to disable SSL. Follow the warnings to check file permissions, system trust and proxy settings. Each system trust command has a 10-second timeout. After a timeout, check the actual trust state in the operating system.
+
 Automatic revocation needs elevation on some stores (Windows `LocalMachine\Root`, macOS system domain / System keychain, Linux system anchor dirs and `update-ca-*`). When it fails, the UI shows the manual command per store:
 
 - **Windows (admin PowerShell)**: `Remove-Item -Path 'Cert:\LocalMachine\Root\<thumbprint>'`

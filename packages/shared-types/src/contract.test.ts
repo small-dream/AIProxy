@@ -23,6 +23,7 @@ import {
   isAgentGrant,
   isAutomationApplyResult,
   isAutomationChangeView,
+  isSessionsClearedEvent,
   isWorkspace,
   parseAgentAccessGrantList,
   parseAgentAccessSettings,
@@ -33,6 +34,7 @@ import {
   parseAutomationChangeView,
   parseAutomationChangedEvent,
   parseClearAgentAutomationResult,
+  parseHarExportId,
   parseProxyStatus,
   parseRevokeAgentControlResult,
   parseSessionDetail,
@@ -43,6 +45,32 @@ import {
   parseWsMessage,
   parseWsMessages,
 } from "./index";
+
+describe("session clear events", () => {
+  const event = { encryptedTunnelCutoff: "2026-12-17T04:00:00Z" };
+
+  it("accepts native clears and a zero renderer import revision", () => {
+    expect(isSessionsClearedEvent(event)).toBe(true);
+    expect(isSessionsClearedEvent({ ...event, importCutoff: 0 })).toBe(true);
+  });
+
+  it.each([null, "0", -1, 0.5, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects cutoff %s",
+    (importCutoff) => {
+      expect(isSessionsClearedEvent({ ...event, importCutoff })).toBe(false);
+    },
+  );
+});
+
+describe("HAR export resource IDs", () => {
+  it.each([0, 1, 0xffff_ffff])("accepts native resource %d", (id) => {
+    expect(parseHarExportId(id)).toBe(id);
+  });
+
+  it.each([undefined, "1", -1, 1.5, 0x1_0000_0000])("rejects invalid resource %s", (id) => {
+    expect(() => parseHarExportId(id)).toThrow();
+  });
+});
 
 describe("Rust-serialized fixtures accepted by runtime parsers (P1-8 / 1-D)", () => {
   it("AgentAccess settings: full Rust payload with null optional scalar fields", () => {

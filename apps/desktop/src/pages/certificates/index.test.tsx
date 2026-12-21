@@ -8,6 +8,7 @@ import { useAppPreferencesStore } from "@/app/store/app-preferences.store";
 import { CertificatesPage } from "./index";
 
 const mockState = vi.hoisted(() => ({
+  remove: vi.fn(),
   status: {
     certPath: "/tmp/aiproxy-root-ca.pem",
     trusted: false,
@@ -27,7 +28,7 @@ vi.mock("@/features/certificate-center/use-certificate-status", () => ({
   useCertificateStatus: () => ({ data: mockState.status, isLoading: false, refetch: vi.fn() }),
   useGenerateRootCertificate: () => ({ isPending: false, mutate: vi.fn() }),
   useLaunchCertificateInstaller: () => ({ isPending: false, mutate: vi.fn() }),
-  useRemoveCertificateTrust: () => ({ isPending: false, mutate: vi.fn() }),
+  useRemoveCertificateTrust: () => ({ isPending: false, mutate: mockState.remove }),
 }));
 
 vi.mock("@/features/proxy-status/use-proxy-status", () => ({
@@ -41,7 +42,11 @@ vi.mock("@/features/proxy-status/use-proxy-status", () => ({
 }));
 
 vi.mock("./DesktopCertificateTab", () => ({
-  DesktopCertificateTab: () => <div data-testid="desktop-panel">desktop panel</div>,
+  DesktopCertificateTab: ({ onRemove }: { onRemove: () => void }) => (
+    <div data-testid="desktop-panel">
+      desktop panel<button onClick={onRemove}>Remove</button>
+    </div>
+  ),
   DiagnosticsCard: () => <div data-testid="diagnostics-card" />,
 }));
 
@@ -121,6 +126,34 @@ describe("CertificatesPage capture target selector", () => {
     expect(screen.queryByTestId("desktop-panel")).not.toBeInTheDocument();
     expect(screen.getByTestId("location")).toHaveTextContent("/certificates?tab=mobile");
     expect(screen.getByRole("tab", { name: /手机抓包/ })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("shows cleanup, restart and handback errors together after a partial removal", async () => {
+    mockState.remove.mockImplementationOnce((_input, { onError }) =>
+      onError({
+        code: "INTERNAL_ERROR",
+        message: "Removal incomplete",
+        details: {
+          fileRemovalError: "file busy",
+          restartError: "port busy",
+          systemProxyHandbackError: "restore failed",
+          trustRemoval: {
+            attempted: ["linux.anchors"],
+            succeeded: [],
+            failed: [{ store: "linux.anchors", error: "permission denied" }],
+          },
+        },
+      }),
+    );
+    renderAt("/certificates");
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    fireEvent.click(await screen.findByRole("button", { name: "移除证书" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("file busy");
+    expect(alert).toHaveTextContent("port busy");
+    expect(alert).toHaveTextContent("restore failed");
+    expect(alert).toHaveTextContent("permission denied");
+    expect(alert).not.toHaveTextContent("证书已删除");
   });
 
   it("restores the phone panel from a deep link", () => {

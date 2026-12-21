@@ -45,6 +45,7 @@ import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { copyText } from "@/lib/clipboard";
 import { getWsConnectionStatus, injectWsMessage, listWsMessages } from "@/services/commands/ws";
 import { onWsConnectionStatus, onWsMessage } from "@/services/events";
+import { logDevWarn } from "@/services/logger/dev-logger";
 import { SearchableCodeBlock, useVirtualWindow } from "./SessionInspectorShared";
 import {
   buildHexDumpView,
@@ -60,15 +61,13 @@ type ComposeOpcode = "text" | "ping" | "pong";
 
 const CONTROL_OPCODES = new Set<WsOpcode>(["close", "ping", "pong"]);
 const MAX_WS_MESSAGES_IN_MEMORY = 10_000;
+const WS_WINDOW_PAYLOAD_BUDGET = 64 * 1024 * 1024;
 const MESSAGE_ROW_HEIGHT = 42;
 const MESSAGE_ROW_OVERSCAN = 8;
 
-function trimWsMessages(messages: WsMessage[]): WsMessage[] {
-  if (messages.length <= MAX_WS_MESSAGES_IN_MEMORY) {
-    return messages;
-  }
-
-  return messages.slice(messages.length - MAX_WS_MESSAGES_IN_MEMORY);
+function frameCost(message: WsMessage): number {
+  // Include encoded text (e.g. binary previews) without allocating a copy.
+  return Math.max(message.payloadSize, (message.payloadText?.length ?? 0) * 2);
 }
 
 /**
@@ -110,7 +109,7 @@ function mergeSnapshotWithBuffer(
   snapshot: WsMessage[],
   buffered: Map<string, WsMessage>,
 ): WsMessage[] {
-  if (buffered.size === 0) return trimWsMessages(snapshot);
+  if (buffered.size === 0) return snapshot;
 
   const mergedById = new Map<string, WsMessage>();
   for (const msg of snapshot) {
@@ -124,7 +123,7 @@ function mergeSnapshotWithBuffer(
   const merged = [...mergedById.values()].sort((a, b) =>
     a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0,
   );
-  return trimWsMessages(merged);
+  return merged;
 }
 
 function formatBytes(bytes: number): string {
@@ -164,6 +163,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
   const { t } = useI18n();
   const theme = useTheme();
   const [messages, setMessages] = useState<WsMessage[]>([]);
+  const [windowTrimmed, setWindowTrimmed] = useState(false);
   const [directionFilter, setDirectionFilter] = useState<DirectionFilter>("all");
   const [opcodeFilter, setOpcodeFilter] = useState<OpcodeFilter>("all");
   const [search, setSearch] = useState("");
@@ -174,7 +174,10 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Connection status
-  const [connectionStatus, setConnectionStatus] = useState<WsConnectionStatusValue>("closed");
+  const [connection, setConnection] = useState<{
+    sessionId: string;
+    status: WsConnectionStatusValue;
+  } | null>(null);
 
   // Compose panel state
   const [composeOpen, setComposeOpen] = useState(false);
@@ -194,89 +197,120 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
   useEffect(() => {
     let cancelled = false;
     let snapshotLoaded = false;
-    const preSnapshotFrames = new Map<string, WsMessage>();
-    let pendingLiveFrames: WsMessage[] = [];
+    // One bounded window covers the pending snapshot, paused animation frames
+    // and visible history. Never accumulate a second unbounded payload queue.
+    const frames = new Map<string, WsMessage>();
+    let oldestFrames = frames.values();
+    let bytes = 0;
+    let trimmed = false;
     let cancelFlush: (() => void) | null = null;
+    let unlisten: (() => void) | undefined;
 
     setMessages([]);
+    setWindowTrimmed(false);
     setSelectedId(null);
     setComposeOpen(false);
     setLoadError(null);
 
+    const retain = (msg: WsMessage) => {
+      if (frames.has(msg.id)) return false;
+      const cost = frameCost(msg);
+      if (cost > WS_WINDOW_PAYLOAD_BUDGET) {
+        trimmed = true;
+        return true;
+      }
+      while (frames.size >= MAX_WS_MESSAGES_IN_MEMORY || bytes + cost > WS_WINDOW_PAYLOAD_BUDGET) {
+        const oldest = oldestFrames.next().value;
+        if (!oldest) break;
+        frames.delete(oldest.id);
+        bytes -= frameCost(oldest);
+        trimmed = true;
+      }
+      frames.set(msg.id, msg);
+      bytes += cost;
+      return true;
+    };
+
     const flushLiveFrames = () => {
       cancelFlush = null;
       if (cancelled || !snapshotLoaded) return;
-      const batch = pendingLiveFrames;
-      if (batch.length === 0) return;
-      pendingLiveFrames = [];
-      setMessages((prev) => trimWsMessages([...prev, ...batch]));
+      setMessages([...frames.values()]);
+      setWindowTrimmed(trimmed);
     };
 
-    const queueLiveFrame = (msg: WsMessage) => {
-      if (!snapshotLoaded) {
-        // Snapshot still in flight — buffer for the merge instead of racing it.
-        preSnapshotFrames.set(msg.id, msg);
-        return;
-      }
-      pendingLiveFrames.push(msg);
-      if (!cancelFlush) {
+    void onWsMessage((msg) => {
+      if (cancelled || msg.sessionId !== sessionId) return;
+      if (retain(msg) && snapshotLoaded && !cancelFlush) {
         cancelFlush = scheduleLiveFlush(flushLiveFrames);
       }
-    };
-
-    const unlistenPromise = onWsMessage((msg) => {
-      if (cancelled || msg.sessionId !== sessionId) return;
-      queueLiveFrame(msg);
-    });
-
-    listWsMessages(sessionId)
-      .then((loaded) => {
+    })
+      .then(async (stop) => {
+        if (cancelled) return stop();
+        unlisten = stop;
+        const loaded = await listWsMessages(sessionId);
         if (cancelled) return;
+        const merged = mergeSnapshotWithBuffer(loaded, frames);
+        frames.clear();
+        oldestFrames = frames.values();
+        bytes = 0;
+        for (const frame of merged) retain(frame);
         snapshotLoaded = true;
-        setMessages(mergeSnapshotWithBuffer(loaded, preSnapshotFrames));
-        preSnapshotFrames.clear();
-        // Frames may have queued while the snapshot was resolving.
         flushLiveFrames();
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        snapshotLoaded = true;
-        // The snapshot failed, but frames buffered before the failure are real
-        // traffic — keep them visible alongside the error.
-        const buffered = [...preSnapshotFrames.values()].sort((a, b) =>
-          a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0,
-        );
-        preSnapshotFrames.clear();
-        setMessages(trimWsMessages(buffered));
+        unlisten?.();
+        unlisten = undefined;
+        frames.clear();
         setLoadError(coerceAppError(error).message.trim() || t("websocket.loadFailed"));
       });
 
     return () => {
       cancelled = true;
       cancelFlush?.();
-      void unlistenPromise.then((fn) => fn());
+      unlisten?.();
     };
   }, [sessionId, reloadNonce, t]);
 
-  // Connection status
+  // Install the listener before reading the snapshot. A late snapshot
+  // must not re-enable injection after a live close event.
   useEffect(() => {
     let cancelled = false;
-    getWsConnectionStatus(sessionId).then((status) => {
-      if (!cancelled) setConnectionStatus(status);
-    });
-    const unlistenPromise = onWsConnectionStatus((evt) => {
-      if (cancelled) return;
-      if (evt.sessionId === sessionId) {
-        setConnectionStatus(evt.status);
-      }
-    });
+    let receivedLiveStatus = false;
+    let unlisten: (() => void) | undefined;
+    setConnection(null);
+    void onWsConnectionStatus((evt) => {
+      if (cancelled || evt.sessionId !== sessionId) return;
+      receivedLiveStatus = true;
+      setConnection(evt);
+    })
+      .then(async (stop) => {
+        if (cancelled) return stop();
+        unlisten = stop;
+        if (receivedLiveStatus) return;
+        const status = await getWsConnectionStatus(sessionId);
+        if (!cancelled && !receivedLiveStatus) setConnection({ sessionId, status });
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        logDevWarn("ui.sessions", "ws_connection_status_unavailable", {
+          sessionId,
+          code: coerceAppError(error).code,
+        });
+      });
     return () => {
       cancelled = true;
-      void unlistenPromise.then((fn) => fn());
+      unlisten?.();
     };
-  }, [sessionId]);
+  }, [sessionId, reloadNonce]);
 
+  const connectionStatus = connection?.sessionId === sessionId ? connection.status : undefined;
   const isActive = connectionStatus === "active";
+  const statusLabel = !connectionStatus
+    ? t("websocket.connectionUnknown")
+    : isActive
+      ? t("websocket.connectionActive")
+      : t("websocket.connectionClosed");
 
   const filtered = useMemo(() => {
     return messages.filter((msg) => {
@@ -397,7 +431,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
   }, []);
 
   const handleInject = useCallback(async () => {
-    if (!composePayload.trim()) return;
+    if (!isActive || injecting || !composePayload.trim()) return;
     setInjecting(true);
     try {
       await injectWsMessage({
@@ -415,7 +449,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
     } finally {
       setInjecting(false);
     }
-  }, [sessionId, composeDirection, composeOpcode, composePayload, t]);
+  }, [sessionId, composeDirection, composeOpcode, composePayload, isActive, injecting, t]);
 
   // P0-4: snapshot load failure is recoverable — show the error with a retry
   // affordance instead of the "no messages" empty state.
@@ -444,7 +478,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
     );
   }
 
-  if (messages.length === 0) {
+  if (messages.length === 0 && !windowTrimmed) {
     return (
       <Stack
         sx={{
@@ -477,6 +511,11 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
 
   return (
     <Stack sx={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
+      {windowTrimmed && (
+        <Typography variant="caption" sx={{ px: 1, color: "text.secondary" }}>
+          {t("websocket.windowTrimmed")}
+        </Typography>
+      )}
       {/* Filter bar */}
       <Stack direction="row" spacing={1} sx={{ px: 1, py: 0.5, alignItems: "center" }}>
         <Tabs onChange={handleDirectionChange} sx={{ minHeight: 28 }} value={directionFilter}>
@@ -507,12 +546,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
         />
         <Box sx={{ flex: 1 }} />
         {/* Connection status */}
-        <Tooltip
-          arrow
-          title={t("websocket.connectionStatusTooltip", {
-            status: isActive ? t("websocket.connectionActive") : t("websocket.connectionClosed"),
-          })}
-        >
+        <Tooltip arrow title={t("websocket.connectionStatusTooltip", { status: statusLabel })}>
           <Stack
             direction="row"
             spacing={0.5}
@@ -530,14 +564,20 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
                 color: "text.secondary",
               }}
             >
-              {isActive ? t("websocket.connectionActive") : t("websocket.connectionClosed")}
+              {statusLabel}
             </Typography>
           </Stack>
         </Tooltip>
         {/* Compose button */}
         <Tooltip arrow title={t("websocket.composeButton")}>
           <span>
-            <IconButton size="small" onClick={handleCompose} disabled={!isActive} sx={{ p: 0.5 }}>
+            <IconButton
+              aria-label={t("websocket.composeButton")}
+              size="small"
+              onClick={handleCompose}
+              disabled={!isActive}
+              sx={{ p: 0.5 }}
+            >
               <SendRoundedIcon fontSize="small" />
             </IconButton>
           </span>
@@ -742,7 +782,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
             <Button
               size="small"
               variant="contained"
-              disabled={!composePayload.trim() || injecting}
+              disabled={!isActive || !composePayload.trim() || injecting}
               onClick={handleInject}
               startIcon={<SendRoundedIcon fontSize="small" />}
               sx={{ textTransform: "none" }}

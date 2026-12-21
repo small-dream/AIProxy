@@ -13,6 +13,8 @@ type HarHeader = {
 };
 
 type HarBody = {
+  _aiproxyTruncated?: boolean;
+  comment?: string;
   encoding?: string;
   mimeType?: string;
   text?: string;
@@ -39,6 +41,7 @@ type HarEntry = {
     wait?: number;
   };
   request?: {
+    bodySize?: number;
     headers?: HarHeader[];
     httpVersion?: string;
     method?: string;
@@ -89,11 +92,23 @@ function buildBodyReference(
     throw new HarImportError("bodyTooLarge", entryIndex);
   }
   const sizeBytes = Math.max(textBytes, fallbackSize);
+  // Older AIProxy exports only carried a human-readable HAR comment.
+  const truncated =
+    body._aiproxyTruncated === true ||
+    (typeof body.comment === "string" &&
+      (/^Body was truncated to the .+ HAR export budget; only a prefix is exported\.$/.test(
+        body.comment,
+      ) ||
+        /^Captured body was truncated at the .+ capture limit; only the captured prefix is exported\.$/.test(
+          body.comment,
+        )));
+  const coverage = truncated ? { truncated: true } : {};
 
   if (body.encoding === "base64") {
     return {
       ...(body.mimeType ? { mimeType: body.mimeType } : {}),
       base64Text: body.text,
+      ...coverage,
       sizeBytes,
     };
   }
@@ -101,6 +116,7 @@ function buildBodyReference(
   return {
     ...(body.mimeType ? { mimeType: body.mimeType } : {}),
     inlineText: body.text,
+    ...coverage,
     sizeBytes,
   };
 }
@@ -173,7 +189,12 @@ function buildImportedId(index: number) {
  * hardcode user-visible English text (review M-9).
  */
 export type HarImportErrorKind =
-  "invalidJson" | "invalidHar" | "noEntries" | "invalidEntry" | "invalidUrl" | "bodyTooLarge";
+  | "invalidJson"
+  | "invalidHar"
+  | "noEntries"
+  | "invalidEntry"
+  | "invalidUrl"
+  | "bodyTooLarge";
 
 export class HarImportError extends Error {
   readonly kind: HarImportErrorKind;
@@ -233,7 +254,18 @@ function parseHarEntry(entry: HarEntry, index: number): SessionDetail {
       : Array.from(parsedUrl.searchParams.entries(), ([name, value]) => ({ name, value }));
   const requestHeaders = coerceHeaders(request.headers);
   const responseHeaders = coerceHeaders(entry.response?.headers);
-  const requestBody = buildBodyReference(request.postData, 0, index);
+  // Older exports could retain a positive wire size but lose postData while
+  // fetching deferred content. A wire size of -1 means unknown in HAR.
+  const declaredSize = request.bodySize;
+  const requestSize =
+    typeof declaredSize === "number" && Number.isSafeInteger(declaredSize) && declaredSize > 0
+      ? declaredSize
+      : 0;
+  const parsedRequest = buildBodyReference(request.postData, 0, index);
+  const requestBody =
+    !parsedRequest?.sizeBytes && (requestSize > 0 || request.postData?._aiproxyTruncated === true)
+      ? { ...parsedRequest, sizeBytes: requestSize, truncated: true }
+      : parsedRequest;
   const responseBody = buildBodyReference(
     entry.response?.content,
     entry.response?.content?.size,

@@ -165,8 +165,25 @@ describe("clearSessions", () => {
 
     await clearSessions();
 
-    expect(invoke).toHaveBeenCalledWith("clear_sessions");
+    expect(invoke).toHaveBeenCalledWith("clear_sessions", { importCutoff: expect.any(Number) });
     expect(listImportedSessionSummaries()).toEqual([]);
+  });
+
+  it.each(["clear", "clear others"])("keeps imports added while %s is pending", async (mode) => {
+    upsertImportedSessions([detail({ summary: summary({ id: "before" }) })]);
+    let finish!: () => void;
+    vi.mocked(invoke).mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+
+    const operation = mode === "clear" ? clearSessions() : deleteSessionsExcept("captured");
+    upsertImportedSessions([detail({ summary: summary({ id: "during" }) })]);
+    finish();
+    await operation;
+
+    expect(listImportedSessionSummaries().map(({ id }) => id)).toEqual(["during"]);
   });
 
   it("keeps imported sessions when the backend clear fails before storage changes", async () => {

@@ -3,12 +3,14 @@ import CloudOffRoundedIcon from "@mui/icons-material/CloudOffRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
+import FlagRoundedIcon from "@mui/icons-material/FlagRounded";
 import FolderRoundedIcon from "@mui/icons-material/FolderRounded";
 import ImageOutlinedIcon from "@mui/icons-material/ImageOutlined";
 import InsertDriveFileOutlinedIcon from "@mui/icons-material/InsertDriveFileOutlined";
 import LanguageRoundedIcon from "@mui/icons-material/LanguageRounded";
 import LockRoundedIcon from "@mui/icons-material/LockRounded";
 import PauseCircleRoundedIcon from "@mui/icons-material/PauseCircleRounded";
+import PushPinRoundedIcon from "@mui/icons-material/PushPinRounded";
 import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
 import {
   Alert,
@@ -16,6 +18,8 @@ import {
   CircularProgress,
   InputBase,
   ListItemButton,
+  MenuItem,
+  Select,
   Stack,
   SvgIcon,
   Tooltip,
@@ -34,6 +38,8 @@ import { useBreakpointStore } from "@/features/breakpoints/breakpoint.store";
 import { SessionFilterChips } from "./SessionFilterChips";
 import { getWorkbenchFontSize } from "./SessionInspectorShared";
 import { ENCRYPTED_GROUP_KEY, type EncryptedTunnelGroup } from "../encrypted-tunnels.helpers";
+import { SESSION_SORT_ORDERS, type SessionSortOrder } from "../session-containers.helpers";
+import { usePendingSessionTimeout } from "../use-pending-session-timeout";
 import {
   findSessionExplorerKeyboardEntry,
   getSessionExplorerFirstChildEntry,
@@ -65,12 +71,15 @@ type SessionExplorerPaneProps = {
   onContextMenuFolder?: ((node: SessionPathBranch, event: React.MouseEvent) => void) | undefined;
   onContextMenuHost?: ((host: string, event: React.MouseEvent) => void) | undefined;
   onContextMenuEncryptedTunnel?:
-    ((group: EncryptedTunnelGroup, event: React.MouseEvent) => void) | undefined;
+    | ((group: EncryptedTunnelGroup, event: React.MouseEvent) => void)
+    | undefined;
   onContextMenuSession?: ((session: SessionSummary, event: React.MouseEvent) => void) | undefined;
   onSaveSelectedResponses: () => void;
   onSelectSession: (sessionId: string, options?: { additive?: boolean; range?: boolean }) => void;
   onSelectEncryptedTunnel: (groupKey: string) => void;
   onSearchValueChange: (value: string) => void;
+  onSortChange: (sort: SessionSortOrder) => void;
+  sort: SessionSortOrder;
   onStopIgnoringHost: (host: string) => void;
   onToggleHost: (host: string) => void;
   onUnfocusHost: (host: string) => void;
@@ -175,6 +184,8 @@ export function SessionExplorerPane({
   onSelectSession,
   onSelectEncryptedTunnel,
   onSearchValueChange,
+  onSortChange,
+  sort,
   onStopIgnoringHost,
   onToggleHost,
   onUnfocusHost,
@@ -867,6 +878,9 @@ export function SessionExplorerPane({
               ? alpha(theme.palette.common.white, 0.025)
               : alpha(theme.palette.common.white, 0.72),
           boxShadow: `inset 0 1px 0 ${alpha(theme.palette.common.white, theme.palette.mode === "dark" ? 0.03 : 0.55)}`,
+          alignItems: "center",
+          display: "flex",
+          gap: 0.75,
           flex: "0 0 auto",
           minHeight: 42,
           px: 1,
@@ -895,6 +909,7 @@ export function SessionExplorerPane({
             fontWeight: 400,
             lineHeight: 1.25,
             minHeight: 30,
+            minWidth: 0,
             px: 1.5,
             py: 0.125,
             width: "100%",
@@ -907,6 +922,22 @@ export function SessionExplorerPane({
             },
           })}
         />
+        <Select
+          size="small"
+          value={sort}
+          inputProps={{ "aria-label": t("sessionExplorer.sortLabel") }}
+          onChange={(event) => {
+            const order = SESSION_SORT_ORDERS.find((item) => item === event.target.value);
+            if (order) onSortChange(order);
+          }}
+          sx={{ fontSize: 12, height: 30, flexShrink: 0, maxWidth: "48%" }}
+        >
+          {SESSION_SORT_ORDERS.map((order) => (
+            <MenuItem key={order} value={order}>
+              {t(`sessionExplorer.sort.${order}`)}
+            </MenuItem>
+          ))}
+        </Select>
       </Box>
     </Box>
   );
@@ -1070,6 +1101,8 @@ function SessionTreeFlatNode({
         getResourceTooltip={getResourceTooltip}
         leafLabel={node.segmentLabel}
         isMultiSelected={multiSelectedSessionIds.has(node.session.id)}
+        isMarked={Boolean(node.marked)}
+        isPinned={Boolean(node.pinned)}
         isPendingBreakpoint={pendingBreakpointSessionIds.has(node.session.id)}
         onClick={(event) => {
           const additive = event.metaKey || event.ctrlKey;
@@ -1162,6 +1195,8 @@ type SessionLeafNodeProps = {
   depth: number;
   getResourceTooltip: (resourceKind: SessionExplorerResourceKind) => string;
   isMultiSelected: boolean;
+  isMarked: boolean;
+  isPinned: boolean;
   isPendingBreakpoint: boolean;
   leafLabel: string;
   onClick: (event: React.MouseEvent) => void;
@@ -1326,6 +1361,8 @@ function SessionLeafNodeImpl({
   depth,
   getResourceTooltip,
   isMultiSelected,
+  isMarked,
+  isPinned,
   isPendingBreakpoint,
   leafLabel,
   onClick,
@@ -1336,6 +1373,7 @@ function SessionLeafNodeImpl({
 }: SessionLeafNodeProps) {
   const { t } = useI18n();
   const resourceKind = getSessionResourceKind(session);
+  const waiting = usePendingSessionTimeout(session);
   const querySuffix = getSessionQuerySuffix(session);
   const showLeafLabel = leafLabel.length > 0;
   const isSingleSelected = selected && !isMultiSelected;
@@ -1425,10 +1463,31 @@ function SessionLeafNodeImpl({
         },
       })}
     >
+      {isPinned && (
+        <PushPinRoundedIcon
+          titleAccess={t("sessionExplorer.pinned")}
+          color="primary"
+          sx={{ fontSize: 14, mr: 0.375 }}
+        />
+      )}
+      {isMarked && (
+        <FlagRoundedIcon
+          titleAccess={t("sessionExplorer.marked")}
+          color="warning"
+          sx={{ fontSize: 14, mr: 0.375 }}
+        />
+      )}
       <Tooltip
         arrow
         placement="top"
-        title={buildLeafTooltip(session, resourceKind, getResourceTooltip, t, isPendingBreakpoint)}
+        title={buildLeafTooltip(
+          session,
+          resourceKind,
+          getResourceTooltip,
+          t,
+          isPendingBreakpoint,
+          waiting,
+        )}
       >
         <Box
           sx={(theme) => ({
@@ -1554,12 +1613,21 @@ function buildLeafTooltip(
   getResourceTooltip: (resourceKind: SessionExplorerResourceKind) => string,
   t: (key: TranslationKey, params?: Record<string, number | string>) => string,
   isPendingBreakpoint = false,
+  waiting = false,
 ): string {
   const kindLabel = getResourceTooltip(resourceKind);
   let detail: string;
 
-  if (session.statusCode <= 0) {
-    detail = t("sessionExplorer.tooltipPending", { method: session.method, url: session.url });
+  if (resourceKind === "connectionFailed") {
+    detail = t("sessionExplorer.tooltipConnectionFailed", {
+      method: session.method,
+      url: session.url,
+    });
+  } else if (resourceKind === "pending") {
+    detail = t(waiting ? "sessionExplorer.tooltipWaiting" : "sessionExplorer.tooltipPending", {
+      method: session.method,
+      url: session.url,
+    });
   } else {
     detail = t("sessionExplorer.tooltipResolved", {
       kind: kindLabel,

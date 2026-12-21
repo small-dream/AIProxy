@@ -8,7 +8,7 @@ use aiproxy_db::session_search::{
     SessionSearchFilter, SessionSortField, SortOrder, MAX_SESSION_SEARCH_LIMIT,
 };
 use aiproxy_db::sessions::{load_session_detail, load_session_summary, SessionSummaryRow};
-use chrono::{Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use rmcp::service::Peer;
 use rmcp::RoleServer;
@@ -408,7 +408,7 @@ pub async fn search(
     }
     let started_after = match request.since.as_deref() {
         Some(value) => Some(parse_since(value)?),
-        None => request.started_after,
+        None => normalize_time(request.started_after.as_deref())?,
     };
 
     let filter = SessionSearchFilter {
@@ -422,7 +422,7 @@ pub async fn search(
         protocol: request.protocol,
         mime: request.mime,
         started_after,
-        started_before: request.started_before,
+        started_before: normalize_time(request.started_before.as_deref())?,
         min_duration_ms: request.min_duration_ms,
         max_duration_ms: request.max_duration_ms,
         keyword: request.keyword,
@@ -916,11 +916,32 @@ fn failure_to_json(summary: &SessionSummaryRow, redactor: &Redactor, raw: bool) 
 /// input instead of letting an Agent crash the tool.
 const MAX_SINCE_DAYS: i64 = 3_650;
 
+pub(super) fn timestamp(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+}
+
+pub(super) fn normalize_time(value: Option<&str>) -> Result<Option<String>, ToolError> {
+    value
+        .map(|value| {
+            DateTime::parse_from_rfc3339(value.trim())
+                .map(|time| timestamp(time.with_timezone(&Utc)))
+                .map_err(|_| {
+                    ToolError::invalid(
+                        "startedAfter and startedBefore must use RFC 3339 timestamps.",
+                    )
+                })
+        })
+        .transpose()
+}
+
 pub(crate) fn parse_since(value: &str) -> Result<String, ToolError> {
+    parse_since_at(value, Utc::now())
+}
+
+fn parse_since_at(value: &str, now: DateTime<Utc>) -> Result<String, ToolError> {
     let duration = parse_since_duration(value)?;
-    Utc::now()
-        .checked_sub_signed(duration)
-        .map(|since| since.to_rfc3339_opts(SecondsFormat::Secs, true))
+    now.checked_sub_signed(duration)
+        .map(timestamp)
         .ok_or_else(|| ToolError::invalid("since points outside the supported time range."))
 }
 
@@ -1207,6 +1228,24 @@ mod tests {
                 .unwrap();
         }
         connection
+    }
+
+    #[test]
+    fn explicit_time_bounds_normalize_offsets_and_short_fractions() {
+        let bound = super::normalize_time(Some("2026-12-21t11:00:00.12+01:00")).unwrap();
+        assert_eq!(bound.as_deref(), Some("2026-12-21T10:00:00.120Z"));
+    }
+
+    #[test]
+    fn invalid_time_bounds_are_rejected() {
+        assert!(super::normalize_time(Some("2026-02-30T11:00:00Z")).is_err());
+    }
+
+    #[test]
+    fn since_keeps_the_fractional_part_of_the_lower_bound() {
+        let now = "2026-12-21T10:00:00.123456789Z".parse().unwrap();
+        let lower = super::parse_since_at("5s", now).unwrap();
+        assert_eq!(lower, "2026-12-21T09:59:55.123456789Z");
     }
 
     #[test]

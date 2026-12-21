@@ -1,4 +1,10 @@
-import { AppError, isNullableBoolean, isNullableNumber, isNullableString } from "./common";
+import {
+  AppError,
+  isNullableBoolean,
+  isNullableNumber,
+  isNullableString,
+  isRecord,
+} from "./common";
 import {
   isMapSessionTrace,
   type MapSessionTrace,
@@ -9,6 +15,22 @@ import {
 } from "./rules";
 import { isThrottleSessionTrace, type ThrottleSessionTrace } from "./throttling";
 import type { BodyLayerSource } from "./protobuf";
+
+export type HarExportInput =
+  | { action: "begin"; fileName: string }
+  | { action: "append"; id: number; chunk: string }
+  | { action: "finish"; id: number }
+  | { action: "cancel"; id: number };
+
+export function parseHarExportId(value: unknown): number {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff) {
+    return value;
+  }
+  throw {
+    code: "INVALID_HAR_EXPORT_ID",
+    message: "Invalid HAR export handle.",
+  } satisfies AppError;
+}
 
 export type SessionSummary = {
   id: string;
@@ -140,6 +162,19 @@ export type SessionDetailContentPatch = {
 export type SessionUpsertEvent = SessionSummary;
 
 export type SessionRemoveEvent = string;
+
+export type ClearSessionsInput = { importCutoff?: number };
+
+export type SessionsClearedEvent = ClearSessionsInput & { encryptedTunnelCutoff: string };
+
+export function isSessionsClearedEvent(value: unknown): value is SessionsClearedEvent {
+  if (!isRecord(value) || typeof value.encryptedTunnelCutoff !== "string") return false;
+  const revision = value.importCutoff;
+  return (
+    revision === undefined ||
+    (typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0)
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Insights types

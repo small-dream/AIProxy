@@ -13,6 +13,7 @@ import type {
   ResponseInspectorTab,
 } from "@/features/sessions/components/session-inspector.helpers";
 import type { EncryptedTunnelGroup } from "@/features/sessions/encrypted-tunnels.helpers";
+import type { SessionSortOrder } from "../session-containers.helpers";
 import type {
   SessionHostGroup,
   SessionPathBranch,
@@ -56,6 +57,8 @@ type SessionsWorkspacePanelProps = {
   onResponseTabChange: (tab: ResponseInspectorTab) => void;
   onSaveSelectedResponses: () => void;
   onSearchValueChange: (value: string) => void;
+  onSortChange: (sort: SessionSortOrder) => void;
+  sort: SessionSortOrder;
   onSelectContainer: (containerId: string) => void;
   onSelectSession: (sessionId: string, options?: { additive?: boolean; range?: boolean }) => void;
   onSelectEncryptedTunnel: (groupKey: string) => void;
@@ -113,6 +116,8 @@ export function SessionsWorkspacePanel({
   onResponseTabChange,
   onSaveSelectedResponses,
   onSearchValueChange,
+  onSortChange,
+  sort,
   onSelectContainer,
   onSelectSession,
   onSelectEncryptedTunnel,
@@ -212,6 +217,8 @@ export function SessionsWorkspacePanel({
               onSelectSession={onSelectSession}
               onSelectEncryptedTunnel={onSelectEncryptedTunnel}
               onSearchValueChange={onSearchValueChange}
+              onSortChange={onSortChange}
+              sort={sort}
               onStopIgnoringHost={onStopIgnoringHost}
               onToggleHost={onToggleHost}
               onUnfocusHost={onUnfocusHost}

@@ -45,6 +45,8 @@ impl ConnectionMode {
 /// it is created inside HttpProxyService::call for each request.
 pub(crate) struct ConnectionContext {
     pub mode: ConnectionMode,
+    /// Closed when this listener retires. Test-only contexts may have no listener.
+    pub stopped: Option<tokio::sync::watch::Receiver<()>>,
     pub client_addr: SocketAddr,
     pub session_sender: mpsc::Sender<ProxySessionDetail>,
     /// Byte budget shared by the capture channels for this proxy server.
@@ -84,6 +86,10 @@ pub(crate) struct ConnectionContext {
 }
 
 impl ConnectionContext {
+    pub(crate) fn retired(&self) -> bool {
+        self.stopped.as_ref().is_some_and(|rx| rx.has_changed().is_err())
+    }
+
     /// Send one session capture through the byte-budgeted side channel.
     ///
     /// Callers on the forwarding path use `CaptureSendMode::Pending`, which

@@ -17,7 +17,7 @@ mod repository;
 use cache::SessionCache;
 use converters::{
     breakpoint_row_to_rule, detail_row_to_proxy, dns_mapping_row_to_rule, map_row_to_rule,
-    rewrite_row_to_rule, script_row_to_rule, summary_row_to_proxy, throttle_row_to_profile,
+    rewrite_row_to_rule, script_row_to_rule, throttle_row_to_profile,
     throttle_row_to_rule, workspace_row_to_data,
 };
 use encrypted_tunnels::{
@@ -25,17 +25,17 @@ use encrypted_tunnels::{
 };
 use events::{
     emit_encrypted_tunnel_upsert, emit_encrypted_tunnels_removed, emit_session_completed,
-    emit_session_remove, emit_session_upsert, emit_sessions_cleared, emit_sessions_removed,
-    emit_sessions_restored, SessionCompletedPayload,
+    emit_session_remove, emit_session_upsert, emit_sessions_clear_committed, emit_sessions_cleared,
+    emit_sessions_removed, emit_sessions_restored, emit_ws_message, SessionCompletedPayload,
 };
 use repository::{DeleteSessionsStorageResult, PersistedSessionOutcome, Repository};
 
 pub use repository::SessionCompletionRecord;
 
 use aiproxy_proxy_core::{
-    format_timestamp, paired_rule_managers, BreakpointManager, DnsManager, EncryptedTunnelSummary,
-    MapManager, ProxyServerHandle, ProxySessionDetail, ProxySessionSummary, RewriteManager,
-    ScriptManager, ThrottleManager, TlsManager,
+    format_timestamp, paired_rule_managers, BreakpointManager, CaptureReceiver, DnsManager,
+    EncryptedTunnelSummary, MapManager, ProxyServerHandle, ProxySessionDetail, ProxySessionSummary,
+    RewriteManager, ScriptManager, ThrottleManager, TlsManager,
 };
 use serde::Serialize;
 use std::{
@@ -131,6 +131,7 @@ pub(crate) enum SessionEventRecord {
     SessionUpsert(String),
     SessionRemove(String),
     SessionsRemoved(Vec<String>),
+    SessionsClearCommitted,
     SessionCompleted { session_id: String, sequence: i64 },
 }
 
@@ -138,6 +139,45 @@ pub(crate) enum SessionEventRecord {
 pub struct RuntimeHandles {
     pub collector_handle: JoinHandle<()>,
     pub proxy_server_handle: ProxyServerHandle,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PendingCapture {
+    Retained,
+    Deleted,
+}
+
+#[derive(Debug, Default)]
+struct PendingCaptures {
+    // The collector owns these ids from pending admission through terminal
+    // processing, including time spent waiting for the lifecycle lock.
+    ids: HashMap<String, PendingCapture>,
+}
+
+impl PendingCaptures {
+    fn remember_removals(&mut self, removed: Vec<ProxySessionSummary>) {
+        for summary in removed {
+            if let Some(state) = self.ids.get_mut(&summary.id) {
+                *state = PendingCapture::Deleted;
+            }
+        }
+    }
+
+    fn accepts(&mut self, detail: &ProxySessionDetail) -> bool {
+        if detail.summary.status_code != 0
+            || detail.failure.is_some()
+            || detail.summary.failure.is_some()
+        {
+            self.ids.remove(&detail.id) != Some(PendingCapture::Deleted)
+        } else {
+            matches!(
+                self.ids
+                    .entry(detail.id.clone())
+                    .or_insert(PendingCapture::Retained),
+                PendingCapture::Retained
+            )
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -154,15 +194,17 @@ pub struct AppState {
     // IPC calls (menu toggle + stop_proxy, double-click, etc.) cannot interleave
     // and desynchronize the captured snapshot from the actually-applied state.
     // Held for the whole operation; the platform calls are blocking either way.
-    system_proxy_op_lock: tokio::sync::Mutex<()>,
+    system_proxy_op_lock: Arc<tokio::sync::Mutex<()>>,
     // P2-17: serializes the whole proxy start/stop lifecycle, not just the
     // system-proxy epilogue. Without it a stop that lands between "take the old
     // runtime" and "install the new one" during a start was silently dropped:
     // `stop_proxy_impl` saw no runtime, returned success, and the start then set
     // `running = true` — leaving the UI reporting a live proxy with no listener
     // (or, in the other interleaving, a listener with `running = false`).
-    // Lock order is always `proxy_op_lock` → `system_proxy_op_lock`.
+    // Lock order: certificate_op_lock → proxy_op_lock → system_proxy_op_lock.
     proxy_op_lock: tokio::sync::Mutex<()>,
+    // Serialize CA mutations without reserving the listener during trust probes.
+    certificate_op_lock: tokio::sync::Mutex<()>,
     tls_manager: Mutex<Option<Arc<TlsManager>>>,
     cert_status_cache: Mutex<Option<CertificateStateSnapshot>>,
     breakpoint_manager: Arc<BreakpointManager>,
@@ -183,7 +225,10 @@ pub struct AppState {
     automation_asset_root: PathBuf,
     // Serialize persistence and destructive session operations so an older
     // in-flight upsert cannot emit after clear/delete has completed.
-    session_lifecycle_lock: tokio::sync::Mutex<()>,
+    session_lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
+    // A stopped collector can release its pending ids without waiting for
+    // an unrelated SQLite clear. Never hold this mutex across storage I/O.
+    pending_captures: Mutex<PendingCaptures>,
     session_generation: AtomicU64,
     encrypted_tunnels: EncryptedTunnelCache,
     grpc_client_calls: aiproxy_proxy_core::GrpcClientManager,
@@ -235,8 +280,9 @@ impl AppState {
             cache: SessionCache::new(),
             status: Mutex::new(BootstrapStatus::default()),
             system_proxy_snapshot: Mutex::new(None),
-            system_proxy_op_lock: tokio::sync::Mutex::new(()),
+            system_proxy_op_lock: Arc::new(tokio::sync::Mutex::new(())),
             proxy_op_lock: tokio::sync::Mutex::new(()),
+            certificate_op_lock: tokio::sync::Mutex::new(()),
             tls_manager: Mutex::new(None),
             cert_status_cache: Mutex::new(None),
             breakpoint_manager: Arc::new(BreakpointManager::new()),
@@ -251,7 +297,8 @@ impl AppState {
             focused_hosts: Mutex::new(HashSet::new()),
             automation_mutation_lock: tokio::sync::Mutex::new(()),
             automation_asset_root,
-            session_lifecycle_lock: tokio::sync::Mutex::new(()),
+            session_lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending_captures: Mutex::new(PendingCaptures::default()),
             session_generation: AtomicU64::new(0),
             encrypted_tunnels: EncryptedTunnelCache::new(),
             grpc_client_calls: aiproxy_proxy_core::GrpcClientManager::default(),
@@ -286,7 +333,11 @@ impl AppState {
                     .set_workspaces(rows.into_iter().map(workspace_row_to_data).collect());
             }
             Ok(_) => {}
-            Err(error) => log_startup_load_failure("workspaces", &error),
+            Err(error) => {
+                // The synthetic default is only valid for a confirmed empty table.
+                self.workspace_manager.set_workspaces(Vec::new());
+                log_startup_load_failure("workspaces", &error);
+            }
         }
         match aiproxy_db::rules::load_all_rewrite_rules(&conn) {
             Ok(rows) => self
@@ -419,7 +470,10 @@ impl AppState {
     /// so already-queued updates cannot resurrect them. The `sessions-cleared`
     /// event is emitted while holding the guard so every accepted post-cutoff
     /// upsert is guaranteed to reach the frontend after the clear event.
-    fn clear_encrypted_tunnels_for_clear(&self) -> (Vec<EncryptedTunnelSummary>, String) {
+    fn clear_encrypted_tunnels_for_clear(
+        &self,
+        import_cutoff: Option<u64>,
+    ) -> (Vec<EncryptedTunnelSummary>, String) {
         let mut clear = self
             .encrypted_tunnel_clear
             .lock()
@@ -430,7 +484,7 @@ impl AppState {
         clear.pending_updates = Some(HashMap::new());
         let snapshot = self.encrypted_tunnels.clear();
         if let Some(handle) = self.read_app_handle() {
-            emit_sessions_cleared(&handle, &next_cutoff);
+            emit_sessions_cleared(&handle, &next_cutoff, import_cutoff);
         }
         (snapshot, previous_cutoff)
     }
@@ -506,76 +560,63 @@ impl AppState {
         self.session_generation.load(Ordering::Acquire)
     }
 
+    fn pending_captures(&self) -> std::sync::MutexGuard<'_, PendingCaptures> {
+        self.pending_captures
+            .lock()
+            .unwrap_or_else(|e| lock_recovery::recover_guard(e, "pending_captures"))
+    }
+
+    /// Called between joining the old collector and starting a replacement.
+    /// No terminal can still arrive for a deleted id from that listener.
+    pub(crate) fn release_stopped_capture_removals(&self) {
+        *self.pending_captures() = PendingCaptures::default();
+    }
+
     // ── session detail ──────────────────────────────────────────────
 
     pub fn read_session_detail(
         &self,
         session_id: &str,
     ) -> Result<Option<ProxySessionDetail>, String> {
-        // Try in-memory cache first
-        if let Some(detail) = self.cache.try_get_detail(session_id) {
+        self.cache.get_or_load_detail(session_id, || {
             tracing::debug!(
                 component = "desktop.sessions",
-                event = "session_detail_memory_cache_hit",
+                event = "session_detail_memory_cache_miss",
                 session_id = %session_id,
-                "session_detail_memory_cache_hit"
+                "session_detail_memory_cache_miss"
             );
-            return Ok(Some(detail));
-        }
-        tracing::debug!(
-            component = "desktop.sessions",
-            event = "session_detail_memory_cache_miss",
-            session_id = %session_id,
-            "session_detail_memory_cache_miss"
-        );
-
-        // Fallback: load from DB via Repository. Fail-closed on poison (returns
-        // `DB_POISONED`) so this IPC-reachable read stays consistent with all
-        // other IPC DB commands. See ADR-005.
-        let row = match self.repository.load_session_detail_for_ipc(session_id)? {
-            Some(row) => row,
-            None => return Ok(None),
-        };
-
-        let summary = match self.cache.find_summary(session_id) {
-            Some(s) => s,
-            None => match self.repository.load_session_summary_for_ipc(session_id)? {
-                Some(row) => summary_row_to_proxy(row),
-                None => return Ok(None),
-            },
-        };
-
-        let detail = detail_row_to_proxy(&row, summary, self.repository.body_store().as_ref())
-            .map_err(|error| {
-                tracing::error!(
-                    component = "desktop.sessions",
-                    event = "session_detail_row_decode_failed",
-                    session_id = %session_id,
-                    error = %error,
-                    "session_detail_row_decode_failed"
-                );
-                error
-            })?;
-
-        self.cache
-            .insert_detail(session_id.to_string(), detail.clone());
-        tracing::debug!(
-            component = "desktop.sessions",
-            event = "session_detail_db_backfill_succeeded",
-            session_id = %session_id,
-            "session_detail_db_backfill_succeeded"
-        );
-
-        Ok(Some(detail))
+            let Some((row, summary)) = self.repository.load_session_snapshot_for_ipc(session_id)?
+            else {
+                return Ok(None);
+            };
+            detail_row_to_proxy(&row, summary, self.repository.body_store().as_ref())
+                .map(Some)
+                .inspect_err(|error| {
+                    tracing::error!(
+                        component = "desktop.sessions",
+                        event = "session_detail_row_decode_failed",
+                        session_id = %session_id,
+                        error = %error,
+                        "session_detail_row_decode_failed"
+                    );
+                })
+        })
     }
 
     // ── session lifecycle ───────────────────────────────────────────
 
     pub async fn clear_sessions(&self) -> Result<ClearSessionsResult, String> {
+        self.clear_sessions_with_import_cutoff(None).await
+    }
+
+    pub(crate) async fn clear_sessions_with_import_cutoff(
+        &self,
+        import_cutoff: Option<u64>,
+    ) -> Result<ClearSessionsResult, String> {
         let started = Instant::now();
-        self.session_generation.fetch_add(1, Ordering::AcqRel);
         let lock_started = Instant::now();
-        let _lifecycle_guard = self.session_lifecycle_lock.lock().await;
+        let _lifecycle = self.session_lifecycle_lock.lock().await;
+        let cutoff = CaptureReceiver::<ProxySessionDetail>::begin_clear();
         let lock_wait_ms = lock_started.elapsed().as_millis() as u64;
         tracing::info!(
             component = "desktop.sessions",
@@ -592,9 +633,8 @@ impl AppState {
         // Agent control) is unchanged — only the event timing moves.
         let cleared_snapshot = self.cache.read_summaries();
         let cache_started = Instant::now();
-        let ids_to_clear = self.cache.clear_summaries();
-        let ids_set: HashSet<String> = ids_to_clear.iter().cloned().collect();
-        self.cache.remove_details(&ids_set);
+        self.cache.clear_summaries();
+        self.cache.invalidate_persisted_details();
         let cache_clear_ms = cache_started.elapsed().as_millis() as u64;
 
         // Clear tunnels and emit `sessions-cleared` under the clear-state guard
@@ -602,7 +642,7 @@ impl AppState {
         // this point necessarily emit after the clear event, and updates for
         // pre-clear tunnels are retained for rollback if the DB delete fails.
         let (encrypted_snapshot, previous_encrypted_cutoff) =
-            self.clear_encrypted_tunnels_for_clear();
+            self.clear_encrypted_tunnels_for_clear(import_cutoff);
 
         // The snapshot exists only to undo the optimistic mirror above if the
         // DB clear fails: the rows are still durable then, so the cache and
@@ -632,8 +672,20 @@ impl AppState {
         };
         // The database clear committed (body cleanup may still report a
         // non-fatal error below), so pre-clear tunnel updates must not return.
+        self.session_generation.store(cutoff, Ordering::Release);
+        self.pending_captures().ids.clear();
+        // A concurrent reader may have read the old DB after the optimistic
+        // clear and before commit. Invalidate both cached and in-flight fills.
+        self.cache.clear_details();
         self.discard_encrypted_clear_pending();
-        self.remove_live_grpc_sessions(&ids_set);
+        if let Some(store) = self.live_grpc_store() {
+            store.remove_before_epoch(cutoff);
+        }
+        #[cfg(test)]
+        self.record_session_event(SessionEventRecord::SessionsClearCommitted);
+        if let Some(handle) = self.read_app_handle() {
+            emit_sessions_clear_committed(&handle);
+        }
         let body_cleanup_error = storage_result.body_cleanup_error.clone();
 
         if let Some(body_cleanup_error) = body_cleanup_error {
@@ -693,35 +745,32 @@ impl AppState {
     // `BODY_DELETE_FAILED` (+ `sessionsDeleted: true`) payload while the cache,
     // event and durable rows still agree that the rows are gone.
     pub async fn delete_sessions_except(&self, keep_session_id: &str) -> Result<(), String> {
-        self.session_generation.fetch_add(1, Ordering::AcqRel);
-        let _lifecycle_guard = self.session_lifecycle_lock.lock().await;
+        let _lifecycle = self.session_lifecycle_lock.lock().await;
 
         // Snapshot the ids without mutating the cache: the cache/UI mirror is
         // only updated after the strict storage delete returns.
-        let ids_to_remove: Vec<String> = self
-            .cache
-            .read_summaries()
-            .into_iter()
-            .filter(|summary| summary.id != keep_session_id)
-            .map(|summary| summary.id)
-            .collect();
-        if ids_to_remove.is_empty() {
-            return Ok(());
-        }
+        let ids_to_remove = self.cache.ids_except(keep_session_id).ok_or_else(|| {
+            serde_json::json!({
+                "code": "SESSION_NOT_FOUND",
+                "message": "Retained session is unavailable.",
+            })
+            .to_string()
+        })?;
 
         let storage_result = self
             .repository
-            .delete_sessions_and_bodies_result(ids_to_remove.clone())
+            .delete_sessions_guarded(ids_to_remove.clone(), Some(keep_session_id.to_owned()))
             .await?;
 
-        // The DB rows are committed: mirror that removal in the cache and UI.
-        // The lifecycle lock keeps the cache unchanged while the delete was in
-        // flight, so `retain_summaries` drops exactly the snapshotted ids above.
-        let removed_ids = self.cache.retain_summaries(keep_session_id);
-        let ids_set: HashSet<String> = removed_ids.iter().cloned().collect();
+        if ids_to_remove.is_empty() {
+            return Ok(());
+        }
+        let ids_set: HashSet<String> = ids_to_remove.iter().cloned().collect();
+        let removed = self.cache.remove_summaries(&ids_set);
+        self.pending_captures().remember_removals(removed);
         self.cache.remove_details(&ids_set);
         self.remove_live_grpc_sessions(&ids_set);
-        self.emit_sessions_removed_event(removed_ids);
+        self.emit_sessions_removed_event(ids_to_remove);
 
         if let Some(error) = body_delete_failed_error(&storage_result) {
             return Err(error);
@@ -749,8 +798,7 @@ impl AppState {
                 unique_ids.push(id);
             }
         }
-        self.session_generation.fetch_add(1, Ordering::AcqRel);
-        let _lifecycle_guard = self.session_lifecycle_lock.lock().await;
+        let _lifecycle = self.session_lifecycle_lock.lock().await;
         // Keep the visible cache and events unchanged if the SQLite delete
         // fails. After a successful commit, mirror that durable state in the
         // cache and events even if body-file cleanup reports a partial failure.
@@ -760,7 +808,8 @@ impl AppState {
             .await?;
 
         let ids_set: HashSet<String> = unique_ids.iter().cloned().collect();
-        self.cache.remove_summaries(&ids_set);
+        let removed = self.cache.remove_summaries(&ids_set);
+        self.pending_captures().remember_removals(removed);
         self.cache.remove_details(&ids_set);
         self.remove_live_grpc_sessions(&ids_set);
 
@@ -778,18 +827,9 @@ impl AppState {
     /// repository's internal `spawn_blocking`.  Cache update and event emission
     /// happen in the async context after persistence completes.
     pub async fn upsert_session_async(&self, detail: ProxySessionDetail) {
-        let generation = self.session_generation.load(Ordering::Acquire);
-        self.upsert_session_async_at_generation(detail, generation)
-            .await;
-    }
-
-    async fn upsert_session_async_at_generation(
-        &self,
-        detail: ProxySessionDetail,
-        generation: u64,
-    ) {
-        let _lifecycle_guard = self.session_lifecycle_lock.lock().await;
-        if self.session_generation.load(Ordering::Acquire) != generation {
+        let generation = CaptureReceiver::<ProxySessionDetail>::current_epoch();
+        let _lifecycle = self.session_lifecycle_lock.lock().await;
+        if generation < self.session_generation() || !self.pending_captures().accepts(&detail) {
             return;
         }
         let active_workspace_id = self
@@ -805,13 +845,21 @@ impl AppState {
             .await;
     }
 
-    pub(crate) async fn upsert_session_batch_async_at_generation(
-        &self,
-        sessions: Vec<ProxySessionDetail>,
-        generation: u64,
+    pub(crate) async fn upsert_captured_sessions(
+        self: &Arc<Self>,
+        batch: Vec<(u64, ProxySessionDetail)>,
     ) {
-        let _lifecycle_guard = self.session_lifecycle_lock.lock().await;
-        if self.session_generation.load(Ordering::Acquire) != generation {
+        let lifecycle = Arc::clone(&self.session_lifecycle_lock).lock_owned().await;
+        let cutoff = self.session_generation();
+        let sessions: Vec<_> = {
+            let mut pending = self.pending_captures();
+            batch
+                .into_iter()
+                .filter(|(epoch, detail)| *epoch >= cutoff && pending.accepts(detail))
+                .map(|(_, detail)| detail)
+                .collect()
+        };
+        if sessions.is_empty() {
             return;
         }
         let active_workspace_id = self
@@ -819,39 +867,69 @@ impl AppState {
             .active_workspace_id
             .unwrap_or_else(|| "default".to_string());
 
-        let outcomes = self
-            .repository
-            .persist_session_batch_full(sessions, &active_workspace_id)
-            .await;
-        self.update_session_cache_and_emit(&outcomes).await;
+        // A forced collector stop can cancel the waiter, but cannot stop an
+        // already running blocking write. Transfer the guard together with the
+        // admitted batch, through eviction, cache updates and notifications.
+        // Waiting for admission stays cancellable, so at most one write is left
+        // to finish and a replacement collector cannot overtake it.
+        let state = Arc::clone(self);
+        let write = tauri::async_runtime::spawn(async move {
+            let _lifecycle = lifecycle;
+            let outcomes = state
+                .repository
+                .persist_session_batch_full(sessions, &active_workspace_id)
+                .await;
+            state.update_session_cache_and_emit(&outcomes).await;
+        });
+        if let Err(error) = write.await {
+            tracing::error!(
+                component = "desktop.sessions",
+                event = "capture_batch_task_failed",
+                %error,
+                "capture_batch_task_failed"
+            );
+        }
     }
 
-    /// Persist a WebSocket message only if the session generation that produced
-    /// it is still current. The same lifecycle lock used by clear/delete closes
-    /// the race where a message insert starts just before a destructive action.
+    pub(crate) fn has_session(&self, id: &str) -> bool {
+        self.cache.contains_summary(id)
+    }
+
+    /// The epoch guards scheduled inserts. A frame already queued at clear time
+    /// can be received later, so also require its unique parent session id.
     pub(crate) async fn insert_ws_message_at_generation(
         &self,
         row: aiproxy_db::sessions::WsMessageRow,
         generation: u64,
     ) {
-        let _lifecycle_guard = self.session_lifecycle_lock.lock().await;
-        if self.session_generation.load(Ordering::Acquire) != generation {
+        let lifecycle = Arc::clone(&self.session_lifecycle_lock).lock_owned().await;
+        if generation < self.session_generation() || !self.has_session(&row.session_id) {
             tracing::debug!(
                 component = "desktop.ws_collector",
-                event = "insert_ws_message_skipped_stale_generation",
+                event = "insert_ws_message_skipped_stale_session",
                 session_id = %row.session_id,
-                "insert_ws_message_skipped_stale_generation"
+                "insert_ws_message_skipped_stale_session"
             );
             return;
         }
 
         let db = Arc::clone(self.read_db_connection());
+        let handle = self.read_app_handle();
         let result = tauri::async_runtime::spawn_blocking(move || {
+            // The frame commit and event must stay ordered with removal even
+            // when Stop aborts the collector awaiting this blocking task.
+            let _lifecycle = lifecycle;
             // Fail-closed on poison: skip the insert rather than write through a
             // poisoned Connection.
             let conn = crate::bootstrap::lock_recovery::lock_db_best_effort(&db, "ws_collector")
                 .map_err(|()| "database lock unavailable".to_string())?;
-            aiproxy_db::sessions::insert_ws_message(&conn, &row).map_err(|error| error.to_string())
+            aiproxy_db::sessions::insert_ws_message(&conn, &row)
+                .map_err(|error| error.to_string())?;
+            drop(conn);
+            if let Some(handle) = handle {
+                emit_ws_message(&handle, &row);
+            }
+            Ok::<_, String>(())
         })
         .await;
 
@@ -876,10 +954,12 @@ impl AppState {
     /// session details.
     ///
     /// A new detail is NOT inserted into the detail LRU here — only the summary
-    /// Vec is; details enter the LRU only when explicitly viewed via
+    /// cache is; details enter the LRU only when explicitly viewed via
     /// `read_session_detail()`. An already-cached detail for this session is,
     /// however, refreshed in place so a viewer does not keep reading a stale
     /// snapshot (e.g. one captured before the response body arrived).
+    /// Writes that rolled back use a separate bounded fallback so a cache miss
+    /// cannot reveal an older pending row as the latest detail.
     ///
     /// P2-3: the summary cache is bounded (`SESSION_SUMMARY_MAX`, 15 000). An
     /// evicted summary is a session the UI no longer lists, so its persisted row
@@ -903,89 +983,65 @@ impl AppState {
         if outcomes.is_empty() {
             return;
         }
-        // Completion signals are derived exclusively from completion rows read
-        // back after each session's upsert transaction committed. A failed
-        // write (or a non-terminal pending row) has no sequence here, so the
-        // ordinary session-upsert may still be announced without ever enabling
-        // Protobuf decoding for that session.
-        let completion_sequences: HashMap<String, i64> = outcomes
-            .iter()
-            .filter_map(|outcome| {
-                outcome
-                    .completion_sequence
-                    .map(|sequence| (outcome.detail.id.clone(), sequence))
-            })
-            .collect();
         let focused_hosts = self.read_focused_hosts();
-        let mut latest: HashMap<String, ProxySessionSummary> = self
-            .cache
-            .read_summaries()
-            .into_iter()
-            .map(|summary| (summary.id.clone(), summary))
-            .collect();
-        let mut evicted_ids: Vec<String> = Vec::new();
         let mut evicted_summaries: Vec<ProxySessionSummary> = Vec::new();
-        let mut upserted_summaries: Vec<ProxySessionSummary> = Vec::new();
+        let mut upserted_summaries = Vec::with_capacity(outcomes.len());
 
         for outcome in outcomes {
             let session_detail = &outcome.detail;
             let session_summary = session_detail.summary.clone();
-            let removed_ids = self
+            let removed = self
                 .cache
                 .upsert_summary(session_summary.clone(), &focused_hosts);
-            latest.insert(session_summary.id.clone(), session_summary.clone());
 
             // A session update (e.g. the response arriving for a request that was
             // captured while still in flight) makes any previously-cached detail
             // stale. Refresh it in place if present so viewers do not keep reading
             // the old snapshot; unviewed sessions are left out of the LRU.
-            self.cache
-                .refresh_detail_if_cached(&session_detail.id, session_detail.clone());
+            if outcome.committed {
+                self.cache
+                    .refresh_detail_if_cached(&session_detail.id, session_detail);
+            } else {
+                self.cache.remember_failed_write(session_detail);
+            }
 
-            if !removed_ids.is_empty() {
+            if !removed.is_empty() {
                 tracing::warn!(
                     component = "desktop.sessions",
                     event = "session_summary_evicted",
                     session_id = %session_detail.id,
-                    removed_count = removed_ids.len(),
-                    removed_session_ids = %removed_ids.join(","),
+                    removed_count = removed.len(),
+                    removed_session_ids = %removed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(","),
                     focused_hosts_count = focused_hosts.len(),
                     focused_hosts_sample = %focused_hosts.iter().take(10).cloned().collect::<Vec<_>>().join(","),
                     "session_summary_evicted"
                 );
             }
-            for removed_id in removed_ids {
-                if evicted_ids.contains(&removed_id) {
-                    continue;
-                }
-                if let Some(summary) = latest.get(&removed_id) {
-                    evicted_summaries.push(summary.clone());
-                }
-                evicted_ids.push(removed_id);
-            }
-            upserted_summaries.push(session_summary);
+            evicted_summaries.extend(removed);
+            // Keep the sequence with the exact write that committed it. A
+            // pending and its terminal can share the same id in one batch.
+            upserted_summaries.push((session_summary, outcome.completion_sequence));
         }
 
         // Guard against an id that was evicted and re-inserted by a later item
         // in the same batch: it is live in the cache again, so it must not be
         // deleted from storage.
-        let current_ids: HashSet<String> = self
-            .cache
-            .read_summaries()
-            .into_iter()
-            .map(|summary| summary.id)
-            .collect();
-        evicted_ids.retain(|id| !current_ids.contains(id));
-        evicted_summaries.retain(|summary| !current_ids.contains(&summary.id));
+        // If an entry was evicted twice, keep the newest snapshot for rollback.
+        let mut removed_set = HashSet::new();
+        evicted_summaries.reverse();
+        evicted_summaries.retain(|s| {
+            !self.cache.contains_summary(&s.id) && removed_set.insert(s.id.clone())
+        });
+        evicted_summaries.reverse();
 
-        if evicted_ids.is_empty() {
-            for summary in upserted_summaries {
-                self.emit_session_upsert_and_completion(summary, &completion_sequences);
+        if evicted_summaries.is_empty() {
+            for (summary, sequence) in upserted_summaries {
+                self.emit_session_upsert_and_completion(summary, sequence);
             }
             return;
         }
 
-        let removed_set: HashSet<String> = evicted_ids.iter().cloned().collect();
+        let evicted_ids: Vec<String> = evicted_summaries.iter().map(|s| s.id.clone()).collect();
         match self
             .repository
             .delete_sessions_and_bodies_result(evicted_ids.clone())
@@ -999,6 +1055,7 @@ impl AppState {
                     deleted_count = storage_result.deleted_count,
                     "session summary cache cap reached; evicted sessions are removed from storage"
                 );
+                self.pending_captures().remember_removals(evicted_summaries);
                 self.cache.remove_details(&removed_set);
                 self.remove_live_grpc_sessions(&removed_set);
                 for removed_id in &evicted_ids {
@@ -1019,7 +1076,7 @@ impl AppState {
                         "evicted session rows were deleted, but some body directories could not be removed; they are orphaned until the next clear or startup cleanup"
                     );
                 }
-                for summary in upserted_summaries {
+                for (summary, sequence) in upserted_summaries {
                     // A summary upserted earlier in this batch may itself have
                     // been evicted later in the same batch. Its storage row was
                     // just deleted, so never follow its `session-remove` with a
@@ -1027,7 +1084,7 @@ impl AppState {
                     if removed_set.contains(&summary.id) {
                         continue;
                     }
-                    self.emit_session_upsert_and_completion(summary, &completion_sequences);
+                    self.emit_session_upsert_and_completion(summary, sequence);
                 }
             }
             Err(error) => {
@@ -1059,16 +1116,25 @@ impl AppState {
                 // Re-assert the restored summaries: while the delete was in
                 // flight the cache omitted them, so a concurrent list read may
                 // have dropped them from the UI. No `session-remove` was sent.
+                // Only rows committed in this batch have a new completion to
+                // announce. A restored id may have both pending and terminal
+                // writes here. Emit its latest state and sequence exactly once.
                 let restored_ids: HashSet<String> =
                     restored.iter().map(|summary| summary.id.clone()).collect();
+                let mut restored_sequences: HashMap<_, _> = upserted_summaries
+                    .iter()
+                    .filter(|(summary, _)| restored_ids.contains(&summary.id))
+                    .filter_map(|(summary, sequence)| sequence.map(|seq| (summary.id.clone(), seq)))
+                    .collect();
                 for summary in restored {
-                    self.emit_session_upsert_event(summary);
+                    let sequence = restored_sequences.remove(&summary.id);
+                    self.emit_session_upsert_and_completion(summary, sequence);
                 }
-                for summary in upserted_summaries {
+                for (summary, sequence) in upserted_summaries {
                     if restored_ids.contains(&summary.id) {
                         continue;
                     }
-                    self.emit_session_upsert_and_completion(summary, &completion_sequences);
+                    self.emit_session_upsert_and_completion(summary, sequence);
                 }
             }
         }
@@ -1154,13 +1220,17 @@ impl AppState {
     }
 
     /// M17: returns the lock that serializes system-proxy enable/disable/restart.
-    pub fn system_proxy_op_lock(&self) -> &tokio::sync::Mutex<()> {
+    pub fn system_proxy_op_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
         &self.system_proxy_op_lock
     }
 
     /// P2-17: returns the lock that serializes the proxy start/stop lifecycle.
     pub fn proxy_op_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.proxy_op_lock
+    }
+
+    pub fn certificate_op_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.certificate_op_lock
     }
 
     pub fn automation_mutation_lock(&self) -> &tokio::sync::Mutex<()> {
@@ -1262,20 +1332,19 @@ impl AppState {
         status.clone()
     }
 
-    /// P1-2: undo the teardown when a start/restart fails after the previous
-    /// listener was already shut down.
-    ///
-    /// `start_proxy_impl` stops the old runtime before it can know whether the
-    /// new one binds (port in use, missing root CA, invalid upstream proxy
-    /// config). Every early `?` after that point used to return with
-    /// `running = true` and no listener: the renderer kept polling "running",
-    /// `agent_status.json` still told the sidecar capture was live, and an
-    /// enabled system proxy stayed pointed at a dead port.
-    ///
-    /// The OS proxy is intentionally NOT restored here (the user may retry the
-    /// start, which reapplies it). When it is still enabled we surface the same
-    /// recovery warning a failed restore uses, so the UI can tell the user the
-    /// setting may now be stale.
+    /// Clear only warnings caused by replacing the listener. Other warnings
+    /// (such as a failed preference write) still need user attention.
+    pub(crate) fn clear_restart_warning(&self) {
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if status.system_proxy_recovery_warning.as_deref().is_some_and(|warning| {
+            warning.starts_with("Proxy start failed after the previous listener was stopped.")
+                || warning.starts_with("Could not switch the system proxy port.")
+        }) {
+            status.system_proxy_recovery_warning = None;
+        }
+    }
+
+    /// Last resort when a restart loses its listener and recovery did not succeed.
     pub(crate) fn rollback_failed_start(&self, workspace_id: String) -> BootstrapStatus {
         let status = self.stop_proxy(workspace_id);
         if !status.system_proxy_enabled {
@@ -1418,12 +1487,12 @@ impl AppState {
     fn emit_session_upsert_and_completion(
         &self,
         summary: ProxySessionSummary,
-        completion_sequences: &HashMap<String, i64>,
+        completion_sequence: Option<i64>,
     ) {
-        let session_id = summary.id.clone();
+        let completion = completion_sequence.map(|sequence| (summary.id.clone(), sequence));
         self.emit_session_upsert_event(summary);
-        if let Some(sequence) = completion_sequences.get(&session_id) {
-            self.emit_session_completed_event(&session_id, *sequence);
+        if let Some((session_id, sequence)) = completion {
+            self.emit_session_completed_event(&session_id, sequence);
         }
     }
 
@@ -1684,6 +1753,10 @@ mod tests {
         let result =
             tauri::async_runtime::block_on(state.clear_sessions()).expect("strict clear succeeds");
         assert_eq!(result.deleted_count, 2);
+        assert_eq!(
+            state.take_session_events(),
+            [SessionEventRecord::SessionsClearCommitted]
+        );
         assert!(state.read_sessions().is_empty());
         assert!(state
             .read_session_detail("clear-1")
@@ -1722,6 +1795,10 @@ mod tests {
         assert_eq!(payload["code"], "BODY_DELETE_FAILED");
         assert_eq!(payload["details"]["deletedCount"], 1);
         assert_eq!(payload["details"]["sessionsCleared"], true);
+        assert_eq!(
+            state.take_session_events(),
+            [SessionEventRecord::SessionsClearCommitted]
+        );
 
         assert!(state.read_sessions().is_empty());
         assert!(state
@@ -1878,6 +1955,7 @@ mod tests {
         }
 
         let generation = state.session_generation();
+        state.cache.seed_summaries(vec![summary.clone()]);
         let current = aiproxy_db::sessions::WsMessageRow {
             id: "ws-current".to_string(),
             session_id: summary.id.clone(),
@@ -2035,15 +2113,14 @@ mod tests {
 
     /// Minimal state for proxy-lifecycle tests: an empty in-memory DB plus a
     /// throwaway body directory (the status fields under test never touch them).
-    fn empty_state() -> (AppState, std::path::PathBuf) {
-        let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
-        aiproxy_db::schema::run_migrations(&conn).unwrap();
+    fn empty_state() -> (Arc<AppState>, std::path::PathBuf) {
+        let conn = aiproxy_db::connection::open_in_memory().unwrap();
         let body_store_dir =
             std::env::temp_dir().join(format!("aiproxy-body-store-{}", Uuid::new_v4()));
         let body_store = Arc::new(BodyStore::new(body_store_dir.clone()));
         body_store.ensure_dir().unwrap();
         (
-            AppState::new(Arc::new(Mutex::new(conn)), body_store),
+            Arc::new(AppState::new(Arc::new(Mutex::new(conn)), body_store)),
             body_store_dir,
         )
     }
@@ -2126,6 +2203,460 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn clear_rolls_back_sessions_and_markers_when_timeline_delete_fails() {
+        use aiproxy_db::test_timelines::{self, MarkerMetadata};
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            state.upsert_session_async(spilled_detail("old", "a.example")).await;
+            let epoch = state.session_generation();
+            {
+                let mut conn = state.lock_db_for_ipc().unwrap();
+                test_timelines::create(&conn, "run", "Run", 1).unwrap();
+                test_timelines::mark(
+                    &mut conn, "m", "run", "Case", MarkerMetadata::default(), 2,
+                ).unwrap();
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_timeline_delete BEFORE DELETE ON test_timelines
+                     BEGIN SELECT RAISE(ABORT, 'injected timeline failure'); END;",
+                ).unwrap();
+            }
+
+            state.take_session_events();
+            let error = state.clear_sessions().await.unwrap_err();
+
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&error).unwrap()["code"], "DB_ERROR");
+            assert!(state.take_session_events().is_empty());
+            assert_eq!(state.session_generation(), epoch);
+            assert_eq!(session_ids(&state), ["old"]);
+            assert_eq!(session_row_count(&state), 1);
+            assert!(state.read_session_detail("old").unwrap().is_some());
+            assert!(dir.join("old").is_dir());
+            let conn = state.lock_db_for_ipc().unwrap();
+            assert_eq!(test_timelines::list(&conn).unwrap().len(), 1);
+            assert_eq!(test_timelines::markers(&conn, "run").unwrap().len(), 1);
+            drop(conn);
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn clear_others_with_expired_target_leaves_existing_sessions_untouched() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            for id in ["original", "repeat"] {
+                state.upsert_session_async(spilled_detail(id, "a.example")).await;
+            }
+            state.take_session_events();
+
+            let error = state.delete_sessions_except("pending-repeat-expired").await.unwrap_err();
+
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&error).unwrap()["code"], "SESSION_NOT_FOUND");
+            assert_eq!(session_ids(&state), ["original", "repeat"]);
+            assert_eq!(session_row_count(&state), 2);
+            assert!(dir.join("original").is_dir() && dir.join("repeat").is_dir());
+            assert!(state.take_session_events().is_empty());
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn clear_others_rejects_a_cached_target_missing_from_storage() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            state.upsert_session_async(spilled_detail("saved", "a.example")).await;
+            state.cache.seed_summaries(vec![
+                build_summary("saved", "a.example"),
+                build_summary("failed", "b.example"),
+            ]);
+
+            let error = state.delete_sessions_except("failed").await.unwrap_err();
+
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&error).unwrap()["code"], "SESSION_NOT_FOUND");
+            assert_eq!(session_row_count(&state), 1);
+            assert!(state.read_session_detail("saved").unwrap().is_some());
+            assert!(dir.join("saved").is_dir());
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    fn pending_detail(id: &str) -> ProxySessionDetail {
+        let mut summary = build_summary(id, "a.example");
+        summary.status_code = 0;
+        build_detail(&summary)
+    }
+
+    // Poll through admission, then drop the collector future while the actual
+    // write cannot yet commit. No scheduler timing or real Stop is required.
+    fn cancel_admitted_write(state: &AppState, write: impl std::future::Future<Output = ()>) {
+        let _db = state.lock_db_for_ipc().unwrap();
+        let mut write = Box::pin(write);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        drop(write);
+        state.release_stopped_capture_removals();
+        assert!(state.session_lifecycle_lock.try_lock().is_err());
+    }
+
+    #[test]
+    fn cancelled_collector_finishes_its_batch_before_clear() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            let epoch = state.session_generation();
+            state.upsert_captured_sessions(vec![(epoch, pending_detail("old"))]).await;
+            state.take_session_events();
+
+            cancel_admitted_write(
+                &state,
+                state.upsert_captured_sessions(vec![(epoch, spilled_detail("old", "a.example"))]),
+            );
+            state.clear_sessions().await.unwrap();
+
+            assert_eq!(session_row_count(&state), 0);
+            assert!(completion_sequence(&state, "old").is_none());
+            assert!(state.read_session_detail("old").unwrap().is_none());
+            assert!(!dir.join("old").exists());
+            assert!(matches!(
+                state.take_session_events().as_slice(),
+                [
+                    SessionEventRecord::SessionUpsert(_),
+                    SessionEventRecord::SessionCompleted { .. },
+                    SessionEventRecord::SessionsClearCommitted
+                ]
+            ));
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn cancelled_collector_finishes_its_frame_before_parent_deletion() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            let epoch = state.session_generation();
+            state.upsert_captured_sessions(vec![(epoch, pending_detail("ws"))]).await;
+            let frame = aiproxy_db::sessions::WsMessageRow {
+                id: "frame".into(),
+                session_id: "ws".into(),
+                direction: "clientToServer".into(),
+                timestamp: "2026-04-15T00:00:00Z".into(),
+                opcode: "text".into(),
+                payload_text: Some("hello".into()),
+                payload_size: 5,
+                fin: true,
+                truncated: false,
+            };
+
+            cancel_admitted_write(&state, state.insert_ws_message_at_generation(frame, epoch));
+            state.delete_sessions(vec!["ws".into()]).await.unwrap();
+
+            assert_eq!(session_row_count(&state), 0);
+            let conn = state.lock_db_for_ipc().unwrap();
+            assert_eq!(aiproxy_db::sessions::count_ws_messages(&conn, "ws").unwrap(), 0);
+            drop(conn);
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn failed_terminal_write_serves_the_same_latest_detail_for_cold_and_warm_reads() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            let epoch = state.session_generation();
+            state
+                .upsert_captured_sessions(vec![
+                    (epoch, pending_detail("cold")),
+                    (epoch, pending_detail("warm")),
+                ])
+                .await;
+            let warm = state.read_session_detail("warm").unwrap().unwrap();
+            assert_eq!(warm.summary.status_code, 0);
+            state.lock_db_for_ipc().unwrap().execute_batch(
+                "CREATE TRIGGER reject_terminal BEFORE INSERT ON session_details
+                 BEGIN SELECT RAISE(ABORT, 'injected terminal failure'); END;",
+            ).unwrap();
+
+            state
+                .upsert_captured_sessions(vec![
+                    (epoch, spilled_detail("cold", "a.example")),
+                    (epoch, spilled_detail("warm", "a.example")),
+                ])
+                .await;
+
+            for id in ["cold", "warm"] {
+                let (_, stored) = state.repository.load_session_snapshot_for_ipc(id).unwrap().unwrap();
+                assert_eq!(stored.status_code, 0);
+                assert!(completion_sequence(&state, id).is_none());
+                let visible = state.read_session_detail(id).unwrap().unwrap();
+                assert_eq!(visible.summary.status_code, 200);
+                assert!(visible.response_body.is_some());
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn failed_detail_survives_clear_rollback_but_not_commit() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            state.upsert_session_async(pending_detail("id")).await;
+            state.lock_db_for_ipc().unwrap().execute_batch(
+                "CREATE TRIGGER reject_terminal BEFORE INSERT ON session_details
+                 BEGIN SELECT RAISE(ABORT, 'injected terminal failure'); END;",
+            ).unwrap();
+            state.upsert_session_async(spilled_detail("id", "a.example")).await;
+            install_delete_abort_trigger(&state, "1");
+
+            assert!(state.clear_sessions().await.is_err());
+            let visible = state.read_session_detail("id").unwrap().unwrap();
+            assert_eq!(visible.summary.status_code, 200);
+            assert!(visible.response_body.is_some());
+            drop_delete_abort_trigger(&state);
+            state.clear_sessions().await.unwrap();
+
+            assert!(state.read_session_detail("id").unwrap().is_none());
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn joining_a_stopped_collector_releases_unfinished_deletions() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            let epoch = state.session_generation();
+            state
+                .upsert_captured_sessions(vec![
+                    (epoch, pending_detail("old")),
+                    (epoch, pending_detail("retained")),
+                ])
+                .await;
+            state.delete_sessions(vec!["old".into()]).await.unwrap();
+            assert_eq!(
+                state.pending_captures().ids.get("old"),
+                Some(&super::PendingCapture::Deleted)
+            );
+
+            state.release_stopped_capture_removals();
+
+            assert!(state.pending_captures().ids.is_empty());
+            state.delete_sessions(vec!["retained".into()]).await.unwrap();
+            assert!(state.pending_captures().ids.is_empty());
+            state
+                .upsert_captured_sessions(vec![(epoch, pending_detail("new"))])
+                .await;
+            state.delete_sessions(vec!["new".into()]).await.unwrap();
+            state
+                .upsert_captured_sessions(vec![(
+                    epoch,
+                    build_detail(&build_summary("new", "a.example")),
+                )])
+                .await;
+            assert!(state.read_sessions().is_empty());
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn failed_eviction_announces_the_restored_terminal_once() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            state.set_summary_max_for_tests(1);
+            state.set_focused_hosts(vec!["focused.example".to_string()]);
+            state
+                .upsert_session_async(build_detail(&build_summary("keep", "focused.example")))
+                .await;
+            install_delete_abort_trigger(&state, "OLD.id = 'other'");
+            state.take_session_events();
+            let epoch = state.session_generation();
+
+            state
+                .upsert_captured_sessions(vec![
+                    (epoch, pending_detail("other")),
+                    (epoch, build_detail(&build_summary("other", "a.example"))),
+                ])
+                .await;
+
+            let sequence = completion_sequence(&state, "other").unwrap();
+            assert_eq!(state.cache.find_summary("other").unwrap().status_code, 200);
+            assert_eq!(
+                state.take_session_events(),
+                [
+                    SessionEventRecord::SessionUpsert("other".into()),
+                    SessionEventRecord::SessionCompleted {
+                        session_id: "other".into(),
+                        sequence,
+                    },
+                ]
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn pending_and_terminal_in_one_batch_emit_completion_only_after_terminal() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            let epoch = state.session_generation();
+            let terminal = build_detail(&build_summary("a", "a.example"));
+
+            state
+                .upsert_captured_sessions(vec![(epoch, pending_detail("a")), (epoch, terminal)])
+                .await;
+
+            let sequence = completion_sequence(&state, "a").unwrap();
+            assert_eq!(
+                state.take_session_events(),
+                vec![
+                    SessionEventRecord::SessionUpsert("a".into()),
+                    SessionEventRecord::SessionUpsert("a".into()),
+                    SessionEventRecord::SessionCompleted {
+                        session_id: "a".into(),
+                        sequence,
+                    },
+                ]
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn delete_one_filters_only_its_own_late_terminal_in_a_mixed_batch() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            let epoch = state.session_generation();
+            state.upsert_captured_sessions(vec![
+                (epoch, pending_detail("a")),
+                (epoch, pending_detail("b")),
+            ]).await;
+            state.delete_sessions(vec!["a".into()]).await.unwrap();
+            state.take_session_events();
+
+            state.upsert_captured_sessions(vec![
+                (epoch, spilled_detail("a", "a.example")),
+                (epoch, spilled_detail("b", "a.example")),
+            ]).await;
+
+            assert_eq!(session_ids(&state), ["b"]);
+            assert!(!dir.join("a").exists());
+            assert_eq!(session_row_count(&state), 1);
+            let sequence = completion_sequence(&state, "b").unwrap();
+            assert_eq!(state.take_session_events(), vec![
+                SessionEventRecord::SessionUpsert("b".into()),
+                SessionEventRecord::SessionCompleted { session_id: "b".into(), sequence },
+            ]);
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn clear_others_keeps_the_retained_pending_session_and_its_frames() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            let epoch = state.session_generation();
+            state
+                .upsert_captured_sessions(vec![
+                    (epoch, pending_detail("remove")),
+                    (epoch, pending_detail("keep")),
+                ])
+                .await;
+            let frame = aiproxy_db::WsMessageRow {
+                id: "frame".into(),
+                session_id: "keep".into(),
+                direction: "clientToServer".into(),
+                timestamp: "2026-04-15T00:00:00Z".into(),
+                opcode: "text".into(),
+                payload_text: Some("ok".into()),
+                payload_size: 2,
+                fin: true,
+                truncated: false,
+            };
+
+            state.delete_sessions_except("keep").await.unwrap();
+            let mut handshake = build_summary("keep", "a.example");
+            handshake.status_code = 101;
+            state
+                .upsert_captured_sessions(vec![
+                    (epoch, build_detail(&handshake)),
+                    (epoch, spilled_detail("remove", "a.example")),
+                ])
+                .await;
+            state.insert_ws_message_at_generation(frame, epoch).await;
+
+            assert_eq!(session_ids(&state), ["keep"]);
+            assert_eq!(session_row_count(&state), 1);
+            assert!(completion_sequence(&state, "keep").is_some());
+            let conn = state.lock_db_for_ipc().unwrap();
+            assert_eq!(aiproxy_db::sessions::count_ws_messages(&conn, "keep").unwrap(), 1);
+            drop(conn);
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn failed_delete_does_not_suppress_pending_completion() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            let epoch = state.session_generation();
+            state.upsert_captured_sessions(vec![(epoch, pending_detail("a"))]).await;
+            install_delete_abort_trigger(&state, "OLD.id = 'a'");
+
+            assert!(state.delete_sessions(vec!["a".into()]).await.is_err());
+            state.upsert_captured_sessions(vec![(epoch, spilled_detail("a", "a.example"))]).await;
+
+            assert!(completion_sequence(&state, "a").is_some());
+            assert_eq!(state.read_sessions()[0].status_code, 200);
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn clear_preserves_new_terminal_only_events_and_filters_older_queued_items() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            let before = state.session_generation();
+            state.upsert_captured_sessions(vec![(before, pending_detail("old"))]).await;
+            state.clear_sessions().await.unwrap();
+            let after = state.session_generation();
+            let mut failure = pending_detail("fresh");
+            failure.set_failure(Some(aiproxy_proxy_core::SessionFailure::proxy(
+                "connect_failed", "Synthetic CONNECT failure",
+            )));
+
+            state.upsert_captured_sessions(vec![
+                (before, pending_detail("queued")),
+                (after, failure),
+                (before, spilled_detail("old", "a.example")),
+            ]).await;
+
+            assert_eq!(session_ids(&state), ["fresh"]);
+            assert_eq!(session_row_count(&state), 1);
+            assert!(completion_sequence(&state, "fresh").is_some());
+            assert!(!dir.join("old").exists());
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn eviction_does_not_delete_a_session_reinserted_in_the_same_batch() {
+        tauri::async_runtime::block_on(async {
+            let (state, dir) = empty_state();
+            state.set_summary_max_for_tests(1);
+            let epoch = state.session_generation();
+            state.upsert_captured_sessions(vec![(epoch, pending_detail("old"))]).await;
+
+            state.upsert_captured_sessions(vec![
+                (epoch, spilled_detail("new", "a.example")),
+                (epoch, spilled_detail("old", "a.example")),
+            ]).await;
+
+            assert_eq!(session_ids(&state), ["old"]);
+            assert_eq!(session_row_count(&state), 1);
+            assert!(completion_sequence(&state, "old").is_some());
+            assert!(dir.join("old").is_dir());
+            assert!(!dir.join("new").exists());
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
     // P1-2: a failed start/restart must not keep reporting `running = true`
     // after the previous listener was torn down — the renderer polled "running",
     // the Agent status file claimed capture was live, and the OS proxy could stay
@@ -2190,7 +2721,7 @@ mod tests {
         };
         state.apply_encrypted_tunnel_update(active);
 
-        let (snapshot, previous_cutoff) = state.clear_encrypted_tunnels_for_clear();
+        let (snapshot, previous_cutoff) = state.clear_encrypted_tunnels_for_clear(None);
         assert!(state.read_encrypted_tunnels().is_empty());
 
         let mut completed = snapshot[0].clone();

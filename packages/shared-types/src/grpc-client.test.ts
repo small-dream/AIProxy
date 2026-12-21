@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 
+import capturedEvents from "./contract-fixtures/grpc-client-events.json";
 import { parseGrpcClientEvent, parseGrpcClientStarted, type GrpcClientEvent } from "./grpc-client";
 
 const base = { callId: "call-1", sequence: 1, elapsedMs: 12 };
 
 describe("gRPC client shared contract", () => {
+  it("accepts the exact event payloads serialized by the desktop", () => {
+    expect(capturedEvents.map(parseGrpcClientEvent)).toEqual(capturedEvents);
+  });
+
   it("parses all event kinds without echoing message values in errors", () => {
     const events: GrpcClientEvent[] = [
       { ...base, kind: "responseHeaders", headers: [{ name: "x-test", value: "ok" }] },
@@ -70,12 +75,34 @@ describe("gRPC client shared contract", () => {
     expect(JSON.stringify(caught)).not.toContain("secret-value");
   });
 
+  it("keeps the terminal state when a legacy server sends excess metadata", () => {
+    const trailers = Array.from({ length: 257 }, () => ({ name: "x-id-bin", value: "YQ==" }));
+    const result = parseGrpcClientEvent({
+      ...base,
+      kind: "finished",
+      ok: true,
+      statusCode: 0,
+      durationMs: 5,
+      trailers,
+    });
+    expect(result).toEqual({
+      ...base,
+      kind: "finished",
+      ok: true,
+      statusCode: 0,
+      durationMs: 5,
+      metadataTruncated: true,
+      trailers: trailers.slice(0, 256),
+    });
+  });
+
   it("rejects malformed event shapes and inconsistent terminal successes", () => {
     const bad: unknown[] = [
       null,
       { ...base, kind: "unknown" },
       { ...base, sequence: 0, kind: "responseHeaders", headers: [] },
       { ...base, kind: "responseHeaders", headers: "no" },
+      { ...base, kind: "responseHeaders", headers: [], metadataTruncated: "yes" },
       { ...base, kind: "requestMessage", index: 0, sizeBytes: 1 },
       { ...base, kind: "responseMessage", index: 0, sizeBytes: 1 },
       {

@@ -607,7 +607,6 @@ fn ca_acl_error(target: &str, path: &Path, reason: String) -> TlsManagerError {
 /// inherited ACLs.
 #[cfg(target_os = "windows")]
 fn restrict_windows_ca_acl(path: &Path, target: WindowsAclTarget) -> Result<(), TlsManagerError> {
-    use aiproxy_sys_util::CommandExt;
     use std::process::Command;
 
     let target_name = match target {
@@ -622,15 +621,12 @@ fn restrict_windows_ca_acl(path: &Path, target: WindowsAclTarget) -> Result<(), 
             .get(1)
             .map(|arg| arg.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let output = Command::new("icacls")
-            .args(&args)
-            .no_window()
-            .output()
+        let output = crate::trust::certificate_command_output(Command::new("icacls").args(&args))
             .map_err(|error| {
                 ca_acl_error(
                     target_name,
                     path,
-                    format!("failed to spawn icacls ({step}): {error}"),
+                    format!("failed to run icacls ({step}): {error}"),
                 )
             })?;
         if output.status.success() {

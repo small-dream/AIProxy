@@ -7,6 +7,7 @@ import { useLocation, useSearchParams } from "react-router-dom";
 import {
   coerceAppError,
   DEFAULT_PROXY_PORT,
+  isTrustRemovalReport,
   type TrustRemovalFailure,
 } from "@aiproxy/shared-types";
 
@@ -40,6 +41,8 @@ type RemoveFeedback =
   | {
       kind: "partial";
       failed: TrustRemovalFailure[];
+      fileRemovalError?: string;
+      restartError?: string;
       systemProxyError?: string;
       workspacePersistWarning?: string;
     }
@@ -80,6 +83,16 @@ function RemoveFeedbackAlert({
     return (
       <Alert severity="warning" onClose={onDismiss}>
         <AlertTitle>{t("certificatesPage.remove.partialTitle")}</AlertTitle>
+        {feedback.fileRemovalError && (
+          <Typography variant="body2">
+            {t("certificatesPage.remove.fileErrorHint", { error: feedback.fileRemovalError })}
+          </Typography>
+        )}
+        {feedback.restartError && (
+          <Typography variant="body2">
+            {t("certificatesPage.remove.restartErrorHint", { error: feedback.restartError })}
+          </Typography>
+        )}
         {feedback.failed.length > 0 && (
           <Typography variant="body2" sx={{ mb: 1 }}>
             {t("certificatesPage.remove.manualHint")}
@@ -301,7 +314,27 @@ export function CertificatesPage() {
       },
       onError: (error) => {
         setRemoveConfirmOpen(false);
-        setRemoveFeedback({ kind: "error", message: coerceAppError(error).message });
+        const { message, details } = coerceAppError(error);
+        if (!details || !isTrustRemovalReport(details.trustRemoval)) {
+          setRemoveFeedback({ kind: "error", message });
+          return;
+        }
+        const {
+          fileRemovalError,
+          restartError,
+          systemProxyHandbackError,
+          workspacePersistWarning,
+        } = details;
+        setRemoveFeedback({
+          kind: "partial",
+          failed: details.trustRemoval.failed,
+          ...(typeof fileRemovalError === "string" && { fileRemovalError }),
+          ...(typeof restartError === "string" && { restartError }),
+          ...(typeof systemProxyHandbackError === "string" && {
+            systemProxyError: systemProxyHandbackError,
+          }),
+          ...(typeof workspacePersistWarning === "string" && { workspacePersistWarning }),
+        });
       },
     });
   };

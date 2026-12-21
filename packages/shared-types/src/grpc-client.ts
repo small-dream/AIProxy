@@ -6,6 +6,7 @@ export const GRPC_CLIENT_EVENT_NAME = "grpc-client-event";
 export const GRPC_CLIENT_MAX_MESSAGE_JSON_BYTES = 8 * 1024 * 1024;
 export const GRPC_CLIENT_MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 export const GRPC_CLIENT_MAX_ACTIVE_CALLS = 16;
+export const GRPC_CLIENT_MAX_METADATA_ENTRIES = 256;
 
 export type StartGrpcClientCallInput = {
   callId: string;
@@ -45,6 +46,7 @@ export type GrpcClientEvent =
       elapsedMs: number;
       kind: "responseHeaders";
       headers: HeaderEntry[];
+      metadataTruncated?: boolean;
     }
   | {
       callId: string;
@@ -77,6 +79,7 @@ export type GrpcClientEvent =
       statusMessage?: string;
       errorCode?: string;
       trailers: HeaderEntry[];
+      metadataTruncated?: boolean;
       durationMs: number;
     };
 
@@ -96,8 +99,9 @@ function isOptionalString(value: unknown): value is string | undefined {
   return value === undefined || typeof value === "string";
 }
 
-function isMetadataList(value: unknown): value is HeaderEntry[] {
-  return Array.isArray(value) && value.length <= 256 && value.every(isHeaderEntry);
+function parseMetadataList(value: unknown, field: string): HeaderEntry[] {
+  if (!Array.isArray(value) || !value.every(isHeaderEntry)) throw invalidField(field);
+  return value;
 }
 
 export function parseGrpcClientStarted(value: unknown): GrpcClientStarted {
@@ -136,8 +140,36 @@ export function parseGrpcClientEvent(value: unknown): GrpcClientEvent {
   }
   switch (value.kind) {
     case "responseHeaders":
-      if (!isMetadataList(value.headers)) throw invalidField("headers");
+    case "finished": {
+      if (value.metadataTruncated !== undefined && typeof value.metadataTruncated !== "boolean") {
+        throw invalidField("metadataTruncated");
+      }
+      if (
+        value.kind === "finished" &&
+        (typeof value.ok !== "boolean" ||
+          (value.statusCode !== undefined &&
+            (!isNonNegativeSafeInteger(value.statusCode) || value.statusCode > 16)) ||
+          !isOptionalString(value.statusName) ||
+          !isOptionalString(value.statusMessage) ||
+          !isOptionalString(value.errorCode) ||
+          (value.errorCode !== undefined && !value.errorCode) ||
+          !isNonNegativeSafeInteger(value.durationMs) ||
+          (value.ok && (value.statusCode !== 0 || value.errorCode !== undefined)))
+      ) {
+        throw invalidField("finished");
+      }
+      const key = value.kind === "finished" ? "trailers" : "headers";
+      const entries = parseMetadataList(value[key], key);
+      // Older native builds can emit unbounded lists. Keep the terminal state.
+      if (entries.length > GRPC_CLIENT_MAX_METADATA_ENTRIES) {
+        return {
+          ...value,
+          [key]: entries.slice(0, GRPC_CLIENT_MAX_METADATA_ENTRIES),
+          metadataTruncated: true,
+        } as GrpcClientEvent;
+      }
       break;
+    }
     case "requestMessage":
       if (
         !isNonNegativeSafeInteger(value.index) ||
@@ -163,22 +195,6 @@ export function parseGrpcClientEvent(value: unknown): GrpcClientEvent {
       }
       break;
     }
-    case "finished":
-      if (
-        typeof value.ok !== "boolean" ||
-        (value.statusCode !== undefined &&
-          (!isNonNegativeSafeInteger(value.statusCode) || value.statusCode > 16)) ||
-        !isOptionalString(value.statusName) ||
-        !isOptionalString(value.statusMessage) ||
-        !isOptionalString(value.errorCode) ||
-        (value.errorCode !== undefined && !value.errorCode) ||
-        !isMetadataList(value.trailers) ||
-        !isNonNegativeSafeInteger(value.durationMs) ||
-        (value.ok && (value.statusCode !== 0 || value.errorCode !== undefined))
-      ) {
-        throw invalidField("finished");
-      }
-      break;
     default:
       throw invalidField("kind");
   }

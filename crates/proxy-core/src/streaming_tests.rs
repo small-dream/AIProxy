@@ -4817,6 +4817,13 @@ async fn spool_ttl_cleanup_removes_expired_files_and_keeps_fresh_ones() {
         .set_modified(long_ago)
         .unwrap();
 
+    // Slow clients can still own files whose mtime predates the TTL.
+    spool_test_support::cleanup_expired().await;
+    assert!(stale_path.exists());
+    assert_eq!(spool_test_support::usage_bytes_for_request(&stale_id), 64);
+
+    // Simulate a stream dropping its reservation but failing to unlink.
+    crate::upstream::release_response_spool_bytes(&stale_path);
     spool_test_support::cleanup_expired().await;
 
     assert!(

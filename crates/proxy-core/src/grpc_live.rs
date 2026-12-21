@@ -152,10 +152,15 @@ impl Timeline {
 
 type SharedTimeline = Arc<Mutex<Timeline>>;
 
+struct RegisteredTimeline {
+    epoch: u64,
+    timeline: SharedTimeline,
+}
+
 #[derive(Default)]
 struct Registry {
     enabled: bool,
-    sessions: HashMap<String, SharedTimeline>,
+    sessions: HashMap<String, RegisteredTimeline>,
 }
 
 #[derive(Clone, Default)]
@@ -182,6 +187,12 @@ impl GrpcLiveStore {
         lock(&self.0).sessions.retain(|id, _| !ids.contains(id));
     }
 
+    /// A successful clear also retires live calls whose pending summaries
+    /// are still in the capture queue. Calls admitted during the clear survive.
+    pub fn remove_before_epoch(&self, cutoff: u64) {
+        lock(&self.0).sessions.retain(|_, entry| entry.epoch >= cutoff);
+    }
+
     pub(crate) fn begin(
         &self,
         session_id: &str,
@@ -202,6 +213,9 @@ impl GrpcLiveStore {
             );
             return None;
         }
+        // Read under the registry lock so a clear cannot finish its sweep
+        // between choosing an old epoch and publishing this entry.
+        let epoch = crate::CaptureReceiver::<crate::ProxySessionDetail>::current_epoch();
         let timeline = Arc::new(Mutex::new(Timeline {
             started: Instant::now(),
             rpc_path: Arc::from(rpc_path),
@@ -214,14 +228,17 @@ impl GrpcLiveStore {
         let session = GrpcLiveSession {
             store: self.clone(),
             id: session_id.to_string(),
+            epoch,
             timeline: Arc::downgrade(&timeline),
         };
-        registry.sessions.insert(session.id.clone(), timeline);
+        registry
+            .sessions
+            .insert(session.id.clone(), RegisteredTimeline { epoch, timeline });
         Some(session)
     }
 
     pub fn snapshot(&self, session_id: &str) -> Option<LiveGrpcSnapshot> {
-        let timeline = lock(&self.0).sessions.get(session_id)?.clone();
+        let timeline = lock(&self.0).sessions.get(session_id)?.timeline.clone();
         let timeline = lock(&timeline);
         Some(LiveGrpcSnapshot {
             session_id: session_id.to_string(),
@@ -235,7 +252,7 @@ impl GrpcLiveStore {
     }
 
     pub fn message(&self, session_id: &str, sequence: u64) -> Option<LiveGrpcMessage> {
-        let timeline = lock(&self.0).sessions.get(session_id)?.clone();
+        let timeline = lock(&self.0).sessions.get(session_id)?.timeline.clone();
         let timeline = lock(&timeline);
         let entry = timeline
             .frames
@@ -255,6 +272,7 @@ impl GrpcLiveStore {
 pub(crate) struct GrpcLiveSession {
     store: GrpcLiveStore,
     id: String,
+    pub(crate) epoch: u64,
     timeline: Weak<Mutex<Timeline>>,
 }
 
@@ -264,7 +282,7 @@ impl Drop for GrpcLiveSession {
         if registry
             .sessions
             .get(&self.id)
-            .is_some_and(|entry| Weak::ptr_eq(&self.timeline, &Arc::downgrade(entry)))
+            .is_some_and(|entry| Weak::ptr_eq(&self.timeline, &Arc::downgrade(&entry.timeline)))
         {
             registry.sessions.remove(&self.id);
         }
@@ -403,6 +421,28 @@ mod tests {
         assert!(store
             .begin("admitted", &headers, "/test.Service/Chat")
             .is_some());
+    }
+
+    #[test]
+    fn committed_clear_releases_uncollected_calls_and_keeps_new_calls() {
+        let store = GrpcLiveStore::default();
+        store.enable();
+        let headers = grpc_headers();
+        let old: Vec<_> = (0..MAX_ACTIVE_SESSIONS - 1)
+            .map(|i| store.begin(&format!("queued-{i}"), &headers, "/").unwrap())
+            .collect();
+        let mut tap = old[0].tap(Direction::Response, &headers).unwrap();
+        let cutoff = crate::CaptureReceiver::<crate::ProxySessionDetail>::begin_clear();
+        let _new = store.begin("fresh", &headers, "/").unwrap();
+        assert!(store.begin("overflow", &headers, "/").is_none());
+        assert!(store.snapshot("queued-0").is_some());
+
+        store.remove_before_epoch(cutoff);
+        tap.push(&[0; 5]);
+
+        assert!(store.snapshot("queued-0").is_none());
+        assert!(store.snapshot("fresh").is_some());
+        assert!(store.begin("admitted", &headers, "/").is_some());
     }
 
     #[test]

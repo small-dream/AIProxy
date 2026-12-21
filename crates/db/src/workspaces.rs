@@ -134,7 +134,7 @@ pub fn update_workspace(
     let upstream_proxy = upstream_proxy.unwrap_or(&existing.upstream_proxy);
     let ssl_proxying = ssl_proxying.unwrap_or(&existing.ssl_proxying);
 
-    conn.execute(
+    let updated = conn.execute(
         "UPDATE workspaces SET name=?1, proxy_port=?2, ssl_enabled=?3, http2_enabled=?4,
             verify_upstream_tls=?5, tls_verify_hosts=?6, ssl_blind_hosts=?7,
             upstream_proxy=?8, ssl_proxying=?9, updated_at=?10
@@ -154,6 +154,9 @@ pub fn update_workspace(
         ],
     )
     .map_err(|e| DbError::query("update workspace", e))?;
+    if updated == 0 {
+        return Err(DbError::not_found("workspace", id));
+    }
     Ok(())
 }
 
@@ -170,11 +173,14 @@ pub fn set_workspace_system_proxy_enabled(
     id: &str,
     enabled: bool,
 ) -> Result<(), DbError> {
-    conn.execute(
+    let updated = conn.execute(
         "UPDATE workspaces SET system_proxy_enabled=?1 WHERE id=?2",
         params![enabled as i32, id],
     )
     .map_err(|e| DbError::query("set workspace system_proxy_enabled", e))?;
+    if updated == 0 {
+        return Err(DbError::not_found("workspace", id));
+    }
     Ok(())
 }
 
@@ -191,11 +197,15 @@ pub fn set_workspace_ssl_enabled(
     id: &str,
     enabled: bool,
 ) -> Result<(), DbError> {
-    conn.execute(
-        "UPDATE workspaces SET ssl_enabled=?1 WHERE id=?2",
-        params![enabled as i32, id],
-    )
-    .map_err(|e| DbError::query("set workspace ssl_enabled", e))?;
+    let updated = conn
+        .execute(
+            "UPDATE workspaces SET ssl_enabled=?1 WHERE id=?2",
+            params![enabled as i32, id],
+        )
+        .map_err(|e| DbError::query("set workspace ssl_enabled", e))?;
+    if updated == 0 {
+        return Err(DbError::not_found("workspace", id));
+    }
     Ok(())
 }
 
@@ -746,6 +756,48 @@ mod tests {
                 .system_proxy_enabled,
             "system_proxy_enabled must be persisted as false"
         );
+    }
+
+    #[test]
+    fn ignored_workspace_update_is_not_reported_as_committed() {
+        let conn = test_conn();
+        conn.execute_batch(
+            "INSERT INTO workspaces (id, name, proxy_port, ssl_enabled, system_proxy_enabled,
+             storage_path, created_at, updated_at) VALUES ('test', 'Test', 8888, 1, 0, '', '', '');
+             CREATE TRIGGER reject_edit BEFORE UPDATE ON workspaces
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+
+        let result = update_workspace(
+            &conn,
+            "test",
+            None,
+            Some(8181),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "",
+        );
+
+        assert!(result.is_err());
+        assert_eq!(
+            load_workspace(&conn, "test").unwrap().unwrap().proxy_port,
+            8888
+        );
+    }
+
+    #[test]
+    fn disabling_ssl_for_a_missing_workspace_fails() {
+        let conn = test_conn();
+
+        let result = set_workspace_ssl_enabled(&conn, "missing", false);
+
+        assert!(result.is_err());
     }
 
     // Certificate-removal flow: set_workspace_ssl_enabled must persist the

@@ -83,11 +83,21 @@ type MutationMetaOptions = {
   meta?: { suppressGlobalErrorNotification?: boolean } | undefined;
 };
 
+// File changes may have succeeded even if the subsequent restart failed.
+function refreshAfterCertificateFailure(client: ReturnType<typeof useQueryClient>) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: CERTIFICATE_STATUS_QUERY_KEY }),
+    client.invalidateQueries({ queryKey: PROXY_STATUS_QUERY_KEY }),
+    client.invalidateQueries({ queryKey: WORKSPACES_KEY }),
+  ]);
+}
+
 export function useGenerateRootCertificate(options?: MutationMetaOptions) {
   const queryClient = useQueryClient();
 
   return useMutation<CertificateStatus, Error, GenerateRootCertificateInput | undefined>({
     mutationFn: (input) => generateRootCertificate(input),
+    onError: () => refreshAfterCertificateFailure(queryClient),
     onSuccess: (status: CertificateStatus) => {
       queryClient.setQueryData(CERTIFICATE_STATUS_QUERY_KEY, status);
     },
@@ -120,6 +130,7 @@ export function useRemoveCertificateTrust() {
       logDevError("ui.certificate_center", "remove_certificate_trust_mutation_failed", {
         error,
       });
+      return refreshAfterCertificateFailure(queryClient);
     },
     onSuccess: (output) => {
       queryClient.setQueryData(CERTIFICATE_STATUS_QUERY_KEY, output.status);

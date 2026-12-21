@@ -1,4 +1,4 @@
-import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
+import type { HarExportInput, SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -12,6 +12,18 @@ import {
   streamHarArchive,
 } from "./session-export.helpers";
 import { parseHarArchive } from "./session-import.helpers";
+
+const ipc = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  isTauriRuntime: vi.fn(() => false),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: ipc.invoke }));
+vi.mock("@/services/commands/runtime", () => ({
+  detectBrowserPlatform: () => "linux",
+  isTauriRuntime: ipc.isTauriRuntime,
+  reportCommandFailure: vi.fn(),
+}));
 
 const commandMocks = vi.hoisted(() => ({
   getSessionDetail: vi.fn(),
@@ -304,6 +316,12 @@ describe("loadSessionDetailForHar", () => {
     const detail = await loadSessionDetailForHar("session-1");
 
     expect(detail.id).toBe("session-1");
+    const archive = buildHarArchive([detail]);
+    expect(archive.log.entries[0]?.request.postData?._aiproxyTruncated).toBe(true);
+    expect(parseHarArchive(JSON.stringify(archive))[0]?.requestBody).toMatchObject({
+      sizeBytes: 5,
+      truncated: true,
+    });
     // No second (base64) request is issued for a session that no longer exists.
     expect(commandMocks.getSessionDetailContent).toHaveBeenCalledTimes(1);
   });
@@ -528,7 +546,109 @@ describe("streamHarArchive and exportHarSessions batching", () => {
   });
 });
 
+describe("native HAR export", () => {
+  it("writes bounded chunks without splitting Unicode characters", async () => {
+    const actions: HarExportInput[] = [];
+    ipc.isTauriRuntime.mockReturnValueOnce(true);
+    ipc.invoke.mockImplementation(async (_name, { input }: { input: HarExportInput }) => {
+      actions.push(input);
+      return input.action === "begin" ? 7 : null;
+    });
+    const inlineText = "😀".repeat(300_000);
+
+    await exportHarSessions([createSummary()], {
+      fileName: "large.har",
+      loadDetail: async () => createDetail({ requestBody: { inlineText, sizeBytes: 1_200_000 } }),
+    });
+
+    expect(actions[0]).toEqual({ action: "begin", fileName: "large.har" });
+    const chunks = actions.flatMap((input) => (input.action === "append" ? [input.chunk] : []));
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks) {
+      const bytes = new TextEncoder().encode(chunk);
+      expect(bytes.length).toBeLessThanOrEqual(1024 * 1024);
+      expect(new TextDecoder().decode(bytes)).toBe(chunk);
+    }
+    expect(parseHarArchive(chunks.join(""))[0]?.requestBody?.inlineText).toBe(inlineText);
+    expect(actions.at(-1)).toEqual({ action: "finish", id: 7 });
+  });
+
+  it("releases the native resource when detail loading fails", async () => {
+    ipc.isTauriRuntime.mockReturnValueOnce(true);
+    ipc.invoke.mockResolvedValueOnce(9).mockResolvedValueOnce(null);
+
+    await expect(
+      exportHarSessions([createSummary()], {
+        fileName: "error.har",
+        loadDetail: async () => {
+          throw new Error("detail unavailable");
+        },
+      }),
+    ).rejects.toThrow("detail unavailable");
+
+    expect(ipc.invoke).toHaveBeenLastCalledWith("write_har_export", {
+      input: { action: "cancel", id: 9 },
+    });
+  });
+});
+
 describe("HAR export body budget and truncation markers", () => {
+  it("marks missing binary content without blocking a genuinely empty body", () => {
+    expect(harBodyPayload({ sizeBytes: 3, base64Deferred: true })).toMatchObject({
+      _aiproxyTruncated: true,
+    });
+    expect(harBodyPayload({ sizeBytes: 0, inlineText: "" })).toEqual({ text: "" });
+  });
+
+  it("preserves a dropped capture even when zero bytes survived", () => {
+    const archive = buildHarArchive([
+      createDetail({ requestBody: { sizeBytes: 0, inlineText: "", truncated: true } }),
+    ]);
+    expect(parseHarArchive(JSON.stringify(archive))[0]?.requestBody?.truncated).toBe(true);
+  });
+
+  it("guards older HAR requests with a declared body but no exported content", () => {
+    const archive = buildHarArchive([
+      createDetail({ requestBody: { sizeBytes: 3, inlineText: "abc" } }),
+    ]);
+    const request = archive.log.entries[0]!.request;
+    request.postData!.text = "";
+    expect(parseHarArchive(JSON.stringify(archive))[0]?.requestBody?.truncated).toBe(true);
+    request.postData = undefined;
+    expect(parseHarArchive(JSON.stringify(archive))[0]?.requestBody?.truncated).toBe(true);
+    request.bodySize = -1;
+    expect(parseHarArchive(JSON.stringify(archive))[0]?.requestBody).toBeUndefined();
+  });
+
+  it.each([
+    [1, "/w=="],
+    [2, "//8="],
+    [3, "////"],
+  ] as const)("uses canonical Base64 for a %i-byte prefix", (maxBytes, expected) => {
+    const body = { base64Text: "/////w==", sizeBytes: 4 };
+
+    const payload = harBodyPayload(body, { maxBytes });
+
+    expect(payload.text).toBe(expected);
+    expect(payload._aiproxyTruncated).toBe(true);
+  });
+
+  it("cancels before saving when the last batch has already been serialized", async () => {
+    const controller = new AbortController();
+    const saveFile = createSaveFileMock();
+
+    const pending = exportHarSessions([createSummary()], {
+      fileName: "cancel.har",
+      signal: controller.signal,
+      loadDetail: async () => createDetail(),
+      onProgress: () => controller.abort(),
+      saveFile,
+    });
+
+    await expect(pending).rejects.toThrow();
+    expect(saveFile).not.toHaveBeenCalled();
+  });
+
   it("leaves bodies within budget untouched", () => {
     expect(harBodyPayload({ inlineText: "hello", sizeBytes: 5 }, { maxBytes: 10 })).toEqual({
       text: "hello",
@@ -594,6 +714,22 @@ describe("HAR export body budget and truncation markers", () => {
     });
     const imported = parseHarArchive(JSON.stringify(clipped));
     expect(imported[0]?.requestBody?.inlineText).toBe("abcd");
+    expect(imported[0]?.requestBody?.truncated).toBe(true);
+    expect(buildHarArchive(imported).log.entries[0]?.request.postData?._aiproxyTruncated).toBe(
+      true,
+    );
+  });
+
+  it("recognizes an older clipped prefix using only the legacy comment", () => {
+    const archive = buildHarArchive([
+      createDetail({ requestBody: { inlineText: "first", sizeBytes: 12, truncated: true } }),
+    ]);
+    const body = archive.log.entries[0]?.request.postData;
+    if (body) delete body._aiproxyTruncated;
+
+    const imported = parseHarArchive(JSON.stringify(archive));
+
+    expect(imported[0]?.requestBody?.truncated).toBe(true);
   });
 });
 

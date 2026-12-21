@@ -3,6 +3,7 @@ import {
   coerceAppError,
   GRPC_CLIENT_EVENT_NAME,
   isRecord,
+  isSessionsClearedEvent,
   parseAgentGrant,
   type AgentGrant,
   parseEncryptedTunnelRemovedIds,
@@ -181,7 +182,7 @@ export function onSessionCompleted(
  * the webview.
  */
 export function onSessionsCleared(
-  callback: (encryptedTunnelCutoff: string) => void,
+  callback: (encryptedTunnelCutoff: string, importCutoff?: number) => void,
 ): Promise<Unlisten> {
   if (!isTauriRuntime()) {
     return Promise.resolve(() => {});
@@ -198,8 +199,22 @@ export function onSessionsCleared(
         payload: payloadPreview(event.payload),
       });
     }
-    callback(cutoff);
+    if (isSessionsClearedEvent(payload) && payload.importCutoff !== undefined) {
+      callback(cutoff, payload.importCutoff);
+    } else if (isRecord(payload) && payload.importCutoff !== undefined) {
+      // A malformed desktop cutoff must never broaden a clear to all imports.
+      logDevWarn("events", "sessions_cleared_invalid_import_cutoff", {});
+      callback(cutoff, 0);
+    } else {
+      callback(cutoff);
+    }
   });
+}
+
+/** Only emitted after the SQLite clear commits, including body cleanup errors. */
+export function onSessionsClearCommitted(callback: () => void): Promise<Unlisten> {
+  if (!isTauriRuntime()) return Promise.resolve(() => {});
+  return listen<null>("sessions-clear-committed", () => callback());
 }
 
 /**

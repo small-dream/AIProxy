@@ -57,6 +57,7 @@
 //! pending send, timeout/cancellation, closed channel, or duplicate terminal).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,6 +77,11 @@ pub(crate) const DEFAULT_CAPTURE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 /// slot credits so queued messages can never exhaust the channel while a
 /// reserved terminal is still owed.
 pub(crate) const SESSION_CAPTURE_CHANNEL_CAPACITY: usize = 4096;
+
+// A clear establishes a process-local boundary across old and replacement
+// listeners. Each consumer chooses the minimum epoch it has committed. No
+// database or wire format depends on this counter or on the wall clock.
+static CAPTURE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Smallest byte reserve that can always hold a fully degraded terminal
 /// record (id + terminal marker + minimal summary; bodies/traces/headers
@@ -203,6 +209,59 @@ fn terminal_reserve_for_limit(limit_bytes: usize) -> usize {
 #[derive(Debug)]
 struct SessionQueueAccount {
     slots: Arc<Semaphore>,
+    // One entry per queued or still-pending session, released at terminal
+    // dequeue. A terminal inherits its pending epoch even across a clear.
+    epochs: Mutex<HashMap<String, u64>>,
+}
+
+impl SessionQueueAccount {
+    fn epochs(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.epochs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn receive(&self, detail: &ProxySessionDetail) -> u64 {
+        let mut epochs = self.epochs();
+        let terminal = detail.summary.status_code != 0
+            || detail.summary.failure.is_some()
+            || detail.failure.is_some();
+        let epoch = if terminal {
+            epochs.remove(&detail.id)
+        } else {
+            epochs.get(&detail.id).copied()
+        };
+        epoch.unwrap_or_else(|| CAPTURE_EPOCH.load(Ordering::Acquire))
+    }
+}
+
+/// Clean up the epoch on failed admission, including cancellation while
+/// waiting for the non-reserved terminal's queue slot.
+struct SessionAdmission<'a> {
+    queue: &'a SessionQueueAccount,
+    id: String,
+    sent: bool,
+}
+
+impl<'a> SessionAdmission<'a> {
+    fn new(queue: &'a SessionQueueAccount, id: &str, live_epoch: Option<u64>) -> Self {
+        let mut epochs = queue.epochs();
+        if !epochs.contains_key(id) {
+            let epoch = live_epoch.unwrap_or_else(|| CAPTURE_EPOCH.load(Ordering::Acquire));
+            epochs.insert(id.to_owned(), epoch);
+        }
+        Self {
+            queue,
+            id: id.to_owned(),
+            sent: false,
+        }
+    }
+}
+
+impl Drop for SessionAdmission<'_> {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.queue.epochs().remove(&self.id);
+        }
+    }
 }
 
 /// Byte and (when the budget has a session channel) queue-slot reservation
@@ -256,6 +315,7 @@ impl CaptureBudget {
             terminal_reserve_bytes: terminal_reserve_for_limit(limit_bytes),
             session_queue: session_channel_capacity.map(|capacity| SessionQueueAccount {
                 slots: Arc::new(Semaphore::new(capacity)),
+                epochs: Mutex::new(HashMap::new()),
             }),
             reservations: Mutex::new(HashMap::new()),
         }
@@ -360,7 +420,7 @@ pub struct CaptureReceiver<T> {
     cost: fn(&T) -> usize,
     /// Only the session receiver returns session queue slots; the WS receiver
     /// shares the byte budget but uses a separate, unaccounted channel.
-    releases_session_slot: bool,
+    session_epoch: Option<fn(&SessionQueueAccount, &T) -> u64>,
 }
 
 impl<T> std::fmt::Debug for CaptureReceiver<T> {
@@ -381,8 +441,20 @@ impl<T> CaptureReceiver<T> {
             receiver,
             budget,
             cost,
-            releases_session_slot: false,
+            session_epoch: None,
         }
+    }
+}
+
+impl CaptureReceiver<ProxySessionDetail> {
+    /// Advance the epoch before clearing. Only adopt the returned minimum
+    /// epoch after a successful commit, so failed clears lose no captures.
+    pub fn begin_clear() -> u64 {
+        CAPTURE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn current_epoch() -> u64 {
+        CAPTURE_EPOCH.load(Ordering::Acquire)
     }
 
     /// Receiver for the proxy server's session capture channel. Each message
@@ -391,30 +463,43 @@ impl<T> CaptureReceiver<T> {
     /// have been built with [`CaptureBudget::with_session_channel`] using the
     /// same capacity as the channel.
     pub(crate) fn new_session(
-        receiver: mpsc::Receiver<T>,
+        receiver: mpsc::Receiver<ProxySessionDetail>,
         budget: Option<Arc<CaptureBudget>>,
-        cost: fn(&T) -> usize,
+        cost: fn(&ProxySessionDetail) -> usize,
     ) -> Self {
-        let releases_session_slot = budget
-            .as_ref()
-            .is_some_and(|budget| budget.session_queue.is_some());
         Self {
             receiver,
             budget,
             cost,
-            releases_session_slot,
+            session_epoch: Some(SessionQueueAccount::receive),
         }
     }
 
-    fn release(&self, message: &T) {
+    pub async fn recv_with_epoch(&mut self) -> Option<(u64, ProxySessionDetail)> {
+        let message = self.receiver.recv().await?;
+        Some((self.release(&message), message))
+    }
+
+    pub fn try_recv_with_epoch(
+        &mut self,
+    ) -> Result<(u64, ProxySessionDetail), mpsc::error::TryRecvError> {
+        let message = self.receiver.try_recv()?;
+        Ok((self.release(&message), message))
+    }
+}
+
+impl<T> CaptureReceiver<T> {
+    fn release(&self, message: &T) -> u64 {
         if let Some(budget) = &self.budget {
             budget.release((self.cost)(message));
-            if self.releases_session_slot
+            if let Some(epoch) = self.session_epoch
                 && let Some(queue) = &budget.session_queue
             {
                 queue.slots.add_permits(1);
+                return epoch(queue, message);
             }
         }
+        0
     }
 
     pub async fn recv(&mut self) -> Option<T> {
@@ -584,18 +669,38 @@ pub(crate) async fn send_session_capture(
     detail: ProxySessionDetail,
     mode: CaptureSendMode,
 ) -> Result<(), CaptureSendFailure> {
+    send_session_capture_with_epoch(sender, budget, detail, mode, None).await
+}
+
+/// A live gRPC timeline is registered just before its pending summary. Both
+/// must stay on the same side of a clear even if it starts between those steps.
+pub(crate) async fn send_session_capture_with_epoch(
+    sender: &mpsc::Sender<ProxySessionDetail>,
+    budget: Option<&CaptureBudget>,
+    detail: ProxySessionDetail,
+    mode: CaptureSendMode,
+    live_epoch: Option<u64>,
+) -> Result<(), CaptureSendFailure> {
     let Some(budget) = budget else {
         let cost = capture_cost_session(&detail);
         return send_capture(sender, None, detail, cost, mode).await;
     };
-    match mode {
+    let mut admission = budget
+        .session_queue
+        .as_ref()
+        .map(|queue| SessionAdmission::new(queue, &detail.id, live_epoch));
+    let result = match mode {
         CaptureSendMode::Pending => send_pending_session(sender, budget, detail),
         CaptureSendMode::Terminal => send_terminal_session(sender, budget, detail).await,
         CaptureSendMode::Ws => {
             let cost = capture_cost_session(&detail);
             send_capture(sender, Some(budget), detail, cost, mode).await
         }
+    };
+    if let Some(admission) = &mut admission {
+        admission.sent = result.is_ok();
     }
+    result
 }
 
 /// Best-effort admission of a pending session record.
@@ -1410,6 +1515,93 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn clear_separates_queued_and_new_captures_without_splitting_a_session() {
+        let budget = Arc::new(CaptureBudget::with_session_channel(128 * 1024, 4));
+        let (sender, receiver) = mpsc::channel(4);
+        let mut rx =
+            CaptureReceiver::new_session(receiver, Some(Arc::clone(&budget)), capture_cost_session);
+        send_session_capture(
+            &sender,
+            Some(&budget),
+            test_detail("old", 0, 0, 0),
+            CaptureSendMode::Pending,
+        )
+        .await
+        .unwrap();
+
+        let cutoff = CaptureReceiver::<ProxySessionDetail>::begin_clear();
+        for id in ["new", "old"] {
+            send_session_capture(
+                &sender,
+                Some(&budget),
+                test_detail(id, 200, 0, 0),
+                CaptureSendMode::Terminal,
+            )
+            .await
+            .unwrap();
+        }
+
+        let (pending, _) = rx.recv_with_epoch().await.unwrap();
+        let (fresh, _) = rx.try_recv_with_epoch().unwrap();
+        let (late, _) = rx.try_recv_with_epoch().unwrap();
+        assert!(pending < cutoff);
+        assert!(fresh >= cutoff);
+        assert_eq!(pending, late);
+        assert!(budget.session_queue.as_ref().unwrap().epochs().is_empty());
+        assert_eq!(budget.session_slots_available(), Some(4));
+    }
+
+    #[tokio::test]
+    async fn clear_between_live_registration_and_enqueue_preserves_the_earlier_epoch() {
+        let budget = Arc::new(CaptureBudget::with_session_channel(128 * 1024, 4));
+        let (sender, receiver) = mpsc::channel(4);
+        let mut rx =
+            CaptureReceiver::new_session(receiver, Some(Arc::clone(&budget)), capture_cost_session);
+        let registered = CaptureReceiver::<ProxySessionDetail>::current_epoch();
+        let cutoff = CaptureReceiver::<ProxySessionDetail>::begin_clear();
+
+        send_session_capture_with_epoch(
+            &sender,
+            Some(&budget),
+            test_detail("rpc", 0, 0, 0),
+            CaptureSendMode::Pending,
+            Some(registered),
+        )
+        .await
+        .unwrap();
+        send_session_capture(
+            &sender,
+            Some(&budget),
+            test_detail("rpc", 200, 0, 0),
+            CaptureSendMode::Terminal,
+        )
+        .await
+        .unwrap();
+
+        assert!(registered < cutoff);
+        assert_eq!(rx.recv_with_epoch().await.unwrap().0, registered);
+        assert_eq!(rx.recv_with_epoch().await.unwrap().0, registered);
+    }
+
+    #[tokio::test]
+    async fn rejected_admission_releases_its_epoch() {
+        let budget = CaptureBudget::with_session_channel(128 * 1024, 1);
+        let (sender, _receiver) = mpsc::channel(1);
+
+        let error = send_session_capture(
+            &sender,
+            Some(&budget),
+            test_detail("rejected", 0, 0, 0),
+            CaptureSendMode::Pending,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, CaptureSendFailure::QueueFull { .. }));
+        assert!(budget.session_queue.as_ref().unwrap().epochs().is_empty());
+    }
+
     /// Normal path: with room in the budget, the terminal keeps its full
     /// bodies, the pending is delivered first (FIFO), and draining restores the
     /// byte budget, queue slots, and reservation map.
@@ -1453,6 +1645,7 @@ mod tests {
         assert_eq!(first.id, "sess-normal");
         assert_eq!(first.summary.status_code, 0);
         let second = rx.recv().await.unwrap();
+        assert!(budget.session_queue.as_ref().unwrap().epochs().is_empty());
         assert_eq!(second.id, "sess-normal");
         assert_eq!(second.summary.status_code, 200);
         assert_eq!(

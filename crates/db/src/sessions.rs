@@ -10,6 +10,7 @@ use crate::DbError;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummaryRow {
     pub id: String,
@@ -37,6 +38,7 @@ pub struct SessionSummaryRow {
 // Session detail row (inspector view)
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct SessionDetailRow {
     pub id: String,
     pub session_summary_id: String,
@@ -396,37 +398,73 @@ pub fn load_session_detail(
                 {request_state_column}, {response_state_column}
          FROM session_details WHERE session_summary_id=?1"
     );
-    let result = conn.query_row(&query, params![id], |row| {
-        Ok(SessionDetailRow {
-            id: row.get(0)?,
-            session_summary_id: row.get(1)?,
-            query_params: row.get(2)?,
-            cookies: row.get(3)?,
-            request_headers: row.get(4)?,
-            response_headers: row.get(5)?,
-            raw_request: row.get(6)?,
-            raw_response: row.get(7)?,
-            client_address: row.get(8)?,
-            server_ip: row.get(9)?,
-            tls_cipher_suite: row.get(10)?,
-            tls_protocol: row.get(11)?,
-            request_body_ref: row.get(12)?,
-            response_body_ref: row.get(13)?,
-            timing: row.get(14)?,
-            trailers: row.get(15)?,
-            h2_stream_id: row.get::<_, Option<i64>>(16)?.map(|v| v as u32),
-            via_upstream_proxy: row.get::<_, Option<i64>>(17)?.map(|v| v != 0),
-            failure_message: row.get(18)?,
-            request_body_state: row.get(19)?,
-            response_body_state: row.get(20)?,
-        })
-    });
+    let result = conn.query_row(&query, params![id], row_to_detail);
 
     match result {
         Ok(detail) => Ok(Some(detail)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(DbError::query("load session detail", e)),
     }
+}
+
+/// Read both rows in one SQLite snapshot on a migrated desktop connection.
+/// Read-only clients opening older schemas keep using the compatible loaders
+/// above. The detail columns come first; the summary decoder uses names.
+pub fn load_migrated_session_snapshot(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(SessionDetailRow, SessionSummaryRow)>, DbError> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT d.id AS detail_id, d.session_summary_id, d.query_params, d.cookies,
+                    d.request_headers, d.response_headers, d.raw_request, d.raw_response,
+                    d.client_address, d.server_ip, d.tls_cipher_suite, d.tls_protocol,
+                    d.request_body_ref, d.response_body_ref, d.timing, d.trailers,
+                    d.h2_stream_id, d.via_upstream_proxy, d.failure_message,
+                    d.request_body_state, d.response_body_state,
+                    s.id, s.method, s.host, s.path, s.protocol, s.scheme, s.http_version,
+                    s.transport_protocol, s.application_protocol, s.started_at, s.finished_at,
+                    s.duration_ms, s.size_bytes, s.status_code, s.url, s.response_mime_type,
+                    s.failure_origin, s.failure_kind
+             FROM session_summaries s JOIN session_details d ON d.session_summary_id = s.id
+             WHERE s.id = ?1",
+        )
+        .map_err(|e| DbError::query("prepare session snapshot", e))?;
+    let mut rows = statement
+        .query([id])
+        .map_err(|e| DbError::query("query session snapshot", e))?;
+    let Some(row) = rows.next().map_err(|e| DbError::query("read session snapshot", e))? else {
+        return Ok(None);
+    };
+    let detail = row_to_detail(row).map_err(|e| DbError::query("load session detail", e))?;
+    let summary = row_to_summary(row).map_err(|e| DbError::query("load session summary", e))?;
+    Ok(Some((detail, summary)))
+}
+
+fn row_to_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionDetailRow> {
+    Ok(SessionDetailRow {
+        id: row.get(0)?,
+        session_summary_id: row.get(1)?,
+        query_params: row.get(2)?,
+        cookies: row.get(3)?,
+        request_headers: row.get(4)?,
+        response_headers: row.get(5)?,
+        raw_request: row.get(6)?,
+        raw_response: row.get(7)?,
+        client_address: row.get(8)?,
+        server_ip: row.get(9)?,
+        tls_cipher_suite: row.get(10)?,
+        tls_protocol: row.get(11)?,
+        request_body_ref: row.get(12)?,
+        response_body_ref: row.get(13)?,
+        timing: row.get(14)?,
+        trailers: row.get(15)?,
+        h2_stream_id: row.get::<_, Option<i64>>(16)?.map(|v| v as u32),
+        via_upstream_proxy: row.get::<_, Option<i64>>(17)?.map(|v| v != 0),
+        failure_message: row.get(18)?,
+        request_body_state: row.get(19)?,
+        response_body_state: row.get(20)?,
+    })
 }
 
 /// Maximum number of bound variables per statement. SQLite caps this at
@@ -483,7 +521,8 @@ pub fn delete_sessions_by_ids(conn: &Connection, ids: &[String]) -> Result<usize
     Ok(total_deleted)
 }
 
-/// Delete all sessions (summaries cascade to details and ws_messages).
+/// Delete sessions, their dependent records and the associated test timelines
+/// atomically. A caller restoring a UI snapshot on failure needs all rows back.
 pub fn clear_all_sessions(conn: &Connection) -> Result<(), DbError> {
     // L9: delete only the parent table and let the declared FK ON DELETE CASCADE
     // remove every child row (session_details, ws_messages, *_runs / *_run_entries,
@@ -497,6 +536,7 @@ pub fn clear_all_sessions(conn: &Connection) -> Result<(), DbError> {
         .map_err(|e| DbError::query("begin clear sessions transaction", e))?;
     tx.execute("DELETE FROM session_summaries", [])
         .map_err(|e| DbError::query("clear session summaries", e))?;
+    crate::test_timelines::clear_in_transaction(&tx)?;
     tx.commit()
         .map_err(|e| DbError::query("commit clear sessions transaction", e))?;
     Ok(())
@@ -1073,6 +1113,34 @@ mod tests {
 
         let loaded_detail = load_session_detail(&conn, "s1").unwrap().unwrap();
         assert_eq!(loaded_detail.server_ip, Some("1.2.3.4".into()));
+    }
+
+    #[test]
+    fn migrated_snapshot_matches_the_compatible_loaders_after_a_terminal_update() {
+        let conn = test_conn();
+        let mut summary = test_summary("s1", "example.com");
+        let mut detail = test_detail("s1");
+        summary.status_code = 0;
+        upsert_session(&conn, &summary, &detail).unwrap();
+        let pending = load_migrated_session_snapshot(&conn, "s1").unwrap().unwrap();
+        assert_eq!(pending.1.status_code, 0);
+
+        summary.status_code = 502;
+        summary.failure_origin = Some("upstream".into());
+        summary.failure_kind = Some("connection_failed".into());
+        detail.failure_message = Some("Connection failed".into());
+        detail.request_body_state = Some("present".into());
+        detail.response_body_state = Some("dropped".into());
+        detail.h2_stream_id = Some(3);
+        detail.via_upstream_proxy = Some(true);
+        upsert_session(&conn, &summary, &detail).unwrap();
+
+        let (snapshot_detail, snapshot_summary) =
+            load_migrated_session_snapshot(&conn, "s1").unwrap().unwrap();
+        let expected_detail = load_session_detail(&conn, "s1").unwrap().unwrap();
+        let expected_summary = load_session_summary(&conn, "s1").unwrap().unwrap();
+        assert_eq!(snapshot_detail, expected_detail);
+        assert_eq!(snapshot_summary, expected_summary);
     }
 
     #[test]

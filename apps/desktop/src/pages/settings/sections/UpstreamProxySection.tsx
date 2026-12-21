@@ -24,7 +24,6 @@ import {
   type UpstreamProxyProbeResult,
   type UpstreamProxyProtocol,
   type UpstreamProxySettings,
-  type Workspace,
 } from "@aiproxy/shared-types";
 
 import { SectionCard } from "@/components/shared/SectionCard";
@@ -43,8 +42,7 @@ const UPSTREAM_PROXY_DEFAULT_PORTS: Record<UpstreamProxyProtocol, number> = {
   socks5: 7891,
 };
 
-function createUpstreamProxyDraft(workspace?: Workspace | null) {
-  const settings = workspace?.upstreamProxy;
+function createUpstreamProxyDraft(settings?: UpstreamProxySettings | null) {
   return {
     enabled: settings?.enabled ?? false,
     protocol: settings?.protocol ?? ("http" as UpstreamProxyProtocol),
@@ -132,10 +130,13 @@ export function UpstreamProxySection() {
   const [testResult, setTestResult] = useState<UpstreamProxyProbeResult | null>(null);
   const [isTesting, setIsTesting] = useState(false);
 
+  const savedSettings = currentWorkspace?.upstreamProxy;
+  const savedDraft = createUpstreamProxyDraft(savedSettings);
+  const { enabled, protocol, host, port, username, password, bypassText } = savedDraft;
   useEffect(() => {
-    setDraft(createUpstreamProxyDraft(currentWorkspace));
+    setDraft({ enabled, protocol, host, port, username, password, bypassText });
     setTestResult(null);
-  }, [currentWorkspace]);
+  }, [currentWorkspace?.id, enabled, protocol, host, port, username, password, bypassText]);
 
   // Clear feedback only when the workspace identity changes, not its content:
   // the post-save refetch produces a new object for the same id, and wiping
@@ -156,7 +157,6 @@ export function UpstreamProxySection() {
   const hasError = hostError || portError;
 
   const currentSettings = useMemo(() => upstreamProxyDraftToSettings(draft), [draft]);
-  const savedSettings = currentWorkspace?.upstreamProxy;
   const hasChanges = savedSettings
     ? upstreamProxySettingsKey(savedSettings) !== upstreamProxySettingsKey(currentSettings)
     : // Never configured: only a non-default draft counts as a change.

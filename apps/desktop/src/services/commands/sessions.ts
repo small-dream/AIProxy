@@ -6,6 +6,7 @@ import {
   parseSessionDetailContentPatch,
   parseSessionDetail,
   mergeSessionDetailContent,
+  type ClearSessionsInput,
   parseEncryptedTunnelSummaries,
   parseSessionSummaries,
   type EncryptedTunnelSummary,
@@ -21,6 +22,7 @@ import { logDevDebug, logDevInfo, logDevWarn } from "@/services/logger/dev-logge
 
 import {
   clearImportedSessions,
+  currentImportRevision,
   getImportedSessionDetail,
   keepOnlyImportedSession,
   listImportedSessionSummaries,
@@ -276,11 +278,13 @@ export async function clearSessions(): Promise<void> {
     return;
   }
 
+  const importCutoff = currentImportRevision();
+  const importedIds = listImportedSessionSummaries(importCutoff).map(({ id }) => id);
   try {
     logDevInfo("ui.commands", "clear_sessions_requested");
-    await invoke("clear_sessions");
+    await invoke("clear_sessions", { importCutoff } satisfies ClearSessionsInput);
     advanceSessionsListGeneration();
-    clearImportedSessions();
+    removeImportedSessions(importedIds);
     logDevInfo("ui.commands", "clear_sessions_succeeded");
   } catch (error) {
     const appError = coerceAppError(error);
@@ -289,7 +293,7 @@ export async function clearSessions(): Promise<void> {
     // success, while retaining them when the database operation itself failed.
     if (appError.details?.sessionsCleared === true) {
       advanceSessionsListGeneration();
-      clearImportedSessions();
+      removeImportedSessions(importedIds);
     }
     reportCommandFailure("clear_sessions", error);
     throw appError;
@@ -349,6 +353,10 @@ export async function deleteSessionsExcept(keepSessionId: string): Promise<void>
     return;
   }
 
+  // The picker can finish another import while the native delete is pending.
+  const importedIds = listImportedSessionSummaries()
+    .map(({ id }) => id)
+    .filter((id) => id !== keepSessionId);
   try {
     logDevInfo("ui.commands", "delete_sessions_except_requested", { keepSessionId });
     await invoke("delete_sessions_except", { input: { keepSessionId } });
@@ -356,7 +364,7 @@ export async function deleteSessionsExcept(keepSessionId: string): Promise<void>
     // failed invoke must not destroy imported sessions the backend never knew
     // about (mirrors deleteSessions / clearSessions).
     advanceSessionsListGeneration();
-    keepOnlyImportedSession(keepSessionId);
+    removeImportedSessions(importedIds);
     logDevInfo("ui.commands", "delete_sessions_except_succeeded", { keepSessionId });
   } catch (error) {
     const appError = coerceAppError(error);
@@ -366,7 +374,7 @@ export async function deleteSessionsExcept(keepSessionId: string): Promise<void>
     // failure before the commit keeps imported sessions intact.
     if (appError.details?.sessionsDeleted === true) {
       advanceSessionsListGeneration();
-      keepOnlyImportedSession(keepSessionId);
+      removeImportedSessions(importedIds);
     }
     reportCommandFailure("delete_sessions_except", error);
     throw appError;

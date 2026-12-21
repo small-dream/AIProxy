@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildSessionHostGroups,
   collectBranchSessions,
+  collectVisibleSessionIds,
   getSessionResourceKind,
   matchesKeyword,
   reconcileExpandedKeys,
@@ -28,6 +29,72 @@ function createSessionSummary(overrides: Partial<SessionSummary>): SessionSummar
 }
 
 describe("buildSessionHostGroups", () => {
+  it("orders sub-millisecond starts and keeps equivalent instants stable across offsets", () => {
+    const sessions = [
+      createSessionSummary({ id: "a", startedAt: "2026-04-11T10:00:00.000100Z" }),
+      createSessionSummary({ id: "b", startedAt: "2026-04-11T10:00:00.000100001+00:00" }),
+      createSessionSummary({ id: "c", startedAt: "2026-04-11T11:00:00.000100000+01:00" }),
+    ];
+    const groups = buildSessionHostGroups(sessions, "", {
+      listOptions: { sort: "newest", pinnedIds: new Set(), markedIds: new Set() },
+    });
+    expect(collectVisibleSessionIds(groups, ["example.com"])).toEqual(["b", "a", "c"]);
+  });
+
+  it("normalizes short and extended fractions before comparing the first nine digits", () => {
+    const sessions = [
+      createSessionSummary({ id: "a", startedAt: "2026-04-11T11:00:00.1+01:00" }),
+      createSessionSummary({ id: "b", startedAt: "2026-04-11t10:00:00.1000000012z" }),
+      createSessionSummary({ id: "c", startedAt: "2026-04-11T10:00:00.100000001Z" }),
+    ];
+    const groups = buildSessionHostGroups(sessions, "", {
+      listOptions: { sort: "newest", pinnedIds: new Set(), markedIds: new Set() },
+    });
+    expect(collectVisibleSessionIds(groups, ["example.com"])).toEqual(["b", "c", "a"]);
+  });
+
+  it("pins individual siblings ahead of duration sorting and marks only the chosen id", () => {
+    const sessions = [
+      createSessionSummary({ id: "a", path: "/v1/users", durationMs: 10 }),
+      createSessionSummary({ id: "b", path: "/v1/users", durationMs: 50 }),
+      createSessionSummary({ id: "c", path: "/v1/users", durationMs: 5 }),
+    ];
+
+    const groups = buildSessionHostGroups(sessions, "", {
+      listOptions: { sort: "duration", pinnedIds: new Set(["c"]), markedIds: new Set(["b"]) },
+    });
+
+    expect(collectVisibleSessionIds(groups, ["example.com", "example.com::v1"])).toEqual([
+      "c",
+      "b",
+      "a",
+    ]);
+    const folder = groups[0]?.tree[0];
+    if (folder?.kind !== "branch") throw new Error("Missing path folder");
+    expect(folder.children.map((node) => node.kind === "leaf" && Boolean(node.marked))).toEqual([
+      false,
+      true,
+      false,
+    ]);
+    expect(groups[0]?.sessions.map(({ id }) => id)).toEqual(["a", "b", "c"]);
+  });
+
+  it.each([
+    ["capture", ["a", "b", "c"]],
+    ["newest", ["b", "a", "c"]],
+    ["size", ["c", "a", "b"]],
+  ] as const)("uses stable %s ordering inside the current group", (sort, expected) => {
+    const sessions = [
+      createSessionSummary({ id: "a" }),
+      createSessionSummary({ id: "b", startedAt: "2026-04-11T10:00:05Z" }),
+      createSessionSummary({ id: "c", sizeBytes: 8192 }),
+    ];
+    const groups = buildSessionHostGroups(sessions, "", {
+      listOptions: { sort, pinnedIds: new Set(), markedIds: new Set() },
+    });
+    expect(collectVisibleSessionIds(groups, ["example.com"])).toEqual(expected);
+  });
+
   it("groups sessions by host and keeps host groups in first-seen order", () => {
     const sessions = [
       createSessionSummary({

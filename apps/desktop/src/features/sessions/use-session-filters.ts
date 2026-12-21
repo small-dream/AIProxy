@@ -6,7 +6,10 @@ import { useI18n } from "@/i18n";
 import { listThrottledSessionIds } from "@/services/commands";
 import { buildSessionHostGroups } from "@/features/sessions/session-explorer.helpers";
 import { readStorageValue, readStoredHosts } from "@/features/sessions/session-ui.helpers";
-import type { SessionContainer } from "@/features/sessions/session-containers.helpers";
+import type {
+  SessionContainer,
+  SessionListOptions,
+} from "@/features/sessions/session-containers.helpers";
 
 export const FOCUSED_HOSTS_STORAGE_KEY = "aiproxy.sessions.focusedHosts";
 export const IGNORED_HOSTS_STORAGE_KEY = "aiproxy.sessions.ignoredHosts";
@@ -31,8 +34,8 @@ export interface SessionFiltersState {
 }
 
 export interface UseSessionFiltersParams {
-  /** Pre-computed display sessions (with timeout markers applied). */
   displayActiveSessions: SessionSummary[];
+  listOptions?: SessionListOptions | undefined;
   /** The parent's `updateContainer` callback for applying filter changes. */
   updateContainer: (updater: (container: SessionContainer) => SessionContainer) => void;
   /** The container's search value. */
@@ -47,6 +50,7 @@ export interface UseSessionFiltersParams {
 
 export function useSessionFilters({
   displayActiveSessions,
+  listOptions,
   updateContainer,
   searchValue,
   activeWorkspaceId,
@@ -96,10 +100,11 @@ export function useSessionFilters({
     () =>
       buildSessionHostGroups(filteredByThrottleSessions, searchValue, {
         focusedHosts,
+        listOptions,
         unfocusedLabel: t("sessionExplorer.unfocusedGroup"),
         unknownHostLabel: t("sessionExplorer.unknownHost"),
       }),
-    [searchValue, filteredByThrottleSessions, focusedHosts, t],
+    [searchValue, filteredByThrottleSessions, focusedHosts, listOptions, t],
   );
 
   const visibleSessions = useMemo(

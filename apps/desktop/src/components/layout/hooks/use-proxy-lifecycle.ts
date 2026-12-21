@@ -19,6 +19,7 @@ import {
   retryWhilePortInUse,
 } from "@/features/proxy-status/proxy-start.helpers";
 import { useProxyStartStore } from "@/features/proxy-status/proxy-start.store";
+import { proxyStartDefaults } from "@/features/proxy-status/use-proxy-start-defaults";
 import { getPortOccupant, killProxyPortProcess } from "@/services/commands";
 
 interface UseProxyLifecycleParams {
@@ -31,7 +32,7 @@ interface UseProxyLifecycleParams {
  */
 export function useProxyLifecycle({ onSnackbarMessage }: UseProxyLifecycleParams) {
   const { t } = useI18n();
-  const { data: proxyStatus } = useProxyStatus();
+  const { data: proxyStatus, isError: statusError } = useProxyStatus();
   const { data: certificateStatus } = useCertificateStatus();
   const startProxyMutation = useStartProxy();
   const stopProxyMutation = useStopProxy();
@@ -44,14 +45,13 @@ export function useProxyLifecycle({ onSnackbarMessage }: UseProxyLifecycleParams
 
   const workspaceId = proxyStatus?.activeWorkspaceId ?? DEFAULT_WORKSPACE_ID;
   const currentWorkspace = useMemo(
-    () =>
-      workspaces.find((workspace) => workspace.id === workspaceId) ??
-      workspaces.find((workspace) => workspace.id === DEFAULT_WORKSPACE_ID) ??
-      null,
+    () => workspaces.find((workspace) => workspace.id === workspaceId),
     [workspaceId, workspaces],
   );
   const configuredPort = currentWorkspace?.proxyPort ?? DEFAULT_PROXY_PORT;
   const configuredSslEnabled = currentWorkspace?.sslEnabled ?? false;
+  const workspaceConfigUnavailable =
+    !proxyStatus || !!statusError || !!isWorkspacesError || !currentWorkspace;
   const port = proxyStatus?.running ? proxyStatus.port : configuredPort;
 
   const [portDialogOpen, setPortDialogOpen] = useState(false);
@@ -83,19 +83,19 @@ export function useProxyLifecycle({ onSnackbarMessage }: UseProxyLifecycleParams
   const isSystemProxyBusy =
     enableSystemProxyMutation.isPending || disableSystemProxyMutation.isPending;
   const isBusy =
-    isProxyBusy || isSystemProxyBusy || updateWorkspaceMutation.isPending || isWorkspacesError;
+    isProxyBusy ||
+    isSystemProxyBusy ||
+    updateWorkspaceMutation.isPending ||
+    workspaceConfigUnavailable;
   const systemProxyActionDisabled =
     isSystemProxyBusy ||
     isProxyBusy ||
     (!proxyStatus?.systemProxyEnabled && !(proxyStatus?.running ?? false));
 
   const initialStartProxyInput = useMemo(
-    () => ({
-      enableSsl: configuredSslEnabled,
-      port: configuredPort,
-      workspaceId,
-    }),
-    [configuredPort, configuredSslEnabled, workspaceId],
+    () =>
+      workspaceConfigUnavailable || !currentWorkspace ? null : proxyStartDefaults(currentWorkspace),
+    [currentWorkspace, workspaceConfigUnavailable],
   );
 
   // --- Auto-start proxy on launch ---
@@ -116,7 +116,7 @@ export function useProxyLifecycle({ onSnackbarMessage }: UseProxyLifecycleParams
       return;
     }
 
-    if (!certificateStatus || workspaces.length === 0) {
+    if (!certificateStatus || !initialStartProxyInput) {
       return;
     }
 
@@ -178,7 +178,6 @@ export function useProxyLifecycle({ onSnackbarMessage }: UseProxyLifecycleParams
     startProxyMutation,
     t,
     workspaceId,
-    workspaces.length,
   ]);
 
   // Bridge out-of-tree port-dialog requests (e.g. SetupChecklistCard's "Change
@@ -249,12 +248,12 @@ export function useProxyLifecycle({ onSnackbarMessage }: UseProxyLifecycleParams
   }
 
   // --- Proxy control handlers ---
-  async function handleStartProxy(input = initialStartProxyInput) {
-    if (isWorkspacesError) return;
+  async function handleStartProxy() {
+    if (!initialStartProxyInput) return;
     try {
-      await startProxyMutation.mutateAsync(input);
+      await startProxyMutation.mutateAsync(initialStartProxyInput);
     } catch (error) {
-      const requestedPort = input.port ?? port;
+      const requestedPort = initialStartProxyInput.port;
 
       if (isPortInUseError(error)) {
         setPortDraft(String(requestedPort));
@@ -275,7 +274,7 @@ export function useProxyLifecycle({ onSnackbarMessage }: UseProxyLifecycleParams
   }
 
   async function handlePortApply() {
-    if (isWorkspacesError) return;
+    if (!initialStartProxyInput) return;
     const nextPort = Number.parseInt(portDraft.trim(), 10);
 
     if (!Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
@@ -292,9 +291,9 @@ export function useProxyLifecycle({ onSnackbarMessage }: UseProxyLifecycleParams
       }
 
       await startProxyMutation.mutateAsync({
+        ...initialStartProxyInput,
         enableSsl: proxyStatus?.running ? proxyStatus.sslEnabled : configuredSslEnabled,
         port: nextPort,
-        workspaceId,
       });
 
       setPortDialogOpen(false);
@@ -307,7 +306,7 @@ export function useProxyLifecycle({ onSnackbarMessage }: UseProxyLifecycleParams
   // restart the proxy on the same port. System-proxy rebind follows start_proxy's
   // existing semantics — the frontend does not call enable/disable here.
   async function handleKillAndRestart() {
-    if (!occupant || !portInUse) {
+    if (!occupant || !portInUse || !initialStartProxyInput) {
       return;
     }
     setIsKilling(true);
@@ -368,7 +367,7 @@ export function useProxyLifecycle({ onSnackbarMessage }: UseProxyLifecycleParams
     isProxyBusy,
     isBusy,
     systemProxyActionDisabled,
-    isWorkspacesError,
+    workspaceConfigUnavailable,
 
     // Port dialog state
     portDialogOpen,

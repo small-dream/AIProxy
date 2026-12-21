@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex, RwLock,
 };
 use std::time::{Duration, Instant};
@@ -43,6 +43,9 @@ pub(crate) struct UpstreamKey {
     pub scheme: String,
     pub host: String,
     pub port: u16,
+    /// A live DNS rule may change between requests. Keep the original host
+    /// for Host/SNI while partitioning both leases and pending dials by route.
+    pub dns_override_ip: Option<IpAddr>,
 }
 
 /// A checked-out h1 sender. The mutex guard is held until the response body is
@@ -50,8 +53,19 @@ pub(crate) struct UpstreamKey {
 /// connection and makes cancellation close/evict the correct connection.
 pub(crate) struct H1Lease {
     connection: Arc<H1PooledConnection>,
-    notify: Arc<Notify>,
     sender: OwnedMutexGuard<H1Sender>,
+    // Fields drop in declaration order. Release the sender before waking
+    // callers that can immediately try to lease it on another worker.
+    _release: H1LeaseRelease,
+}
+
+struct H1LeaseRelease(Arc<Notify>);
+
+impl Drop for H1LeaseRelease {
+    fn drop(&mut self) {
+        // Only this route's waiters need to rescan the available leases.
+        self.0.notify_waiters();
+    }
 }
 
 impl H1Lease {
@@ -71,7 +85,6 @@ impl Drop for H1Lease {
         {
             *last_used = Instant::now();
         }
-        self.notify.notify_one();
     }
 }
 
@@ -81,24 +94,23 @@ pub(crate) struct H1PooledConnection {
     closed: AtomicBool,
     driver_finished: AtomicBool,
     driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    notify: Arc<Notify>,
 }
 
 impl H1PooledConnection {
-    fn new(sender: H1Sender, notify: Arc<Notify>) -> Self {
+    fn new(sender: H1Sender) -> Self {
         Self {
             sender: Arc::new(tokio::sync::Mutex::new(sender)),
             last_used: Mutex::new(Instant::now()),
             closed: AtomicBool::new(false),
             driver_finished: AtomicBool::new(false),
             driver: Mutex::new(None),
-            notify,
         }
     }
 
     fn try_acquire(
         self: &Arc<Self>,
         timing: Option<ConnectionTiming>,
+        notify: &Arc<Notify>,
     ) -> Option<UpstreamConnection> {
         if self.closed.load(Ordering::Acquire) {
             return None;
@@ -107,9 +119,14 @@ impl H1PooledConnection {
             Ok(sender) => sender,
             Err(_) => return None,
         };
-        if self.closed.load(Ordering::Acquire) || sender.is_closed() {
+        // A completed response does not guarantee that hyper has finished
+        // flushing the last upload. Never make a new caller wait on it.
+        if self.closed.load(Ordering::Acquire)
+            || sender.is_closed()
+            || (timing.is_none() && !sender.is_ready())
+        {
+            self.close_and_abort();
             drop(sender);
-            self.mark_closed();
             return None;
         }
         if let Ok(mut last_used) = self.last_used.lock() {
@@ -118,8 +135,8 @@ impl H1PooledConnection {
         Some(UpstreamConnection::H1 {
             lease: H1Lease {
                 connection: Arc::clone(self),
-                notify: Arc::clone(&self.notify),
                 sender,
+                _release: H1LeaseRelease(Arc::clone(notify)),
             },
             timing,
         })
@@ -133,7 +150,7 @@ impl H1PooledConnection {
             return false;
         }
         match self.sender.try_lock() {
-            Ok(sender) if sender.is_closed() => false,
+            Ok(sender) if !sender.is_ready() => false,
             Ok(_) => self
                 .last_used
                 .lock()
@@ -250,6 +267,7 @@ impl PooledConnection {
     fn try_acquire(
         pooled: Arc<Self>,
         timing: Option<ConnectionTiming>,
+        notify: &Arc<Notify>,
     ) -> Option<UpstreamConnection> {
         match pooled.as_ref() {
             Self::H2(connection) => {
@@ -264,7 +282,29 @@ impl PooledConnection {
                     timing,
                 })
             }
-            Self::H1(connection) => connection.try_acquire(timing),
+            Self::H1(connection) => connection.try_acquire(timing, notify),
+        }
+    }
+}
+
+/// Keep wakeups and capacity reservations scoped to the same route as leases.
+#[derive(Default)]
+struct Route {
+    entries: Vec<Arc<PooledConnection>>,
+    notify: Arc<Notify>,
+    connecting: Arc<AtomicUsize>,
+}
+
+impl Route {
+    fn is_unused(&self) -> bool {
+        self.entries.is_empty() && self.connecting.load(Ordering::Acquire) == 0
+    }
+
+    fn reserve_dial(&self) -> H1ConnectingGuard {
+        self.connecting.fetch_add(1, Ordering::AcqRel);
+        H1ConnectingGuard {
+            connecting: Arc::clone(&self.connecting),
+            notify: Arc::clone(&self.notify),
         }
     }
 }
@@ -275,7 +315,9 @@ impl PooledConnection {
 /// of persistent senders, each behind an exclusive lease. This preserves h1
 /// framing while allowing concurrent requests to use separate connections.
 pub(crate) struct UpstreamConnectionPool {
-    connections: tokio::sync::RwLock<HashMap<UpstreamKey, Vec<Arc<PooledConnection>>>>,
+    // The pool is owned by one listener. A restart replaces all protocol state.
+    http2_enabled: bool,
+    connections: tokio::sync::RwLock<HashMap<UpstreamKey, Route>>,
     /// Tracks in-flight connection attempts to prevent thundering-herd duplicates.
     ///
     /// A std (sync) lock on purpose: the critical sections are tiny map
@@ -283,8 +325,7 @@ pub(crate) struct UpstreamConnectionPool {
     /// below must be able to take it from `Drop`, which cannot async-await.
     pending: RwLock<HashMap<UpstreamKey, watch::Receiver<Option<Arc<PooledConnection>>>>>,
     idle_timeout: Duration,
-    h1_connecting: Mutex<HashMap<UpstreamKey, usize>>,
-    h1_notify: Arc<Notify>,
+    closed: AtomicBool,
     eviction_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -311,24 +352,14 @@ struct PendingConnectGuard<'a> {
     pending: &'a RwLock<HashMap<UpstreamKey, watch::Receiver<Option<Arc<PooledConnection>>>>>,
 }
 
-struct H1ConnectingGuard<'a> {
-    key: UpstreamKey,
-    connecting: &'a Mutex<HashMap<UpstreamKey, usize>>,
-    notify: &'a Notify,
+struct H1ConnectingGuard {
+    connecting: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
 }
 
-impl Drop for H1ConnectingGuard<'_> {
+impl Drop for H1ConnectingGuard {
     fn drop(&mut self) {
-        let mut counts = self
-            .connecting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = counts.get_mut(&self.key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(&self.key);
-            }
-        }
+        self.connecting.fetch_sub(1, Ordering::AcqRel);
         self.notify.notify_waiters();
     }
 }
@@ -376,13 +407,18 @@ impl Drop for PendingConnectGuard<'_> {
 }
 
 impl UpstreamConnectionPool {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_http2(true)
+    }
+
+    pub(crate) fn with_http2(http2_enabled: bool) -> Self {
         Self {
+            http2_enabled,
             connections: tokio::sync::RwLock::new(HashMap::new()),
             pending: RwLock::new(HashMap::new()),
             idle_timeout: crate::timeout_for(crate::TimeoutKind::UpstreamPoolIdle),
-            h1_connecting: Mutex::new(HashMap::new()),
-            h1_notify: Arc::new(Notify::new()),
+            closed: AtomicBool::new(false),
             eviction_task: Mutex::new(None),
         }
     }
@@ -399,27 +435,34 @@ impl UpstreamConnectionPool {
     pub(crate) async fn get_or_connect(
         self: &Arc<Self>,
         key: &UpstreamKey,
-        dns_override_ip: Option<IpAddr>,
         verify_upstream_tls: bool,
         tls_verify_hosts: Arc<[String]>,
         upstream_proxy: Option<Arc<crate::upstream_proxy::UpstreamProxyConfig>>,
     ) -> Result<(UpstreamConnection, u128), String> {
-        let mut waited_ms = 0_u128;
+        // Measure across all wakeups and lock retries, truncating to ms once.
+        // The caller's own dial has separate DNS/connect/TLS timing.
+        let queued_at = Instant::now();
+        let mut lease_deadline = None;
 
         loop {
             enum Action {
                 Wait(watch::Receiver<Option<Arc<PooledConnection>>>),
                 Connect {
                     pending: Option<PendingRegistration>,
-                    reserved_h1: bool,
+                    reserved_h1: Option<H1ConnectingGuard>,
                 },
-                Queue,
+                Queue(tokio::sync::futures::OwnedNotified),
             }
 
             let action = {
                 let mut connections = self.connections.write().await;
-                if let Some(entries) = connections.get_mut(key) {
-                    entries.retain(|connection| {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err("upstream connection pool is closed".into());
+                }
+                if let Some(route) = connections.get_mut(key) {
+                    // Observe releases between this scan and the first poll.
+                    let lease_available = Arc::clone(&route.notify).notified_owned();
+                    route.entries.retain(|connection| {
                         let alive = connection.is_alive_and_not_idle(self.idle_timeout);
                         if !alive {
                             connection.mark_closed();
@@ -428,41 +471,35 @@ impl UpstreamConnectionPool {
                         alive
                     });
 
-                    for connection in entries.iter().cloned() {
-                        if let Some(acquired) = PooledConnection::try_acquire(connection, None) {
-                            return Ok((acquired, waited_ms));
+                    for connection in route.entries.iter().cloned() {
+                        if let Some(acquired) =
+                            PooledConnection::try_acquire(connection, None, &route.notify)
+                        {
+                            return Ok((acquired, queued_at.elapsed().as_millis()));
                         }
                     }
 
-                    if entries.is_empty() {
+                    if route.is_unused() {
                         connections.remove(key);
                         drop(connections);
                         continue;
                     }
 
-                    let h1_count = entries
+                    let h1_count = route
+                        .entries
                         .iter()
                         .filter(|connection| connection.is_h1())
                         .count();
-                    let connecting = self
-                        .h1_connecting
-                        .lock()
-                        .map(|counts| counts.get(key).copied().unwrap_or(0))
-                        .unwrap_or(0);
+                    let connecting = route.connecting.load(Ordering::Acquire);
                     // Reaching this point means all live entries were busy;
                     // only h1 entries can reach it because h2 is multiplexed.
                     if h1_count + connecting < MAX_H1_CONNECTIONS_PER_KEY {
-                        let mut counts = self
-                            .h1_connecting
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        *counts.entry(key.clone()).or_default() += 1;
                         Action::Connect {
                             pending: None,
-                            reserved_h1: true,
+                            reserved_h1: Some(route.reserve_dial()),
                         }
                     } else {
-                        Action::Queue
+                        Action::Queue(lease_available)
                     }
                 } else {
                     let mut pending = self
@@ -476,34 +513,32 @@ impl UpstreamConnectionPool {
                         pending.insert(key.clone(), rx.clone());
                         Action::Connect {
                             pending: Some((tx, rx)),
-                            reserved_h1: false,
+                            reserved_h1: None,
                         }
                     }
                 }
             };
 
             match action {
-                Action::Queue => {
-                    let waited_started_at = Instant::now();
-                    tokio::time::timeout(
-                        crate::timeout_for(crate::TimeoutKind::UpstreamPoolH1LeaseWait),
-                        self.h1_notify.notified(),
-                    )
-                    .await
-                    .map_err(|_| {
-                        format!(
+                Action::Queue(lease_available) => {
+                    // Competing callers cannot extend the queue timeout.
+                    let deadline = *lease_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now()
+                            + crate::timeout_for(crate::TimeoutKind::UpstreamPoolH1LeaseWait)
+                    });
+                    if tokio::time::Instant::now() >= deadline
+                        || tokio::time::timeout_at(deadline, lease_available).await.is_err()
+                    {
+                        return Err(format!(
                             "timed out waiting for an available upstream h1 connection ({:?})",
                             crate::timeout_for(crate::TimeoutKind::UpstreamPoolH1LeaseWait)
-                        )
-                    })?;
-                    waited_ms += waited_started_at.elapsed().as_millis();
+                        ));
+                    }
                 }
                 Action::Wait(mut rx) => {
-                    let waited_started_at = Instant::now();
                     if rx.changed().await.is_err() {
                         remove_pending_entry_if_current(&self.pending, key, &rx);
                     }
-                    waited_ms += waited_started_at.elapsed().as_millis();
                 }
                 Action::Connect {
                     pending,
@@ -519,16 +554,11 @@ impl UpstreamConnectionPool {
                         armed: pending.is_some(),
                         pending: &self.pending,
                     };
-                    let _h1_connecting_guard = reserved_h1.then(|| H1ConnectingGuard {
-                        key: key.clone(),
-                        connecting: &self.h1_connecting,
-                        notify: &self.h1_notify,
-                    });
-
+                    let _h1_connecting_guard = reserved_h1;
+                    let waited_ms = queued_at.elapsed().as_millis();
                     let connect_result = self
                         .do_connect(
                             key,
-                            dns_override_ip,
                             verify_upstream_tls,
                             tls_verify_hosts.clone(),
                             upstream_proxy.clone(),
@@ -537,24 +567,15 @@ impl UpstreamConnectionPool {
 
                     match connect_result {
                         Ok((pooled, connection_timing)) => {
-                            self.connections
-                                .write()
-                                .await
-                                .entry(key.clone())
-                                .or_default()
-                                .push(Arc::clone(&pooled));
-                            if pending.is_some() {
-                                let _ = tx.send(Some(Arc::clone(&pooled)));
-                            }
-                            self.h1_notify.notify_waiters();
-                            if let Some(connection) = PooledConnection::try_acquire(
-                                Arc::clone(&pooled),
-                                Some(connection_timing),
-                            ) {
-                                return Ok((connection, waited_ms));
-                            }
-                            self.evict_if_same(key, &pooled).await;
-                            return Err("newly connected upstream is unavailable".to_string());
+                            let connection = self
+                                .publish_connection(
+                                    key,
+                                    pooled,
+                                    connection_timing,
+                                    pending.is_some().then_some(tx),
+                                )
+                                .await?;
+                            return Ok((connection, waited_ms));
                         }
                         Err(error) => {
                             if pending.is_some() {
@@ -568,11 +589,46 @@ impl UpstreamConnectionPool {
         }
     }
 
+    async fn publish_connection(
+        &self,
+        key: &UpstreamKey,
+        pooled: Arc<PooledConnection>,
+        timing: ConnectionTiming,
+        pending: Option<watch::Sender<Option<Arc<PooledConnection>>>>,
+    ) -> Result<UpstreamConnection, String> {
+        // Reserve the dialer's lease before exposing the sender to any waiter.
+        // The driver also evicts under this lock, so it cannot finish eviction
+        // between the liveness check and insertion.
+        let mut connections = self.connections.write().await;
+        if self.closed.load(Ordering::Acquire) {
+            pooled.mark_closed();
+            pooled.abort_driver();
+            return Err("upstream connection pool is closed".into());
+        }
+        let route = connections.entry(key.clone()).or_default();
+        let notify = Arc::clone(&route.notify);
+        let first = PooledConnection::try_acquire(Arc::clone(&pooled), Some(timing), &notify);
+        if first.is_some() {
+            route.entries.push(Arc::clone(&pooled));
+        } else {
+            pooled.mark_closed();
+            pooled.abort_driver();
+            if route.is_unused() {
+                connections.remove(key);
+            }
+        }
+        drop(connections);
+        if let Some(tx) = pending {
+            let _ = tx.send(first.as_ref().map(|_| pooled));
+        }
+        notify.notify_waiters();
+        first.ok_or_else(|| "newly connected upstream is unavailable".to_string())
+    }
+
     /// Perform DNS + TCP + TLS + protocol handshake (no pool locking).
     async fn do_connect(
         self: &Arc<Self>,
         key: &UpstreamKey,
-        dns_override_ip: Option<IpAddr>,
         verify_upstream_tls: bool,
         tls_verify_hosts: Arc<[String]>,
         upstream_proxy: Option<Arc<crate::upstream_proxy::UpstreamProxyConfig>>,
@@ -590,11 +646,12 @@ impl UpstreamConnectionPool {
             }
         }
 
-        let mut connector = crate::timing_connector::TimingConnector::new(
-            dns_override_ip,
+        let mut connector = crate::timing_connector::TimingConnector::with_http2(
+            key.dns_override_ip,
             verify_upstream_tls,
             tls_verify_hosts,
             upstream_proxy,
+            self.http2_enabled,
         );
         // IPv6 literals need their brackets in the authority. `key.host` keeps
         // the brackets when it came from a URL authority, but guard against the
@@ -638,7 +695,7 @@ impl UpstreamConnectionPool {
             let (sender, conn) = hyper::client::conn::http1::handshake(timing_stream)
                 .await
                 .map_err(|e| format!("upstream pool h1 handshake failed: {e}"))?;
-            let connection = Arc::new(H1PooledConnection::new(sender, Arc::clone(&self.h1_notify)));
+            let connection = Arc::new(H1PooledConnection::new(sender));
             let pooled = Arc::new(PooledConnection::H1(Arc::clone(&connection)));
             self.spawn_driver(key, Arc::clone(&pooled), conn);
             pooled
@@ -721,6 +778,7 @@ impl UpstreamConnectionPool {
     }
 
     pub(crate) async fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
         if let Some(task) = self
             .eviction_task
             .lock()
@@ -730,21 +788,22 @@ impl UpstreamConnectionPool {
             task.abort();
         }
         let mut connections = self.connections.write().await;
-        for entries in connections.values() {
-            for connection in entries {
+        for route in connections.values() {
+            for connection in &route.entries {
                 connection.mark_closed();
                 connection.abort_driver();
             }
+            route.notify.notify_waiters();
         }
         connections.clear();
-        self.h1_notify.notify_waiters();
     }
 
     /// Evict expired entries using a custom idle threshold (called by timer).
     async fn evict_expired_with_max_idle(&self, max_idle: Duration) {
         let mut connections = self.connections.write().await;
-        connections.retain(|key, entries| {
-            entries.retain(|pooled| {
+        connections.retain(|key, route| {
+            let previous_len = route.entries.len();
+            route.entries.retain(|pooled| {
                 let alive = pooled.is_alive_and_not_idle(max_idle);
                 if !alive {
                     pooled.mark_closed();
@@ -759,7 +818,10 @@ impl UpstreamConnectionPool {
                 }
                 alive
             });
-            if entries.is_empty() {
+            if route.entries.len() != previous_len {
+                route.notify.notify_waiters();
+            }
+            if route.is_unused() {
                 tracing::debug!(event = "upstream_pool_evicted", scheme = %key.scheme, host = %key.host, port = key.port, "upstream_pool_evicted");
                 false
             } else {
@@ -771,10 +833,14 @@ impl UpstreamConnectionPool {
     /// Evict a specific key from the pool (e.g. after a send failure).
     pub(crate) async fn evict_key(&self, key: &UpstreamKey) {
         let mut connections = self.connections.write().await;
-        if let Some(entries) = connections.remove(key) {
-            for connection in entries {
+        if let Some(route) = connections.get_mut(key) {
+            for connection in route.entries.drain(..) {
                 connection.mark_closed();
                 connection.abort_driver();
+            }
+            route.notify.notify_waiters();
+            if route.is_unused() {
+                connections.remove(key);
             }
             tracing::debug!(
                 event = "upstream_pool_evicted",
@@ -784,7 +850,6 @@ impl UpstreamConnectionPool {
                 "upstream_pool_evicted"
             );
         }
-        self.h1_notify.notify_waiters();
     }
 
     pub(crate) async fn evict_h1_connection(
@@ -793,8 +858,8 @@ impl UpstreamConnectionPool {
         expected: &Arc<H1PooledConnection>,
     ) {
         let mut connections = self.connections.write().await;
-        if let Some(entries) = connections.get_mut(key) {
-            entries.retain(|pooled| match pooled.as_ref() {
+        if let Some(route) = connections.get_mut(key) {
+            route.entries.retain(|pooled| match pooled.as_ref() {
                 PooledConnection::H1(connection) if Arc::ptr_eq(connection, expected) => {
                     pooled.mark_closed();
                     pooled.abort_driver();
@@ -802,17 +867,17 @@ impl UpstreamConnectionPool {
                 }
                 _ => true,
             });
-            if entries.is_empty() {
+            route.notify.notify_waiters();
+            if route.is_unused() {
                 connections.remove(key);
             }
         }
-        self.h1_notify.notify_waiters();
     }
 
     async fn evict_if_same(&self, key: &UpstreamKey, expected: &Arc<PooledConnection>) {
         let mut connections = self.connections.write().await;
-        if let Some(entries) = connections.get_mut(key) {
-            entries.retain(|connection| {
+        if let Some(route) = connections.get_mut(key) {
+            route.entries.retain(|connection| {
                 if Arc::ptr_eq(connection, expected) {
                     connection.mark_closed();
                     connection.abort_driver();
@@ -821,11 +886,11 @@ impl UpstreamConnectionPool {
                     true
                 }
             });
-            if entries.is_empty() {
+            route.notify.notify_waiters();
+            if route.is_unused() {
                 connections.remove(key);
             }
         }
-        self.h1_notify.notify_waiters();
     }
 }
 
@@ -874,6 +939,7 @@ mod tests {
             scheme: "https".to_string(),
             host: "api.example.com".to_string(),
             port: 443,
+            dns_override_ip: None,
         };
 
         // Simulate what get_or_connect does when registering a pending entry:
@@ -925,7 +991,330 @@ mod tests {
             scheme: "https".to_string(),
             host: "api.example.com".to_string(),
             port: 443,
+            dns_override_ip: None,
         }
+    }
+
+    async fn loopback_h1_peer() -> (tokio::net::TcpListener, UpstreamKey) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = UpstreamKey {
+            scheme: "http".into(),
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            dns_override_ip: None,
+        };
+        (listener, key)
+    }
+
+    #[tokio::test]
+    async fn h1_dialer_owns_the_first_lease_when_waiters_wake() {
+        use std::task::{Context, Wake, Waker};
+
+        // Probe synchronously at notification, before publication returns.
+        struct Waiter {
+            pool: Arc<UpstreamConnectionPool>,
+            key: UpstreamKey,
+            woke: AtomicBool,
+        }
+        impl Wake for Waiter {
+            fn wake(self: Arc<Self>) {
+                let entries = self.pool.connections.try_read().unwrap();
+                let route = &entries[&self.key];
+                let published = Arc::clone(&route.entries[0]);
+                assert!(PooledConnection::try_acquire(published, None, &route.notify).is_none());
+                self.woke.store(true, Ordering::Release);
+            }
+        }
+
+        let (_peer, key) = loopback_h1_peer().await;
+        let pool = Arc::new(UpstreamConnectionPool::with_http2(false));
+        let waiter = Arc::new(Waiter {
+            pool: Arc::clone(&pool),
+            key: key.clone(),
+            woke: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&waiter));
+        let (pooled, timing) = pool
+            .do_connect(&key, false, Arc::from([]), None)
+            .await
+            .unwrap();
+        let (tx, mut rx) = watch::channel(None);
+        let mut notified = std::pin::pin!(rx.changed());
+        assert!(
+            notified
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        let first = pool
+            .publish_connection(&key, pooled, timing, Some(tx))
+            .await
+            .unwrap();
+
+        assert!(waiter.woke.load(Ordering::Acquire));
+        assert!(matches!(
+            first,
+            UpstreamConnection::H1 { timing: Some(_), .. }
+        ));
+        drop(first);
+        let (next, _) = pool
+            .get_or_connect(&key, false, Arc::from([]), None)
+            .await
+            .unwrap();
+        assert!(matches!(next, UpstreamConnection::H1 { timing: None, .. }));
+        drop(next);
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn h1_sender_is_unlocked_before_lease_waiters_wake() {
+        use std::task::{Context, Wake, Waker};
+
+        struct OnRelease(Arc<H1PooledConnection>, AtomicBool);
+        impl Wake for OnRelease {
+            fn wake(self: Arc<Self>) {
+                self.1.store(self.0.sender.try_lock().is_ok(), Ordering::Release);
+            }
+        }
+
+        let (_peer, key) = loopback_h1_peer().await;
+        let pool = Arc::new(UpstreamConnectionPool::with_http2(false));
+        let (first, _) = pool
+            .get_or_connect(&key, false, Arc::from([]), None)
+            .await
+            .unwrap();
+        let UpstreamConnection::H1 { ref lease, .. } = first else {
+            panic!("expected HTTP/1.1");
+        };
+        let observer = Arc::new(OnRelease(lease.connection(), AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&observer));
+        let notify = Arc::clone(&pool.connections.read().await[&key].notify);
+        let mut notified = std::pin::pin!(notify.notified());
+        assert!(
+            notified
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        drop(first);
+
+        assert!(observer.1.load(Ordering::Acquire));
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_h1_head_wait_closes_the_connection_before_releasing_the_lease() {
+        use std::task::{Context, Wake, Waker};
+
+        struct OnRelease(Arc<H1PooledConnection>, AtomicBool);
+        impl Wake for OnRelease {
+            fn wake(self: Arc<Self>) {
+                self.1.store(self.0.closed.load(Ordering::Acquire), Ordering::Release);
+            }
+        }
+
+        let (_peer, key) = loopback_h1_peer().await;
+        let pool = Arc::new(UpstreamConnectionPool::with_http2(false));
+        let (first, _) = pool
+            .get_or_connect(&key, false, Arc::from([]), None)
+            .await
+            .unwrap();
+        let UpstreamConnection::H1 { ref lease, .. } = first else {
+            panic!("expected HTTP/1.1");
+        };
+        let observer = Arc::new(OnRelease(lease.connection(), AtomicBool::new(false)));
+        drop(first);
+        let notify = Arc::clone(&pool.connections.read().await[&key].notify);
+        let request = crate::tests::build_test_request(&format!("http://{}:{}/", key.host, key.port));
+        let mut pending = Box::pin(crate::upstream::forward_request(
+            &request, &None, "test", Some(pool.clone()), false, Arc::from([]), None,
+            crate::streaming::ResponseMode::Passthrough, None,
+        ));
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        assert!(observer.0.sender.try_lock().is_err());
+        let waker = Waker::from(Arc::clone(&observer));
+        let mut notified = std::pin::pin!(notify.notified());
+        assert!(notified.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+        drop(pending);
+
+        assert!(observer.1.load(Ordering::Acquire));
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn h1_checkout_redials_if_the_previous_sender_is_still_busy_after_release() {
+        use http_body_util::BodyExt;
+
+        let (_peer, key) = loopback_h1_peer().await;
+        let pool = Arc::new(UpstreamConnectionPool::with_http2(false));
+        let (first, _) = pool
+            .get_or_connect(&key, false, Arc::from([]), None)
+            .await
+            .unwrap();
+        let UpstreamConnection::H1 { mut lease, .. } = first else {
+            panic!("expected HTTP/1.1");
+        };
+        let old = lease.connection();
+        let request = http::Request::new(
+            http_body_util::Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed(),
+        );
+        let _pending = lease.sender_mut().send_request(request);
+        assert!(!lease.sender_mut().is_ready());
+        // Simulate a response finishing before the driver can accept a new head.
+        drop(lease);
+
+        let (next, _) = pool
+            .get_or_connect(&key, false, Arc::from([]), None)
+            .await
+            .unwrap();
+        assert!(matches!(next, UpstreamConnection::H1 { timing: Some(_), .. }));
+        assert!(old.closed.load(Ordering::Acquire));
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn h1_lease_waiters_only_wake_for_their_own_route() {
+        use std::task::{Context, Wake, Waker};
+
+        #[derive(Default)]
+        struct Waiter(AtomicBool);
+        impl Wake for Waiter {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let (_peer, key) = loopback_h1_peer().await;
+        let (_other_peer, other_key) = loopback_h1_peer().await;
+        let pool = Arc::new(UpstreamConnectionPool::with_http2(false));
+        let mut busy = Vec::new();
+        for _ in 0..MAX_H1_CONNECTIONS_PER_KEY {
+            busy.push(pool.get_or_connect(&key, false, Arc::from([]), None).await.unwrap());
+        }
+        let other = pool.get_or_connect(&other_key, false, Arc::from([]), None).await.unwrap();
+        let waiter = Arc::new(Waiter::default());
+        let waker = Waker::from(Arc::clone(&waiter));
+        let mut waiting = std::pin::pin!(pool.get_or_connect(&key, false, Arc::from([]), None));
+        assert!(waiting.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+        drop(other);
+        assert!(!waiter.0.load(Ordering::Acquire));
+        drop(busy.pop());
+        assert!(waiter.0.load(Ordering::Acquire));
+        assert!(waiting.await.is_ok());
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn h1_checkout_includes_time_waiting_for_pool_access() {
+        let (_peer, key) = loopback_h1_peer().await;
+        let pool = Arc::new(UpstreamConnectionPool::with_http2(false));
+        drop(pool.get_or_connect(&key, false, Arc::from([]), None).await.unwrap());
+        let lock = pool.connections.write().await;
+        let mut checkout = std::pin::pin!(pool.get_or_connect(&key, false, Arc::from([]), None));
+        assert!(futures_util::poll!(checkout.as_mut()).is_pending());
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(lock);
+
+        let (_, wait_ms) = checkout.await.unwrap();
+        assert!(wait_ms >= 10);
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn retired_pool_rejects_late_dials_and_new_checkouts() {
+        let (_peer, key) = loopback_h1_peer().await;
+        let pool = Arc::new(UpstreamConnectionPool::with_http2(false));
+        let (pooled, timing) = pool.do_connect(&key, false, Arc::from([]), None).await.unwrap();
+        pool.shutdown().await;
+
+        assert!(pool.publish_connection(&key, pooled, timing, None).await.is_err());
+        assert!(pool.get_or_connect(&key, false, Arc::from([]), None).await.is_err());
+        assert!(pool.connections.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_h1_before_publication_wakes_waiters_without_caching_it() {
+        let (_peer, key) = loopback_h1_peer().await;
+        let pool = Arc::new(UpstreamConnectionPool::with_http2(false));
+        let (pooled, timing) = pool
+            .do_connect(&key, false, Arc::from([]), None)
+            .await
+            .unwrap();
+        let h1 = pooled.h1_connection().unwrap();
+        pooled.mark_closed();
+        let (tx, mut rx) = watch::channel(None);
+
+        let result = pool.publish_connection(&key, pooled, timing, Some(tx)).await;
+
+        assert!(result.is_err());
+        assert!(rx.changed().await.is_ok());
+        assert!(rx.borrow().is_none());
+        assert!(!pool.connections.read().await.contains_key(&key));
+        assert!(h1.driver.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn override_changes_partition_cached_and_pending_routes() {
+        let direct = test_key();
+        let first = UpstreamKey {
+            dns_override_ip: Some(IpAddr::from([127, 0, 0, 1])),
+            ..direct.clone()
+        };
+        let second = UpstreamKey {
+            dns_override_ip: Some(IpAddr::from([127, 0, 0, 2])),
+            ..direct.clone()
+        };
+
+        let routes = HashMap::from([(first.clone(), "A"), (second, "B"), (direct, "default")]);
+
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[&first], "A");
+    }
+
+    #[tokio::test]
+    async fn disabling_override_does_not_reuse_a_mapped_h1_connection() {
+        // Use the same loopback destination so the test needs no external
+        // resolver or second loopback alias. A changed route must still dial.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool = Arc::new(UpstreamConnectionPool::new());
+        let mapped = UpstreamKey {
+            scheme: "http".to_string(),
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            dns_override_ip: Some(addr.ip()),
+        };
+        let direct = UpstreamKey {
+            dns_override_ip: None,
+            ..mapped.clone()
+        };
+        let (initial, _) = pool
+            .get_or_connect(&mapped, false, Arc::from([]), None)
+            .await
+            .unwrap();
+        drop(initial);
+
+        let (unmapped, _) = pool
+            .get_or_connect(&direct, false, Arc::from([]), None)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            unmapped,
+            UpstreamConnection::H1 { timing: Some(_), .. }
+        ));
+        pool.shutdown().await;
     }
 
     /// The leak being fixed: a connector whose `get_or_connect` future is
@@ -1024,20 +1413,12 @@ mod tests {
 
     #[test]
     fn cancelled_h1_growth_dial_returns_capacity_reservation() {
-        let pool = UpstreamConnectionPool::new();
-        let key = test_key();
-        {
-            let mut counts = pool.h1_connecting.lock().unwrap();
-            counts.insert(key.clone(), 1);
-        }
-        {
-            let _guard = H1ConnectingGuard {
-                key: key.clone(),
-                connecting: &pool.h1_connecting,
-                notify: &pool.h1_notify,
-            };
-        }
-        assert!(pool.h1_connecting.lock().unwrap().get(&key).is_none());
+        let route = Route::default();
+        let guard = route.reserve_dial();
+        assert_eq!(route.connecting.load(Ordering::Acquire), 1);
+        assert!(!route.is_unused());
+        drop(guard);
+        assert!(route.is_unused());
     }
 
     /// The waiter fallback (stale sender observed via `rx.changed()`) shares
@@ -1100,6 +1481,7 @@ mod tests {
             scheme: "https".to_string(),
             host: "api.example.com".to_string(),
             port: 443,
+            dns_override_ip: None,
         };
 
         // Pool is empty — evict_key should be a no-op.
@@ -1162,6 +1544,7 @@ mod tests {
             scheme: "http".to_string(),
             host: "127.0.0.1".to_string(),
             port: upstream_port,
+            dns_override_ip: None,
         };
         let _delay_guard = delay_dial_for("127.0.0.1", upstream_port, Duration::from_millis(400));
 
@@ -1172,7 +1555,7 @@ mod tests {
                 let pool = Arc::clone(&pool);
                 let key = key.clone();
                 async move {
-                    pool.get_or_connect(&key, None, false, Arc::from(Vec::<String>::new()), None)
+                    pool.get_or_connect(&key, false, Arc::from(Vec::<String>::new()), None)
                         .await
                 }
             }

@@ -276,7 +276,10 @@ flowchart LR
 ### 9.2 会话列表
 
 - 支持实时流式追加
-- 支持排序、搜索、过滤、清空、置顶、标记
+- 支持搜索、过滤、清空。各会话容器可按抓包顺序（默认）、最新优先、耗时最长优先或体积最大优先排列同一主机、同一路径目录下的请求，保留分组与选中项。
+- 单条请求可独立置顶与标记。置顶的请求排在同级请求之前，标记只显示旗帜。两项按会话 ID 在当前容器内生效，随删除、回收、清空或关闭容器而移除，不影响导出、自动回收或 MCP 测试时间线。
+- 连接失败保留失败信息。等待两分钟仍未收到终态的请求继续显示等待提示，保留详情与真实状态码，避免将长流误判为 HTTP 504。
+- 「清除其他会话」只允许保留仍有效的目标。临时请求行不可执行此操作，保留 HAR 导入项时按明确列出的其他会话 ID 删除。
 - 默认以 `domain / host` 为一级分组展示
 - 分组节点支持展开 / 收起，并显示该分组下的请求数量
 - 组内请求项至少展示：方法、路径、状态码、耗时、协议、时间
@@ -301,6 +304,8 @@ flowchart LR
 
 ### 9.4 Compose / Repeat — `已实现`
 
+客户端流和双向 gRPC 调用允许先建立流再发送消息。空白输入省略首条消息，显式 `{}` 会发送一条空消息。
+
 - 从空白构建请求 — `已实现`：Compose 页面提供 Method、URL、Headers、Body 编辑器
 - 从历史会话复制请求 — `已实现`：Sessions Inspector 摘要栏提供 "Repeat" 按钮，点击后预填数据并导航至 Compose 页面
 - 编辑 URL、Method、Headers、Body — `已实现`：Method 下拉选择、URL 输入框、Headers/Query 可编辑键值表、Body 文本编辑器
@@ -309,7 +314,7 @@ flowchart LR
 - 从 `cURL` 导入 — `已实现`（2026-08）：解析 POSIX / Windows 风格命令，识别 method、headers、-d / --data-raw / --data-binary（多 -d 以 & 拼接）、-F（文本值 / @path 文件），bodyType 按 content-type 推断，-F 文件进入 multipart 附件列表
 - 环境变量接入 Compose — `已实现`（2026-08）：Compose 顶栏共享环境选择器（与 Collections 同一活动环境），发送与 cURL 导出时替换 `{{var}}`，编辑器保留模板原文
 - 保存到 Collection — `已实现`（2026-08）：Compose 顶栏 "保存到 Collection" 复用保存对话框，body 以模板原文存储，multipart 附件一并保存
-- gRPC 主动调用 — `已实现`（2026-12-20）：Compose 顶部切换 `HTTP | gRPC`。gRPC 模式复用全局描述符库选择方法与 `.pb` / `.protoset` 或本地根 `.proto` 编译得到的输入输出类型，支持服务器 origin（http h2c / https TLS+h2）、自定义 metadata、标准 Protobuf JSON、一元/服务端流/客户端流/双向流、半关闭、取消与逐条响应/headers/trailers/终态；使用 `grpc-client-event` 增量推送，16 个活动调用、32 条队列、单消息 4 MiB、前端保留最近 1024 事件。调用直连目标、不经过代理规则，不写 Sessions / Collections / HAR / MCP / AI；当前不提供服务端反射、TLS 跳过校验、保存 gRPC 请求到 Collections 或 gRPC-Web 目标
+- gRPC 主动调用 — `已实现`（2026-12-20）：Compose 顶部切换 `HTTP | gRPC`。gRPC 模式复用全局描述符库选择方法与 `.pb` / `.protoset` 或本地根 `.proto` 编译得到的输入输出类型，支持服务器 origin（http h2c / https TLS+h2）、自定义 metadata、标准 Protobuf JSON、一元/服务端流/客户端流/双向流、半关闭、取消与逐条响应/headers/trailers/终态；使用 `grpc-client-event` 增量推送，准备中和活动调用合计 16 个、32 条队列、单消息 4 MiB、前端最多保留 1024 条事件，消息历史预算 16 MiB，优先保留响应头、终态和最新消息。调用直连目标、不经过代理规则，不写 Sessions / Collections / HAR / MCP / AI；当前不提供服务端反射、TLS 跳过校验、保存 gRPC 请求到 Collections 或 gRPC-Web 目标
 
 ### 9.5 Breakpoints — `已实现`
 
@@ -400,6 +405,8 @@ flowchart LR
 - Session 右键可以带入当前请求信息创建 Throttling Rule
 
 ### 9.9 会话导出
+
+- 桌面端按块写入临时文件。最终保存前关闭导出框或选择取消会丢弃本次导出。捕获或导出截断的正文保留机器可读标记，重新导入后禁止 Repeat 发送不完整的请求。
 
 - 当前会话页的[导出对话框](../apps/desktop/src/features/sessions/components/SessionExportDialog.tsx)按选中会话、筛选结果、主机或全部会话导出 HAR。单条请求可通过[会话菜单](../apps/desktop/src/features/sessions/use-session-context-actions.ts)复制为 cURL
 - [HAR 导出](../apps/desktop/src/features/sessions/session-export.helpers.ts)会包含 URL、消息头、参数和正文。Agent 的读取脱敏不能保证导出文件已脱敏

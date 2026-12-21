@@ -121,7 +121,7 @@ async function enterUrlAndStart() {
   return mocks.start.mock.calls[0]?.[0] as {
     callId: string;
     descriptorSetId: string;
-    initialMessageJson: string;
+    initialMessageJson?: string;
     metadata: { name: string; value: string }[];
     methodPath: string;
     url: string;
@@ -135,15 +135,16 @@ beforeEach(() => {
   mocks.start.mockImplementation(async (input: { callId: string; initialMessageJson?: string }) => {
     // The backend emits the initial request event before the start command
     // resolves. Simulate that race to prove the hook buffers it.
-    mocks.eventCallback?.({
-      callId: input.callId,
-      sequence: 1,
-      elapsedMs: 1,
-      kind: "requestMessage",
-      index: 0,
-      sizeBytes: 2,
-      message: { message: "hello" },
-    });
+    if (input.initialMessageJson !== undefined)
+      mocks.eventCallback?.({
+        callId: input.callId,
+        sequence: 1,
+        elapsedMs: 1,
+        kind: "requestMessage",
+        index: 0,
+        sizeBytes: 2,
+        message: { message: "hello" },
+      });
     return {
       callId: input.callId,
       service: "test.EchoService",
@@ -163,6 +164,93 @@ beforeEach(() => {
 });
 
 describe("GrpcComposeWorkspace", () => {
+  it("retries a missed cancellation if start finishes after leaving the workbench", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mocks.start.mockImplementationOnce(async ({ callId }: { callId: string }) => {
+      await gate;
+      return { ...descriptor.methods[0], callId };
+    });
+    mocks.cancel.mockResolvedValueOnce(false);
+    const view = renderWorkspace();
+    const { callId } = await enterUrlAndStart();
+
+    view.unmount();
+    await act(async () => {
+      release();
+    });
+
+    await waitFor(() => expect(mocks.cancel).toHaveBeenCalledTimes(2));
+    expect(mocks.cancel).toHaveBeenLastCalledWith({ callId });
+  });
+
+  it("unlocks the next call when terminal metadata is truncated", async () => {
+    renderWorkspace();
+    const { callId } = await enterUrlAndStart();
+    await screen.findByTestId("grpc-client-message-request-0");
+
+    act(() => {
+      mocks.eventCallback?.({
+        callId,
+        sequence: 2,
+        elapsedMs: 2,
+        kind: "finished",
+        ok: true,
+        statusCode: 0,
+        trailers: [],
+        metadataTruncated: true,
+        durationMs: 2,
+      });
+    });
+
+    expect(await screen.findByText(/Only the first 256 entries/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start call" })).toBeEnabled();
+  });
+
+  it("fills a late response gap without reopening a finished call", async () => {
+    renderWorkspace();
+    const { callId } = await enterUrlAndStart();
+    await screen.findByTestId("grpc-client-message-request-0");
+
+    act(() => {
+      mocks.eventCallback?.({
+        callId,
+        sequence: 3,
+        elapsedMs: 3,
+        kind: "finished",
+        ok: true,
+        statusCode: 0,
+        trailers: [],
+        durationMs: 3,
+      });
+      mocks.eventCallback?.({
+        callId,
+        sequence: 2,
+        elapsedMs: 2,
+        kind: "responseMessage",
+        index: 0,
+        sizeBytes: 2,
+        message: {},
+      });
+    });
+
+    expect(await screen.findByTestId("grpc-client-message-response-0")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start call" })).toBeEnabled();
+  });
+
+  it("opens a client stream without sending an empty request when the editor is blank", async () => {
+    renderWorkspace();
+    fireEvent.change(screen.getByLabelText("Message (Protobuf JSON)"), { target: { value: " " } });
+
+    const input = await enterUrlAndStart();
+
+    expect(input).not.toHaveProperty("initialMessageJson");
+    expect(await screen.findByRole("button", { name: "Send message" })).toBeDisabled();
+    expect(screen.queryByTestId("grpc-client-message-request-0")).not.toBeInTheDocument();
+  });
+
   it("starts a client-streaming call, buffers an early event, sends, half-closes and shows status", async () => {
     renderWorkspace();
     const input = await enterUrlAndStart();
@@ -234,6 +322,45 @@ describe("GrpcComposeWorkspace", () => {
     expect(screen.getByText(/x-echo-header: header-value/)).toBeInTheDocument();
     expect(screen.getByText(/x-echo-trailer: trailer-value/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Cancel call" })).not.toBeInTheDocument();
+  });
+
+  it("formats a retained message only once across later stream updates and editor changes", async () => {
+    const toJSON = vi.fn(() => ({ reply: "first" }));
+    renderWorkspace();
+    const { callId } = await enterUrlAndStart();
+    await screen.findByTestId("grpc-client-message-request-0");
+    act(() => {
+      mocks.eventCallback?.({
+        callId,
+        sequence: 2,
+        elapsedMs: 2,
+        kind: "responseMessage",
+        index: 0,
+        sizeBytes: 5,
+        message: { toJSON },
+      });
+    });
+    expect(await screen.findByTestId("grpc-client-message-response-0")).toHaveTextContent(
+      '"reply": "first"',
+    );
+
+    act(() => {
+      mocks.eventCallback?.({
+        callId,
+        sequence: 3,
+        elapsedMs: 3,
+        kind: "responseMessage",
+        index: 1,
+        sizeBytes: 6,
+        message: { reply: "second" },
+      });
+    });
+    fireEvent.change(screen.getByLabelText("Message (Protobuf JSON)"), { target: { value: " " } });
+
+    expect(await screen.findByTestId("grpc-client-message-response-1")).toHaveTextContent(
+      '"reply": "second"',
+    );
+    expect(toJSON).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the draft after a send failure and reports cancellation", async () => {

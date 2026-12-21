@@ -512,9 +512,13 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(CREATE_TABLES)
         .map_err(|e| DbError::query("create tables", e))?;
 
+    // SQLite matches expression indexes by syntax. Replace the legacy index
+    // only after the corrected fractional-second expression is indexed.
     let request_time = crate::test_timelines::REQUEST_TIME_SQL;
     conn.execute_batch(&format!(
-        "CREATE INDEX IF NOT EXISTS idx_session_summaries_timeline ON session_summaries({request_time}, id)"
+        "CREATE INDEX IF NOT EXISTS idx_session_summaries_timeline_v2
+             ON session_summaries({request_time}, id);
+         DROP INDEX IF EXISTS idx_session_summaries_timeline;"
     )).map_err(|e| DbError::query("index request start times for test timelines", e))?;
 
     // Historical column migrations. All use the strict helper that ignores

@@ -10,6 +10,7 @@ import EditRoundedIcon from "@mui/icons-material/EditRounded";
 import FileDownloadRoundedIcon from "@mui/icons-material/FileDownloadRounded";
 import FolderCopyRoundedIcon from "@mui/icons-material/FolderCopyRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
+import FlagRoundedIcon from "@mui/icons-material/FlagRounded";
 import LinkRoundedIcon from "@mui/icons-material/LinkRounded";
 import PushPinRoundedIcon from "@mui/icons-material/PushPinRounded";
 import ReplayRoundedIcon from "@mui/icons-material/ReplayRounded";
@@ -23,6 +24,7 @@ import { Divider, ListItemIcon, ListItemText, Menu, MenuItem } from "@mui/materi
 import { useTheme } from "@mui/material/styles";
 
 import { useSessionRepeatPendingSessionIds } from "@/features/sessions/use-session-repeat";
+import { isTemporarySessionId } from "../session-cache.helpers";
 import { useI18n } from "@/i18n";
 import {
   buildContextMenuSlotProps,
@@ -36,6 +38,10 @@ type SessionContextMenuProps = {
   anchorPosition: { left: number; top: number } | undefined;
   isHostFocused: boolean;
   isHostIgnored: boolean;
+  isMarked: boolean;
+  isPinned: boolean;
+  onToggleMark: (session: SessionSummary) => void;
+  onTogglePin: (session: SessionSummary) => void;
   session: SessionSummary | null;
   onClose: () => void;
   onClearOthers: (session: SessionSummary) => void;
@@ -65,6 +71,10 @@ export function SessionContextMenu({
   anchorPosition,
   isHostFocused,
   isHostIgnored,
+  isMarked,
+  isPinned,
+  onToggleMark,
+  onTogglePin,
   session,
   onClose,
   onClearOthers,
@@ -98,6 +108,7 @@ export function SessionContextMenu({
   }
 
   const isRepeatPending = repeatPendingSessionIds.has(session.id);
+  const temporary = isTemporarySessionId(session.id);
   const menuItemSx = getContextMenuItemSx(theme);
   const iconSx = getContextMenuIconSx(theme);
   const dividerSx = getContextMenuDividerSx(theme);
@@ -112,6 +123,8 @@ export function SessionContextMenu({
     }
     onClose();
   };
+  const stableRowAction = (action: (session: SessionSummary) => void) =>
+    temporary ? { disabled: true } : { onClick: handleClick(action) };
 
   return (
     <Menu
@@ -208,7 +221,23 @@ export function SessionContextMenu({
         <ListItemText {...contextMenuItemTextProps}>{t("contextMenu.exportSession")}</ListItemText>
       </MenuItem>
 
-      <MenuItem onClick={handleClick(onClearOthers)} sx={menuItemSx}>
+      <MenuItem {...stableRowAction(onTogglePin)} sx={menuItemSx}>
+        <ListItemIcon sx={iconSx}>
+          <PushPinRoundedIcon fontSize="small" />
+        </ListItemIcon>
+        <ListItemText {...contextMenuItemTextProps}>
+          {t(isPinned ? "contextMenu.unpinSession" : "contextMenu.pinSession")}
+        </ListItemText>
+      </MenuItem>
+      <MenuItem {...stableRowAction(onToggleMark)} sx={menuItemSx}>
+        <ListItemIcon sx={iconSx}>
+          <FlagRoundedIcon fontSize="small" />
+        </ListItemIcon>
+        <ListItemText {...contextMenuItemTextProps}>
+          {t(isMarked ? "contextMenu.unmarkSession" : "contextMenu.markSession")}
+        </ListItemText>
+      </MenuItem>
+      <MenuItem {...stableRowAction(onClearOthers)} sx={menuItemSx}>
         <ListItemIcon sx={iconSx}>
           <DeleteSweepRoundedIcon fontSize="small" />
         </ListItemIcon>

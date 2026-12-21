@@ -32,6 +32,7 @@ vi.mock("@/services/events", () => ({
   onSessionCompleted: vi.fn(async () => () => {}),
   onSessionUpsert: vi.fn(async () => () => {}),
   onSessionsCleared: vi.fn(async () => () => {}),
+  onSessionsClearCommitted: vi.fn(async () => () => {}),
   onSessionsRemoved: vi.fn(async () => () => {}),
   onSessionsRestored: vi.fn(async () => () => {}),
 }));

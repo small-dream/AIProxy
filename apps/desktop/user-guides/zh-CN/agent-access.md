@@ -19,6 +19,8 @@ aiproxy-capture --data-dir DIR run --port 0
 3. HTTPS 默认透传。只对授权测试主机解密时，先停止抓包，运行 `aiproxy-capture --data-dir DIR ca init`，只让测试客户端信任 `certPath` 指向的公开证书。再用 `run --port 0 --intercept-host api.example.test` 启动，多个主机重复传参。不接受通配符，内置排除优先。上游证书必须有效；不自动安装证书，勿共享 CA 私钥。
 4. Ctrl+C 或 Unix SIGTERM 停止，等待写入结束。历史会话保留，重复 `init` 不清空。心跳超过 120 秒后为 `unknown`，不要将历史数据当作实时抓包。
 
+**并行抓包与大响应**　桌面端与 CLI 可使用不同端口和数据目录同时抓包。超过 20 MiB 的缓冲响应会暂存到系统临时目录下的 `aiproxy-response-spool`。每个进程使用独立子目录，按写入量累计，活跃文件合计上限为 1 GiB。启动时只清理能确认所属进程已退出的实例，保留其他进程正在使用的文件和旧版无锁文件。超出配额或无法重新读取完整临时文件时，客户端收到 HTTP 502。可减少并发大文件下载后重试。
+
 Agent 接入默认关闭。启用后只读会话元数据、脱敏正文和 WebSocket 消息，不能读取原文、启停代理、重放或改规则。运行 `aiproxy-capture --data-dir DIR agent-access disable` 可在抓包期间撤销，下一次调用生效。**本地文件可能含原始凭据，模型服务商会收到所查询的内容。** 限制目录访问，测试结束后妥善清理，不要上传抓包目录或私钥。以下桌面入口、自动启动与审批说明不适用于此模式。
 
 首版 headless 模式**不开放 Protobuf / gRPC 字段解码**：`list_protobuf_descriptors` 与 `decode_session_protobuf` 不在无界面工具清单中；`get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 在 headless 下带 `decode: "protobuf"` 时，会在读取正文、申请临时授权或解析会话之前直接返回 `FEATURE_NOT_AVAILABLE`；不传 `decode` 行为不变。详见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md)。
@@ -128,6 +130,8 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 - 调整 **单页最大会话数** 与 **消息体分块上限**，限制单次返回的数据量。
 
 ### 连续查询和等待新会话
+
+`search_sessions` 与 `get_insights` 的时间范围包含起止时刻。时区不同但表示同一时刻的写法等效。例如同一天的上限为 `10:00:00Z` 时，会包含 `11:00:00+01:00`，并排除 `10:00:00.500Z`。使用 `since=5s` 等相对时间范围时，起点保留查询时刻的秒以下精度。 `startedAfter` 和 `startedBefore` 需要完整的 RFC 3339 时间，例如 `2026-12-21T11:00:00.12+01:00`。无法解析的时间会返回参数错误。
 
 使用 `search_sessions` 查看历史结果后，可把 `meta.watermark` 传给 `wait_for_sessions` 的 `afterWatermark`，沿用相同的筛选条件。等待按会话完成顺序返回结果，把返回的水位传给下一轮即可继续。可用 `minCount` 设置希望等到的数量，用 `limit` 控制单次最多返回多少条。超时可能带部分结果，空结果保留起始水位。
 

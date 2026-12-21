@@ -30,6 +30,24 @@ describe("session completion store", () => {
     expect(getSessionCompletionSequence("session-3")).toBeUndefined();
   });
 
+  it("publishes one revision per batch and releases evicted and cleared keys", () => {
+    const store = useSessionCompletionStore.getState();
+    const records = Array.from({ length: 20_000 }, (_, sequence) => ({
+      sessionId: `s-${sequence}`,
+      sequence,
+    }));
+
+    store.hydrateSessionCompletions(records);
+    expect(useSessionCompletionStore.getState().revision).toBe(store.revision + 1);
+    store.removeSessionCompletions(records.slice(0, 5_000).map(({ sessionId }) => sessionId));
+    expect(useSessionCompletionStore.getState().size).toBe(15_000);
+    expect(getSessionCompletionSequence("s-0")).toBeUndefined();
+    expect(getSessionCompletionSequence("s-19999")).toBe(19_999);
+
+    store.resetSessionCompletions();
+    expect(useSessionCompletionStore.getState().size).toBe(0);
+  });
+
   it("keeps only the maximum sequence per session for realtime and replayed records", () => {
     act(() => {
       useSessionCompletionStore

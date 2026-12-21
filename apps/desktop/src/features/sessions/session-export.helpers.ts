@@ -8,6 +8,8 @@ import { mergeSessionDetailContent } from "@aiproxy/shared-types";
 
 import { generateCurlCommand } from "@/features/compose/curl-export";
 import { downloadTextFile } from "@/lib/download";
+import { openHarExport } from "@/services/commands/files";
+import { isTauriRuntime } from "@/services/commands/runtime";
 import {
   getSessionDetail,
   getSessionDetailContent,
@@ -36,10 +38,8 @@ import { isProtobufSession } from "@aiproxy/shared-types";
  *   cap) and records a HAR `comment` whenever a body was cut or captured
  *   truncated, instead of silently emitting a partial body.
  *
- * A future append-capable Tauri writer can consume `streamHarArchive` chunks
- * directly (see the task report for the proposed command contract). Until then
- * `exportHarSessions` accumulates the serialized chunks once, because the
- * desktop `save_text_file` IPC accepts a single string.
+ * Desktop exports write bounded IPC chunks. The browser preview and test
+ * save callback still accept a single document.
  */
 export const EXPORT_BATCH_SIZE = 5;
 
@@ -118,7 +118,8 @@ export interface BuildHarArchiveOptions {
 }
 
 export type HarProtobufPartResult =
-  { result: ProtobufDecodeResult } | { error: { code: string; message: string } };
+  | { result: ProtobufDecodeResult }
+  | { error: { code: string; message: string } };
 
 export interface HarProtobufEntryResults {
   request?: HarProtobufPartResult | undefined;
@@ -315,6 +316,7 @@ export type HarBodyPayload = {
   encoding?: "base64";
   text: string;
   comment?: string;
+  _aiproxyTruncated?: true;
 };
 
 /**
@@ -342,7 +344,17 @@ export function harBodyPayload(
   const maxBytes = Math.max(0, Math.floor(options.maxBytes ?? HAR_EXPORT_BODY_BUDGET_BYTES));
   const captureTruncated = body.truncated === true;
 
-  if (body.inlineText !== undefined) {
+  // The row can disappear between the metadata and deferred content reads.
+  // Never turn a missing payload into an apparently complete empty request.
+  if ((body.sizeBytes > 0 || captureTruncated) && !body.inlineText && !body.base64Text) {
+    return {
+      text: "",
+      _aiproxyTruncated: true,
+      comment: "Body content was unavailable during HAR export.",
+    };
+  }
+
+  if (body.inlineText !== undefined && (body.inlineText || !body.base64Text)) {
     const clipped = truncateTextToUtf8Budget(body.inlineText, maxBytes);
     return attachHarTruncationComment(
       { text: clipped.text },
@@ -361,9 +373,7 @@ export function harBodyPayload(
     );
   }
 
-  return captureTruncated
-    ? { text: "", comment: buildCaptureTruncatedComment(maxBytes) }
-    : { text: "" };
+  return { text: "" };
 }
 
 function attachHarTruncationComment(
@@ -375,11 +385,12 @@ function attachHarTruncationComment(
   if (clippedByBudget) {
     return {
       ...payload,
+      _aiproxyTruncated: true,
       comment: `Body was truncated to the ${formatBudgetLabel(maxBytes)} HAR export budget; only a prefix is exported.`,
     };
   }
   if (captureTruncated) {
-    return { ...payload, comment: buildCaptureTruncatedComment(maxBytes) };
+    return { ...payload, _aiproxyTruncated: true, comment: buildCaptureTruncatedComment(maxBytes) };
   }
   return payload;
 }
@@ -480,14 +491,13 @@ function truncateBase64ToByteBudget(
 
   const fullGroups = Math.floor(safeMaxBytes / 3);
   const remainderBytes = safeMaxBytes % 3;
-  const dataChars = fullGroups * 4 + (remainderBytes === 0 ? 0 : remainderBytes + 1);
-  let clipped = compact.slice(0, dataChars);
-  if (remainderBytes === 1) {
-    clipped += "==";
-  } else if (remainderBytes === 2) {
-    clipped += "=";
+  const end = fullGroups * 4;
+  let clipped = compact.slice(0, end);
+  if (remainderBytes !== 0) {
+    // Re-encode only the last group so omitted bytes cannot leak into pad bits.
+    const tail = atob(compact.slice(end, end + 4));
+    clipped += btoa(tail.slice(0, remainderBytes));
   }
-
   return { text: clipped, truncated: true };
 }
 
@@ -771,6 +781,7 @@ const HAR_ARCHIVE_SUFFIX = "]}}";
 
 export interface ExportHarSessionsOptions {
   fileName: string;
+  onSaving?: () => void;
   batchSize?: number | undefined;
   signal?: AbortSignal | undefined;
   initialDetails?: readonly SessionDetail[] | undefined;
@@ -812,38 +823,41 @@ export async function exportHarSessions(
     return null;
   }
 
+  throwIfAborted(options.signal);
+  const writer =
+    !options.saveFile && isTauriRuntime() ? await openHarExport(options.fileName) : null;
   const chunks: string[] = [];
-  const summary = await streamHarArchive(sessions, {
-    ...(options.batchSize !== undefined ? { batchSize: options.batchSize } : {}),
-    ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    ...(options.initialDetails !== undefined ? { initialDetails: options.initialDetails } : {}),
-    ...(options.loadDetail !== undefined ? { loadDetail: options.loadDetail } : {}),
-    ...(options.bodyBytesBudget !== undefined ? { bodyBytesBudget: options.bodyBytesBudget } : {}),
-    ...(options.includeProtobufDecoded !== undefined
-      ? { includeProtobufDecoded: options.includeProtobufDecoded }
-      : {}),
-    ...(options.decodeProtobuf !== undefined ? { decodeProtobuf: options.decodeProtobuf } : {}),
-    ...(options.protobufBatchBudgetBytes !== undefined
-      ? { protobufBatchBudgetBytes: options.protobufBatchBudgetBytes }
-      : {}),
-    onChunk: (chunk) => {
-      chunks.push(chunk);
-    },
-    ...(options.onProgress !== undefined ? { onBatch: options.onProgress } : {}),
-  });
-
-  const content = chunks.join("");
-  // Release the chunk parts before handing the full string to the IPC layer.
-  chunks.length = 0;
-
-  const saveFile = options.saveFile ?? defaultSaveHarFile;
-  await saveFile({ fileName: options.fileName, content });
-
-  return {
-    fileName: options.fileName,
-    sessionCount: summary.sessionCount,
-    contentLength: content.length,
-  };
+  let contentLength = 0;
+  const abort = () => void writer?.cancel();
+  options.signal?.addEventListener("abort", abort, { once: true });
+  try {
+    throwIfAborted(options.signal);
+    const summary = await streamHarArchive(sessions, {
+      ...options,
+      onChunk: async (chunk) => {
+        throwIfAborted(options.signal);
+        contentLength += chunk.length;
+        if (writer) await writer.append(chunk, options.signal);
+        else chunks.push(chunk);
+      },
+      ...(options.onProgress ? { onBatch: options.onProgress } : {}),
+    });
+    throwIfAborted(options.signal);
+    if (writer) {
+      await writer.finish(options.signal, options.onSaving);
+    } else {
+      const saveFile = options.saveFile ?? defaultSaveHarFile;
+      const content = chunks.join("");
+      chunks.length = 0;
+      throwIfAborted(options.signal);
+      options.onSaving?.();
+      await saveFile({ fileName: options.fileName, content });
+    }
+    return { fileName: options.fileName, sessionCount: summary.sessionCount, contentLength };
+  } finally {
+    options.signal?.removeEventListener("abort", abort);
+    await writer?.cancel();
+  }
 }
 
 async function mapWithConcurrency<T>(

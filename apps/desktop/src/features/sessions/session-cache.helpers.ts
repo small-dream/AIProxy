@@ -6,10 +6,63 @@ import type {
   SessionSummary,
   TimingBreakdown,
 } from "@aiproxy/shared-types";
+import type { QueryClient } from "@tanstack/react-query";
 
 import { inferProtocolMetadata } from "./session-protocol.helpers";
 
-export const PENDING_SESSION_TIMEOUT_MS = 120_000;
+export const LONG_PENDING_SESSION_MS = 120_000;
+
+// A native clear can originate in the renderer or in Agent control. The
+// command result is a fallback for a missed commit event, not a second clear.
+type SessionClearBuffers = {
+  collect: (ids: Set<string>, tunnelIds: Set<string>) => void;
+  discard: (ids: ReadonlySet<string>, tunnelIds: ReadonlySet<string>) => void;
+};
+
+type SessionClearState = {
+  revision: number;
+  commit?: () => void;
+  buffers?: SessionClearBuffers;
+};
+
+const sessionClears = new WeakMap<QueryClient, SessionClearState>();
+
+export function registerSessionClearBuffers(client: QueryClient, buffers: SessionClearBuffers) {
+  const state = sessionClears.get(client) ?? { revision: 0 };
+  sessionClears.set(client, { ...state, buffers });
+  return () => {
+    const current = sessionClears.get(client);
+    if (current?.buffers === buffers) delete current.buffers;
+  };
+}
+
+export function sessionClearBuffers(client: QueryClient) {
+  return sessionClears.get(client)?.buffers;
+}
+
+export function sessionClearRevision(client: QueryClient): number {
+  return sessionClears.get(client)?.revision ?? 0;
+}
+
+export function trackSessionClear(client: QueryClient, commit: () => void): void {
+  sessionClears.set(client, {
+    ...sessionClears.get(client),
+    revision: sessionClearRevision(client) + 1,
+    commit,
+  });
+}
+
+export function settleSessionClear(client: QueryClient, committed: boolean): void {
+  const clear = sessionClears.get(client);
+  if (!clear?.commit) return;
+  const commit = clear.commit;
+  delete clear.commit;
+  if (committed) commit();
+}
+
+export function isTemporarySessionId(id: string): boolean {
+  return id.startsWith("pending-");
+}
 
 // Re-export the shared destructive-cache helpers so existing session callers
 // keep their imports while the implementation stays free of feature deps.
@@ -96,45 +149,14 @@ export function replaceSessionSummary(
   return sessions.map((session, index) => (index === existingIndex ? nextSession : session));
 }
 
-export function markTimedOutPendingSession(
-  session: SessionSummary,
-  nowMs = Date.now(),
-  timeoutMs = PENDING_SESSION_TIMEOUT_MS,
-): SessionSummary {
-  if (!isPendingSessionTimedOut(session, nowMs, timeoutMs)) {
-    return session;
-  }
-
-  const startedAtMs = Date.parse(session.startedAt);
-  const durationMs = Number.isFinite(startedAtMs)
-    ? Math.max(timeoutMs, nowMs - startedAtMs)
-    : timeoutMs;
-
-  return {
-    ...session,
-    durationMs,
-    finishedAt: new Date(
-      Number.isFinite(startedAtMs) ? startedAtMs + durationMs : nowMs,
-    ).toISOString(),
-    statusCode: 504,
-  };
+export function isPendingSession(session: SessionSummary): boolean {
+  return session.statusCode <= 0 && !session.failure;
 }
 
-export function isPendingSessionTimedOut(
-  session: SessionSummary,
-  nowMs = Date.now(),
-  timeoutMs = PENDING_SESSION_TIMEOUT_MS,
-): boolean {
-  if (session.statusCode > 0) {
-    return false;
-  }
-
-  const startedAtMs = Date.parse(session.startedAt);
-  if (!Number.isFinite(startedAtMs)) {
-    return false;
-  }
-
-  return nowMs - startedAtMs >= timeoutMs;
+export function pendingSessionHintAt(session: SessionSummary): number | undefined {
+  if (!isPendingSession(session)) return undefined;
+  const started = Date.parse(session.startedAt);
+  return Number.isFinite(started) ? started + LONG_PENDING_SESSION_MS : undefined;
 }
 
 export function buildPendingComposedSessionDetail(

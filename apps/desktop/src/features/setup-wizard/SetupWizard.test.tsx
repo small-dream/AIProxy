@@ -10,6 +10,8 @@ import { SetupWizard } from "./SetupWizard";
 const TRUST_ERROR = "powershell trust check: exit code Some(5): access denied";
 
 const state = vi.hoisted(() => ({
+  startProxy: vi.fn(),
+  stopProxy: vi.fn(),
   refetchCertStatus: vi.fn(),
   certStatus: {
     certPath: "/tmp/aiproxy-root-ca.pem",
@@ -49,15 +51,17 @@ vi.mock("@/features/certificate-center/use-certificate-status", () => ({
   useLaunchCertificateInstaller: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
-vi.mock("@/features/proxy-status/use-proxy-start-defaults", () => ({
-  useProxyStartDefaults: () => ({ enableSsl: true, port: 8888, workspaceId: "default" }),
+vi.mock("@/features/workspace-manager/use-workspaces", () => ({
+  useWorkspaces: () => ({
+    data: [{ id: "default", proxyPort: 9999, sslEnabled: true, http2Enabled: false }],
+  }),
 }));
 
 vi.mock("@/features/proxy-status/use-proxy-status", () => ({
   useEnableSystemProxy: () => ({ mutate: vi.fn(), isPending: false }),
   useProxyStatus: () => ({ data: state.proxyStatus }),
-  useStartProxy: () => ({ mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false }),
-  useStopProxy: () => ({ mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false }),
+  useStartProxy: () => ({ mutate: vi.fn(), mutateAsync: state.startProxy, isPending: false }),
+  useStopProxy: () => ({ mutate: vi.fn(), mutateAsync: state.stopProxy, isPending: false }),
 }));
 
 vi.mock("@/features/sessions/use-sessions", () => ({
@@ -70,6 +74,38 @@ describe("SetupWizard tri-state trust (O-2)", () => {
   beforeEach(() => {
     useAppPreferencesStore.getState().setLanguagePreference("zh-CN");
     state.refetchCertStatus.mockReset();
+    state.certStatus.trusted = false;
+    state.certStatus.trustCheckFailed = true;
+    state.proxyStatus.sslEnabled = true;
+    state.startProxy.mockReset();
+    state.stopProxy.mockReset();
+  });
+
+  it("enables SSL on the live port without stopping the working listener first", async () => {
+    state.certStatus.trusted = true;
+    state.certStatus.trustCheckFailed = false;
+    state.proxyStatus.sslEnabled = false;
+    render(
+      <MemoryRouter>
+        <I18nProvider>
+          <SetupWizard />
+        </I18nProvider>
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    fireEvent.click(screen.getByRole("button", { name: "我已安装,去验证信任" }));
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "以 SSL 重启代理" }));
+    });
+    expect(state.startProxy).toHaveBeenCalledWith({
+      enableSsl: true,
+      enableHttp2: false,
+      port: 8888,
+      workspaceId: "default",
+    });
+    expect(state.stopProxy).not.toHaveBeenCalled();
   });
 
   it("shows unknown trust in the install and verify steps and only rechecks on explicit retry", async () => {

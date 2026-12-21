@@ -1,13 +1,21 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import type { SessionSummary } from "@aiproxy/shared-types";
+import type { EncryptedTunnelSummary, SessionSummary } from "@aiproxy/shared-types";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { SESSIONS_QUERY_KEY } from "@/features/sessions/session-cache.helpers";
+import {
+  SESSIONS_QUERY_KEY,
+  settleSessionClear,
+  trackSessionClear,
+} from "@/features/sessions/session-cache.helpers";
+import { useSessionContainerStore } from "@/features/sessions/session-container.store";
+import { ENCRYPTED_TUNNELS_QUERY_KEY } from "@/features/sessions/use-encrypted-tunnels";
 import { useSessions } from "@/features/sessions/use-sessions";
+import { WORKSPACES_KEY } from "@/features/workspace-manager/use-workspaces";
 
-import { useClearSessions } from "./use-proxy-status";
+import { useClearSessions, useStartProxy, useStopProxy } from "./use-proxy-status";
+import { useProxyStartDefaults } from "./use-proxy-start-defaults";
 
 const commandMocks = vi.hoisted(() => ({
   clearSessions: vi.fn(),
@@ -62,10 +70,143 @@ function createClient() {
   });
 }
 
+describe("system proxy preference cache", () => {
+  it.each([true, false])("uses the bound port only while running (%s)", async (running) => {
+    const client = createClient();
+    commandMocks.getBootstrapStatus.mockResolvedValueOnce({
+      running,
+      port: 8888,
+      activeWorkspaceId: "mobile",
+    });
+    client.setQueryData(WORKSPACES_KEY, [
+      { id: "mobile", proxyPort: 9999, sslEnabled: false, http2Enabled: false },
+    ]);
+    const { result } = renderHook(() => useProxyStartDefaults(), {
+      wrapper: createWrapper(client),
+    });
+    await waitFor(() =>
+      expect(result.current).toEqual({
+        workspaceId: "mobile",
+        port: running ? 8888 : 9999,
+        enableSsl: false,
+        enableHttp2: false,
+      }),
+    );
+  });
+
+  it("refreshes workspaces after a failed restart may have restored the OS settings", async () => {
+    const client = createClient();
+    client.setQueryData(WORKSPACES_KEY, [{ id: "default", systemProxyEnabled: true }]);
+    commandMocks.startProxy.mockRejectedValueOnce(new Error("listener failed"));
+    const { result } = renderHook(() => useStartProxy(), { wrapper: createWrapper(client) });
+
+    await act(async () => {
+      await expect(result.current.mutateAsync({ workspaceId: "default" })).rejects.toThrow(
+        "listener failed",
+      );
+    });
+
+    expect(client.getQueryState(WORKSPACES_KEY)?.isInvalidated).toBe(true);
+  });
+
+  it("refreshes workspaces when stopping the proxy also disables the system proxy", async () => {
+    const client = createClient();
+    client.setQueryData(WORKSPACES_KEY, [{ id: "default", systemProxyEnabled: true }]);
+    commandMocks.stopProxy.mockResolvedValueOnce({ running: false, systemProxyEnabled: false });
+    const { result } = renderHook(() => useStopProxy(), { wrapper: createWrapper(client) });
+
+    await act(async () => {
+      await result.current.mutateAsync("default");
+    });
+
+    expect(client.getQueryState(WORKSPACES_KEY)?.isInvalidated).toBe(true);
+  });
+});
+
 describe("useClearSessions derived cache invalidation", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useSessionContainerStore.getState().clearSessions();
     commandMocks.clearSessions.mockResolvedValue(undefined);
+  });
+
+  it.each([true, false])(
+    "keeps post-clear data when the commit event was delivered: %s",
+    async (delivered) => {
+      const queryClient = createClient();
+      const committed = vi.fn();
+      const fresh = buildSummary("new");
+      commandMocks.clearSessions.mockImplementationOnce(async () => {
+        trackSessionClear(queryClient, committed);
+        if (delivered) settleSessionClear(queryClient, true);
+        queryClient.setQueryData(SESSIONS_QUERY_KEY, [fresh]);
+        useSessionContainerStore.getState().upsertSummary(fresh);
+      });
+      const { result } = renderHook(() => useClearSessions(), {
+        wrapper: createWrapper(queryClient),
+      });
+
+      await act(async () => {
+        await result.current.mutateAsync(undefined);
+      });
+
+      expect(committed).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(SESSIONS_QUERY_KEY)).toEqual([fresh]);
+      expect(useSessionContainerStore.getState().activeSessionIds).toEqual([fresh.id]);
+    },
+  );
+
+  it("keeps rows added during the command when no native events are available", async () => {
+    const queryClient = createClient();
+    const old = buildSummary("old");
+    const fresh = buildSummary("new");
+    useSessionContainerStore.getState().seedSessions([old]);
+    queryClient.setQueryData(SESSIONS_QUERY_KEY, [old]);
+    commandMocks.clearSessions.mockImplementationOnce(async () => {
+      queryClient.setQueryData(SESSIONS_QUERY_KEY, [old, fresh]);
+      useSessionContainerStore.getState().upsertSummary(fresh);
+    });
+    const { result } = renderHook(() => useClearSessions(), {
+      wrapper: createWrapper(queryClient),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync(undefined);
+    });
+
+    expect(queryClient.getQueryData(SESSIONS_QUERY_KEY)).toEqual([fresh]);
+    expect(useSessionContainerStore.getState().activeSessionIds).toEqual([fresh.id]);
+  });
+
+  it("does not drop new encrypted tunnels if clear events were missed", async () => {
+    const client = createClient();
+    const store = useSessionContainerStore.getState();
+    const old: EncryptedTunnelSummary = {
+      id: "old-tunnel",
+      workspaceId: "default",
+      host: "example.com",
+      port: 443,
+      reason: "includeMiss",
+      status: "active",
+      receivedBytes: 0,
+      sentBytes: 0,
+      startedAt: "2026-12-14T05:59:38Z",
+      lastActivityAt: "2026-12-14T05:59:38Z",
+    };
+    const fresh = { ...old, id: "new-tunnel", startedAt: "2026-12-14T06:00:01Z" };
+    store.upsertEncryptedTunnel(old);
+    commandMocks.clearSessions.mockImplementationOnce(async () => {
+      store.upsertEncryptedTunnel(fresh);
+      client.setQueryData(ENCRYPTED_TUNNELS_QUERY_KEY, [old, fresh]);
+    });
+    const { result } = renderHook(() => useClearSessions(), { wrapper: createWrapper(client) });
+
+    await act(async () => {
+      await result.current.mutateAsync(undefined);
+    });
+
+    expect(client.getQueryData(ENCRYPTED_TUNNELS_QUERY_KEY)).toEqual([fresh]);
+    expect(useSessionContainerStore.getState().activeEncryptedTunnels).toEqual([fresh]);
   });
 
   it("cancels a delayed list_sessions response and clears sessions/insights caches", async () => {

@@ -43,11 +43,11 @@ pub struct ConnectionTiming {
 /// clones the OS native root store + assembles a `ClientConfig`, which is
 /// wasted work on plain-HTTP requests or when verification is off. This
 /// matters because the h1 path constructs a new `TimingConnector` per
-/// request. The dangerous connector is cheap (OnceLock-cached config) and
-/// built eagerly.
+/// request. The dangerous connector is built eagerly.
 #[derive(Clone)]
 pub struct TimingConnector {
     dns_override_ip: Option<IpAddr>,
+    http2_enabled: bool,
     /// NoOp-verifier connector (accepts any upstream cert) — the historical
     /// debug-proxy default. Cheap; built eagerly.
     dangerous_tls_connector: Arc<TlsConnector>,
@@ -62,6 +62,14 @@ pub struct TimingConnector {
     upstream_proxy: Option<Arc<UpstreamProxyConfig>>,
 }
 
+fn upstream_alpn(http2_enabled: bool) -> Vec<Vec<u8>> {
+    if http2_enabled {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    }
+}
+
 impl TimingConnector {
     pub fn new(
         dns_override_ip: Option<IpAddr>,
@@ -69,17 +77,32 @@ impl TimingConnector {
         tls_verify_hosts: Arc<[String]>,
         upstream_proxy: Option<Arc<UpstreamProxyConfig>>,
     ) -> Self {
-        let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        // Dangerous connector is OnceLock-cached in tls-manager and cheap to
-        // build, so construct it eagerly — it's needed for the common case
-        // (verify off / non-allowlisted host).
+        Self::with_http2(
+            dns_override_ip,
+            verify_upstream_tls,
+            tls_verify_hosts,
+            upstream_proxy,
+            true,
+        )
+    }
+
+    pub(crate) fn with_http2(
+        dns_override_ip: Option<IpAddr>,
+        verify_upstream_tls: bool,
+        tls_verify_hosts: Arc<[String]>,
+        upstream_proxy: Option<Arc<UpstreamProxyConfig>>,
+        http2_enabled: bool,
+    ) -> Self {
+        // Construct the common (verify off / non-allowlisted host) connector
+        // eagerly with the same protocol policy as the verifying one.
         let dangerous_tls_connector =
             aiproxy_tls_manager::client::build_tls_connector_with_alpn_and_verify(
-                alpn.clone(),
+                upstream_alpn(http2_enabled),
                 false,
             );
         Self {
             dns_override_ip,
+            http2_enabled,
             dangerous_tls_connector: Arc::new(dangerous_tls_connector),
             verifying_tls_connector: Arc::new(std::sync::OnceLock::new()),
             verify_upstream_tls,
@@ -134,6 +157,7 @@ impl Service<Uri> for TimingConnector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let dns_override_ip = self.dns_override_ip;
+        let http2_enabled = self.http2_enabled;
         // H3: compute the effective verify decision for THIS host. The verifying
         // connector is resolved lazily inside the HTTPS branch below, so a
         // plain-HTTP request or a verify=false/allowlist-miss HTTPS request
@@ -211,7 +235,7 @@ impl Service<Uri> for TimingConnector {
                     verifying_tls_connector
                         .get_or_init(|| {
                             aiproxy_tls_manager::client::build_tls_connector_with_alpn_and_verify(
-                                vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                                upstream_alpn(http2_enabled),
                                 true,
                             )
                         })
@@ -260,11 +284,13 @@ pub fn create_timing_connector(
     tls_verify_hosts: Arc<[String]>,
     upstream_proxy: Option<Arc<UpstreamProxyConfig>>,
 ) -> TimingConnector {
-    TimingConnector::new(
+    // The non-pooled path always runs hyper's HTTP/1 handshake.
+    TimingConnector::with_http2(
         dns_override_ip,
         verify_upstream_tls,
         tls_verify_hosts,
         upstream_proxy,
+        false,
     )
 }
 
@@ -428,7 +454,9 @@ mod tests {
     async fn spawn_self_signed_tls_upstream() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server_config = self_signed_server_config();
+        let mut server_config = self_signed_server_config();
+        Arc::get_mut(&mut server_config).unwrap().alpn_protocols =
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
         tokio::spawn(async move {
             // Accept a single connection; we only care about the handshake
@@ -442,6 +470,48 @@ mod tests {
 
     fn empty_allowlist() -> Arc<[String]> {
         Arc::from(Vec::<String>::new())
+    }
+
+    #[tokio::test]
+    async fn upstream_alpn_honors_http2_toggle_on_dual_protocol_server() {
+        for (enabled, expected) in [(false, "http/1.1"), (true, "h2")] {
+            let port = spawn_self_signed_tls_upstream().await;
+            let mut connector =
+                TimingConnector::with_http2(None, false, empty_allowlist(), None, enabled);
+            let uri: Uri = format!("https://127.0.0.1:{port}/").parse().unwrap();
+
+            let (_, timing) = Service::call(&mut connector, uri).await.unwrap();
+
+            assert_eq!(timing.alpn_protocol.as_deref(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn allowlisted_tls_verification_also_omits_disabled_http2() {
+        let port = spawn_self_signed_tls_upstream().await;
+        let hosts: Arc<[String]> = Arc::from(vec!["127.0.0.1".to_string()]);
+        let mut connector = TimingConnector::with_http2(None, false, hosts, None, false);
+        let uri: Uri = format!("https://127.0.0.1:{port}/").parse().unwrap();
+
+        let result = Service::call(&mut connector, uri).await;
+
+        assert!(
+            result.is_err(),
+            "self-signed certificate must still fail verification"
+        );
+        let verifying = connector.verifying_tls_connector.get().unwrap();
+        assert_eq!(verifying.config().alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn nonpooled_http1_sender_never_negotiates_http2() {
+        let port = spawn_self_signed_tls_upstream().await;
+        let mut connector = create_timing_connector(None, false, empty_allowlist(), None);
+        let uri: Uri = format!("https://127.0.0.1:{port}/").parse().unwrap();
+
+        let (_, timing) = Service::call(&mut connector, uri).await.unwrap();
+
+        assert_eq!(timing.alpn_protocol.as_deref(), Some("http/1.1"));
     }
 
     #[tokio::test]

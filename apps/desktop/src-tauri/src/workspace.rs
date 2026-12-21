@@ -7,6 +7,10 @@ use crate::bootstrap::lock_recovery::recover_guard;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceData {
+    /// Preserve a decode failure until the corresponding field is repaired.
+    /// Never send corrupt data (which may include credentials) over IPC.
+    #[serde(skip)]
+    pub(crate) invalid_settings: Vec<&'static str>,
     pub id: String,
     pub name: String,
     pub proxy_port: u16,
@@ -51,6 +55,7 @@ impl WorkspaceManager {
     pub fn new() -> Self {
         let now = chrono::Utc::now().to_rfc3339();
         let default_workspace = WorkspaceData {
+            invalid_settings: Vec::new(),
             id: "default".to_string(),
             name: "Default".to_string(),
             proxy_port: 8888,
@@ -87,8 +92,7 @@ impl WorkspaceManager {
             .clone()
     }
 
-    pub fn create(
-        &self,
+    pub fn new_workspace(
         name: String,
         proxy_port: u16,
         ssl_enabled: bool,
@@ -103,7 +107,8 @@ impl WorkspaceManager {
             .unwrap_or("00000000")
             .to_string();
 
-        let workspace = WorkspaceData {
+        WorkspaceData {
+            invalid_settings: Vec::new(),
             id: format!("ws-{timestamp}-{random_suffix}"),
             name,
             proxy_port,
@@ -118,14 +123,36 @@ impl WorkspaceManager {
             storage_path: String::new(),
             created_at: now.clone(),
             updated_at: now,
-        };
+        }
+    }
 
+    pub fn insert(&self, workspace: WorkspaceData) {
         self.workspaces
             .lock()
             .unwrap_or_else(|e| recover_guard(e, "workspace_list"))
-            .push(workspace.clone());
+            .push(workspace);
+    }
 
+    #[cfg(test)]
+    pub fn create(&self, name: String, port: u16, ssl: bool, http2: bool) -> WorkspaceData {
+        let workspace = Self::new_workspace(name, port, ssl, http2);
+        self.insert(workspace.clone());
         workspace
+    }
+
+    /// Mirror a successfully persisted system-proxy preference without
+    /// replacing any other settings that were edited in the meantime.
+    pub fn set_system_proxy_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let mut workspaces = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(|e| recover_guard(e, "workspace_list"));
+        let workspace = workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
+            .ok_or_else(|| format!("workspace {id} not found"))?;
+        workspace.system_proxy_enabled = enabled;
+        Ok(())
     }
 
     pub fn load(&self, workspace_id: &str) -> Option<WorkspaceData> {
@@ -137,19 +164,21 @@ impl WorkspaceManager {
             .cloned()
     }
 
-    /// Remove a workspace from the in-memory list. Used to roll back an
-    /// in-memory `create` when the DB persistence fails, so the in-memory state
-    /// never advertises a workspace that won't survive a restart.
-    pub fn remove(&self, workspace_id: &str) {
-        let mut workspaces = self
-            .workspaces
-            .lock()
-            .unwrap_or_else(|e| recover_guard(e, "workspace_list"));
-        workspaces.retain(|w| w.id != workspace_id);
+    pub fn load_for_start(&self, workspace_id: &str) -> Result<WorkspaceData, String> {
+        let workspace = self
+            .load(workspace_id)
+            .ok_or_else(|| format!("Workspace {workspace_id} is unavailable."))?;
+        if !workspace.invalid_settings.is_empty() {
+            return Err(format!(
+                "Saved workspace settings are invalid. Repair and save these settings before starting capture: {}.",
+                workspace.invalid_settings.join(", ")
+            ));
+        }
+        Ok(workspace)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn update(
+    pub fn prepare_update(
         &self,
         workspace_id: &str,
         name: Option<String>,
@@ -162,14 +191,8 @@ impl WorkspaceManager {
         upstream_proxy: Option<aiproxy_proxy_core::UpstreamProxySettings>,
         ssl_proxying: Option<aiproxy_proxy_core::SslProxyingSettings>,
     ) -> Result<WorkspaceData, String> {
-        let mut workspaces = self
-            .workspaces
-            .lock()
-            .unwrap_or_else(|e| recover_guard(e, "workspace_list"));
-
-        let workspace = workspaces
-            .iter_mut()
-            .find(|w| w.id == workspace_id)
+        let mut workspace = self
+            .load(workspace_id)
             .ok_or_else(|| format!("workspace {} not found", workspace_id))?;
 
         if let Some(name) = name {
@@ -189,30 +212,35 @@ impl WorkspaceManager {
         }
         if let Some(hosts) = tls_verify_hosts {
             workspace.tls_verify_hosts = hosts;
+            workspace
+                .invalid_settings
+                .retain(|field| *field != "tlsVerifyHosts");
         }
         if let Some(hosts) = ssl_blind_hosts {
             workspace.ssl_blind_hosts = hosts;
+            workspace
+                .invalid_settings
+                .retain(|field| *field != "sslBlindHosts");
         }
         if let Some(settings) = upstream_proxy {
             workspace.upstream_proxy = Some(settings);
+            workspace
+                .invalid_settings
+                .retain(|field| *field != "upstreamProxy");
         }
         if let Some(settings) = ssl_proxying {
             workspace.ssl_proxying = Some(settings);
+            workspace
+                .invalid_settings
+                .retain(|field| *field != "sslProxying");
         }
 
         workspace.updated_at = chrono::Utc::now().to_rfc3339();
 
-        Ok(workspace.clone())
+        Ok(workspace)
     }
 
-    /// Overwrite the in-memory workspace with `snapshot` in full.
-    ///
-    /// Used to roll back after a failed DB write, where the patch-style
-    /// [`WorkspaceManager::update`] cannot express the restore: `None` there
-    /// means "field not present in this update", so a previously-unconfigured
-    /// `upstream_proxy`/`ssl_proxying` (snapshot value `None`) would leave the
-    /// never-persisted edit in memory — exactly the drift the rollback exists
-    /// to prevent.
+    /// Publish a complete snapshot under the caller's workspace write lock.
     pub fn restore(&self, snapshot: &WorkspaceData) -> Result<(), String> {
         let mut workspaces = self
             .workspaces
@@ -235,6 +263,7 @@ mod tests {
 
     fn sample(id: &str) -> WorkspaceData {
         WorkspaceData {
+            invalid_settings: Vec::new(),
             id: id.to_string(),
             name: "Sample".to_string(),
             proxy_port: 8888,
@@ -271,8 +300,8 @@ mod tests {
             password: None,
             bypass: Vec::new(),
         };
-        manager
-            .update(
+        let draft = manager
+            .prepare_update(
                 "default",
                 None,
                 None,
@@ -286,6 +315,8 @@ mod tests {
             )
             .expect("update");
 
+        assert!(manager.load("default").unwrap().upstream_proxy.is_none());
+        manager.restore(&draft).unwrap();
         assert!(manager.load("default").unwrap().upstream_proxy.is_some());
 
         manager.restore(&before).expect("restore");

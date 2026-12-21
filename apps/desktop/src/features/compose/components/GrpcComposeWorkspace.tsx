@@ -16,12 +16,12 @@ import {
 } from "@mui/material";
 import {
   coerceAppError,
-  type GrpcClientEvent,
+  GRPC_CLIENT_MAX_METADATA_ENTRIES,
   type HeaderEntry,
   type ProtobufDescriptorSetSummary,
   type ProtobufMethodSummary,
 } from "@aiproxy/shared-types";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { memo, type ReactNode, useEffect, useMemo, useState } from "react";
 
 import {
   useImportProtobufDescriptorSet,
@@ -32,7 +32,12 @@ import { useI18n } from "@/i18n";
 import { isTauriRuntime } from "@/services/commands/runtime";
 
 import { EditableKeyValueTable } from "./EditableKeyValueTable";
-import { grpcClientCallFinished, grpcClientCallMetadata } from "../grpc-client-call";
+import {
+  grpcClientCallFinished,
+  grpcClientCallMetadata,
+  type GrpcClientMessageEvent,
+  grpcClientMessagePreview,
+} from "../grpc-client-call";
 import { useGrpcClientCall } from "../use-grpc-client-call";
 
 type BusyAction = "start" | "send" | "halfClose" | "cancel" | null;
@@ -50,15 +55,13 @@ function streamModeKey(method: ProtobufMethodSummary) {
   return `composePage.grpc.modes.${streamMode(method)}` as const;
 }
 
-function prettyJson(value: unknown): string {
-  try {
-    return JSON.stringify(value, null, 2) ?? String(value);
-  } catch {
-    return String(value);
-  }
-}
-
-function MetadataBlock({ title, entries }: { title: string; entries: HeaderEntry[] }) {
+const MetadataBlock = memo(function MetadataBlock({
+  title,
+  entries,
+}: {
+  title: string;
+  entries: HeaderEntry[];
+}) {
   if (entries.length === 0) return null;
   return (
     <Box>
@@ -85,14 +88,12 @@ function MetadataBlock({ title, entries }: { title: string; entries: HeaderEntry
       </Box>
     </Box>
   );
-}
+});
 
-function EventCard({ event }: { event: GrpcClientEvent }) {
+const EventCard = memo(function EventCard({ event }: { event: GrpcClientMessageEvent }) {
   const { t } = useI18n();
-  if (event.kind !== "requestMessage" && event.kind !== "responseMessage") return null;
   const outgoing = event.kind === "requestMessage";
-  const error =
-    event.kind === "responseMessage" ? (event.decodeErrorMessage ?? event.decodeError) : undefined;
+  const { text } = grpcClientMessagePreview(event);
   return (
     <Paper
       data-testid={`grpc-client-message-${outgoing ? "request" : "response"}-${event.index}`}
@@ -122,13 +123,9 @@ function EventCard({ event }: { event: GrpcClientEvent }) {
           })}
         </Typography>
       </Stack>
-      {error ? (
+      {event.kind === "responseMessage" && event.decodeError ? (
         <Alert severity="error">
-          {t("composePage.grpc.decodeError")}
-          {event.kind === "responseMessage" && event.decodeError ? ` · ${event.decodeError}` : ""}
-          {event.kind === "responseMessage" && event.decodeErrorMessage
-            ? ` · ${event.decodeErrorMessage}`
-            : ""}
+          {t("composePage.grpc.decodeError")} · {text}
         </Alert>
       ) : (
         <Box
@@ -147,12 +144,12 @@ function EventCard({ event }: { event: GrpcClientEvent }) {
             wordBreak: "break-word",
           }}
         >
-          {prettyJson(event.kind === "requestMessage" ? event.message : event.message)}
+          {text}
         </Box>
       )}
     </Paper>
   );
-}
+});
 
 export function GrpcComposeWorkspace({
   substitute,
@@ -209,12 +206,17 @@ export function GrpcComposeWorkspace({
   const metadataBlocks = call
     ? grpcClientCallMetadata(call)
     : { headers: [] as HeaderEntry[], trailers: [] as HeaderEntry[] };
-  const messageEvents = (call?.events ?? []).filter(
-    (event): event is Extract<GrpcClientEvent, { kind: "requestMessage" | "responseMessage" }> =>
-      event.kind === "requestMessage" || event.kind === "responseMessage",
+  const events = call?.events;
+  const messageCards = useMemo(
+    () =>
+      events?.map((event) =>
+        event.kind === "requestMessage" || event.kind === "responseMessage" ? (
+          <EventCard event={event} key={event.sequence} />
+        ) : null,
+      ),
+    [events],
   );
-  const requestCount = messageEvents.filter((event) => event.kind === "requestMessage").length;
-  const responseCount = messageEvents.filter((event) => event.kind === "responseMessage").length;
+  const responseCount = call?.responseCount ?? 0;
 
   const configLocked = active || busy !== null;
   const canStart =
@@ -224,7 +226,7 @@ export function GrpcComposeWorkspace({
     Boolean(selectedDescriptor) &&
     Boolean(selectedMethod) &&
     Boolean(url.trim()) &&
-    Boolean(messageJson.trim());
+    (selectedMethod?.clientStreaming === true || Boolean(messageJson.trim()));
   const canSendMore =
     desktopAvailable &&
     listenerReady &&
@@ -246,18 +248,20 @@ export function GrpcComposeWorkspace({
     setBusy("start");
     try {
       const callId = crypto.randomUUID();
-      const ok = await startCall({
-        callId,
-        url: substitute(url.trim()),
-        methodPath: selectedMethod.path,
-        descriptorSetId: selectedDescriptor.id,
-        metadata: cleanMetadata(metadata).map((entry) => ({
-          name: substitute(entry.name),
-          value: substitute(entry.value),
-        })),
-        initialMessageJson: substitute(messageJson),
-      });
-      if (!ok) return;
+      await startCall(
+        {
+          callId,
+          url: substitute(url.trim()),
+          methodPath: selectedMethod.path,
+          descriptorSetId: selectedDescriptor.id,
+          metadata: cleanMetadata(metadata).map((entry) => ({
+            name: substitute(entry.name),
+            value: substitute(entry.value),
+          })),
+          ...(messageJson.trim() ? { initialMessageJson: substitute(messageJson) } : {}),
+        },
+        selectedMethod,
+      );
     } finally {
       setBusy(null);
     }
@@ -545,7 +549,12 @@ export function GrpcComposeWorkspace({
             fullWidth
             helperText={
               selectedMethod
-                ? t("composePage.grpc.messageHint", { type: selectedMethod.inputType })
+                ? t(
+                    selectedMethod.clientStreaming && !active
+                      ? "composePage.grpc.streamMessageHint"
+                      : "composePage.grpc.messageHint",
+                    { type: selectedMethod.inputType },
+                  )
                 : t("composePage.grpc.messageHintNoType")
             }
             label={t("composePage.grpc.messageLabel")}
@@ -635,7 +644,7 @@ export function GrpcComposeWorkspace({
             {call ? (
               <Typography color="text.secondary" variant="caption">
                 {t("composePage.grpc.counts", {
-                  request: requestCount,
+                  request: call.requestCount,
                   response: responseCount,
                 })}
               </Typography>
@@ -657,6 +666,12 @@ export function GrpcComposeWorkspace({
           {call && call.droppedEvents > 0 ? (
             <Alert severity="info">
               {t("composePage.grpc.droppedEvents", { count: call.droppedEvents })}
+            </Alert>
+          ) : null}
+
+          {call?.responseHeaders?.metadataTruncated || finished?.metadataTruncated ? (
+            <Alert severity="info">
+              {t("composePage.grpc.metadataTruncated", { limit: GRPC_CLIENT_MAX_METADATA_ENTRIES })}
             </Alert>
           ) : null}
 
@@ -685,9 +700,7 @@ export function GrpcComposeWorkspace({
 
           <MetadataBlock entries={metadataBlocks.headers} title={t("composePage.grpc.headers")} />
 
-          {messageEvents.map((event) => (
-            <EventCard event={event} key={`${event.kind}-${event.sequence}`} />
-          ))}
+          {messageCards}
 
           {call && active && finished === undefined && !call.requestOpen && responseCount === 0 ? (
             <Typography color="text.secondary" variant="body2">

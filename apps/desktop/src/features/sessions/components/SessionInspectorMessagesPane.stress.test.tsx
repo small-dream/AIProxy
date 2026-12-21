@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AppProviders } from "@/app/providers/AppProviders";
 import { SessionInspectorMessagesPane } from "./SessionInspectorMessagesPane";
-import { onWsMessage } from "@/services/events";
+import { getWsConnectionStatus, listWsMessages } from "@/services/commands/ws";
+import { onWsConnectionStatus, onWsMessage } from "@/services/events";
 
 // Mock react-virtual to return all items as visible (same as SessionExplorerPane.test.tsx)
 vi.mock("@tanstack/react-virtual", () => ({
@@ -104,8 +105,6 @@ function generateWsMessages(count: number): WsMessage[] {
   return messages;
 }
 
-import { listWsMessages } from "@/services/commands/ws";
-
 describe("SessionInspectorMessagesPane stress", () => {
   it("virtualizes 1k WS messages - DOM does not contain 1000 message row elements", async () => {
     const messages = generateWsMessages(1000);
@@ -173,6 +172,7 @@ describe("SessionInspectorMessagesPane snapshot/live race", () => {
 
     // Live frames race in before the snapshot command resolves; one of them
     // duplicates a frame the snapshot also contains.
+    await waitFor(() => expect(resolveSnapshot).toBeDefined());
     emitWsFrame(buildWsMessage("ws-live-1", "live-1"));
     emitWsFrame(buildWsMessage("ws-dup", "dup-from-live"));
     await act(async () => {
@@ -215,6 +215,92 @@ describe("SessionInspectorMessagesPane snapshot/live race", () => {
       expect(document.body.textContent).toContain("No WebSocket Messages");
     });
   }, 10_000);
+
+  it("bounds live data while the snapshot is still pending", async () => {
+    let resolveSnapshot!: (messages: WsMessage[]) => void;
+    vi.mocked(listWsMessages).mockImplementationOnce(
+      () => new Promise((resolve) => (resolveSnapshot = resolve)),
+    );
+    render(
+      <AppProviders>
+        <SessionInspectorMessagesPane sessionId={SESSION_ID} />
+      </AppProviders>,
+    );
+    await waitFor(() => expect(resolveSnapshot).toBeDefined());
+    for (let i = 0; i < 5; i++) {
+      emitWsFrame({ ...buildWsMessage(String(i), `pending-${i}`), payloadSize: 16 * 1024 * 1024 });
+    }
+    await act(async () => resolveSnapshot([]));
+    expect(document.body.textContent).not.toContain("pending-0");
+    expect(document.body.textContent).toContain("pending-1");
+    expect(document.body.textContent).toContain("pending-4");
+    expect(document.body.textContent).toContain("Some messages were omitted");
+  });
+
+  it("offers retry when the live subscription cannot be installed", async () => {
+    vi.mocked(onWsMessage).mockRejectedValueOnce(new Error("subscription failed"));
+    const { findByText } = render(
+      <AppProviders>
+        <SessionInspectorMessagesPane sessionId={SESSION_ID} />
+      </AppProviders>,
+    );
+    expect(await findByText("subscription failed")).toBeInTheDocument();
+  });
+});
+
+describe("SessionInspectorMessagesPane connection status", () => {
+  function openPanel() {
+    vi.mocked(listWsMessages).mockResolvedValueOnce([buildWsMessage("id", "saved-frame")]);
+    return render(
+      <AppProviders>
+        <SessionInspectorMessagesPane sessionId={SESSION_ID} />
+      </AppProviders>,
+    );
+  }
+
+  function closeConnection() {
+    const callback = vi.mocked(onWsConnectionStatus).mock.calls.at(-1)![0];
+    act(() => callback({ sessionId: SESSION_ID, status: "closed" }));
+  }
+
+  it("keeps a live close when the earlier active status resolves late", async () => {
+    let resolveStatus!: (status: "active") => void;
+    vi.mocked(getWsConnectionStatus).mockImplementationOnce(
+      () => new Promise((resolve) => (resolveStatus = resolve)),
+    );
+    const panel = openPanel();
+    await waitFor(() => expect(resolveStatus).toBeDefined());
+
+    closeConnection();
+    await act(async () => resolveStatus("active"));
+
+    expect(panel.getByText("Closed")).toBeInTheDocument();
+  });
+
+  it("keeps history readable without enabling injection when status subscription fails", async () => {
+    vi.mocked(onWsConnectionStatus).mockRejectedValueOnce(new Error("listener failed"));
+    const panel = openPanel();
+
+    expect(await panel.findByText(/saved-frame/)).toBeInTheDocument();
+    expect(panel.getByText("Unknown")).toBeInTheDocument();
+    expect(panel.getByRole("button", { name: "Compose" })).toBeDisabled();
+  });
+
+  it("disables send when the connection closes with a draft open", async () => {
+    vi.mocked(getWsConnectionStatus).mockResolvedValueOnce("active");
+    const panel = openPanel();
+    await panel.findByText("Active");
+    fireEvent.click(panel.getByRole("button", { name: "Compose" }));
+    fireEvent.change(panel.getByPlaceholderText("Enter message payload..."), {
+      target: { value: "draft" },
+    });
+    const send = panel.getByRole("button", { name: "Send" });
+    expect(send).toBeEnabled();
+
+    closeConnection();
+
+    expect(send).toBeDisabled();
+  });
 });
 
 describe("SessionInspectorMessagesPane live-frame batching", () => {
@@ -234,6 +320,27 @@ describe("SessionInspectorMessagesPane live-frame batching", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("does not append an already committed frame when its event arrives after the snapshot", async () => {
+    const first = buildWsMessage("first", "same-payload");
+    const second = buildWsMessage("second", "same-payload");
+    vi.mocked(listWsMessages).mockResolvedValue([first]);
+    render(
+      <AppProviders>
+        <SessionInspectorMessagesPane sessionId={SESSION_ID} />
+      </AppProviders>,
+    );
+    await waitFor(() => expect(document.body.textContent).toContain("same-payload"));
+
+    act(() => {
+      emitWsFrame(first);
+      emitWsFrame(second);
+      emitWsFrame(second);
+      for (const callback of rafCallbacks.splice(0)) callback(0);
+    });
+
+    expect(document.body.textContent?.match(/same-payload/g)).toHaveLength(2);
   });
 
   it("commits a burst of frames in one flush instead of one render per event", async () => {
@@ -272,4 +379,23 @@ describe("SessionInspectorMessagesPane live-frame batching", () => {
       expect(text).toContain("burst-49");
     });
   }, 10_000);
+
+  it("evicts older payloads when animation frames are suspended", async () => {
+    vi.mocked(listWsMessages).mockResolvedValueOnce([buildWsMessage("original", "initial")]);
+    render(
+      <AppProviders>
+        <SessionInspectorMessagesPane sessionId={SESSION_ID} />
+      </AppProviders>,
+    );
+    await waitFor(() => expect(document.body.textContent).toContain("initial"));
+    act(() => {
+      for (let i = 0; i < 6; i++) {
+        emitWsFrame({ ...buildWsMessage(String(i), `held-${i}`), payloadSize: 16 * 1024 * 1024 });
+      }
+      for (const callback of rafCallbacks.splice(0)) callback(0);
+    });
+    expect(document.body.textContent).not.toContain("held-1");
+    expect(document.body.textContent).toContain("held-2");
+    expect(document.body.textContent).toContain("held-5");
+  });
 });

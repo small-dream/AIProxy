@@ -15,7 +15,7 @@ import {
   Typography,
 } from "@mui/material";
 import type { ExportScope, SessionDetail, SessionSummary } from "@aiproxy/shared-types";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "@/i18n";
 import { decodeSessionProtobuf } from "@/services/commands";
@@ -53,6 +53,27 @@ export function SessionExportDialog({
     initialScope ?? (selectedSession ? "selected" : "filtered"),
   );
   const [isExporting, setIsExporting] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const activeExport = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setIsExporting(false);
+      setIsSaving(false);
+    }
+    return () => {
+      activeExport.current?.abort();
+      activeExport.current = null;
+    };
+  }, [open]);
+
+  function handleClose() {
+    if (isSaving) return;
+    activeExport.current?.abort();
+    activeExport.current = null;
+    setIsExporting(false);
+    onClose();
+  }
   const [includeProtobufDecoded, setIncludeProtobufDecoded] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState<string>();
   const [errorMessage, setErrorMessage] = useState<string>();
@@ -98,6 +119,9 @@ export function SessionExportDialog({
   ]);
 
   async function handleExport() {
+    if (activeExport.current) return;
+    const controller = new AbortController();
+    activeExport.current = controller;
     setErrorMessage(undefined);
     setFeedbackMessage(undefined);
     setIsExporting(true);
@@ -114,6 +138,8 @@ export function SessionExportDialog({
       // body representation per direction, drops each batch after serializing
       // it, and never writes the export bodies into the Query cache.
       await exportHarSessions(sessions, {
+        signal: controller.signal,
+        onSaving: () => setIsSaving(true),
         fileName: `aiproxy-sessions-${Date.now()}.har`,
         // The selected preview may already hold the full detail (or be a
         // pending composed frame with no backend row yet). Seed it locally
@@ -126,17 +152,24 @@ export function SessionExportDialog({
         includeProtobufDecoded,
         ...(includeProtobufDecoded ? { decodeProtobuf: decodeSessionProtobuf } : {}),
       });
+      if (controller.signal.aborted) return;
       setFeedbackMessage(t("sessionsExport.messages.exportedHar"));
       onClose();
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : t("common.errors.unexpected"));
+      if (!controller.signal.aborted) {
+        setErrorMessage(error instanceof Error ? error.message : t("common.errors.unexpected"));
+      }
     } finally {
-      setIsExporting(false);
+      if (activeExport.current === controller) {
+        activeExport.current = null;
+        setIsExporting(false);
+        setIsSaving(false);
+      }
     }
   }
 
   return (
-    <Dialog fullWidth maxWidth="md" open={open} onClose={onClose}>
+    <Dialog fullWidth maxWidth="md" open={open} onClose={handleClose}>
       <DialogTitle>{t("sessionsExport.title")}</DialogTitle>
       <DialogContent>
         <Stack spacing={3} sx={{ pt: 1 }}>
@@ -245,13 +278,15 @@ export function SessionExportDialog({
         </Stack>
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2 }}>
-        <Button onClick={onClose}>{t("common.actions.cancel")}</Button>
+        <Button disabled={isSaving} onClick={handleClose}>
+          {t("common.actions.cancel")}
+        </Button>
         <Button
           variant="contained"
           onClick={handleExport}
           disabled={scopeCount === 0 || isExporting}
         >
-          {t("sessionsExport.exportHar")}
+          {isSaving ? t("sessionsExport.saving") : t("sessionsExport.exportHar")}
         </Button>
       </DialogActions>
     </Dialog>

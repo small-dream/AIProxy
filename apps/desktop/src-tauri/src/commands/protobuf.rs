@@ -3164,6 +3164,7 @@ mod tests {
     fn completion_signal_skips_failed_batch_item_and_replays_on_retry() {
         tauri::async_runtime::block_on(async {
             let (state, _dir) = test_state();
+            let state = Arc::new(state);
             {
                 let conn = state.lock_db_for_ipc().unwrap();
                 conn.execute_batch(
@@ -3176,10 +3177,9 @@ mod tests {
             }
             let ok = http_summary("s-ok", 200, None);
             let fail = http_summary("s-fail", 200, None);
-            let sessions = vec![base_http_detail(&ok), base_http_detail(&fail)];
-            state
-                .upsert_session_batch_async_at_generation(sessions, state.session_generation())
-                .await;
+            let epoch = state.session_generation();
+            let sessions = vec![(epoch, base_http_detail(&ok)), (epoch, base_http_detail(&fail))];
+            state.upsert_captured_sessions(sessions).await;
 
             let ok_sequence = completion_sequence(&state, "s-ok")
                 .expect("the committed session has a completion sequence");
@@ -3211,12 +3211,17 @@ mod tests {
 
             // Clear the injected failure and retry: the committed retry emits
             // the completion signal it previously could not.
+            let fallback = state.read_session_detail("s-fail").unwrap().unwrap();
+            assert_eq!(fallback.summary.status_code, 200);
             state
                 .lock_db_for_ipc()
                 .unwrap()
                 .execute_batch("DROP TRIGGER reject_fail_detail;")
                 .unwrap();
-            state.upsert_session_async(base_http_detail(&fail)).await;
+            let retry = http_summary("s-fail", 204, None);
+            state.upsert_session_async(base_http_detail(&retry)).await;
+            let committed = state.read_session_detail("s-fail").unwrap().unwrap();
+            assert_eq!(committed.summary.status_code, 204);
             let fail_sequence = completion_sequence(&state, "s-fail")
                 .expect("the retried session has a completion sequence");
             assert_eq!(

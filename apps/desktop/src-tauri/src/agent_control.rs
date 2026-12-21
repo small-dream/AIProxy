@@ -27,9 +27,9 @@ use crate::bootstrap::AppState;
 use crate::commands::{
     disable_system_proxy_impl, enable_system_proxy_impl, generate_root_certificate_impl,
     get_certificate_status_impl, launch_certificate_installer_impl,
-    open_certificate_install_guide_impl, remove_certificate_trust_impl, start_proxy_impl,
-    stop_proxy_impl, update_workspace_impl, GenerateRootCertificateInput, StartProxyInput,
-    StopProxyInput, UpdateWorkspaceInput,
+    open_certificate_install_guide_impl, remove_certificate_trust_impl, start_proxy_locked,
+    stop_proxy_locked, update_workspace_impl, GenerateRootCertificateInput, StartProxyInput,
+    UpdateWorkspaceInput,
 };
 
 static SERVER: OnceLock<Mutex<Option<ControlServerState>>> = OnceLock::new();
@@ -1468,18 +1468,7 @@ async fn get_status(state: Arc<AppState>) -> Result<Value, ControlError> {
         .read_workspace_manager()
         .list()
         .iter()
-        .map(|workspace| {
-            let runtime_status = if status.active_workspace_id.as_deref() == Some(&workspace.id) {
-                if status.running {
-                    "running"
-                } else {
-                    "stopped"
-                }
-            } else {
-                "unknown"
-            };
-            workspace_status_json(workspace, runtime_status)
-        })
+        .map(|workspace| workspace_status_json(workspace, &status))
         .collect::<Vec<_>>();
     let cert_state = Arc::clone(&state);
     let certificate =
@@ -1601,6 +1590,9 @@ async fn configure_workspace(
     state: Arc<AppState>,
     params: ConfigureWorkspaceParams,
 ) -> Result<Value, ControlError> {
+    // Keep the apply decision and the restart in the same lifecycle operation.
+    // Otherwise a stop during persistence can be undone by the stale decision.
+    let guard = state.proxy_op_lock().lock().await;
     let status = state.read_status();
     let workspace_id = params
         .workspace_id
@@ -1664,7 +1656,7 @@ async fn configure_workspace(
             "The workspace configuration was saved and will apply on the next capture start."
         };
         return Ok(json!({
-            "workspace": workspace_status_json(&workspace, "unknown"),
+            "workspace": workspace_status_json(&workspace, &status),
             "saved": true,
             "applied": false,
             "restarted": false,
@@ -1672,7 +1664,7 @@ async fn configure_workspace(
         }));
     }
 
-    match start_proxy_impl(
+    let restart = start_proxy_locked(
         StartProxyInput {
             workspace_id,
             port: Some(workspace.proxy_port),
@@ -1680,18 +1672,22 @@ async fn configure_workspace(
             enable_http2: Some(workspace.http2_enabled),
         },
         Arc::clone(&state),
+        &guard,
     )
-    .await
-    {
+    .await;
+    // Restart recovery can restore the OS proxy and update the workspace's
+    // saved preference, even when the restart itself returns an error.
+    let workspace = current_workspace_status(&state, &workspace.id)?;
+    match restart {
         Ok(proxy_status) => Ok(json!({
-            "workspace": workspace_status_json(&workspace, "running"),
+            "workspace": workspace,
             "saved": true,
             "applied": true,
             "restarted": true,
             "proxyStatus": proxy_status,
         })),
         Err(error) => Ok(json!({
-            "workspace": workspace_status_json(&workspace, "unknown"),
+            "workspace": workspace,
             "saved": true,
             "applied": false,
             "restarted": false,
@@ -1705,6 +1701,7 @@ async fn start_capture(
     state: Arc<AppState>,
     workspace_id: Option<String>,
 ) -> Result<Value, ControlError> {
+    let guard = state.proxy_op_lock().lock().await;
     let status = state.read_status();
     let workspace_id = workspace_id
         .or_else(|| status.active_workspace_id.clone())
@@ -1718,7 +1715,7 @@ async fn start_capture(
                 format!("Workspace not found: {workspace_id}"),
             )
         })?;
-    let started = start_proxy_impl(
+    let started = start_proxy_locked(
         StartProxyInput {
             workspace_id,
             port: Some(workspace.proxy_port),
@@ -1726,9 +1723,11 @@ async fn start_capture(
             enable_http2: Some(workspace.http2_enabled),
         },
         Arc::clone(&state),
+        &guard,
     )
     .await
     .map_err(control_error)?;
+    drop(guard);
     let cert_state = Arc::clone(&state);
     let certificate =
         tauri::async_runtime::spawn_blocking(move || get_certificate_status_impl(cert_state))
@@ -1752,19 +1751,13 @@ async fn stop_capture(
     state: Arc<AppState>,
     workspace_id: Option<String>,
 ) -> Result<Value, ControlError> {
+    let guard = state.proxy_op_lock().lock().await;
     let active_workspace_id = state
         .read_status()
         .active_workspace_id
         .unwrap_or_else(|| "default".to_string());
     ensure_active_workspace(workspace_id.as_deref(), &active_workspace_id)?;
-    let status = stop_proxy_impl(
-        StopProxyInput {
-            workspace_id: active_workspace_id,
-        },
-        Arc::clone(&state),
-    )
-    .await
-    .map_err(control_error)?;
+    let status = stop_proxy_locked(&state, active_workspace_id, "agent_request", &guard).await;
     Ok(stop_capture_payload(status))
 }
 
@@ -2060,12 +2053,26 @@ fn control_error(error: impl Into<String>) -> ControlError {
     ControlError::new("INTERNAL_ERROR", message)
 }
 
+fn current_workspace_status(state: &AppState, id: &str) -> Result<Value, ControlError> {
+    let workspace = state.read_workspace_manager().load(id).ok_or_else(|| {
+        ControlError::new("WORKSPACE_NOT_FOUND", format!("Workspace not found: {id}"))
+    })?;
+    Ok(workspace_status_json(&workspace, &state.read_status()))
+}
+
 /// Return only workspace state that is useful for Agent decisions. In
 /// particular, never include upstream-proxy credentials in a control response.
 fn workspace_status_json(
     workspace: &crate::workspace::WorkspaceData,
-    runtime_status: &str,
+    status: &crate::bootstrap::BootstrapStatus,
 ) -> Value {
+    let runtime_status = if status.active_workspace_id.as_deref() != Some(workspace.id.as_str()) {
+        "unknown"
+    } else if status.running {
+        "running"
+    } else {
+        "stopped"
+    };
     json!({
         "workspaceId": workspace.id,
         "name": workspace.name,
@@ -2856,6 +2863,7 @@ mod tests {
     #[test]
     fn workspace_status_omits_upstream_proxy_credentials() {
         let workspace = crate::workspace::WorkspaceData {
+            invalid_settings: Vec::new(),
             id: "default".to_string(),
             name: "Default".to_string(),
             proxy_port: 8888,
@@ -2877,10 +2885,33 @@ mod tests {
             updated_at: "2026-10-26T00:00:00Z".to_string(),
         };
 
-        let rendered = workspace_status_json(&workspace, "unknown").to_string();
+        let rendered = workspace_status_json(&workspace, &Default::default()).to_string();
         assert!(rendered.contains("upstreamProxyEnabled"));
         assert!(!rendered.contains("workspace-user"));
         assert!(!rendered.contains("workspace-secret"));
+    }
+
+    #[test]
+    fn configured_workspace_reports_restored_preference_and_stopped_runtime() {
+        let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+        aiproxy_db::schema::run_migrations(&conn).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let body_store = Arc::new(aiproxy_db::body_store::BodyStore::new(
+            directory.path().join("bodies"),
+        ));
+        let state = AppState::new(Arc::new(Mutex::new(conn)), body_store);
+        let manager = state.read_workspace_manager();
+        manager.set_system_proxy_enabled("default", true).unwrap();
+        state.start_proxy(8888, false, false, "default".to_string());
+        let saved = manager.load("default").unwrap();
+
+        manager.set_system_proxy_enabled(&saved.id, false).unwrap();
+        state.rollback_failed_start(saved.id.clone());
+        let reported = current_workspace_status(&state, &saved.id).unwrap();
+
+        assert!(saved.system_proxy_enabled);
+        assert_eq!(reported["systemProxyEnabled"], false);
+        assert_eq!(reported["runtimeStatus"], "stopped");
     }
 
     #[test]

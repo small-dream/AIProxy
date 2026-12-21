@@ -54,6 +54,48 @@ macro_rules! fixture {
     }};
 }
 
+#[test]
+fn grpc_client_events_match_the_desktop_parser_fixture() {
+    use aiproxy_proxy_core::grpc_client::{GrpcClientEvent, GrpcClientEventKind};
+
+    let events = [
+        GrpcClientEventKind::RequestMessage {
+            index: 0,
+            size_bytes: 0,
+            message: serde_json::json!({}),
+        },
+        GrpcClientEventKind::ResponseMessage {
+            index: 0,
+            size_bytes: 2,
+            message: None,
+            decode_error: Some("PROTOBUF_DECODE_FAILED".into()),
+            decode_error_message: Some("Invalid wire type".into()),
+        },
+        GrpcClientEventKind::Finished {
+            ok: true,
+            status_code: Some(0),
+            duration_ms: 2,
+            status_name: Some("OK".into()),
+            status_message: None,
+            error_code: None,
+            trailers: vec![],
+            metadata_truncated: false,
+        },
+    ];
+    let payloads: Vec<_> = events
+        .into_iter()
+        .enumerate()
+        .map(|(index, event)| GrpcClientEvent {
+            call_id: "sample".into(),
+            sequence: index as u64 + 1,
+            elapsed_ms: index as u64,
+            event,
+        })
+        .collect();
+
+    assert_matches_fixture(&payloads, &fixture!("grpc-client-events.json"), "grpc-client-event");
+}
+
 fn text(value: &Value, key: &str) -> String {
     value
         .get(key)

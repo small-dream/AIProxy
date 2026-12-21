@@ -1,5 +1,4 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { DEFAULT_PROXY_PORT } from "@aiproxy/shared-types";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import {
   Dialog,
@@ -26,7 +25,6 @@ import {
   useEnableSystemProxy,
   useProxyStatus,
   useStartProxy,
-  useStopProxy,
 } from "@/features/proxy-status/use-proxy-status";
 import { useSessions } from "@/features/sessions/use-sessions";
 import { useI18n } from "@/i18n";
@@ -74,7 +72,6 @@ export function SetupWizard() {
   });
   const { data: proxyStatus } = useProxyStatus();
   const startProxyMutation = useStartProxy();
-  const stopProxyMutation = useStopProxy();
   const enableSystemMutation = useEnableSystemProxy();
   const startDefaults = useProxyStartDefaults();
   const { data: sessions = [] } = useSessions();
@@ -198,6 +195,7 @@ export function SetupWizard() {
   };
 
   const handleStartProxy = () => {
+    if (!startDefaults) return;
     setActionError(null);
     // The wizard's whole point is HTTPS capture, so always start with SSL on.
     startProxyMutation.mutate(
@@ -212,14 +210,10 @@ export function SetupWizard() {
   // SSL-decryption step recovery: restart the proxy with SSL on. Used when the
   // proxy was started elsewhere as HTTP-only (e.g. a non-default workspace).
   const handleEnableSsl = async () => {
+    if (!startDefaults) return;
     setActionError(null);
-    // Prefer the live active workspace over startDefaults — they usually match,
-    // but during a transient workspace/status load they may diverge.
-    const workspaceId = proxyStatus?.activeWorkspaceId ?? startDefaults.workspaceId;
     try {
-      if (proxyStatus?.running) {
-        await stopProxyMutation.mutateAsync(workspaceId);
-      }
+      // The native start command preflights TLS before replacing the listener.
       await startProxyMutation.mutateAsync({ ...startDefaults, enableSsl: true });
       goNext();
     } catch (error) {
@@ -236,7 +230,8 @@ export function SetupWizard() {
   };
 
   const handleManualProxy = () => {
-    acknowledgeManualProxy(startDefaults.port ?? DEFAULT_PROXY_PORT, startDefaults.workspaceId);
+    if (!startDefaults) return;
+    acknowledgeManualProxy(startDefaults.port, startDefaults.workspaceId);
     goNext();
   };
 
@@ -327,8 +322,9 @@ export function SetupWizard() {
             generating={generateMutation.isPending}
             openingInstaller={installMutation.isPending}
             startingProxy={startProxyMutation.isPending}
+            workspaceReady={!!startDefaults}
             enablingSystem={enableSystemMutation.isPending}
-            enablingSsl={stopProxyMutation.isPending || startProxyMutation.isPending}
+            enablingSsl={startProxyMutation.isPending}
             sslEnabled={!!proxyStatus?.sslEnabled}
             onGenerate={handleGenerate}
             onOpenInstaller={handleOpenInstaller}

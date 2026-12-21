@@ -13,7 +13,7 @@ import {
   Typography,
 } from "@mui/material";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 import {
@@ -318,8 +318,14 @@ export function SslProxyingSection() {
     message: string;
   } | null>(null);
 
+  const previousPolicy = useRef<{ id: string | undefined; key: string } | null>(null);
   useEffect(() => {
-    setDraft(createSslProxyingDraft(currentWorkspace, recommendedExclusions));
+    const saved = createSslProxyingDraft(currentWorkspace, recommendedExclusions);
+    const key = sslProxyingSettingsKey(saved);
+    const id = currentWorkspace?.id;
+    if (previousPolicy.current?.key === key && previousPolicy.current.id === id) return;
+    previousPolicy.current = { id, key };
+    setDraft(saved);
   }, [currentWorkspace, recommendedExclusions]);
 
   // Clear feedback only when the workspace identity changes, not its content:

@@ -64,10 +64,20 @@ export function ProxySettingsSection() {
     message: string;
   } | null>(null);
 
+  // A system-proxy toggle refreshes the workspace without changing this form.
+  const { proxyPort, sslEnabled, http2Enabled, verifyUpstreamTls, tlsVerifyHostsText } =
+    createProxyDraft(currentWorkspace);
   useEffect(() => {
-    setDraft(createProxyDraft(currentWorkspace));
+    setDraft({ proxyPort, sslEnabled, http2Enabled, verifyUpstreamTls, tlsVerifyHostsText });
     setFeedback(null);
-  }, [currentWorkspace]);
+  }, [
+    currentWorkspace?.id,
+    proxyPort,
+    sslEnabled,
+    http2Enabled,
+    verifyUpstreamTls,
+    tlsVerifyHostsText,
+  ]);
 
   async function handleSave() {
     if (isWorkspacesError || !currentWorkspace || portError) return;

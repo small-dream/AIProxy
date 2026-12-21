@@ -1,9 +1,67 @@
 import { invoke } from "@tauri-apps/api/core";
 
-import { coerceAppError } from "@aiproxy/shared-types";
+import { coerceAppError, parseHarExportId, type HarExportInput } from "@aiproxy/shared-types";
 
 import { isTauriRuntime, reportCommandFailure } from "./runtime";
 import { AppCommandError } from "./errors";
+
+// One UTF-16 code unit needs at most three UTF-8 bytes. Leave headroom
+// below the native 1 MiB limit and never split a surrogate pair.
+const HAR_CHUNK_UNITS = 256 * 1024;
+
+export async function openHarExport(fileName: string) {
+  const command = "write_har_export";
+  const write = async (input: HarExportInput) => {
+    try {
+      return await invoke<unknown>(command, { input });
+    } catch (error) {
+      reportCommandFailure(command, error);
+      throw coerceAppError(error);
+    }
+  };
+  const id = parseHarExportId(await write({ action: "begin", fileName }));
+  let closed = false;
+  let buffer = "";
+
+  async function flush(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (!buffer) return;
+    await write({ action: "append", id, chunk: buffer });
+    buffer = "";
+  }
+
+  return {
+    async append(text: string, signal?: AbortSignal) {
+      for (let offset = 0; offset < text.length; ) {
+        signal?.throwIfAborted();
+        let end = Math.min(text.length, offset + HAR_CHUNK_UNITS - buffer.length);
+        const last = text.charCodeAt(end - 1);
+        if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
+        buffer += text.slice(offset, end);
+        offset = end;
+        if (offset < text.length || buffer.length === HAR_CHUNK_UNITS) await flush(signal);
+      }
+    },
+    async finish(signal?: AbortSignal, onSaving?: () => void) {
+      await flush(signal);
+      signal?.throwIfAborted();
+      onSaving?.();
+      // Finish consumes the handle, including on native publication failure.
+      closed = true;
+      await write({ action: "finish", id });
+    },
+    async cancel() {
+      if (closed) return;
+      closed = true;
+      buffer = "";
+      try {
+        await invoke(command, { input: { action: "cancel", id } });
+      } catch (error) {
+        reportCommandFailure(command, error);
+      }
+    },
+  };
+}
 
 /** Output of `pick_and_read_har_file`: the picked file name + HAR contents. */
 export interface HarFileContents {

@@ -382,6 +382,7 @@ pub(crate) async fn forward_request(
     let pool_key = crate::upstream_pool::UpstreamKey {
         scheme: request.url.scheme().to_string(),
         host: request.host.clone(),
+        dns_override_ip,
         port: request.url.port().unwrap_or_else(|| {
             if request.url.scheme() == "http" {
                 80
@@ -405,7 +406,6 @@ pub(crate) async fn forward_request(
         if let Some(ref p) = pool {
             let (connection, waited_ms) = bound_head_phase(p.get_or_connect(
                 &pool_key,
-                dns_override_ip,
                 verify_upstream_tls,
                 Arc::clone(&tls_verify_hosts),
                 upstream_proxy.clone(),
@@ -600,7 +600,6 @@ pub(crate) async fn forward_request(
                     Some(p) => {
                         let connect = p.get_or_connect(
                             &pool_key,
-                            dns_override_ip,
                             verify_upstream_tls,
                             Arc::clone(&tls_verify_hosts),
                             upstream_proxy.clone(),
@@ -983,11 +982,6 @@ async fn forward_h1_request(
             .map_err(|e| format!("failed to build upstream request body: {e}"))?
     };
 
-    let mut pooled_guard = pooled.as_ref().map(|(lease, _)| H1LeaseEvictOnDrop {
-        pool: pool.clone(),
-        key: pool_key.clone(),
-        connection: Some(lease.connection()),
-    });
     // A pooled lease without a timing was established by an earlier request, so
     // this one reused it; a lease that carries a fresh timing just dialed.
     let pooled_reused_connection = pooled.as_ref().is_some_and(|(_, timing)| timing.is_none());
@@ -1056,6 +1050,16 @@ async fn forward_h1_request(
         )
     };
 
+    // Locals drop in reverse declaration order. On cancellation close the
+    // connection BEFORE releasing its lease to a waiting request.
+    let mut pooled_guard = match &sender_handle {
+        H1SenderHandle::Pooled(lease) => Some(H1LeaseEvictOnDrop {
+            pool,
+            key: pool_key,
+            connection: Some(lease.connection()),
+        }),
+        H1SenderHandle::Direct { .. } => None,
+    };
     let was_pooled = sender_handle.is_pooled();
     let waiting_started_at = Instant::now();
     let response = match bound_send_phase(
@@ -1097,7 +1101,12 @@ async fn forward_h1_request(
             return Err(other);
         }
     };
-    let reusable = h1_response_can_reuse(&response);
+    // Early responses (for example a 401 before an upload completes) can
+    // leave the previous request body occupying the h1 transport indefinitely.
+    let reusable = h1_response_can_reuse(&response)
+        && streaming_send_meta
+            .as_ref()
+            .is_none_or(|meta| meta.state.is_completed());
     let waiting_ms = waiting_started_at.elapsed().as_millis();
     let connection_timing = direct_timing.or(pooled_timing).unwrap_or_else(|| {
         crate::timing_connector::ConnectionTiming {
@@ -1622,8 +1631,8 @@ async fn read_hyper_response_body_with_limit(
 // Response spool quota / cleanup (P0-4)
 // ---------------------------------------------------------------------------
 //
-// Responses larger than MAX_CAPTURED_BODY_BYTES are spooled to
-// `%TEMP%/aiproxy-response-spool` so the client still receives the complete
+// Responses larger than MAX_CAPTURED_BODY_BYTES use a private instance
+// directory under `%TEMP%/aiproxy-response-spool`. Clients receive the complete
 // body while capture keeps only the first 20 MiB. Before P0-4 these files had
 // no global byte cap, world-readable permissions, and no cleanup for a
 // crashed process. This section adds:
@@ -1633,16 +1642,16 @@ async fn read_hyper_response_body_with_limit(
 //   the partial file is removed by `SpooledResponsePathGuard`, so the proxy
 //   answers 502 instead of filling the disk;
 // - Unix 0600 files in a 0700 directory;
-// - startup removal of files not tracked by the current process ledger, so
-//   crash leftovers cannot bypass the byte cap; plus a 6h TTL sweep during
-//   spool creation and ledger reconciliation for externally removed files.
+// - startup removal of abandoned instances after acquiring the owner's lock,
+//   plus a rate-limited TTL sweep for unowned files in the current directory.
 //
 // Concurrency: reservations are made under one mutex, so concurrent large
 // responses cannot jointly exceed the cap. A single spool file is written by
 // one response task only (unique UUID name). Cancellation/error paths release
 // the file's reservation through the guard's `Drop`; a response that is handed
 // to `UpstreamResponse` releases when the spool stream (`CleanupStream`) drops
-// or, failing that, when the next reservation reconciles missing files.
+// or when the response is discarded. Active reservations stay charged even
+// if another program unlinks the file while its handle is still open.
 
 /// Prefix used to classify a spool-quota rejection in the reader error string.
 const RESPONSE_SPOOL_QUOTA_ERROR_PREFIX: &str = "response spool quota exceeded";
@@ -1682,20 +1691,133 @@ pub(crate) fn classify_response_body_read_error(error: &str) -> ProxyError {
 /// bounding a runaway upstream to a small fraction of the disk.
 pub(crate) const MAX_RESPONSE_SPOOL_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Spool files older than this are removed by the startup/TTL sweep. Chosen
-/// generously: a valid spool file can still be streaming a huge body to a slow
-/// client (its mtime stops advancing after the upstream read completes).
+/// Retry removal of unowned files after the normal drop cleanup failed.
 const RESPONSE_SPOOL_FILE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const RESPONSE_SPOOL_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 const RESPONSE_SPOOL_DIR_NAME: &str = "aiproxy-response-spool";
+const SPOOL_INSTANCE_PREFIX: &str = "instance-";
+const SPOOL_OWNER_FILE: &str = "owner.lock";
 
-fn response_spool_dir() -> PathBuf {
+fn response_spool_root() -> PathBuf {
     env::temp_dir().join(RESPONSE_SPOOL_DIR_NAME)
+}
+
+/// One locked directory per process. Listeners can restart or coexist without
+/// dropping the lock while old response bodies are still being delivered.
+struct SpoolInstance {
+    dir: PathBuf,
+    owner: fs::File,
+    last_sweep: Mutex<Instant>,
+}
+
+impl SpoolInstance {
+    fn create(root: &Path) -> io::Result<Self> {
+        let dir = root.join(format!("{SPOOL_INSTANCE_PREFIX}{}", Uuid::new_v4()));
+        let mut builder = fs::DirBuilder::new();
+        let mut options = fs::File::options();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            builder.mode(0o700);
+            options.mode(0o600);
+        }
+        builder.recursive(true).create(root)?;
+        builder.recursive(false).create(&dir)?;
+        let owner = options
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(dir.join(SPOOL_OWNER_FILE))?;
+        owner.try_lock().map_err(io::Error::other)?;
+        // Publish ownership only after taking the lock. A sweep racing with
+        // initialization must never acquire and unlink a newly created lock.
+        owner.set_len(1)?;
+        Ok(Self {
+            dir,
+            owner,
+            last_sweep: Mutex::new(Instant::now()),
+        })
+    }
+
+    fn still_owned(&self) -> io::Result<bool> {
+        let path = self.dir.join(SPOOL_OWNER_FILE);
+        let current = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let held = self.owner.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if current.dev() != held.dev() || current.ino() != held.ino() {
+                return Ok(false);
+            }
+        }
+        Ok(current.len() == 1 && held.len() == 1)
+    }
+
+    fn sweep_due(&self) -> bool {
+        let mut last = self.last_sweep.lock().unwrap_or_else(|e| e.into_inner());
+        if last.elapsed() < RESPONSE_SPOOL_SWEEP_INTERVAL {
+            return false;
+        }
+        *last = Instant::now();
+        true
+    }
+}
+
+static SPOOL_INSTANCE: Mutex<Option<Arc<SpoolInstance>>> = Mutex::new(None);
+
+// A temp cleaner can unlink the entire directory even with the lease open.
+// Check once per file on the blocking pool and never reuse a lost lease path.
+fn open_spool_file(
+    root: &Path,
+    slot: &Mutex<Option<Arc<SpoolInstance>>>,
+    request_id: &str,
+) -> io::Result<(fs::File, SpooledResponsePathGuard, Arc<SpoolInstance>)> {
+    let mut options = fs::File::options();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut retried = false;
+    loop {
+        let instance = {
+            let mut current = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = current.as_ref()
+                && existing.still_owned()?
+            {
+                Arc::clone(existing)
+            } else {
+                let fresh = Arc::new(SpoolInstance::create(root)?);
+                *current = Some(Arc::clone(&fresh));
+                fresh
+            }
+        };
+        let path = instance.dir.join(format!("{request_id}-{}.body", Uuid::new_v4()));
+        match options.open(&path) {
+            Ok(file) => {
+                register_response_spool_path(request_id, &path, Arc::clone(&instance));
+                return Ok((file, SpooledResponsePathGuard::new(path), instance));
+            }
+            Err(error) if !retried && error.kind() == io::ErrorKind::NotFound => {
+                retried = true;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 struct ResponseSpoolEntry {
     bytes: u64,
     request_id: String,
+    // Retiring the active directory must not release leases of older bodies.
+    _instance: Arc<SpoolInstance>,
 }
 
 struct ResponseSpoolLedger {
@@ -1716,31 +1838,9 @@ fn response_spool_ledger() -> &'static Mutex<ResponseSpoolLedger> {
     })
 }
 
-/// Drop ledger entries whose file no longer exists. This makes quota release
-/// self-healing for spool files deleted outside the guard (notably
-/// `UpstreamResponse::drop` -> `clear_spooled_response`, which removes the file
-/// without knowing about this ledger).
-fn prune_missing_spool_entries(ledger: &mut ResponseSpoolLedger) {
-    if ledger.entries.is_empty() {
-        return;
-    }
-    let stale: Vec<PathBuf> = ledger
-        .entries
-        .keys()
-        .filter(|path| !path.exists())
-        .cloned()
-        .collect();
-    for path in stale {
-        if let Some(entry) = ledger.entries.remove(&path) {
-            ledger.total_bytes = ledger.total_bytes.saturating_sub(entry.bytes);
-        }
-    }
-}
-
-/// Register a newly allocated path in the ledger before its async file open.
-/// A zero-byte entry protects the in-progress file from a concurrent startup
-/// sweep; subsequent chunk reservations add its actual size.
-fn register_response_spool_path(request_id: &str, path: &Path) {
+/// Register after the file is created, with no cancellation point before
+/// ownership passes to the reader's drop guard.
+fn register_response_spool_path(request_id: &str, path: &Path, instance: Arc<SpoolInstance>) {
     let mut ledger = response_spool_ledger()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -1750,6 +1850,7 @@ fn register_response_spool_path(request_id: &str, path: &Path) {
         .or_insert_with(|| ResponseSpoolEntry {
             bytes: 0,
             request_id: request_id.to_string(),
+            _instance: instance,
         });
 }
 
@@ -1768,7 +1869,6 @@ fn reserve_response_spool_bytes(
     let mut ledger = response_spool_ledger()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    prune_missing_spool_entries(&mut ledger);
     let new_total = ledger
         .total_bytes
         .checked_add(bytes)
@@ -1793,15 +1893,12 @@ fn reserve_response_spool_bytes(
             ledger.limit_bytes, ledger.total_bytes, bytes
         ));
     }
-    ledger.total_bytes = new_total;
     let entry = ledger
         .entries
-        .entry(path.to_path_buf())
-        .or_insert_with(|| ResponseSpoolEntry {
-            bytes: 0,
-            request_id: request_id.to_string(),
-        });
-    entry.bytes = entry.bytes.saturating_add(bytes);
+        .get_mut(path)
+        .ok_or_else(|| "response spool reservation has no active owner".to_string())?;
+    entry.bytes += bytes;
+    ledger.total_bytes = new_total;
     Ok(())
 }
 
@@ -1833,224 +1930,160 @@ async fn append_spooled_chunk(
         .map_err(|error| format!("write spooled response chunk: {error}"))
 }
 
-/// Remove spool files not owned by this process before accepting proxy
-/// traffic. The in-memory ledger is authoritative for live files; files found
-/// on disk without a ledger entry were left by a previous process (or another
-/// process that no longer owns this proxy instance). Removing all such files
-/// here ensures they cannot sit outside the 1 GiB byte budget after restart.
-///
-/// This runs before the listener accepts connections. Directory enumeration
-/// failures are returned so the proxy does not start with an unreadable spool
-/// directory, but a single undeletable orphan is skipped with a warning: on
-/// Windows a sharing violation means another live process (desktop shell or
-/// the standalone capture CLI) still owns the file, and its bytes stay
-/// accounted by that process's own ledger. Existing files tracked by this
-/// process are preserved, which keeps a restart of the listener from
-/// deleting a response still being streamed.
+/// Reclaim only positively identified, abandoned spool instances. Flat files
+/// from older releases have no lease and may still be open in another process.
 pub(crate) async fn cleanup_response_spool_on_startup() -> Result<(), String> {
-    cleanup_response_spool_with(|path| async move { tokio::fs::remove_file(&path).await }).await
+    tokio::task::spawn_blocking(|| {
+        cleanup_response_spool_with(&response_spool_root(), |path| fs::remove_file(path))
+    })
+    .await
+    .map_err(|error| format!("response spool startup cleanup task: {error}"))?
+    .map_err(|error| format!("read response spool directory: {error}"))
 }
 
-/// Sweep implementation with an injectable removal step so tests can pin the
-/// "skip undeletable orphans" behavior without OS-specific file locking.
-async fn cleanup_response_spool_with<F, R>(remove: F) -> Result<(), String>
-where
-    F: Fn(std::path::PathBuf) -> R,
-    R: std::future::Future<Output = std::io::Result<()>>,
-{
-    let dir = response_spool_dir();
-    let mut read_dir = match tokio::fs::read_dir(&dir).await {
-        Ok(read_dir) => read_dir,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "read response spool directory '{}': {error}",
-                dir.display()
-            ));
-        }
+fn cleanup_response_spool_with(
+    root: &Path,
+    remove: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
-    let mut removed = 0usize;
-    let mut skipped = 0usize;
-    loop {
-        let entry = read_dir.next_entry().await.map_err(|error| {
-            format!(
-                "enumerate response spool directory '{}': {error}",
-                dir.display()
-            )
-        })?;
-        let Some(entry) = entry else { break };
+    for entry in entries {
+        let entry = entry?;
         let path = entry.path();
-        let metadata = match entry.metadata().await {
-            Ok(metadata) => metadata,
-            // A TTL sweep or another startup cleanup may remove the orphan
-            // between readdir and metadata; it is already gone.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(format!(
-                    "read response spool metadata '{}': {error}",
-                    path.display()
-                ));
-            }
-        };
-        if !metadata.is_file() {
+        if !entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(SPOOL_INSTANCE_PREFIX))
+            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+            || SPOOL_INSTANCE.lock().unwrap_or_else(|e| e.into_inner())
+                .as_ref().is_some_and(|current| current.dir == path)
+        {
             continue;
         }
-        let is_tracked = response_spool_ledger()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entries
-            .contains_key(&path);
-        if !is_tracked {
-            match remove(path.clone()).await {
-                Ok(()) => removed += 1,
-                // Parallel startup cleanup (or a TTL sweep) may have removed
-                // the orphan after our directory scan; that is success.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    // A live process in another instance still owns the file
-                    // (Windows sharing violation) or the current user cannot
-                    // delete it; either way it is not removable by us, and
-                    // its owner reclaims it via its own ledger, TTL sweep or
-                    // drop. Do not turn a side-channel artifact into a
-                    // proxy-start outage.
-                    skipped += 1;
-                    tracing::warn!(
-                        event = "response_spool_orphan_remove_skipped",
-                        path = %path.display(),
-                        error = %error,
-                        "failed to remove orphaned response spool file; skipping it"
-                    );
-                }
-            }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         }
-    }
-    let mut ledger = response_spool_ledger()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    prune_missing_spool_entries(&mut ledger);
-    if removed > 0 {
-        tracing::info!(
-            event = "response_spool_orphan_files_removed",
-            count = removed,
-            "response_spool_orphan_files_removed"
-        );
-    }
-    if skipped > 0 {
-        tracing::warn!(
-            event = "response_spool_orphan_files_skipped",
-            count = skipped,
-            "response_spool_orphan_files_skipped"
-        );
+        if let Err(error) = cleanup_abandoned_spool(&path, &remove)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            // An inaccessible lease or file must not block another listener.
+            tracing::warn!(
+                event = "response_spool_orphan_remove_skipped",
+                path = %path.display(),
+                error = %error,
+                "failed to remove orphaned response spool; skipping it"
+            );
+        }
     }
     Ok(())
 }
 
-/// Opportunistic TTL sweep for expired files. This remains separate from the
-/// startup orphan sweep: it only removes old files, while startup removes every
-/// untracked file regardless of age so its bytes cannot bypass quota after a
-/// process restart.
-async fn cleanup_expired_response_spool_files() {
-    let dir = response_spool_dir();
-    let Ok(mut read_dir) = tokio::fs::read_dir(&dir).await else {
-        return;
-    };
-    let now = std::time::SystemTime::now();
-    let mut removed = Vec::new();
-    while let Ok(Some(entry)) = read_dir.next_entry().await {
+fn cleanup_abandoned_spool(
+    dir: &Path,
+    remove: &impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let lock_path = dir.join(SPOOL_OWNER_FILE);
+    let metadata = fs::symlink_metadata(&lock_path)?;
+    if !metadata.is_file() || metadata.len() != 1 {
+        return Ok(());
+    }
+    let owner = fs::File::options().read(true).write(true).open(&lock_path)?;
+    match owner.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(fs::TryLockError::Error(error)) => return Err(error),
+    }
+
+    // Only the original process ever writes here. Hold its lock through
+    // cleanup, leaving it available for a later retry if any removal fails.
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
         let path = entry.path();
-        let Ok(metadata) = entry.metadata().await else {
+        if path == lock_path {
             continue;
+        }
+        if !entry.file_type()?.is_file() || path.extension().is_none_or(|ext| ext != "body") {
+            return Err(io::Error::other("unexpected response spool entry"));
+        }
+        if let Err(error) = remove(&path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+    }
+    // Windows may require closing the handle before deleting the lock file.
+    // Instance names are unique and never reused by a later writer.
+    drop(owner);
+    fs::remove_file(lock_path)?;
+    fs::remove_dir(dir)
+}
+
+/// Periodic fallback for failed drop cleanup in this process only. A long
+/// download can outlive the TTL, so never unlink a registered response.
+async fn cleanup_expired_response_spool_files(dir: &Path) -> io::Result<()> {
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    let now = std::time::SystemTime::now();
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "body") {
+            continue;
+        }
+        let metadata = match entry.metadata().await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         };
-        if !metadata.is_file() {
+        if !metadata.is_file()
+            || now.duration_since(metadata.modified()?).unwrap_or_default() <= RESPONSE_SPOOL_FILE_TTL
+        {
             continue;
         }
-        let modified = metadata.modified().unwrap_or(now);
-        let expired = now
-            .duration_since(modified)
-            .map(|age| age > RESPONSE_SPOOL_FILE_TTL)
-            .unwrap_or(false);
-        if expired && tokio::fs::remove_file(&path).await.is_ok() {
-            removed.push(path);
+        let active = response_spool_ledger()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .contains_key(&path);
+        if !active
+            && let Err(error) = tokio::fs::remove_file(&path).await
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                event = "response_spool_expired_remove_failed",
+                error = %error,
+                "failed to remove expired response spool file"
+            );
         }
     }
-    for path in &removed {
-        release_response_spool_bytes(path);
-    }
-    let mut ledger = response_spool_ledger()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    prune_missing_spool_entries(&mut ledger);
-    if !removed.is_empty() {
-        tracing::info!(
-            event = "response_spool_expired_files_removed",
-            count = removed.len(),
-            "response_spool_expired_files_removed"
-        );
-    }
+    Ok(())
 }
 
 async fn create_response_spool_file(
     request_id: &str,
 ) -> Result<(tokio::fs::File, PathBuf), String> {
-    // TTL cleanup remains best-effort during normal operation. The full orphan
-    // sweep runs at proxy startup before the listener accepts requests.
-    cleanup_expired_response_spool_files().await;
-
-    let dir = response_spool_dir();
-    tokio::fs::create_dir_all(&dir).await.map_err(|error| {
-        format!(
-            "create response spool directory '{}': {error}",
-            dir.display()
-        )
-    })?;
-    #[cfg(unix)]
+    let request_id = request_id.to_owned();
+    let (file, mut guard, instance) = tokio::task::spawn_blocking(move || {
+        open_spool_file(&response_spool_root(), &SPOOL_INSTANCE, &request_id)
+    })
+    .await
+    .map_err(|error| format!("create response spool task: {error}"))?
+    .map_err(|error| format!("create spooled response file: {error}"))?;
+    if instance.sweep_due()
+        && let Err(error) = cleanup_expired_response_spool_files(&instance.dir).await
     {
-        // Tighten the directory even when it pre-existed with broader modes.
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = tokio::fs::metadata(&dir).await
-            && metadata.permissions().mode() & 0o777 != 0o700
-            && let Err(error) =
-                tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await
-        {
-            tracing::warn!(
-                event = "response_spool_dir_chmod_failed",
-                dir = %dir.display(),
-                error = %error,
-                "response_spool_dir_chmod_failed"
-            );
-        }
+        tracing::warn!(
+            event = "response_spool_ttl_sweep_failed",
+            error = %error,
+            "failed to sweep the response spool directory"
+        );
     }
-
-    let path = dir.join(format!("{request_id}-{}.body", Uuid::new_v4()));
-    // Register before the asynchronous create so a concurrent startup sweep
-    // cannot mistake this in-progress file for an orphan.
-    register_response_spool_path(request_id, &path);
-    let mut options = tokio::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        // Create the file with owner-only permissions (no race window where a
-        // captured response body is world-readable). umask can only restrict
-        // this further, so also chmod explicitly to guarantee 0600.
-        options.mode(0o600);
-    }
-    let file = match options.open(&path).await {
-        Ok(file) => file,
-        Err(error) => {
-            release_response_spool_bytes(&path);
-            return Err(format!(
-                "create spooled response file '{}': {error}",
-                path.display()
-            ));
-        }
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await;
-    }
-
-    Ok((file, path))
+    let path = guard.take().expect("new spool guard owns its path");
+    Ok((tokio::fs::File::from_std(file), path))
 }
 
 /// Test-only access to the spool internals, used by the dedicated
@@ -2061,7 +2094,7 @@ pub(crate) mod spool_test_support {
     use super::*;
 
     pub(crate) fn dir() -> PathBuf {
-        response_spool_dir()
+        SPOOL_INSTANCE.lock().unwrap().as_ref().expect("initialized spool").dir.clone()
     }
 
     pub(crate) async fn create_file(request_id: &str) -> (tokio::fs::File, PathBuf) {
@@ -2087,7 +2120,7 @@ pub(crate) mod spool_test_support {
     }
 
     pub(crate) async fn cleanup_expired() {
-        cleanup_expired_response_spool_files().await;
+        cleanup_expired_response_spool_files(&dir()).await.unwrap();
     }
 
     pub(crate) fn usage_bytes_for_request(request_id: &str) -> u64 {
@@ -2173,6 +2206,25 @@ impl Drop for SpooledResponsePathGuard {
 mod spool_guard_tests {
     use super::*;
 
+    #[test]
+    fn missing_path_stays_charged_until_its_owner_drops() {
+        let root = tempfile::tempdir().unwrap();
+        let request_id = Uuid::new_v4().to_string();
+        let path = root.path().join("unlinked.body");
+        let instance = Arc::new(SpoolInstance::create(root.path()).unwrap());
+        register_response_spool_path(&request_id, &path, instance);
+        let guard = SpooledResponsePathGuard::new(path.clone());
+        reserve_response_spool_bytes(&request_id, &path, 600, Some(1000)).unwrap();
+
+        let error = reserve_response_spool_bytes(&request_id, &path, 500, Some(1000))
+            .expect_err("an unlinked file can still consume space through its open handle");
+
+        assert!(error.contains(RESPONSE_SPOOL_QUOTA_ERROR_PREFIX));
+        assert_eq!(spool_test_support::usage_bytes_for_request(&request_id), 600);
+        drop(guard);
+        assert_eq!(spool_test_support::usage_bytes_for_request(&request_id), 0);
+    }
+
     #[tokio::test]
     async fn guard_deletes_the_spool_file_when_dropped_without_take() {
         let request_id = "guard-drop-test";
@@ -2218,39 +2270,65 @@ mod spool_guard_tests {
         release_response_spool_bytes(&path);
     }
 
-    /// Both startup-sweep tests exercise the shared real spool directory, so
-    /// they must not run concurrently (one test's sweep would remove the
-    /// other test's fixture file).
-    static STARTUP_CLEANUP_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    #[cfg(unix)]
+    #[test]
+    fn spool_recreates_a_missing_directory_without_restarting_the_listener() {
+        let root = tempfile::tempdir().unwrap();
+        let old = SpoolInstance::create(root.path()).unwrap();
+        let old_dir = old.dir.clone();
+        let slot = Mutex::new(Some(Arc::new(old)));
+        fs::remove_file(old_dir.join(SPOOL_OWNER_FILE)).unwrap();
+        fs::remove_dir(&old_dir).unwrap();
 
-    /// Cross-process regression: another live process (desktop shell or the
-    /// standalone capture CLI) can hold a spool file open while this process
-    /// starts its listener. On Windows `remove_file` on such a file fails
-    /// with a sharing violation; the startup sweep must skip it instead of
-    /// failing the whole proxy start.
-    #[tokio::test]
-    async fn startup_cleanup_skips_undeletable_orphans_instead_of_failing() {
-        let _lock = STARTUP_CLEANUP_TEST_LOCK.lock().await;
-        let dir = response_spool_dir();
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let path = dir.join(format!(
-            "locked-by-live-process-{}.spool",
-            std::process::id()
-        ));
-        tokio::fs::write(&path, b"owned by another process")
-            .await
-            .unwrap();
+        let (file, guard, new) = open_spool_file(root.path(), &slot, "recovered").unwrap();
 
-        let result = cleanup_response_spool_with(|path: std::path::PathBuf| async move {
-            // Simulate a live owner holding the file: removal is refused.
-            let _ = &path;
+        assert_ne!(new.dir, old_dir);
+        assert!(new.still_owned().unwrap());
+        assert!(guard.path().is_file());
+        drop(file);
+    }
+
+    #[test]
+    fn startup_cleanup_keeps_another_instances_spool_between_write_and_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let active = SpoolInstance::create(root.path()).unwrap();
+        let path = active.dir.join("response.body");
+        fs::write(&path, b"complete response").unwrap();
+
+        cleanup_response_spool_with(root.path(), |_| panic!("live spool removed")).unwrap();
+
+        assert_eq!(fs::read(path).unwrap(), b"complete response");
+    }
+
+    #[test]
+    fn startup_cleanup_leaves_legacy_files_without_ownership_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("legacy.body");
+        fs::write(&path, b"possibly active").unwrap();
+
+        cleanup_response_spool_with(root.path(), |_| panic!("legacy spool removed")).unwrap();
+
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn startup_cleanup_skips_undeletable_orphans_instead_of_failing() {
+        let root = tempfile::tempdir().unwrap();
+        let abandoned = SpoolInstance::create(root.path()).unwrap();
+        let path = abandoned.dir.join("locked.body");
+        fs::write(&path, b"pending removal").unwrap();
+        drop(abandoned);
+        let attempted = std::cell::Cell::new(false);
+
+        let result = cleanup_response_spool_with(root.path(), |_| {
+            attempted.set(true);
             Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "sharing violation (simulated live owner)",
             ))
-        })
-        .await;
+        });
 
+        assert!(attempted.get());
         assert!(
             result.is_ok(),
             "startup cleanup must survive undeletable spool files: {result:?}"
@@ -2259,30 +2337,26 @@ mod spool_guard_tests {
             path.exists(),
             "the undeletable orphan must be left in place for its live owner"
         );
-        let _ = tokio::fs::remove_file(&path).await;
+        assert!(path.parent().unwrap().join(SPOOL_OWNER_FILE).exists());
     }
 
     /// The sweep still deletes orphans whose removal succeeds.
-    #[tokio::test]
-    async fn startup_cleanup_removes_orphans_when_removal_succeeds() {
-        let _lock = STARTUP_CLEANUP_TEST_LOCK.lock().await;
-        let dir = response_spool_dir();
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let path = dir.join(format!("plain-orphan-{}.spool", std::process::id()));
-        tokio::fs::write(&path, b"left by a crashed process")
-            .await
-            .unwrap();
+    #[test]
+    fn startup_cleanup_removes_orphans_when_removal_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let abandoned = SpoolInstance::create(root.path()).unwrap();
+        let path = abandoned.dir.join("orphan.body");
+        fs::write(&path, b"left by a crashed process").unwrap();
+        drop(abandoned);
 
-        let result = cleanup_response_spool_with(|path: std::path::PathBuf| async move {
-            tokio::fs::remove_file(&path).await
-        })
-        .await;
+        let result = cleanup_response_spool_with(root.path(), |path| fs::remove_file(path));
 
         assert!(result.is_ok(), "cleanup must succeed: {result:?}");
         assert!(
             !path.exists(),
             "a removable orphan must be deleted by the sweep"
         );
+        assert!(!path.parent().unwrap().exists());
     }
 }
 

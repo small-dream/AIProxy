@@ -9,8 +9,10 @@ import {
   getSessionsSnapshotGeneration,
   isSessionsSnapshotCurrent,
   markSessionsSnapshotGeneration,
-  markTimedOutPendingSession,
-  PENDING_SESSION_TIMEOUT_MS,
+  isPendingSession,
+  isTemporarySessionId,
+  pendingSessionHintAt,
+  LONG_PENDING_SESSION_MS,
   registerSessionsListTombstones,
   subscribeSessionsListGeneration,
   unregisterSessionsListTombstones,
@@ -18,34 +20,43 @@ import {
   upsertSessionSummary,
 } from "./session-cache.helpers";
 
-describe("markTimedOutPendingSession", () => {
-  it("marks old pending sessions as gateway timeouts", () => {
-    const startedAtMs = Date.parse("2026-06-01T00:00:00.000Z");
+describe("pending session hints", () => {
+  it("keeps long-running streams pending without inventing an HTTP response", () => {
     const session = createSessionSummary({
       durationMs: 0,
       finishedAt: "2026-06-01T00:00:00.000Z",
       startedAt: "2026-06-01T00:00:00.000Z",
       statusCode: 0,
+      responseMimeType: "text/event-stream",
     });
 
-    const actual = markTimedOutPendingSession(
-      session,
-      startedAtMs + PENDING_SESSION_TIMEOUT_MS + 1_000,
+    expect(pendingSessionHintAt(session)).toBe(
+      Date.parse(session.startedAt) + LONG_PENDING_SESSION_MS,
     );
-
-    expect(actual.statusCode).toBe(504);
-    expect(actual.durationMs).toBe(PENDING_SESSION_TIMEOUT_MS + 1_000);
-    expect(actual.finishedAt).toBe("2026-06-01T00:02:01.000Z");
+    expect(session).toMatchObject({ statusCode: 0, durationMs: 0, finishedAt: session.startedAt });
+    expect(isPendingSession(session)).toBe(true);
   });
 
-  it("leaves fresh pending sessions unchanged", () => {
-    const startedAtMs = Date.parse("2026-06-01T00:00:00.000Z");
+  it("treats status zero with a recorded failure as terminal regardless of age", () => {
     const session = createSessionSummary({
-      startedAt: "2026-06-01T00:00:00.000Z",
+      method: "CONNECT",
       statusCode: 0,
+      failure: { origin: "upstream", kind: "connect_refused", message: "Connection refused" },
     });
 
-    expect(markTimedOutPendingSession(session, startedAtMs + 30_000)).toBe(session);
+    expect(isPendingSession(session)).toBe(false);
+    expect(pendingSessionHintAt(session)).toBeUndefined();
+  });
+
+  it("does not schedule waiting hints for a real HTTP timeout", () => {
+    expect(pendingSessionHintAt(createSessionSummary({ statusCode: 504 }))).toBeUndefined();
+  });
+
+  it("distinguishes temporary Compose and Repeat ids from imported or captured sessions", () => {
+    expect(isTemporarySessionId("pending-123")).toBe(true);
+    expect(isTemporarySessionId("pending-repeat-123")).toBe(true);
+    expect(isTemporarySessionId("imported-har-123")).toBe(false);
+    expect(isTemporarySessionId("session-123")).toBe(false);
   });
 });
 

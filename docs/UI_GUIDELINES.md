@@ -393,6 +393,9 @@ Sessions Page
 - 左主栏
 - 默认按 `domain / host` 分组
 - 组节点展开后展示请求项
+- 列表底部搜索框右侧提供「组内请求排序」，默认「抓包顺序」，可选「最新优先」「耗时最长优先」「体积最大优先」。只改变同一目录下的请求顺序，保持主机、目录、当前选中项和对应详情不变。
+- 右键单条请求可「组内置顶」或「标记请求」，可分别取消。置顶图钉使用主色，标记旗帜使用警告色，两者都出现在资源图标前。置顶项在同级请求中优先，标记不改变排序。筛选隐藏的请求仍保留这些选择。
+- 无 HTTP 状态码且没有失败信息的请求持续显示等待中。两分钟后悬停图标提示仍在等待最终结果，流可能还在传输。继续显示已有详情，不将等待时间转换为 HTTP 504 或推算结束时间。
 - 每条请求项需能直接看到 `method / path / status / duration`
 - 支持键盘导航：`↑/↓` 切换会话（按树可见顺序，折叠的 host/分支不可达）、`Home/End` 跳首尾、`Esc` 取消多选
 - 支持多选：`⌘/Ctrl+点击` 切换成员、`Shift+点击` 按树可见顺序范围选择；多选行用 secondary 色与单选区分
@@ -500,7 +503,7 @@ Sessions Page
   - 媒体预览（图片）：`Copy Image`、`Save Image As...`、`Copy Image URL`、`Open in Browser`
   - 媒体预览（音频/视频）：`Save As...`、`Copy URL`、`Open in Browser`
   - 处理：`Save Response...`、`Compose`、`Repeat`
-  - 会话范围：`Export Session...`、`Clear Others`
+  - 会话范围：`Export Session...`、`Pin in Group / Unpin`、`Mark Request / Unmark Request`、`Clear Others`。临时行禁用置顶、标记与清除其他会话。目标已被替换或回收时关闭菜单。
   - Host 范围：`Focus / Unfocus Host`、`Ignore / Stop Ignoring Host`
   - 跳转：`Breakpoints...`、`Map Rules...`、`Map Local…`（携带请求的 host/method/path/url 预填 Mapping 规则）
 - 菜单动作完成后应自动关闭
@@ -517,6 +520,10 @@ Sessions Page
 - 当前选中节点：明显高亮，但不应破坏整行可读性
 
 ### 详情面板标签
+
+WebSocket 的 `Messages` 在历史查询期间和窗口不可见时也执行 10,000 条、估算载荷 64 MiB 的窗口上限。达到上限后在筛选栏上方提示有消息被省略，保留原有筛选和复制操作。
+
+连接状态尚未确认或订阅失败时显示「状态未知」。仅活跃连接允许构造、发送或重放消息，连接关闭后已打开的草稿也应禁用发送。
 
 - Request：`Query / Form / Body / Headers / Raw`
 - Response：`Overview / Preview / Messages / Headers / Text / JSON / JSON Text / Raw / Automation / Trailers`（按 MIME 类型与协议动态显示；`Messages` 仅 WebSocket 会话，`Trailers` 仅响应携带 HTTP trailer 时显示，`Automation` 展示规则命中记录）
@@ -545,6 +552,10 @@ Inspector Pane
 ```
 
 ## 9.2 Compose Page — `已实现`
+
+gRPC 客户端流和双向流的消息框提示可留空启动，显式输入 `{}` 会发送消息。启动后只有非空内容可点“发送消息”。一元和服务端流必须填写首条消息。
+
+gRPC 工作台按调用累计请求与响应条数。历史超过 1024 条事件或 16 MiB 消息预算时，显示已省略的消息数量，保留响应头、最终状态和最新一条消息。元数据超过 256 项时单独提示。离开工作台时取消准备中和活动的调用。
 
 ### 页面定位
 
@@ -923,6 +934,7 @@ Export Dialog
 - `cURL` 属于复制动作，应在按钮文案上明确区别于文件导出
 - 如果当前没有选中会话，应禁用“Selected Session”并说明原因
 - 导出过程中只阻塞当前对话框，不阻塞 Sessions 主工作台
+- HAR 导出在准备和分块写入时支持取消，关闭对话框执行同样的中止逻辑。提交最终文件时主按钮显示“正在保存…”，禁用取消和重复提交。
 
 ## 9.7 Certificates Page
 

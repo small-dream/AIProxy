@@ -7,11 +7,20 @@ import {
 } from "./components/session-inspector.helpers";
 import { isEncryptedTunnelBeforeCutoff, mergeEncryptedTunnel } from "./encrypted-tunnels.helpers";
 
+export const SESSION_SORT_ORDERS = ["capture", "newest", "duration", "size"] as const;
+export type SessionSortOrder = (typeof SESSION_SORT_ORDERS)[number];
+export type SessionListOptions = {
+  sort: SessionSortOrder;
+  pinnedIds: ReadonlySet<string>;
+  markedIds: ReadonlySet<string>;
+};
+
 export type SessionContainer = {
   expandedHosts: string[];
   id: string;
   inspectorSplitRatio: number;
   labelNumber: number;
+  listOptions: SessionListOptions;
   requestCollapsed: boolean;
   requestTab: RequestInspectorTab;
   responseTab: ResponseInspectorTab;
@@ -22,8 +31,32 @@ export type SessionContainer = {
   sessionIds: string[];
 };
 
+export function toggleSessionFlag(
+  container: SessionContainer,
+  sessionId: string,
+  flag: "pinnedIds" | "markedIds",
+): SessionContainer {
+  if (!container.sessionIds.includes(sessionId)) return container;
+  const ids = new Set(container.listOptions[flag]);
+  if (!ids.delete(sessionId)) ids.add(sessionId);
+  return { ...container, listOptions: { ...container.listOptions, [flag]: ids } };
+}
+
+function retainListOptions(options: SessionListOptions, sessionIds: string[]): SessionListOptions {
+  if (!options.pinnedIds.size && !options.markedIds.size) return options;
+  const retained = new Set(sessionIds);
+  const keep = (ids: ReadonlySet<string>) => new Set([...ids].filter((id) => retained.has(id)));
+  return {
+    sort: options.sort,
+    pinnedIds: keep(options.pinnedIds),
+    markedIds: keep(options.markedIds),
+  };
+}
+
 export type SessionContainerState = {
   activeContainerId: string;
+  /** Closed rows remain in global history until deletion or eviction. */
+  closedSessionIds: ReadonlySet<string>;
   containers: SessionContainer[];
   /** Blind-relayed tunnels by connection id; owner is the first container that saw it. */
   encryptedTunnelById: Record<string, EncryptedTunnelSummary>;
@@ -33,6 +66,11 @@ export type SessionContainerState = {
   sessionOwnerById: Record<string, string>;
   sessionSummaryById: Record<string, SessionSummary>;
 };
+
+export type SessionClearSnapshot = Pick<
+  SessionContainerState,
+  "containers" | "encryptedTunnelOwnerById" | "closedSessionIds"
+>;
 
 type CreateSessionContainerOptions = {
   expandedHosts?: string[];
@@ -87,6 +125,7 @@ export function createInitialSessionContainerState(
 
   return {
     activeContainerId: initialContainer.id,
+    closedSessionIds: new Set(),
     containers: [initialContainer],
     encryptedTunnelById: {},
     encryptedTunnelOwnerById: {},
@@ -146,8 +185,10 @@ export function closeSessionContainer(
   const nextSummaryById = { ...state.sessionSummaryById };
   const nextEncryptedTunnelById = { ...state.encryptedTunnelById };
   const nextEncryptedOwnerById = { ...state.encryptedTunnelOwnerById };
+  const closedSessionIds = new Set(state.closedSessionIds);
 
   for (const sessionId of removedContainer.sessionIds) {
+    if (!sessionId.startsWith("pending-")) closedSessionIds.add(sessionId);
     delete nextOwnerById[sessionId];
     delete nextSummaryById[sessionId];
   }
@@ -162,6 +203,7 @@ export function closeSessionContainer(
   return {
     ...state,
     activeContainerId: nextActiveContainerId,
+    closedSessionIds,
     containers: nextContainers,
     encryptedTunnelById: nextEncryptedTunnelById,
     encryptedTunnelOwnerById: nextEncryptedOwnerById,
@@ -195,6 +237,7 @@ export function seedSessionContainers(
   state: SessionContainerState,
   sessions: SessionSummary[],
 ): SessionContainerState {
+  sessions = sessions.filter(({ id }) => !state.closedSessionIds.has(id));
   const nextSummaryById = Object.fromEntries(sessions.map((session) => [session.id, session]));
   const nextOwnerById = Object.fromEntries(
     sessions.map((session) => [session.id, state.activeContainerId]),
@@ -212,7 +255,11 @@ export function seedSessionContainers(
         ? sessionIds.includes(container.selectedSessionId)
         : false;
 
-      const next = { ...container, sessionIds };
+      const next = {
+        ...container,
+        sessionIds,
+        listOptions: retainListOptions(container.listOptions, sessionIds),
+      };
       if (!isSelectedSessionValid) {
         delete next.selectedSessionId;
       }
@@ -222,6 +269,117 @@ export function seedSessionContainers(
     sessionOwnerById: nextOwnerById,
     sessionSummaryById: nextSummaryById,
   };
+}
+
+/** Hide the old rows during SQLite deletion. Retain the tabs so additions
+ * during a clear cannot collide with a reused container id. */
+export function hideSessionRowsForClear(
+  state: SessionContainerState,
+  retained: ReadonlySet<string> = new Set(),
+): SessionContainerState {
+  const sessionOwnerById: SessionContainerState["sessionOwnerById"] = {};
+  const sessionSummaryById: SessionContainerState["sessionSummaryById"] = {};
+  for (const id of retained) {
+    const owner = state.sessionOwnerById[id];
+    const summary = state.sessionSummaryById[id];
+    if (owner && summary) {
+      sessionOwnerById[id] = owner;
+      sessionSummaryById[id] = summary;
+    }
+  }
+  return {
+    ...state,
+    hydrated: true,
+    closedSessionIds: new Set([...retained].filter((id) => state.closedSessionIds.has(id))),
+    containers: state.containers.map((container) => {
+      const ids = container.sessionIds.filter((id) => retained.has(id));
+      const next = buildContainerWithSelection(container, ids);
+      if (!next.selectedSessionId || !retained.has(next.selectedSessionId))
+        delete next.selectedSessionId;
+      delete next.selectedEncryptedTunnelKey;
+      return next;
+    }),
+    sessionOwnerById,
+    sessionSummaryById,
+    encryptedTunnelById: {},
+    encryptedTunnelOwnerById: {},
+  };
+}
+
+/** Reattach surviving rows to their original tabs without replacing newer
+ * captures, imports, tabs, or selections made during the failed clear. */
+export function restoreSessionContainers(
+  current: SessionContainerState,
+  previous: SessionClearSnapshot | null,
+  restored: SessionSummary[],
+): SessionContainerState {
+  const priorTabs = new Map(previous?.containers.map((tab) => [tab.id, tab]));
+  const restoredById = new Map(restored.map((summary) => [summary.id, summary]));
+  const sessionOwnerById = { ...current.sessionOwnerById };
+  const sessionSummaryById = { ...current.sessionSummaryById };
+  const containers = current.containers.map((container) => {
+    const prior = priorTabs.get(container.id);
+    if (!prior) return container;
+    const restoredIds = prior.sessionIds.filter((id) => {
+      const summary = restoredById.get(id);
+      if (!summary || sessionOwnerById[id]) return false;
+      sessionOwnerById[id] = container.id;
+      sessionSummaryById[id] = summary;
+      return true;
+    });
+    const sessionIds = [...restoredIds, ...container.sessionIds];
+    const options = retainListOptions(prior.listOptions, restoredIds);
+    const next = {
+      ...container,
+      expandedHosts: [...new Set([...prior.expandedHosts, ...container.expandedHosts])],
+      sessionIds,
+      listOptions: {
+        sort: container.listOptions.sort,
+        pinnedIds: new Set([...options.pinnedIds, ...container.listOptions.pinnedIds]),
+        markedIds: new Set([...options.markedIds, ...container.listOptions.markedIds]),
+      },
+    };
+    if (!next.selectedSessionId && !next.selectedEncryptedTunnelKey) {
+      if (prior.selectedSessionId && restoredIds.includes(prior.selectedSessionId)) {
+        next.selectedSessionId = prior.selectedSessionId;
+      } else if (prior.selectedEncryptedTunnelKey) {
+        next.selectedEncryptedTunnelKey = prior.selectedEncryptedTunnelKey;
+      }
+    }
+    return next;
+  });
+  // The backend can also restore sessions still buffered at the time of clear.
+  const unseen = restored.filter(({ id }) => !sessionOwnerById[id]);
+  // Tunnel snapshots arrive immediately after sessions-restored. Bind them
+  // back to surviving tabs instead of moving all of them to the active tab.
+  const encryptedTunnelOwnerById = { ...current.encryptedTunnelOwnerById };
+  const openTabs = new Set(containers.map((tab) => tab.id));
+  const closedSessionIds = new Set(current.closedSessionIds);
+  for (const id of previous?.closedSessionIds ?? []) {
+    if (restoredById.has(id)) closedSessionIds.add(id);
+  }
+  for (const tab of previous?.containers ?? []) {
+    if (!openTabs.has(tab.id)) {
+      for (const id of tab.sessionIds) {
+        if (restoredById.has(id)) closedSessionIds.add(id);
+      }
+    }
+  }
+  for (const [id, owner] of Object.entries(previous?.encryptedTunnelOwnerById ?? {})) {
+    if (openTabs.has(owner)) encryptedTunnelOwnerById[id] = owner;
+  }
+  return upsertSessionContainerSummaries(
+    {
+      ...current,
+      containers,
+      closedSessionIds,
+      encryptedTunnelOwnerById,
+      sessionOwnerById,
+      sessionSummaryById,
+      hydrated: true,
+    },
+    unseen,
+  );
 }
 
 /**
@@ -368,6 +526,7 @@ export function upsertSessionContainerSummaries(
   const appendedIdsByContainer = new Map<string, string[]>();
 
   for (const summary of summaries) {
+    if (state.closedSessionIds.has(summary.id)) continue;
     const ownerContainerId = nextOwnerById[summary.id] ?? state.activeContainerId;
     nextOwnerById[summary.id] = ownerContainerId;
     nextSummaryById[summary.id] = summary;
@@ -415,8 +574,13 @@ export function removeSessionContainerSummaries(
   const nextOwnerById = { ...state.sessionOwnerById };
   const nextSummaryById = { ...state.sessionSummaryById };
   const removedIdsByContainer = new Map<string, Set<string>>();
+  let closedSessionIds: Set<string> | undefined;
 
   for (const sessionId of sessionIds) {
+    if (state.closedSessionIds.has(sessionId)) {
+      closedSessionIds ??= new Set(state.closedSessionIds);
+      closedSessionIds.delete(sessionId);
+    }
     const ownerContainerId = state.sessionOwnerById[sessionId];
     delete nextOwnerById[sessionId];
     delete nextSummaryById[sessionId];
@@ -430,6 +594,7 @@ export function removeSessionContainerSummaries(
 
   let nextState: SessionContainerState = {
     ...state,
+    closedSessionIds: closedSessionIds ?? state.closedSessionIds,
     sessionOwnerById: nextOwnerById,
     sessionSummaryById: nextSummaryById,
   };
@@ -554,6 +719,7 @@ function createSessionContainer({
     id: `session-container-${labelNumber}`,
     inspectorSplitRatio,
     labelNumber,
+    listOptions: { sort: "capture", pinnedIds: new Set(), markedIds: new Set() },
     requestCollapsed,
     requestTab,
     responseTab,
@@ -608,6 +774,7 @@ function buildContainerWithSelection(
 ): SessionContainer {
   return {
     ...container,
+    listOptions: retainListOptions(container.listOptions, sessionIds),
     sessionIds,
     ...(selectedSessionId ? { selectedSessionId } : {}),
   };

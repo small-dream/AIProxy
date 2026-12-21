@@ -71,7 +71,19 @@ pub struct SessionCompletionRecord {
 #[derive(Debug, Clone)]
 pub(crate) struct PersistedSessionOutcome {
     pub detail: ProxySessionDetail,
+    // A pending row or failed completion lookup can still be durable.
+    pub committed: bool,
     pub completion_sequence: Option<i64>,
+}
+
+impl PersistedSessionOutcome {
+    fn uncommitted(detail: ProxySessionDetail) -> Self {
+        Self {
+            detail,
+            committed: false,
+            completion_sequence: None,
+        }
+    }
 }
 
 impl Repository {
@@ -268,9 +280,7 @@ impl Repository {
         // skip the body clear with it.
         let db_started = Instant::now();
         let db_cleared = match self.lock_best_effort("session_clear") {
-            Ok(conn) => match aiproxy_db::sessions::clear_all_sessions(&conn)
-                .and_then(|()| aiproxy_db::test_timelines::clear_all(&conn))
-            {
+            Ok(conn) => match aiproxy_db::sessions::clear_all_sessions(&conn) {
                 Ok(()) => true,
                 Err(error) => {
                     tracing::error!(
@@ -402,9 +412,6 @@ impl Repository {
                 })? as usize;
             aiproxy_db::sessions::clear_all_sessions(&conn).map_err(|error| {
                 persistence_error("DB_ERROR", format!("clear sessions: {error}"))
-            })?;
-            aiproxy_db::test_timelines::clear_all(&conn).map_err(|error| {
-                persistence_error("DB_ERROR", format!("clear test timelines: {error}"))
             })?;
             let db_delete_ms = db_started.elapsed().as_millis() as u64;
             // Release the global DB lock before deleting potentially many
@@ -585,38 +592,44 @@ impl Repository {
         &self,
         ids: Vec<String>,
     ) -> Result<DeleteSessionsStorageResult, String> {
-        let db = Arc::clone(&self.db);
-        let body_store = Arc::clone(&self.body_store);
-        tauri::async_runtime::spawn_blocking(move || delete_sessions_impl(&db, &body_store, &ids))
-            .await
-            .map_err(|error| {
-                persistence_error("INTERNAL_ERROR", format!("delete sessions task: {error}"))
-            })?
+        self.delete_sessions_guarded(ids, None).await
     }
 
-    /// Load a session detail row from the database for an IPC-reachable path,
-    /// with tracing. Fail-closed on poison: returns a structured `DB_POISONED`
-    /// error so session-detail IPC commands stay consistent with all other IPC
-    /// DB commands.
-    ///
-    /// Only a missing row returns `Ok(None)`. Query, row-decode, and I/O errors
-    /// return a structured `INTERNAL_ERROR` so callers can distinguish "the
-    /// session does not exist" from "the database could not be read" and never
-    /// report a database failure as `SESSION_NOT_FOUND`. See ADR-005.
-    pub fn load_session_detail_for_ipc(
+    pub async fn delete_sessions_guarded(
+        &self,
+        ids: Vec<String>,
+        keep_id: Option<String>,
+    ) -> Result<DeleteSessionsStorageResult, String> {
+        let db = Arc::clone(&self.db);
+        let body_store = Arc::clone(&self.body_store);
+        tauri::async_runtime::spawn_blocking(move || {
+            delete_sessions_impl(&db, &body_store, &ids, keep_id.as_deref())
+        })
+        .await
+        .map_err(|error| {
+            persistence_error("INTERNAL_ERROR", format!("delete sessions task: {error}"))
+        })?
+    }
+
+    /// Desktop startup migrates the schema. Read both rows from one prepared
+    /// statement, without probing the same column metadata on every cache miss.
+    /// Only a genuinely absent snapshot maps to SESSION_NOT_FOUND (ADR-005).
+    pub fn load_session_snapshot_for_ipc(
         &self,
         session_id: &str,
-    ) -> Result<Option<aiproxy_db::sessions::SessionDetailRow>, String> {
+    ) -> Result<Option<(SessionDetailRow, ProxySessionSummary)>, String> {
         let conn = self.lock_for_ipc()?;
-        match aiproxy_db::sessions::load_session_detail(&conn, session_id) {
-            Ok(Some(row)) => {
+        let result = aiproxy_db::sessions::load_migrated_session_snapshot(&conn, session_id);
+        drop(conn);
+        match result {
+            Ok(Some((detail, summary))) => {
                 tracing::debug!(
                     component = "desktop.persistence",
                     event = "session_detail_db_hit",
                     session_id = %session_id,
                     "session_detail_db_hit"
                 );
-                Ok(Some(row))
+                Ok(Some((detail, super::converters::summary_row_to_proxy(summary))))
             }
             Ok(None) => {
                 tracing::warn!(
@@ -630,62 +643,27 @@ impl Repository {
             Err(error) => {
                 tracing::error!(
                     component = "desktop.persistence",
-                    event = "load_session_detail_failed",
+                    event = "load_session_snapshot_failed",
                     session_id = %session_id,
-                    error = %error,
-                    "load_session_detail_failed"
+                    %error,
+                    "load_session_snapshot_failed"
                 );
                 Err(persistence_error(
                     "INTERNAL_ERROR",
-                    format!("load session detail for session '{session_id}': {error}"),
+                    format!("load session snapshot for session '{session_id}': {error}"),
                 ))
             }
         }
     }
 
-    /// Load a session summary row from the database for an IPC-reachable path,
-    /// with tracing. Fail-closed on poison (returns `DB_POISONED`). Returns
-    /// `Ok(None)` only when the row is missing; DB/query/decode errors are
-    /// returned as structured `INTERNAL_ERROR`. See
-    /// [`load_session_detail_for_ipc`]. See ADR-005.
-    pub fn load_session_summary_for_ipc(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<aiproxy_db::sessions::SessionSummaryRow>, String> {
-        let conn = self.lock_for_ipc()?;
-        match aiproxy_db::sessions::load_session_summary(&conn, session_id) {
-            Ok(Some(row)) => {
-                tracing::debug!(
-                    component = "desktop.persistence",
-                    event = "session_summary_db_hit",
-                    session_id = %session_id,
-                    "session_summary_db_hit"
-                );
-                Ok(Some(row))
-            }
-            Ok(None) => {
-                tracing::warn!(
-                    component = "desktop.persistence",
-                    event = "session_summary_db_miss",
-                    session_id = %session_id,
-                    "session_summary_db_miss"
-                );
-                Ok(None)
-            }
-            Err(error) => {
-                tracing::error!(
-                    component = "desktop.persistence",
-                    event = "load_session_summary_failed",
-                    session_id = %session_id,
-                    error = %error,
-                    "load_session_summary_failed"
-                );
-                Err(persistence_error(
-                    "INTERNAL_ERROR",
-                    format!("load session summary for session '{session_id}': {error}"),
-                ))
-            }
-        }
+    #[cfg(test)]
+    fn load_session_detail_for_ipc(&self, id: &str) -> Result<Option<SessionDetailRow>, String> {
+        Ok(self.load_session_snapshot_for_ipc(id)?.map(|(detail, _)| detail))
+    }
+
+    #[cfg(test)]
+    fn load_session_summary_for_ipc(&self, id: &str) -> Result<Option<ProxySessionSummary>, String> {
+        Ok(self.load_session_snapshot_for_ipc(id)?.map(|(_, summary)| summary))
     }
 
     // -- low-level accessors (kept for callers that need raw Result) -----
@@ -937,7 +915,7 @@ fn persist_throttle_traces_impl(
 // High-level convenience methods — full session persistence
 // ---------------------------------------------------------------------------
 
-use aiproxy_db::sessions::SessionDetailRow;
+use aiproxy_db::sessions::{SessionDetailRow, SessionSummaryRow};
 use aiproxy_proxy_core::ProxySessionDetail;
 
 use crate::session_stats;
@@ -990,55 +968,9 @@ impl Repository {
                 "session_persist_full",
             ) {
                 Ok(conn) => conn,
-                Err(()) => {
-                    return PersistedSessionOutcome {
-                        detail,
-                        completion_sequence: None,
-                    };
-                }
+                Err(()) => return PersistedSessionOutcome::uncommitted(detail),
             };
-            let completion_sequence =
-                match aiproxy_db::sessions::upsert_session(&conn, &summary_row, &detail_row) {
-                    Ok(()) => match session_completion_sequence(&conn, &detail.id) {
-                        Ok(sequence) => sequence,
-                        Err(error) => {
-                            tracing::error!(
-                                component = "desktop.persistence",
-                                event = "session_completion_sequence_read_failed",
-                                session_id = %detail.id,
-                                error = %error,
-                                "session_completion_sequence_read_failed"
-                            );
-                            None
-                        }
-                    },
-                    Err(e) => {
-                        tracing::error!(
-                            component = "desktop.persistence",
-                            event = "session_upsert_db_failed",
-                            session_id = %detail.id,
-                            error = %e,
-                            "session_upsert_db_failed"
-                        );
-                        None
-                    }
-                };
-
-            persist_all_traces(
-                &conn,
-                &detail.id,
-                &wid,
-                &detail.summary,
-                &detail.script_traces,
-                &detail.rewrite_traces,
-                &detail.map_traces,
-                &detail.throttle_traces,
-            );
-
-            PersistedSessionOutcome {
-                detail,
-                completion_sequence,
-            }
+            persist_session_rows(&conn, &wid, detail, &summary_row, &detail_row)
         })
         .await
         {
@@ -1050,10 +982,7 @@ impl Repository {
                     error = %error,
                     "persist_session_full spawn_blocking failed; returning unpersisted session"
                 );
-                PersistedSessionOutcome {
-                    detail: fallback,
-                    completion_sequence: None,
-                }
+                PersistedSessionOutcome::uncommitted(fallback)
             }
         }
     }
@@ -1097,10 +1026,7 @@ impl Repository {
                 Err(()) => {
                     return sessions
                         .into_iter()
-                        .map(|detail| PersistedSessionOutcome {
-                            detail,
-                            completion_sequence: None,
-                        })
+                        .map(PersistedSessionOutcome::uncommitted)
                         .collect();
                 }
             };
@@ -1111,48 +1037,13 @@ impl Repository {
                 let detail_row =
                     crate::bootstrap::converters::proxy_detail_to_row(&session, &body_store);
 
-                let completion_sequence =
-                    match aiproxy_db::sessions::upsert_session(&conn, &summary_row, &detail_row) {
-                        Ok(()) => match session_completion_sequence(&conn, &session.id) {
-                            Ok(sequence) => sequence,
-                            Err(error) => {
-                                tracing::error!(
-                                    component = "desktop.persistence",
-                                    event = "session_completion_sequence_read_failed",
-                                    session_id = %session.id,
-                                    error = %error,
-                                    "session_completion_sequence_read_failed"
-                                );
-                                None
-                            }
-                        },
-                        Err(e) => {
-                            tracing::error!(
-                                component = "desktop.persistence",
-                                event = "session_upsert_db_failed",
-                                session_id = %session.id,
-                                error = %e,
-                                "session_upsert_db_failed"
-                            );
-                            None
-                        }
-                    };
-
-                persist_all_traces(
+                outcomes.push(persist_session_rows(
                     &conn,
-                    &session.id,
                     &wid,
-                    &session.summary,
-                    &session.script_traces,
-                    &session.rewrite_traces,
-                    &session.map_traces,
-                    &session.throttle_traces,
-                );
-
-                outcomes.push(PersistedSessionOutcome {
-                    detail: session,
-                    completion_sequence,
-                });
+                    session,
+                    &summary_row,
+                    &detail_row,
+                ));
             }
 
             outcomes
@@ -1169,10 +1060,7 @@ impl Repository {
                 );
                 fallback
                     .into_iter()
-                    .map(|detail| PersistedSessionOutcome {
-                        detail,
-                        completion_sequence: None,
-                    })
+                    .map(PersistedSessionOutcome::uncommitted)
                     .collect()
             }
         }
@@ -1182,6 +1070,51 @@ impl Repository {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+fn persist_session_rows(
+    conn: &aiproxy_db::rusqlite::Connection,
+    workspace_id: &str,
+    detail: ProxySessionDetail,
+    summary_row: &SessionSummaryRow,
+    detail_row: &SessionDetailRow,
+) -> PersistedSessionOutcome {
+    if let Err(error) = aiproxy_db::sessions::upsert_session(conn, summary_row, detail_row) {
+        tracing::error!(
+            component = "desktop.persistence",
+            event = "session_upsert_db_failed",
+            session_id = %detail.id,
+            %error,
+            "session_upsert_db_failed"
+        );
+        // Do not attach new traces to an older pending row after a rollback.
+        return PersistedSessionOutcome::uncommitted(detail);
+    }
+    let completion_sequence = session_completion_sequence(conn, &detail.id).unwrap_or_else(|error| {
+        tracing::error!(
+            component = "desktop.persistence",
+            event = "session_completion_sequence_read_failed",
+            session_id = %detail.id,
+            %error,
+            "session_completion_sequence_read_failed"
+        );
+        None
+    });
+    persist_all_traces(
+        conn,
+        &detail.id,
+        workspace_id,
+        &detail.summary,
+        &detail.script_traces,
+        &detail.rewrite_traces,
+        &detail.map_traces,
+        &detail.throttle_traces,
+    );
+    PersistedSessionOutcome {
+        detail,
+        committed: true,
+        completion_sequence,
+    }
+}
 
 fn log_storage_stats(
     detail: &ProxySessionDetail,
@@ -1325,8 +1258,24 @@ fn delete_sessions_impl(
     db: &Arc<Mutex<aiproxy_db::rusqlite::Connection>>,
     body_store: &Arc<BodyStore>,
     ids: &[String],
+    keep_id: Option<&str>,
 ) -> Result<DeleteSessionsStorageResult, String> {
     let conn = lock_for_ipc_helper(db)?;
+    if let Some(id) = keep_id {
+        // The session lifecycle lock prevents competing writers. Validate the
+        // retained row under the same DB lock as the delete, even if a previous
+        // failed upsert left a visible summary without a persisted row.
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_summaries WHERE id = ?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|e| persistence_error("DB_ERROR", format!("check retained session: {e}")))?;
+        if !exists || ids.iter().any(|deleted| deleted == id) {
+            return Err(persistence_error("SESSION_NOT_FOUND", "Retained session is unavailable."));
+        }
+    }
     let mut existing = Vec::new();
     for chunk in ids.chunks(200) {
         let placeholders = (0..chunk.len())
@@ -1388,7 +1337,7 @@ fn delete_sessions_impl(
     })
 }
 
-fn persistence_error(code: &str, message: impl AsRef<str>) -> String {
+pub(super) fn persistence_error(code: &str, message: impl AsRef<str>) -> String {
     serde_json::json!({
         "code": code,
         "message": message.as_ref(),
@@ -1861,6 +1810,7 @@ mod tests {
         {
             let conn = repository.lock_or_recover("test_insert");
             insert_summary_row(&conn, "session-1");
+            insert_detail_row(&conn, "session-1");
             conn.execute(
                 "UPDATE session_summaries SET status_code = 'not-an-integer' WHERE id = 'session-1'",
                 [],

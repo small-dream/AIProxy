@@ -1,4 +1,147 @@
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+const CERTIFICATE_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const CERTIFICATE_COMMAND_POLL: Duration = Duration::from_millis(20);
+const CERTIFICATE_OUTPUT_LIMIT: usize = 64 * 1024;
+
+pub(crate) fn certificate_command_output(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    command_output_with_timeout(command, CERTIFICATE_COMMAND_TIMEOUT)
+}
+
+fn command_output_with_timeout(
+    command: &mut std::process::Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    use aiproxy_sys_util::CommandExt;
+    use std::io::{self, Read};
+    use std::process::{Output, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+
+    // A descendant can keep a pipe open after the direct child exits. Retain
+    // the slot until both readers finish, bounding even those orphaned tasks.
+    const MAX_COMMANDS: usize = 16;
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn drain(
+        mut reader: impl Read + Send + 'static,
+        slot: Arc<Slot>,
+    ) -> io::Result<mpsc::Receiver<io::Result<Vec<u8>>>> {
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            let _slot = slot;
+            let mut prefix = Vec::new();
+            let result = reader
+                .by_ref()
+                .take(CERTIFICATE_OUTPUT_LIMIT as u64)
+                .read_to_end(&mut prefix)
+                .and_then(|_| io::copy(&mut reader, &mut io::sink()))
+                .map(|_| prefix);
+            let _ = tx.send(result);
+        })?;
+        Ok(rx)
+    }
+
+    ACTIVE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            (count < MAX_COMMANDS).then_some(count + 1)
+        })
+        .map_err(|_| {
+            tracing::error!(
+                event = "certificate_command_limit_reached",
+                limit = MAX_COMMANDS
+            );
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "certificate command limit reached",
+            )
+        })?;
+    let slot = Arc::new(Slot);
+    let deadline = Instant::now() + timeout;
+    let timed_out = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "certificate command timed out after {} ms",
+                timeout.as_millis()
+            ),
+        )
+    };
+    let mut child = command
+        .no_window()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let run = (|| {
+        let stdout = drain(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("missing stdout"))?,
+            Arc::clone(&slot),
+        )?;
+        let stderr = drain(
+            child
+                .stderr
+                .take()
+                .ok_or_else(|| io::Error::other("missing stderr"))?,
+            Arc::clone(&slot),
+        )?;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timed_out());
+            }
+            thread::sleep(remaining.min(CERTIFICATE_COMMAND_POLL));
+        };
+        let collect = |rx: mpsc::Receiver<io::Result<Vec<u8>>>| {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => timed_out(),
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        io::Error::other("output reader stopped")
+                    }
+                })?
+        };
+        Ok(Output {
+            status,
+            stdout: collect(stdout)?,
+            stderr: collect(stderr)?,
+        })
+    })();
+    if let Err(error) = &run {
+        tracing::warn!(event = "certificate_command_failed", %error);
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            if let Err(error) = child.kill() {
+                tracing::warn!(event = "certificate_command_kill_failed", %error);
+            }
+            // Reap asynchronously so a stalled OS process cannot extend the timeout.
+            if let Err(error) = thread::Builder::new().spawn(move || {
+                let _slot = slot;
+                if let Err(error) = child.wait() {
+                    tracing::warn!(event = "certificate_command_wait_failed", %error);
+                }
+            }) {
+                tracing::warn!(event = "certificate_command_reaper_failed", %error);
+            }
+        }
+    }
+    run
+}
 
 /// The platform we're running on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -563,15 +706,11 @@ fn probe_windows_trust_with_runner(
 
 #[cfg(target_os = "windows")]
 fn probe_cert_trust_windows(cert_path: &Path) -> TrustStatus {
-    use aiproxy_sys_util::CommandExt;
     use std::process::Command;
 
     let mut runner = |program: &str, args: &[std::ffi::OsString]| {
-        let output = Command::new(program)
-            .args(args)
-            .no_window()
-            .output()
-            .map_err(|error| format!("failed to spawn {program}: {error}"))?;
+        let output = certificate_command_output(Command::new(program).args(args))
+            .map_err(|error| format!("failed to run {program}: {error}"))?;
         Ok(TrustCommandOutput {
             status_code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -593,7 +732,6 @@ fn probe_cert_trust_windows(_cert_path: &Path) -> TrustStatus {
 /// (idempotent).
 #[cfg(target_os = "windows")]
 fn remove_cert_trust_windows(cert_path: &Path) -> TrustRemovalReport {
-    use aiproxy_sys_util::CommandExt;
     use std::process::Command;
 
     let mut report = TrustRemovalReport::default();
@@ -623,11 +761,12 @@ fn remove_cert_trust_windows(cert_path: &Path) -> TrustRemovalReport {
         ("LocalMachine", trust_store::WINDOWS_LOCAL_MACHINE_ROOT),
     ] {
         let command = windows_removal_command(&thumbprint, location);
-        let result = match Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &command])
-            .no_window()
-            .output()
-        {
+        let result = match certificate_command_output(Command::new("powershell").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &command,
+        ])) {
             Ok(output) if output.status.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 tracing::info!(
@@ -653,7 +792,7 @@ fn remove_cert_trust_windows(cert_path: &Path) -> TrustRemovalReport {
                     stderr
                 })
             }
-            Err(error) => Err(format!("failed to spawn powershell: {error}")),
+            Err(error) => Err(format!("failed to run powershell: {error}")),
         };
         report.record(store_id, result);
     }
@@ -761,10 +900,8 @@ fn probe_macos_trust_with_runner(
 #[cfg(target_os = "macos")]
 fn probe_cert_trust_macos(cert_path: &Path) -> TrustStatus {
     let mut runner = |program: &str, args: &[std::ffi::OsString]| {
-        let output = std::process::Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|error| format!("failed to spawn {program}: {error}"))?;
+        let output = certificate_command_output(std::process::Command::new(program).args(args))
+            .map_err(|error| format!("failed to run {program}: {error}"))?;
         Ok(TrustCommandOutput {
             status_code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -786,10 +923,8 @@ fn probe_cert_trust_macos(_cert_path: &Path) -> TrustStatus {
 fn run_security_removal(args: &[&str]) -> Result<(), String> {
     use std::process::Command;
 
-    let output = Command::new("/usr/bin/security")
-        .args(args)
-        .output()
-        .map_err(|error| format!("failed to spawn security: {error}"))?;
+    let output = certificate_command_output(Command::new("/usr/bin/security").args(args))
+        .map_err(|error| format!("failed to run security: {error}"))?;
 
     if output.status.success() {
         return Ok(());
@@ -1296,10 +1431,9 @@ fn remove_cert_trust_linux(cert_path: &Path) -> TrustRemovalReport {
                     .to_string(),
             );
         };
-        let output = Command::new(tool)
-            .args(linux_ca_store_refresh_args(tool))
-            .output()
-            .map_err(|error| format!("failed to spawn {tool}: {error}"))?;
+        let output =
+            certificate_command_output(Command::new(tool).args(linux_ca_store_refresh_args(tool)))
+                .map_err(|error| format!("failed to run {tool}: {error}"))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -1352,6 +1486,54 @@ fn certificate_sha1_thumbprint(cert_path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn command_fixture(mode: &str) -> std::process::Command {
+        // Use the Rust test harness itself, never a platform trust command.
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "trust::tests::certificate_command_fixture",
+                "--nocapture",
+            ])
+            .env("AIPROXY_CERTIFICATE_TEST_CHILD", mode);
+        command
+    }
+
+    #[test]
+    fn certificate_command_fixture() {
+        match std::env::var("AIPROXY_CERTIFICATE_TEST_CHILD").as_deref() {
+            Ok("stall") => std::thread::sleep(Duration::from_secs(30)),
+            Ok("verbose") => {
+                let payload = "x".repeat(2 * CERTIFICATE_OUTPUT_LIMIT);
+                print!("{payload}");
+                eprint!("{payload}");
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn certificate_command_timeout_stops_a_stalled_child() {
+        let mut command = command_fixture("stall");
+        let started = Instant::now();
+
+        let result = command_output_with_timeout(&mut command, Duration::from_millis(100));
+
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn certificate_command_drains_both_pipes_with_bounded_capture() {
+        let mut command = command_fixture("verbose");
+
+        let output = certificate_command_output(&mut command).unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), CERTIFICATE_OUTPUT_LIMIT);
+        assert_eq!(output.stderr.len(), CERTIFICATE_OUTPUT_LIMIT);
+    }
 
     #[test]
     fn detect_platform_returns_something() {

@@ -20,7 +20,7 @@ The WebSocket message inspector lets you view, search, and replay every frame in
 
 ## Message list
 
-When you open a session's Messages tab, AIProxy loads the **first 500 stored frames** from the database, then keeps appending frames that arrive live (up to 10,000 kept in memory). Very long sessions may therefore show only their earliest frames.
+When you open the Messages tab, AIProxy subscribes to live frames and loads the **first 500 stored frames** from the database. Choose **Retry** if either step fails. The list holds up to **10,000 frames** with an estimated payload limit of **64 MiB**, even while history is loading or the window is hidden. A notice appears when frames are omitted.
 
 The left list shows the loaded frames. Each row has:
 
@@ -88,7 +88,7 @@ The top-right of the message panel shows the current connection status:
 - 🟢 **Active**: the WebSocket is still running; you can send messages
 - ⚪ **Closed**: the connection is closed; Compose and Replay are unavailable
 
-Status updates in real time — no page refresh needed.
+- **Unknown** means AIProxy is checking the connection or could not subscribe to status updates. You can still read loaded messages. Sending and replay are disabled. If the status stays unknown, reopen the Messages tab.
 
 ## Replay
 
@@ -166,7 +166,7 @@ Yes. In the compose panel opened by Replay, you can switch the direction to "Sen
 
 ### Q: Does the search box only search the currently shown messages?
 
-The search box filters client-side among the loaded window: the first 500 stored frames plus everything that arrived live while the pane is open. It doesn't query the session's full database history beyond that window.
+Search covers the stored and live frames still in the panel. Omitted frames do not appear in search results.
 
 ### Q: Why did my long-lived connection get disconnected?
 

@@ -24,6 +24,7 @@ function renderStep(overrides: Partial<React.ComponentProps<typeof SetupWizardSt
     generating: false,
     openingInstaller: false,
     startingProxy: false,
+    workspaceReady: true,
     enablingSystem: false,
     enablingSsl: false,
     onGenerate: vi.fn(),
@@ -55,6 +56,16 @@ function renderStep(overrides: Partial<React.ComponentProps<typeof SetupWizardSt
 describe("SetupWizardStepContent trust tri-state (O-2)", () => {
   beforeEach(() => {
     useAppPreferencesStore.getState().setLanguagePreference("zh-CN");
+  });
+
+  it("blocks a start until the active workspace is available", () => {
+    const { props } = renderStep({ step: "startProxy", workspaceReady: false });
+
+    const button = screen.getByRole("button", { name: "启动代理" });
+    fireEvent.click(button);
+
+    expect(button).toBeDisabled();
+    expect(props.onStartProxy).not.toHaveBeenCalled();
   });
 
   it("shows the unknown-trust reason and retry on verifyTrust instead of not-trusted guidance", () => {

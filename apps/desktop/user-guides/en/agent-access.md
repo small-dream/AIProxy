@@ -19,6 +19,8 @@ aiproxy-capture --data-dir DIR run --port 0
 3. HTTPS is tunneled by default. To decrypt authorized test hosts, stop capture, run `aiproxy-capture --data-dir DIR ca init` and trust the public certificate at `certPath` only in the test client. Start with `run --port 0 --intercept-host api.example.test`, repeating the flag for additional hosts. Wildcards are rejected and built-in exclusions win. Upstream certificates must be valid. No certificates are installed automatically. Never share the CA private key.
 4. Stop with Ctrl+C or Unix SIGTERM and wait for queued writes. History survives stops and repeated `init`. A heartbeat older than 120 seconds is `unknown`; don't describe historical results as live traffic.
 
+**Concurrent capture and large responses**  Use different ports and data directories to run the desktop app and CLI together. Buffered responses over 20 MiB use temporary files under `aiproxy-response-spool` in the system temp directory. Each process has its own subdirectory and counts bytes as it writes, with a 1 GiB limit across its active files. Startup cleanup removes files only from instances whose owner has exited. It leaves live instances and older files without ownership locks alone. If the quota is exceeded or the complete file cannot be reopened, the client receives HTTP 502. Try fewer concurrent large downloads.
+
 Agent Access is off by default. Enabling it allows session metadata, redacted bodies and WebSocket messages only. Raw access, proxy controls, replay and rule edits are unavailable. Run `aiproxy-capture --data-dir DIR agent-access disable` even while capturing to revoke access starting with the next call. **Local files can contain raw credentials. Your model provider receives the data you query.** Restrict directory access, clean up after testing and never upload the capture directory or private key. The desktop setup, auto-launch and approval instructions below do not apply to this mode.
 
 **Windows folder permissions:** `init` does not automatically restrict the data directory to the current user. The SQLite database, body files and CA private key inherit folder permissions by default. Check **Properties → Security** before capturing and avoid shared folders. `agent-access disable` revokes MCP access only; it does not change file permissions.
@@ -128,6 +130,8 @@ Expand **Advanced permissions** to:
 - Tune **Maximum sessions per page** and **Body chunk limit** to reduce the data returned by one call.
 
 ### Resume capture queries and wait for completed sessions
+
+`search_sessions` and `get_insights` include both time boundaries. Equivalent RFC 3339 offsets refer to the same instant. For example, an upper bound of `10:00:00Z` includes `11:00:00+01:00` on the same date and excludes `10:00:00.500Z`. Relative ranges such as `since=5s` keep the fractional seconds of the query time. Use full RFC 3339 timestamps for `startedAfter` and `startedBefore`, such as `2026-12-21T11:00:00.12+01:00`. Unparseable timestamps return a parameter error.
 
 After `search_sessions`, pass its `meta.watermark` as `afterWatermark` to `wait_for_sessions` with the same filters. Matching sessions arrive in completion order. Pass the returned watermark to continue. Use `minCount` for the desired minimum and `limit` for the maximum returned per call. A timeout may return a partial batch. An empty result preserves the starting watermark.
 

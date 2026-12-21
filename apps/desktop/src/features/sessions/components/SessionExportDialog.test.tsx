@@ -121,6 +121,39 @@ describe("SessionExportDialog", () => {
     expect(screen.getByText("GET")).toBeInTheDocument();
   });
 
+  it("cancels pending detail loading without saving or closing a later export", async () => {
+    const session = createSessionSummary();
+    let resolve!: (value: SessionDetail) => void;
+    const pending = new Promise<SessionDetail>((done) => {
+      resolve = done;
+    });
+    commandMocks.getSessionDetail
+      .mockReturnValueOnce(pending)
+      .mockResolvedValue(createSessionDetail());
+    const onClose = vi.fn();
+    render(
+      <AppProviders>
+        <SessionExportDialog
+          open
+          allSessions={[session]}
+          filteredSessions={[session]}
+          selectedSession={session}
+          selectedSessionDetail={undefined}
+          onClose={onClose}
+        />
+      </AppProviders>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Export HAR" }));
+    await waitFor(() => expect(commandMocks.getSessionDetail).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    resolve(createSessionDetail());
+    fireEvent.click(screen.getByRole("button", { name: "Export HAR" }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(2));
+    expect(downloadMocks.downloadTextFile).toHaveBeenCalledOnce();
+  });
+
   it("exports the host scope through the batched HAR pipeline without requesting raw/base64", async () => {
     const firstSession = createSessionSummary({
       id: "session-1",

@@ -13,6 +13,10 @@ import {
   markSessionsSnapshotGeneration,
 } from "@/features/sessions/session-cache.helpers";
 import { useSessionContainerStore } from "@/features/sessions/session-container.store";
+import {
+  clearImportedSessions,
+  upsertImportedSessions,
+} from "@/features/sessions/imported-sessions.store";
 
 const mockSetHeaderActions = vi.fn();
 const mockLocation: { key: string; pathname: string; state: unknown } = {
@@ -22,6 +26,8 @@ const mockLocation: { key: string; pathname: string; state: unknown } = {
 };
 const testState = vi.hoisted(() => ({
   runtimeSessions: [] as SessionSummary[],
+  deleteSessions: vi.fn<(ids: string[]) => Promise<void>>().mockResolvedValue(undefined),
+  deleteSessionsExcept: vi.fn<(keep: string) => Promise<void>>().mockResolvedValue(undefined),
   showSnackbar: vi.fn(),
   // P2-7: overridable query state so tests can reproduce a failed first load or
   // a cache that was warmed by events instead of a backend fetch.
@@ -130,6 +136,7 @@ vi.mock("@/features/sessions/use-session-context-actions", () => ({
 }));
 
 vi.mock("@/features/sessions/use-session-detail", () => ({
+  SESSION_DETAIL_QUERY_KEY: "session-detail",
   useSessionDetail: () => ({ data: undefined, error: null, isLoading: false }),
 }));
 
@@ -149,6 +156,8 @@ vi.mock("@/services/events", () => ({
 }));
 
 vi.mock("@/services/commands", () => ({
+  deleteSessions: testState.deleteSessions,
+  deleteSessionsExcept: testState.deleteSessionsExcept,
   isCapturedSessionNotFoundError: () => false,
   listEncryptedTunnels: () => Promise.resolve([]),
   setFocusedHosts: () => Promise.resolve(),
@@ -280,7 +289,19 @@ vi.mock("@/features/sessions/components/SessionExportDialog", () => ({
 }));
 
 vi.mock("@/features/sessions/components/SessionContextMenu", () => ({
-  SessionContextMenu: () => null,
+  SessionContextMenu: ({
+    onClearOthers,
+  }: {
+    onClearOthers: (session: SessionSummary) => Promise<void>;
+  }) => (
+    <button
+      type="button"
+      data-testid="clear-others"
+      onClick={() => void onClearOthers(testState.runtimeSessions[0]!)}
+    >
+      Clear Others
+    </button>
+  ),
 }));
 
 vi.mock("@/features/sessions/components/DomainContextMenu", () => ({
@@ -312,6 +333,8 @@ function createSessionSummary(overrides: Partial<SessionSummary>): SessionSummar
 describe("SessionsPage inspector split ratio", () => {
   beforeEach(() => {
     mockSetHeaderActions.mockReset();
+    testState.deleteSessions.mockClear();
+    testState.deleteSessionsExcept.mockClear();
     testState.showSnackbar.mockClear();
     // @ts-expect-error -- jsdom has no clipboard; start each test without a stub.
     delete navigator.clipboard;
@@ -349,8 +372,59 @@ describe("SessionsPage inspector split ratio", () => {
   });
 
   afterEach(() => {
+    clearImportedSessions();
     // @ts-expect-error -- jsdom has no clipboard; undo the test stub.
     delete navigator.clipboard;
+  });
+
+  it("refuses a stale Repeat placeholder after the real request replaces it", async () => {
+    const pending = createSessionSummary({ id: "pending-repeat-1", statusCode: 0 });
+    testState.runtimeSessions = [pending, createSessionSummary({ id: "source" })];
+    render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+    await waitFor(() => expect(useSessionContainerStore.getState().hydrated).toBe(true));
+    act(() => {
+      const store = useSessionContainerStore.getState();
+      store.removeSummary(pending.id);
+      store.upsertSummary(createSessionSummary({ id: "real" }));
+    });
+
+    fireEvent.click(screen.getByTestId("clear-others"));
+
+    expect(testState.deleteSessionsExcept).not.toHaveBeenCalled();
+    expect(testState.deleteSessions).not.toHaveBeenCalled();
+  });
+
+  it("keeps a renderer-only HAR session by deleting explicit other ids", async () => {
+    const summary = createSessionSummary({ id: "imported-har-1" });
+    testState.runtimeSessions = [
+      summary,
+      createSessionSummary({ id: "captured" }),
+      createSessionSummary({ id: "pending-repeat-1" }),
+    ];
+    upsertImportedSessions([
+      {
+        id: summary.id,
+        summary,
+        cookies: [],
+        queryParams: [],
+        requestHeaders: [],
+        responseHeaders: [],
+      },
+    ]);
+    render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+    await waitFor(() => expect(useSessionContainerStore.getState().hydrated).toBe(true));
+
+    fireEvent.click(screen.getByTestId("clear-others"));
+    await waitFor(() => expect(testState.deleteSessions).toHaveBeenCalledWith(["captured"]));
+    expect(testState.deleteSessionsExcept).not.toHaveBeenCalled();
   });
 
   it("loads the stored inspector split ratio on first render", () => {

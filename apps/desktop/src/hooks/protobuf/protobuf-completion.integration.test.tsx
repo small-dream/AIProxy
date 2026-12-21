@@ -40,6 +40,7 @@ const eventHarness = vi.hoisted(() => {
     onSessionRemove: subscribe("session-remove"),
     onSessionUpsert: subscribe("session-upsert"),
     onSessionsCleared: subscribe("sessions-cleared"),
+    onSessionsClearCommitted: subscribe("sessions-clear-committed"),
     onSessionsRemoved: subscribe("sessions-removed"),
     onSessionsRestored: subscribe("sessions-restored"),
   };
@@ -64,6 +65,7 @@ vi.mock("@/services/events", () => ({
   onSessionRemove: eventHarness.onSessionRemove,
   onSessionUpsert: eventHarness.onSessionUpsert,
   onSessionsCleared: eventHarness.onSessionsCleared,
+  onSessionsClearCommitted: eventHarness.onSessionsClearCommitted,
   onSessionsRemoved: eventHarness.onSessionsRemoved,
   onSessionsRestored: eventHarness.onSessionsRestored,
 }));
@@ -217,6 +219,59 @@ describe("Protobuf completion signal integration", () => {
       "RPC failed with grpc-status 4.",
     );
     expect(screen.getByTestId("protobuf-grpc-status")).not.toHaveTextContent("RPC succeeded");
+  });
+
+  it("ignores a pre-clear snapshot and reloads committed completions after a failed clear", async () => {
+    const records = [
+      { sessionId: "evicted", sequence: 2 },
+      { sessionId: "grpc-pending", sequence: 8 },
+    ];
+    let release!: (value: typeof records) => void;
+    commandMocks.listSessionCompletionRecords
+      .mockReturnValueOnce(
+        new Promise<typeof records>((resolve) => {
+          release = resolve;
+        }),
+      )
+      .mockResolvedValueOnce(records);
+    renderHarness();
+    await waitFor(() => expect(commandMocks.listSessionCompletionRecords).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      eventHarness.handlers["sessions-cleared"]?.("2026-12-21T00:00:00Z");
+      release(records);
+      await Promise.resolve();
+    });
+    expect(useSessionCompletionStore.getState().size).toBe(0);
+
+    act(() => {
+      eventHarness.handlers["sessions-restored"]?.([terminalFailedSummary()]);
+    });
+    await waitFor(() => {
+      expect(useSessionCompletionStore.getState().sequenceFor("grpc-pending")).toBe(8);
+    });
+    expect(useSessionCompletionStore.getState().sequenceFor("evicted")).toBeUndefined();
+  });
+
+  it("preserves confirmed completion sequences if the rollback reload also fails", async () => {
+    commandMocks.listSessionCompletionRecords
+      .mockResolvedValueOnce([{ sessionId: "grpc-pending", sequence: 4 }])
+      .mockRejectedValueOnce({ code: "DB_BUSY", message: "Database busy" });
+    renderHarness();
+    await waitFor(() => {
+      expect(useSessionCompletionStore.getState().sequenceFor("grpc-pending")).toBe(4);
+    });
+
+    await act(async () => {
+      eventHarness.handlers["session-completed"]?.({ sessionId: "grpc-pending", sequence: 7 });
+      eventHarness.handlers["sessions-cleared"]?.("2026-12-21T00:00:00Z");
+      expect(useSessionCompletionStore.getState().size).toBe(0);
+      eventHarness.handlers["sessions-restored"]?.([terminalFailedSummary()]);
+    });
+
+    expect(commandMocks.listSessionCompletionRecords).toHaveBeenCalledTimes(2);
+    expect(useSessionCompletionStore.getState().sequenceFor("grpc-pending")).toBe(7);
+    await waitFor(() => expect(screen.getByTestId("protobuf-frames")).toBeInTheDocument());
   });
 
   it("enables an already-open pending Inspector on session-completed and ignores session-upsert", async () => {

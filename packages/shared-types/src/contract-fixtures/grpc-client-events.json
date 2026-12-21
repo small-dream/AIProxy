@@ -1,0 +1,32 @@
+[
+  {
+    "callId": "sample",
+    "sequence": 1,
+    "elapsedMs": 0,
+    "kind": "requestMessage",
+    "index": 0,
+    "sizeBytes": 0,
+    "message": {}
+  },
+  {
+    "callId": "sample",
+    "sequence": 2,
+    "elapsedMs": 1,
+    "kind": "responseMessage",
+    "index": 0,
+    "sizeBytes": 2,
+    "decodeError": "PROTOBUF_DECODE_FAILED",
+    "decodeErrorMessage": "Invalid wire type"
+  },
+  {
+    "callId": "sample",
+    "sequence": 3,
+    "elapsedMs": 2,
+    "kind": "finished",
+    "ok": true,
+    "statusCode": 0,
+    "statusName": "OK",
+    "trailers": [],
+    "durationMs": 2
+  }
+]

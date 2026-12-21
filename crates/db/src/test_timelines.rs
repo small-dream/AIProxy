@@ -281,18 +281,24 @@ pub fn finish(conn: &Connection, id: &str, now: i64) -> Result<TestTimeline, DbE
 /// so they are cleared alongside session storage.
 pub fn clear_all(conn: &Connection) -> Result<(), DbError> {
     let tx = conn.unchecked_transaction().map_err(db_error)?;
+    clear_in_transaction(&tx)?;
+    tx.commit().map_err(db_error)
+}
+
+pub(crate) fn clear_in_transaction(tx: &rusqlite::Transaction<'_>) -> Result<(), DbError> {
     tx.execute("DELETE FROM test_case_markers", [])
         .map_err(db_error)?;
     tx.execute("DELETE FROM test_timelines", [])
         .map_err(db_error)?;
-    tx.commit().map_err(db_error)
+    Ok(())
 }
 
 // SQLite rounds sub-millisecond fractions. Truncate RFC 3339 timestamps before
 // conversion so a request immediately before a marker stays in the earlier case.
+// Check all four digits: position 24 alone may be part of an offset in .12+01:00.
 pub(crate) const REQUEST_TIME_SQL: &str = "julianday(CASE
     WHEN substr(started_at, 5, 1) != '-' OR substr(started_at, 8, 1) != '-' THEN NULL
-    WHEN substr(started_at, 20, 1) = '.' AND substr(started_at, 24, 1) GLOB '[0-9]'
+    WHEN substr(started_at, 20, 5) GLOB '.[0-9][0-9][0-9][0-9]'
     THEN substr(started_at, 1, 23) || CASE
         WHEN substr(started_at, -1) IN ('Z', 'z') THEN 'Z'
         WHEN substr(started_at, -6, 1) IN ('+', '-') THEN substr(started_at, -6)

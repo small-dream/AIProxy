@@ -1,10 +1,19 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { EncryptedTunnelSummary, SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useSessionContainerStore } from "./session-container.store";
+import {
+  clearImportedSessions,
+  currentImportRevision,
+  getImportedSessionDetail,
+  upsertImportedSessions,
+} from "./imported-sessions.store";
+import { useSessionCompletionStore } from "@/hooks/protobuf/session-completion.store";
+import { useClearSessions } from "@/features/proxy-status/use-proxy-status";
+import { clearSessions } from "@/services/commands";
 import { getSessionsListGeneration } from "./session-cache.helpers";
 import { SESSION_DETAIL_QUERY_KEY } from "./use-session-detail";
 import { useSessionEvents } from "./use-session-events";
@@ -12,12 +21,19 @@ import { SESSIONS_QUERY_KEY } from "./use-sessions";
 import {
   onEncryptedTunnelUpsert,
   onEncryptedTunnelsRemoved,
+  onSessionCompleted,
   onSessionRemove,
   onSessionUpsert,
   onSessionsCleared,
+  onSessionsClearCommitted,
   onSessionsRemoved,
   onSessionsRestored,
 } from "@/services/events";
+
+vi.mock("@/services/commands", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/services/commands")>()),
+  clearSessions: vi.fn(),
+}));
 
 vi.mock("@/services/events", () => ({
   onEncryptedTunnelUpsert: vi.fn(async () => () => {}),
@@ -25,6 +41,7 @@ vi.mock("@/services/events", () => ({
   onSessionUpsert: vi.fn(async () => () => {}),
   onSessionRemove: vi.fn(async () => () => {}),
   onSessionsCleared: vi.fn(async () => () => {}),
+  onSessionsClearCommitted: vi.fn(async () => () => {}),
   onSessionsRemoved: vi.fn(async () => () => {}),
   onSessionsRestored: vi.fn(async () => () => {}),
   onSessionCompleted: vi.fn(async () => () => {}),
@@ -111,10 +128,12 @@ async function emitUpsert(summary: SessionSummary) {
 /** The latest registered handlers, invoked directly (no flush wait) so tests
  * can interleave events inside the 100ms upsert-buffer window. */
 function latestHandlers() {
+  const [completed] = vi.mocked(onSessionCompleted).mock.calls.at(-1) ?? [];
   const [upsert] = vi.mocked(onSessionUpsert).mock.calls.at(-1) ?? [];
   const [remove] = vi.mocked(onSessionRemove).mock.calls.at(-1) ?? [];
   const [removed] = vi.mocked(onSessionsRemoved).mock.calls.at(-1) ?? [];
   const [cleared] = vi.mocked(onSessionsCleared).mock.calls.at(-1) ?? [];
+  const [committed] = vi.mocked(onSessionsClearCommitted).mock.calls.at(-1) ?? [];
   const [restored] = vi.mocked(onSessionsRestored).mock.calls.at(-1) ?? [];
   const [encryptedUpsert] = vi.mocked(onEncryptedTunnelUpsert).mock.calls.at(-1) ?? [];
   const [encryptedRemoved] = vi.mocked(onEncryptedTunnelsRemoved).mock.calls.at(-1) ?? [];
@@ -126,10 +145,12 @@ function latestHandlers() {
   expect(encryptedUpsert).toBeDefined();
   expect(encryptedRemoved).toBeDefined();
   return {
+    completed: completed as (record: { sessionId: string; sequence: number }) => void,
     upsert: upsert as (summary: SessionSummary) => void,
     remove: remove as (sessionId: string) => void,
     removed: removed as (ids: string[]) => void,
-    cleared: cleared as (cutoff: string) => void,
+    cleared: cleared as (cutoff: string, importCutoff?: number) => void,
+    committed: committed as () => void,
     restored: restored as (summaries: SessionSummary[]) => void,
     encryptedUpsert: encryptedUpsert as (tunnel: EncryptedTunnelSummary) => void,
     encryptedRemoved: encryptedRemoved as (ids: string[]) => void,
@@ -141,6 +162,8 @@ describe("useSessionEvents", () => {
   // from an earlier test would let `emitUpsert`'s waitFor pass before the
   // 100ms flush timer has even fired.
   beforeEach(() => {
+    useSessionCompletionStore.getState().resetSessionCompletions();
+    clearImportedSessions();
     useSessionContainerStore.getState().clearSessions();
     useSessionContainerStore.getState().clearEncryptedTunnelTombstones();
     useSessionContainerStore.getState().setEncryptedTunnelCutoff("");
@@ -149,6 +172,81 @@ describe("useSessionEvents", () => {
   it("mounts without throwing", () => {
     const wrapper = createWrapper(new QueryClient());
     expect(() => renderHook(() => useSessionEvents(), { wrapper })).not.toThrow();
+  });
+
+  it("coalesces repeated completions and drops deleted, evicted and cleared entries", async () => {
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(new QueryClient()) });
+    const handlers = latestHandlers();
+    const store = useSessionCompletionStore.getState();
+    handlers.completed({ sessionId: "a", sequence: 3 });
+    handlers.completed({ sessionId: "a", sequence: 2 });
+    handlers.completed({ sessionId: "b", sequence: 4 });
+    handlers.completed({ sessionId: "c", sequence: 5 });
+    handlers.remove("c");
+    await waitFor(() => expect(store.sequenceFor("a")).toBe(3));
+    expect(useSessionCompletionStore.getState().revision).toBe(store.revision + 1);
+    expect(store.sequenceFor("c")).toBeUndefined();
+    handlers.removed(["a"]);
+    handlers.completed({ sessionId: "a", sequence: 6 });
+    handlers.completed({ sessionId: "d", sequence: 7 });
+    await waitFor(() => expect(store.sequenceFor("d")).toBe(7));
+    expect(store.sequenceFor("a")).toBeUndefined();
+    handlers.completed({ sessionId: "e", sequence: 8 });
+    handlers.cleared("2026-12-14T06:00:00Z");
+    // Neither "b" nor "e" has a summary in the tombstone set here.
+    handlers.completed({ sessionId: "b", sequence: 4 });
+    handlers.completed({ sessionId: "e", sequence: 8 });
+    handlers.completed({ sessionId: "f", sequence: 9 });
+    await waitFor(() => expect(store.sequenceFor("f")).toBe(9));
+    expect(useSessionCompletionStore.getState().size).toBe(1);
+  });
+
+  it.each(["old snapshot", "not found"])(
+    "refetches when an in-flight initial detail returns %s after the terminal event",
+    async (resultKind) => {
+      const queryClient = new QueryClient();
+      const key = [SESSION_DETAIL_QUERY_KEY, "in-flight"];
+      const terminal = buildSummary("in-flight");
+      let finish!: () => void;
+      const first = new Promise<SessionDetail>((resolve, reject) => {
+        finish = () => {
+          if (resultKind === "not found") reject({ code: "SESSION_NOT_FOUND" });
+          else resolve(buildDetail({ ...terminal, statusCode: 0 }));
+        };
+      });
+      const queryFn = vi.fn().mockReturnValueOnce(first).mockResolvedValue(buildDetail(terminal));
+      renderHook(
+        () => {
+          useSessionEvents();
+          return useQuery({ queryKey: key, queryFn, retry: false });
+        },
+        { wrapper: createWrapper(queryClient) },
+      );
+      expect(queryFn).toHaveBeenCalledTimes(1);
+
+      await emitUpsert(terminal);
+      await act(async () => {
+        finish();
+      });
+
+      await waitFor(() => expect(queryClient.getQueryData(key)).toEqual(buildDetail(terminal)));
+      expect(queryFn).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("refreshes an open pending detail when a terminal failure arrives without an HTTP code", async () => {
+    const queryClient = new QueryClient();
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(queryClient) });
+    const key = [SESSION_DETAIL_QUERY_KEY, "s-failed"];
+    const pending = buildSummary("s-failed", { statusCode: 0 });
+    queryClient.setQueryData(key, buildDetail(pending));
+
+    await emitUpsert({
+      ...pending,
+      failure: { origin: "upstream", kind: "connect_refused", message: "Connection refused" },
+    });
+
+    expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
   });
 
   // P1-18: an upsert must merge into an ALREADY-CACHED detail in place rather
@@ -318,6 +416,56 @@ describe("useSessionEvents", () => {
     expect(useSessionContainerStore.getState().activeSessionIds).not.toContain("s-clear-race");
   });
 
+  it("discards only pre-command buffered events when sessions-cleared was missed", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      const { result } = renderHook(
+        () => {
+          useSessionEvents();
+          return useClearSessions();
+        },
+        { wrapper: createWrapper(client) },
+      );
+      const handlers = latestHandlers();
+      const store = useSessionContainerStore.getState();
+      store.seedSessions([buildSummary("old", { statusCode: 0 })]);
+      store.addContainer();
+      const replacedTab = useSessionContainerStore.getState().activeContainerId;
+      handlers.upsert(buildSummary("old"));
+      handlers.upsert(buildSummary("buffered-only"));
+      handlers.completed({ sessionId: "old", sequence: 3 });
+      handlers.encryptedUpsert(buildTunnel({ id: "old-tunnel" }));
+      vi.mocked(clearSessions).mockImplementationOnce(async () => {
+        handlers.committed();
+        store.closeContainer(replacedTab);
+        store.addContainer();
+        handlers.upsert(buildSummary("new"));
+        handlers.completed({ sessionId: "new", sequence: 4 });
+        handlers.encryptedUpsert(buildTunnel({ id: "new-tunnel" }));
+      });
+
+      await act(async () => {
+        await result.current.mutateAsync(undefined);
+        handlers.upsert(buildSummary("old"));
+        handlers.completed({ sessionId: "old", sequence: 3 });
+        await vi.advanceTimersByTimeAsync(150);
+      });
+
+      const current = useSessionContainerStore.getState();
+      expect(current.containers).toHaveLength(2);
+      expect(current.activeContainerId).not.toBe(replacedTab);
+      expect(current.activeSessionIds).toEqual(["new"]);
+      expect(current.activeEncryptedTunnels.map(({ id }) => id)).toEqual(["new-tunnel"]);
+      expect(client.getQueryData(SESSIONS_QUERY_KEY)).toEqual([buildSummary("new")]);
+      const completions = useSessionCompletionStore.getState();
+      expect(completions.sequenceFor("old")).toBeUndefined();
+      expect(completions.sequenceFor("new")).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // A clear mirrors the UI before the SQLite delete runs; if that delete then
   // fails, the backend re-emits the pre-clear snapshot. Those ids were put in
   // the removedSessionIds tombstones by the cleared event, so the restore
@@ -339,6 +487,189 @@ describe("useSessionEvents", () => {
     expect(useSessionContainerStore.getState().activeSessionIds).toContain("s-restore");
     const sessions = queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY) ?? [];
     expect(sessions.some((s) => s.id === "s-restore")).toBe(true);
+  });
+
+  it("restores container ownership, HAR rows and list options without losing new captures", async () => {
+    const queryClient = new QueryClient();
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(queryClient) });
+    const handlers = latestHandlers();
+    const store = useSessionContainerStore.getState();
+    const captured = buildSummary("captured");
+    const imported = buildSummary("imported-har-old");
+    upsertImportedSessions([buildDetail(imported)]);
+    store.seedSessions([captured]);
+    store.updateActiveContainer((tab) => ({
+      ...tab,
+      selectedSessionId: captured.id,
+      listOptions: { ...tab.listOptions, sort: "size", pinnedIds: new Set([captured.id]) },
+    }));
+    store.addContainer();
+    store.upsertSummary(imported);
+    store.updateActiveContainer((tab) => ({
+      ...tab,
+      selectedSessionId: imported.id,
+      listOptions: { ...tab.listOptions, sort: "duration", markedIds: new Set([imported.id]) },
+    }));
+    const second = useSessionContainerStore.getState().activeContainerId;
+
+    handlers.cleared("2026-12-14T06:00:00Z");
+    expect(useSessionContainerStore.getState().activeSessionIds).toEqual([]);
+    await emitUpsert(buildSummary("new"));
+    handlers.restored([captured]);
+
+    const restored = useSessionContainerStore.getState();
+    expect(restored.activeContainerId).toBe(second);
+    expect(restored.activeSessionIds).toEqual([imported.id, "new"]);
+    expect(restored.containers[0]).toMatchObject({
+      sessionIds: [captured.id],
+      selectedSessionId: captured.id,
+      listOptions: { sort: "size", pinnedIds: new Set([captured.id]) },
+    });
+    expect(restored.containers[1]).toMatchObject({
+      selectedSessionId: imported.id,
+      listOptions: { sort: "duration", markedIds: new Set([imported.id]) },
+    });
+    expect(getImportedSessionDetail(imported.id)?.id).toBe(imported.id);
+    const rows = queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY);
+    expect(rows?.map(({ id }) => id).sort()).toEqual(["captured", "imported-har-old", "new"]);
+  });
+
+  it("keeps a newly opened tab when a different one closed during clear", () => {
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(new QueryClient()) });
+    const handlers = latestHandlers();
+    const store = useSessionContainerStore.getState();
+    store.addContainer();
+    handlers.cleared("2026-12-14T06:00:00Z");
+    store.closeContainer(useSessionContainerStore.getState().activeContainerId);
+    store.addContainer();
+    const created = useSessionContainerStore.getState().activeContainerId;
+
+    handlers.committed();
+
+    expect(useSessionContainerStore.getState().activeContainerId).toBe(created);
+    expect(useSessionContainerStore.getState().containers).toHaveLength(2);
+  });
+
+  it.each(["commit", "rollback"])(
+    "preserves imports between command and clear event on %s",
+    (result) => {
+      const client = new QueryClient();
+      renderHook(() => useSessionEvents(), { wrapper: createWrapper(client) });
+      const handlers = latestHandlers();
+      const store = useSessionContainerStore.getState();
+      const old = buildSummary("imported-har-old");
+      const recent = buildSummary("imported-har-recent");
+      upsertImportedSessions([buildDetail(old)]);
+      store.seedSessions([old]);
+      const cutoff = currentImportRevision();
+      store.addContainer();
+      upsertImportedSessions([buildDetail(recent)]);
+      store.upsertSummary(recent);
+      client.setQueryData(SESSIONS_QUERY_KEY, [old, recent]);
+      client.setQueryData([SESSION_DETAIL_QUERY_KEY, recent.id], buildDetail(recent));
+
+      handlers.cleared("2026-12-14T06:00:00Z", cutoff);
+      if (result === "commit") handlers.committed();
+      else handlers.restored([]);
+
+      expect(useSessionContainerStore.getState().activeSessionIds).toEqual([recent.id]);
+      expect(getImportedSessionDetail(recent.id)).toEqual(buildDetail(recent));
+      expect(client.getQueryData([SESSION_DETAIL_QUERY_KEY, recent.id])).toEqual(
+        buildDetail(recent),
+      );
+      expect(client.getQueryData(SESSIONS_QUERY_KEY)).toEqual(
+        result === "commit" ? [recent] : [old, recent],
+      );
+    },
+  );
+
+  it("keeps previously closed rows global when rollback also restores buffered captures", () => {
+    const client = new QueryClient();
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(client) });
+    const handlers = latestHandlers();
+    const store = useSessionContainerStore.getState();
+    const kept = buildSummary("kept");
+    const closed = buildSummary("closed");
+    const buffered = buildSummary("buffered");
+    store.seedSessions([kept]);
+    store.addContainer();
+    store.upsertSummary(closed);
+    store.closeContainer(useSessionContainerStore.getState().activeContainerId);
+    handlers.upsert(buffered);
+    // A list read can include the new row before the 100ms event flush.
+    client.setQueryData(SESSIONS_QUERY_KEY, [kept, closed, buffered]);
+
+    handlers.cleared("2026-12-14T06:00:00Z");
+    handlers.restored([kept, closed, buffered]);
+
+    expect(useSessionContainerStore.getState().activeSessionIds).toEqual(["kept", "buffered"]);
+    expect(client.getQueryData(SESSIONS_QUERY_KEY)).toEqual([kept, closed, buffered]);
+    store.upsertSummary(closed);
+    expect(useSessionContainerStore.getState().activeSessionIds).toEqual(["kept", "buffered"]);
+    store.removeSummary(closed.id);
+    expect(useSessionContainerStore.getState().closedSessionIds.has(closed.id)).toBe(false);
+  });
+
+  it("does not move closed-tab rows into another tab when a clear fails", () => {
+    const client = new QueryClient();
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(client) });
+    const handlers = latestHandlers();
+    const store = useSessionContainerStore.getState();
+    const kept = buildSummary("kept");
+    const closed = buildSummary("closed");
+    const buffered = buildSummary("buffered");
+    store.seedSessions([kept]);
+    store.addContainer();
+    store.upsertSummary(closed);
+    handlers.upsert(buffered);
+    handlers.cleared("2026-12-14T06:00:00Z");
+    store.closeContainer(useSessionContainerStore.getState().activeContainerId);
+
+    handlers.restored([kept, closed, buffered]);
+
+    expect(useSessionContainerStore.getState().activeSessionIds).toEqual(["kept", "buffered"]);
+    expect(client.getQueryData(SESSIONS_QUERY_KEY)).toEqual([kept, closed, buffered]);
+  });
+
+  it("returns a restored encrypted tunnel to its original container", async () => {
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(new QueryClient()) });
+    const handlers = latestHandlers();
+    const store = useSessionContainerStore.getState();
+    const tunnel = buildTunnel();
+    store.upsertEncryptedTunnel(tunnel);
+    store.addContainer();
+
+    handlers.cleared("2026-12-14T06:00:00Z");
+    handlers.restored([]);
+    await emitEncryptedUpsert(tunnel);
+
+    expect(useSessionContainerStore.getState().activeEncryptedTunnels).toEqual([]);
+    store.selectContainer(store.activeContainerId);
+    expect(useSessionContainerStore.getState().activeEncryptedTunnels).toEqual([tunnel]);
+  });
+
+  it("commits an Agent clear without removing a later import or completion", async () => {
+    const queryClient = new QueryClient();
+    renderHook(() => useSessionEvents(), { wrapper: createWrapper(queryClient) });
+    const handlers = latestHandlers();
+    const store = useSessionContainerStore.getState();
+    const old = buildSummary("imported-har-old");
+    const added = buildSummary("imported-har-new");
+    store.seedSessions([old]);
+    upsertImportedSessions([buildDetail(old)]);
+    handlers.completed({ sessionId: "old", sequence: 8 });
+
+    handlers.cleared("2026-12-14T06:00:00Z");
+    upsertImportedSessions([buildDetail(added)]);
+    store.upsertSummary(added);
+    handlers.completed({ sessionId: "new", sequence: 9 });
+    handlers.committed();
+
+    expect(getImportedSessionDetail(old.id)).toBeUndefined();
+    expect(getImportedSessionDetail(added.id)?.id).toBe(added.id);
+    expect(useSessionContainerStore.getState().activeSessionIds).toEqual([added.id]);
+    await waitFor(() => expect(useSessionCompletionStore.getState().sequenceFor("new")).toBe(9));
+    expect(useSessionCompletionStore.getState().sequenceFor("old")).toBeUndefined();
   });
 
   it("clears a delayed pre-clear list response and stale insights on clear", async () => {

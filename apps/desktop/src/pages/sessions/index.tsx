@@ -59,10 +59,10 @@ import {
 import { syncSessionCompareScopes } from "@/features/sessions/session-scope-registry";
 import { useSessionContextActions } from "@/features/sessions/use-session-context-actions";
 import { useSessionContainerStore } from "@/features/sessions/session-container.store";
+import { toggleSessionFlag } from "@/features/sessions/session-containers.helpers";
 import { SESSION_DETAIL_QUERY_KEY, useSessionDetail } from "@/features/sessions/use-session-detail";
 import { useSessionFilters } from "@/features/sessions/use-session-filters";
 import { useSessionSelection } from "@/features/sessions/use-session-selection";
-import { usePendingSessionTimeout } from "@/features/sessions/use-pending-session-timeout";
 import {
   useSessionExplorerLayout,
   EXPANDED_HOSTS_STORAGE_KEY,
@@ -78,6 +78,8 @@ import {
   getSessionsListGeneration,
   getSessionsSnapshotGeneration,
   invalidateInsightsCache,
+  isPendingSession,
+  isTemporarySessionId,
   removeSessionSummaries,
   subscribeSessionsListGeneration,
 } from "@/features/sessions/session-cache.helpers";
@@ -167,9 +169,7 @@ export function SessionsPage() {
     closeContainer,
     selectContainer,
     updateActiveContainer: updateContainer,
-    clearOtherSessions,
     removeSummary: removeSummaryFromStore,
-    clearSessions: clearStoreSessions,
     seedEncryptedTunnels,
     selectEncryptedTunnel,
   } = useSessionContainerStore(
@@ -179,9 +179,7 @@ export function SessionsPage() {
       closeContainer: s.closeContainer,
       selectContainer: s.selectContainer,
       updateActiveContainer: s.updateActiveContainer,
-      clearOtherSessions: s.clearOtherSessions,
       removeSummary: s.removeSummary,
-      clearSessions: s.clearSessions,
       seedEncryptedTunnels: s.seedEncryptedTunnels,
       selectEncryptedTunnel: s.selectEncryptedTunnel,
     })),
@@ -210,11 +208,6 @@ export function SessionsPage() {
   // subscription note above) — no page-local re-derivation.
 
   // ═══ extracted hooks ════════════════════════════════════════════
-  // Order matters: timeout hook produces displayActiveSessions which
-  // the filter hook consumes for its ignore/throttle/domain pipelines.
-
-  const { locallyTimedOutSessionIds, displayActiveSessions, markSessionLocallyTimedOut } =
-    usePendingSessionTimeout({ activeSessions });
 
   const {
     focusedHosts,
@@ -230,7 +223,8 @@ export function SessionsPage() {
     toggleHost,
   } = useSessionFilters({
     activeWorkspaceId: proxyStatus?.activeWorkspaceId,
-    displayActiveSessions,
+    displayActiveSessions: activeSessions,
+    listOptions: activeContainer?.listOptions,
     updateContainer,
     searchValue: activeContainer?.searchValue ?? "",
   });
@@ -309,8 +303,6 @@ export function SessionsPage() {
 
   const {
     selectedSession,
-    selectedRawSession,
-    isSelectedSessionLocallyTimedOut,
     sessionSelectionNonce,
     multiSelectedSessionIds,
     handleSelectedSessionChange,
@@ -319,9 +311,7 @@ export function SessionsPage() {
   } = useSessionSelection({
     visibleSessions,
     visibleSessionOrder,
-    activeSessions,
     selectedSessionId: activeContainer?.selectedSessionId,
-    locallyTimedOutSessionIds,
     updateContainer,
   });
 
@@ -344,7 +334,7 @@ export function SessionsPage() {
     data: selectedSessionDetail,
     error: sessionDetailError,
     isLoading: isSessionDetailLoading,
-  } = useSessionDetail(isSelectedSessionLocallyTimedOut ? undefined : selectedSessionIdValue);
+  } = useSessionDetail(selectedSessionIdValue);
   const isStaleSessionDetailError = isCapturedSessionNotFoundError(sessionDetailError);
 
   // ── existing imperative handlers ─────────────────────────────────
@@ -361,37 +351,6 @@ export function SessionsPage() {
       ...(storedSessionId ? { selectedSessionId: storedSessionId } : {}),
     });
   }, [defaultInspectorSplitRatio]);
-
-  useEffect(() => {
-    if (
-      !selectedSessionIdValue ||
-      !selectedSession ||
-      !selectedRawSession ||
-      selectedRawSession.statusCode > 0 ||
-      !isStaleSessionDetailError
-    ) {
-      return;
-    }
-
-    logDevWarn("ui.sessions", "selected_pending_session_detail_missing", {
-      host: selectedSession.host,
-      method: selectedSession.method,
-      path: selectedSession.path,
-      sessionId: selectedSession.id,
-      startedAt: selectedSession.startedAt,
-      statusCode: selectedSession.statusCode,
-      url: selectedSession.url,
-    });
-    markSessionLocallyTimedOut(selectedSession.id);
-    queryClient.removeQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY, selectedSessionIdValue] });
-  }, [
-    isStaleSessionDetailError,
-    markSessionLocallyTimedOut,
-    queryClient,
-    selectedRawSession,
-    selectedSession,
-    selectedSessionIdValue,
-  ]);
 
   const sessionsErrorMessage = getOperationErrorMessage(
     sessionsError,
@@ -657,6 +616,12 @@ export function SessionsPage() {
     setIgnoredHosts,
   });
 
+  useEffect(() => {
+    if (contextMenuSession && !activeSessions.some(({ id }) => id === contextMenuSession.id)) {
+      handleContextMenuClose();
+    }
+  }, [activeSessions, contextMenuSession, handleContextMenuClose]);
+
   const [encryptedContextMenu, setEncryptedContextMenu] = useState<{
     anchor: { left: number; top: number };
     group: EncryptedTunnelGroup;
@@ -753,16 +718,23 @@ export function SessionsPage() {
 
   const handleClearOthers = useCallback(
     async (session: SessionSummary) => {
-      // Imported (HAR) sessions have no backend row, so the `sessions-removed`
-      // event cannot cover them; they are removed from the store locally once
-      // the backend delete succeeds.
-      const importedIdsToRemove = useSessionContainerStore
-        .getState()
-        .activeSessionIds.filter((id) => id !== session.id && hasImportedSession(id));
+      const current = useSessionContainerStore.getState();
+      if (isTemporarySessionId(session.id) || !current.activeSessionIds.includes(session.id)) {
+        showSnackbar(t("sessionsPage.clearOthersFailed"));
+        return;
+      }
+      const keepImported = hasImportedSession(session.id);
+      // Imported sessions live only in the renderer. A snapshot of explicit
+      // targets cannot accidentally delete a new capture arriving during IPC.
+      const otherIds = Object.keys(current.sessionSummaryById).filter(
+        (id) => id !== session.id && !isTemporarySessionId(id),
+      );
+      const importedIdsToRemove = otherIds.filter(hasImportedSession);
       const pruneImportedFromUi = () => {
-        const store = useSessionContainerStore.getState();
+        if (importedIdsToRemove.length === 0) return;
+        useSessionContainerStore.getState().removeSummaries(importedIdsToRemove);
         for (const id of importedIdsToRemove) {
-          store.removeSummary(id);
+          queryClient.removeQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY, id] });
         }
         queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (current = []) =>
           removeSessionSummaries(current, importedIdsToRemove),
@@ -770,7 +742,11 @@ export function SessionsPage() {
       };
       beginSessionsListInvalidation(queryClient);
       try {
-        await deleteSessionsExcept(session.id);
+        if (keepImported) {
+          if (otherIds.length > 0) await deleteSessions(otherIds);
+        } else {
+          await deleteSessionsExcept(session.id);
+        }
       } catch (error) {
         logDevWarn("ui.sessions", "clear_other_sessions_failed", {
           error,
@@ -788,14 +764,9 @@ export function SessionsPage() {
         return;
       }
       invalidateInsightsCache(queryClient);
-      if (!isTauriRuntime()) {
-        // No backend events outside the Tauri runtime; remove locally.
-        clearOtherSessions(session.id);
-        return;
-      }
       pruneImportedFromUi();
     },
-    [clearOtherSessions, queryClient, showSnackbar, t],
+    [queryClient, showSnackbar, t],
   );
 
   // Sessions visible in the current filtered tree that are part of the
@@ -1292,26 +1263,14 @@ export function SessionsPage() {
   const handleClearActiveContainer = useCallback(() => {
     clearSessions(undefined, {
       onSuccess: () => {
-        removeStorageValue(SELECTED_SESSION_ID_STORAGE_KEY);
-        clearStoreSessions({
-          inspectorSplitRatio: activeContainer?.inspectorSplitRatio ?? defaultInspectorSplitRatio,
-          requestCollapsed:
-            activeContainer?.requestCollapsed ??
-            readStorageValue(REQUEST_COLLAPSED_STORAGE_KEY) === "true",
-          requestTab: activeContainer?.requestTab ?? "headers",
-          responseTab: activeContainer?.responseTab ?? "overview",
-        });
+        const store = useSessionContainerStore.getState();
+        if (!store.containers.some((tab) => tab.selectedSessionId)) {
+          removeStorageValue(SELECTED_SESSION_ID_STORAGE_KEY);
+        }
         showSnackbar(t("sessionsPage.clearSessionsDone"));
       },
     });
-  }, [
-    clearSessions,
-    clearStoreSessions,
-    defaultInspectorSplitRatio,
-    activeContainer,
-    showSnackbar,
-    t,
-  ]);
+  }, [clearSessions, showSnackbar, t]);
 
   // Honor the persisted "don't ask again" opt-out from the clear dialog.
   const requestClearActiveContainer = useCallback(() => {
@@ -1464,7 +1423,8 @@ export function SessionsPage() {
           labelNumber: container.labelNumber,
         }))}
         detailErrorMessage={
-          sessionDetailError && !(isStaleSessionDetailError && selectedRawSession?.statusCode === 0)
+          sessionDetailError &&
+          !(isStaleSessionDetailError && selectedSession && isPendingSession(selectedSession))
             ? getOperationErrorMessage(sessionDetailError, t("sessionsPage.detailLoadError"))
             : undefined
         }
@@ -1511,6 +1471,13 @@ export function SessionsPage() {
         onResponseTabChange={handleResponseTabChange}
         onSaveSelectedResponses={handleSaveSelectedResponses}
         onSearchValueChange={handleSearchValueChange}
+        onSortChange={(sort) =>
+          updateContainer((container) => ({
+            ...container,
+            listOptions: { ...container.listOptions, sort },
+          }))
+        }
+        sort={activeContainer?.listOptions.sort ?? "capture"}
         onSelectContainer={handleSelectContainer}
         onSelectSession={handleSelectedSessionChange}
         onSelectEncryptedTunnel={handleSelectEncryptedTunnel}
@@ -1534,7 +1501,7 @@ export function SessionsPage() {
       />
 
       <SessionExportDialog
-        allSessions={displayActiveSessions}
+        allSessions={activeSessions}
         filteredSessions={visibleSessions}
         {...(exportDialogHostScope ? { hostScope: exportDialogHostScope } : {})}
         {...(exportDialogInitialScope ? { initialScope: exportDialogInitialScope } : {})}
@@ -1552,6 +1519,14 @@ export function SessionsPage() {
         anchorPosition={contextMenuAnchor}
         isHostFocused={contextMenuSession ? focusedHosts.has(contextMenuSession.host) : false}
         isHostIgnored={contextMenuSession ? ignoredHosts.has(contextMenuSession.host) : false}
+        isMarked={Boolean(
+          contextMenuSession && activeContainer?.listOptions.markedIds.has(contextMenuSession.id),
+        )}
+        isPinned={Boolean(
+          contextMenuSession && activeContainer?.listOptions.pinnedIds.has(contextMenuSession.id),
+        )}
+        onToggleMark={({ id }) => updateContainer((c) => toggleSessionFlag(c, id, "markedIds"))}
+        onTogglePin={({ id }) => updateContainer((c) => toggleSessionFlag(c, id, "pinnedIds"))}
         onClose={handleContextMenuClose}
         onClearOthers={handleClearOthers}
         onCompose={handleCompose}

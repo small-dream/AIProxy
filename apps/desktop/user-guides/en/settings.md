@@ -16,7 +16,7 @@ The page is organized into **Proxy Presets**, **Upstream Proxy**, **SSL / TLS**,
 |---|---|---|
 | Proxy Port | The port the proxy listens on, 1–65535 | `8888` |
 | SSL Enabled | Whether to decrypt HTTPS; off means forward-only with no plaintext capture | on |
-| HTTP/2 Support | Whether captured connections use HTTP/2; off falls back all to HTTP/1.1 | on |
+| HTTP/2 Support | When off, the proxy offers only HTTP/1.1 on both TLS connections for intercepted traffic. This setting does not affect opaque tunnels or direct gRPC calls in Compose. | on |
 | Verify Upstream TLS | Verify upstream server certificates against the OS root store on new HTTPS/WSS connections. Off (default), the proxy accepts any upstream certificate — convenient for interception but insecure. A warning hint is shown while it's off | off |
 | TLS Verify Hosts | One host per line (shown while Verify Upstream TLS is on). Listed hosts are always verified even when the global switch is off — handy for pinning down specific upstreams without turning verification on everywhere | — |
 
@@ -156,7 +156,10 @@ Global shortcuts work from the Windows/Linux menu bar and from the keyboard:
 
 ## Persistence
 
-- Proxy params (port / SSL / HTTP/2) persist with the workspace config
+- Proxy params (port / SSL / HTTP/2) persist with the workspace config. Automatic startup, toolbar controls and the setup wizard honor the saved HTTP/2 preference.
+- Wait for the active workspace to load before starting the proxy. Toggling the system proxy keeps unsaved edits to the port, upstream proxy, and SSL rules.
+- Startup stops if the workspace cannot load or its saved upstream proxy, TLS or SSL rules cannot be read. Check and save the affected settings again. If a new port is busy, the setup wizard uses the active listener port for manual proxy confirmation and SSL activation.
+- If a new port is occupied, the current listener keeps running. Check the active port in the toolbar and correct the saved port if needed. If a same-port restart fails after the listener stops, AIProxy tries to restore the previous system proxy. Check the OS network settings before retrying if a recovery warning appears.
 - Agent read and control permissions, redaction, query limits, and client connection state persist through the backend
 - AI-model config persists via the backend
 - Preferences like language, theme, fonts, and font size persist locally (kept across restarts)

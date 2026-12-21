@@ -81,6 +81,42 @@ beforeEach(() => {
 });
 
 describe("useProxyLifecycle auto-start", () => {
+  it("waits for the active preset before a manual start even if the default is loaded", async () => {
+    proxyStatusState.current = {
+      ...createDefaultProxyStatus(),
+      activeWorkspaceId: "custom",
+      launchSource: "agent",
+    };
+    workspacesState.current = [createWorkspace({ http2Enabled: true })];
+    const { result, rerender } = renderHook(() =>
+      useProxyLifecycle({ onSnackbarMessage: vi.fn() }),
+    );
+    await result.current.handleStartProxy();
+    expect(startMutateAsync).not.toHaveBeenCalled();
+
+    workspacesState.current = [createWorkspace({ id: "custom", http2Enabled: false })];
+    rerender();
+    await result.current.handleStartProxy();
+    expect(startMutateAsync).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: "custom", enableHttp2: false }),
+    );
+  });
+
+  it("preserves a disabled HTTP/2 setting across automatic and manual starts", async () => {
+    workspacesState.current = [createWorkspace({ http2Enabled: false })];
+
+    const { result } = renderHook(() => useProxyLifecycle({ onSnackbarMessage: vi.fn() }));
+    await waitFor(() => expect(startMutateAsync).toHaveBeenCalledTimes(1));
+    await result.current.handleStartProxy();
+
+    for (const call of [1, 2]) {
+      expect(startMutateAsync).toHaveBeenNthCalledWith(
+        call,
+        expect.objectContaining({ enableHttp2: false }),
+      );
+    }
+  });
+
   it("starts the proxy but does not take over the system proxy on first run", async () => {
     workspacesState.current = [createWorkspace({ systemProxyEnabled: false })];
 
@@ -89,6 +125,7 @@ describe("useProxyLifecycle auto-start", () => {
     await waitFor(() => expect(startMutateAsync).toHaveBeenCalledTimes(1));
     expect(startMutateAsync).toHaveBeenCalledWith({
       enableSsl: true,
+      enableHttp2: true,
       port: 8888,
       workspaceId: "default",
     });

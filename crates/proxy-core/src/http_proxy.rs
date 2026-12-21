@@ -46,6 +46,11 @@ impl hyper::service::Service<hyper::Request<hyper::body::Incoming>> for HttpProx
     fn call(&self, req: hyper::Request<hyper::body::Incoming>) -> Self::Future {
         let ctx = self.ctx.clone();
         Box::pin(async move {
+            // A stream dispatched just before GOAWAY may first be polled
+            // after the old listener and its collector have retired.
+            if ctx.retired() {
+                return Err("proxy listener retired".to_string());
+            }
             // Per-request timing — NOT from connection context.
             // Each request on a keep-alive connection gets its own timing.
             let started_at = Utc::now();
@@ -690,6 +695,7 @@ async fn stage_intercept_request_breakpoint(
         &ctx.breakpoint_manager,
         &ctx.event_emitter,
         &mut request_mut,
+        ctx.stopped.as_ref(),
     )
     .await
     .map_err(crate::ProxyError::Other)?;
@@ -951,7 +957,7 @@ async fn stage_intercept_request_breakpoint(
 // Stage 4: Pending session + request throttle
 // ---------------------------------------------------------------------------
 
-/// Outcome of [`stage_send_pending_and_throttle`].
+/// Outcome of [`stage_request_throttle`].
 enum PendingThrottleOutcome {
     /// Throttle failed — caller must disarm the guard, then return the response.
     ThrottleFailed {
@@ -964,12 +970,12 @@ enum PendingThrottleOutcome {
     },
 }
 
-/// Send the pending session detail and apply request throttle.
+/// Apply request throttle after admitting the pending capture.
 ///
 /// On throttle failure, returns the response and guard so the caller can
 /// disarm the guard before returning. On success, returns the guard.
 /// `throttle_traces` is updated in place via mutable reference.
-async fn stage_send_pending_and_throttle(
+async fn stage_request_throttle(
     ctx: &ConnectionContext,
     request: &ParsedProxyRequest,
     throttle_selection: &Option<crate::ThrottleRuntimeSelection>,
@@ -978,14 +984,6 @@ async fn stage_send_pending_and_throttle(
     started_at: DateTime<Utc>,
     started_at_instant: Instant,
 ) -> Result<PendingThrottleOutcome, crate::ProxyError> {
-    // Send pending session.
-    let mut pending_detail = build_pending_session_detail(request, started_at);
-    pending_detail.map_traces = map_traces.to_vec();
-    log_capture_send_result(
-        "session_send_dropped",
-        ctx.send_session(pending_detail, CaptureSendMode::Pending)
-            .await,
-    );
     let guard = PendingRequestCancellationGuard::new(
         request.clone(),
         ctx.session_sender.clone(),
@@ -1173,9 +1171,21 @@ async fn stage_forward_upstream(
 // Stage 6: Process upstream response (rules + session + breakpoint + throttle)
 // ---------------------------------------------------------------------------
 
+async fn open_response_spool(path: &Path, expected_len: usize) -> io::Result<tokio::fs::File> {
+    let file = tokio::fs::File::open(path).await?;
+    let metadata = file.metadata().await?;
+    if !metadata.is_file() || metadata.len() != expected_len as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "spooled response length differs from the upstream body",
+        ));
+    }
+    Ok(file)
+}
+
 /// Apply response rewrite/script rules, build session detail, handle
 /// response-stage breakpoint (Drop/Mock/Forward), apply response throttle,
-/// send the final session, and build the hyper response.
+/// build the hyper response, then publish the final session.
 #[allow(clippy::too_many_arguments)]
 async fn stage_process_upstream_response(
     request: &ParsedProxyRequest,
@@ -1302,6 +1312,7 @@ async fn stage_process_upstream_response(
             upstream_response.status_code.as_u16(),
             &upstream_response.response_headers,
             &upstream_response.response_body,
+            ctx.stopped.as_ref(),
         )
         .await
         {
@@ -1493,32 +1504,6 @@ async fn stage_process_upstream_response(
         }
     }
 
-    session_detail.rewrite_traces = rewrite_traces;
-    session_detail.script_traces = script_traces;
-    session_detail.map_traces = map_traces;
-
-    send_session(
-        &ctx.session_sender,
-        ctx.capture_budget.as_deref(),
-        session_detail,
-        Vec::new(), // already set above
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    )
-    .await;
-    cancellation_guard.disarm();
-
-    tracing::debug!(
-        event = "request_forwarded",
-        request_id = %request.request_id,
-        host = %host,
-        method = %request.method,
-        status_code = upstream_response.status_code.as_u16(),
-        url = %request.url,
-        "request_forwarded"
-    );
-
     // M3: stream a spooled response body back to the client instead of reading
     // the whole file into memory. We take() the spool path out of the
     // UpstreamResponse so its Drop impl does NOT delete the file before the
@@ -1546,25 +1531,43 @@ async fn stage_process_upstream_response(
         // `CleanupStream`: a failed open (fd exhaustion, AV deleting the temp
         // file, disk error) would otherwise leak the spool file forever.
         let mut spool_guard = crate::upstream::SpooledResponsePathGuard::new(spool_path.clone());
-        // The spool file holds the full, untruncated upstream body. Use its
-        // on-disk size as the authoritative Content-Length so hyper emits a
-        // fixed-length response (a StreamBody has no inherent length, and
-        // without this hint hyper would use chunked transfer-encoding,
-        // which a raw-TCP client reading to EOF would mis-read).
-        let content_length = match std::fs::metadata(&spool_path) {
-            Ok(meta) => Some(meta.len()),
+        // Open and verify the exact file we will stream before publishing a
+        // successful terminal record. A local read failure is a proxy error.
+        let expected_len = upstream_response.response_body_size_bytes;
+        let file = match open_response_spool(&spool_path, expected_len).await {
+            Ok(file) => file,
             Err(error) => {
-                tracing::warn!(
-                    event = "spool_file_metadata_failed",
+                tracing::error!(
+                    event = "response_spool_reopen_failed",
+                    request_id = %request.request_id,
                     error = %error,
-                    "spool_file_metadata_failed"
+                    "failed to reopen the complete spooled response"
                 );
-                None
+                let message = "The proxy could not read the complete spooled response.";
+                upstream_response.status_code = StatusCode::BAD_GATEWAY;
+                upstream_response.response_headers.clear();
+                upstream_response.trailers = None;
+                upstream_response.replace_response_body(message.as_bytes().to_vec());
+                let mut failed = build_upstream_session_detail(
+                    request,
+                    &upstream_response,
+                    started_at,
+                    started_at_instant,
+                    map_traces,
+                    rewrite_traces,
+                    script_traces,
+                    throttle_traces,
+                    true,
+                );
+                failed.set_failure(Some(crate::SessionFailure::proxy(
+                    "proxy_internal",
+                    message,
+                )));
+                log_session_send_dropped(ctx.send_session(failed, CaptureSendMode::Terminal).await);
+                cancellation_guard.disarm();
+                return build_plain_text_response(StatusCode::BAD_GATEWAY, message);
             }
         };
-        let file = tokio::fs::File::open(&spool_path)
-            .await
-            .map_err(crate::ProxyError::IoError)?;
         // The file opened: ownership moves to `CleanupStream` below.
         drop(spool_guard.take());
         let reader_stream = tokio_util::io::ReaderStream::new(file);
@@ -1584,19 +1587,16 @@ async fn stage_process_upstream_response(
             http_body_util::StreamBody::new(framed),
             response_download_kbps,
         );
-        let length = if has_forward_trailers {
-            None
-        } else {
-            content_length
-        };
+        let length = (!has_forward_trailers).then_some(expected_len as u64);
         (throttled, length)
     } else {
         // In-memory body (small responses / responses under the spool
-        // threshold). Clone into Bytes; no file to clean up. hyper derives
+        // threshold). Move into Bytes; no file to clean up. hyper derives
         // the Content-Length from the finite Full<Bytes> body.
-        let in_memory =
-            http_body_util::Full::new(bytes::Bytes::from(upstream_response.response_body.clone()))
-                .map_err(|e: std::convert::Infallible| e.to_string());
+        let in_memory = http_body_util::Full::new(bytes::Bytes::from(std::mem::take(
+            &mut upstream_response.response_body,
+        )))
+        .map_err(|e: std::convert::Infallible| e.to_string());
         (
             throttle_response_body(in_memory, response_download_kbps),
             None,
@@ -1641,6 +1641,26 @@ async fn stage_process_upstream_response(
             response.headers_mut().insert(http::header::TRAILER, value);
         }
     }
+    send_session(
+        &ctx.session_sender,
+        ctx.capture_budget.as_deref(),
+        session_detail,
+        map_traces,
+        rewrite_traces,
+        script_traces,
+        throttle_traces,
+    )
+    .await;
+    cancellation_guard.disarm();
+    tracing::debug!(
+        event = "request_forwarded",
+        request_id = %request.request_id,
+        host = %host,
+        method = %request.method,
+        status_code = upstream_response.status_code.as_u16(),
+        url = %request.url,
+        "request_forwarded"
+    );
     Ok(response)
 }
 
@@ -2185,7 +2205,20 @@ pub(crate) async fn handle_http_request(
     };
 
     // --- Stage 4: Pending session + request throttle ---
-    let mut cancellation_guard = match stage_send_pending_and_throttle(
+    let mut pending_detail = build_pending_session_detail(&request, started_at);
+    pending_detail.map_traces = map_traces.clone();
+    log_capture_send_result(
+        "session_send_dropped",
+        crate::capture_budget::send_session_capture_with_epoch(
+            &ctx.session_sender,
+            ctx.capture_budget.as_deref(),
+            pending_detail,
+            CaptureSendMode::Pending,
+            grpc_session.as_ref().map(|session| session.epoch),
+        )
+        .await,
+    );
+    let mut cancellation_guard = match stage_request_throttle(
         ctx,
         &request,
         &throttle_selection,
@@ -2743,10 +2776,8 @@ impl<S> Drop for CleanupStream<S> {
     fn drop(&mut self) {
         if let Some(path) = self.spool_path.take() {
             // Release the global spool byte reservation as soon as this
-            // response stream stops owning the file (P0-4). Must happen here,
-            // not only when a later reservation prunes missing files, so a
-            // slow client holding a large spool does not keep the quota
-            // charged after it disconnects.
+            // response stream stops owning the file (P0-4), including when a
+            // slow client disconnects partway through the transfer.
             crate::upstream::release_response_spool_bytes(&path);
             // Offload the remove_file so the dropping thread (a Tokio worker
             // finishing the body pump) is not blocked. Fall back to an inline
@@ -3198,6 +3229,7 @@ mod tests {
         let (ws_sender, _) = mpsc::channel(1);
         let pool = Arc::new(crate::upstream_pool::UpstreamConnectionPool::new());
         ConnectionContext {
+            stopped: None,
             mode,
             grpc_live: Default::default(),
             client_addr: "127.0.0.1:0".parse().unwrap(),
@@ -3218,6 +3250,50 @@ mod tests {
             tls_verify_hosts: Arc::from(Vec::<String>::new()),
             connection_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
         }
+    }
+
+    #[tokio::test]
+    async fn retired_http2_service_rejects_a_stream_before_dispatch() {
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let (lifetime, stopped) = tokio::sync::watch::channel(());
+        let mut ctx = make_ctx(ConnectionMode::MitmHttps {
+            host: "127.0.0.1".into(),
+            port: 443,
+            tls_protocol: None,
+            tls_cipher_suite: None,
+            tls_ms: 0,
+            alpn_protocol: Some("h2".into()),
+        });
+        ctx.stopped = Some(stopped);
+        let (tx, mut sessions) = mpsc::channel(2);
+        ctx.session_sender = tx;
+        let (client, proxy) = tokio::io::duplex(65536);
+        let service = HttpProxyService { ctx: Arc::new(ctx) };
+        let server = tokio::spawn(async move {
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(proxy), service)
+                .await;
+        });
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+                .await
+                .unwrap();
+        let client = tokio::spawn(conn);
+        // Exercise the service guard independently of GOAWAY delivery.
+        drop(lifetime);
+        let request = hyper::Request::builder()
+            .uri("https://127.0.0.1/")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), sender.send_request(request))
+            .await
+            .unwrap();
+        assert!(result.is_err());
+        assert!(sessions.try_recv().is_err());
+        client.abort();
+        server.abort();
     }
 
     #[tokio::test]
@@ -3485,6 +3561,7 @@ mod tests {
         let pool = Arc::new(crate::upstream_pool::UpstreamConnectionPool::new());
         let (ws_sender, _) = mpsc::channel(1);
         let ctx = ConnectionContext {
+            stopped: None,
             mode: ConnectionMode::PlainHttp,
             grpc_live: Default::default(),
             client_addr: "127.0.0.1:0".parse().unwrap(),
@@ -3692,6 +3769,70 @@ mod tests {
             tls_cipher_suite: None,
             tls_protocol: None,
         }
+    }
+
+    #[tokio::test]
+    async fn missing_spool_reports_proxy_failure_instead_of_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = make_ctx(ConnectionMode::PlainHttp);
+        let (sender, mut sessions) = mpsc::channel(2);
+        ctx.session_sender = sender;
+        let request = make_proxy_request_for_mock_drop_test("missing-spool");
+        let started = Utc::now();
+        let instant = Instant::now();
+        let guard = PendingRequestCancellationGuard::new(
+            request.clone(),
+            ctx.session_sender.clone(),
+            None,
+            started,
+            instant,
+            Vec::new(),
+        );
+        let mut upstream = crate::build_mock_upstream_response(&crate::MockResponse {
+            status_code: 200,
+            headers: Vec::new(),
+            body_base64: None,
+        });
+        upstream.spooled_response_path = Some(dir.path().join("missing.body"));
+        upstream.body_truncated = true;
+        upstream.response_body_size_bytes = MAX_CAPTURED_BODY_BYTES + 1;
+        let rules = crate::capture_rule_snapshot(&ctx.rewrite_manager, &ctx.map_manager);
+
+        let response = stage_process_upstream_response(
+            &request,
+            upstream,
+            &ctx,
+            &rules,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &None,
+            started,
+            instant,
+            guard,
+            &request.host,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let detail = sessions.try_recv().unwrap();
+        assert_eq!(detail.summary.status_code, 502);
+        assert_eq!(detail.failure.unwrap().origin, "proxy");
+        assert!(sessions.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn reopened_spool_must_have_the_complete_response_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.body");
+        tokio::fs::write(&path, b"prefix").await.unwrap();
+
+        let error = open_response_spool(&path, 12).await.unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

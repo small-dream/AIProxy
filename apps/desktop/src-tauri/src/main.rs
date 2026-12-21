@@ -257,6 +257,7 @@ pub fn run() {
             commands::get_port_occupant,
             commands::kill_proxy_port_process,
             commands::save_text_file,
+            commands::write_har_export,
             commands::pick_and_read_har_file,
             commands::pick_and_read_rules_file,
             commands::pick_attachment_file,

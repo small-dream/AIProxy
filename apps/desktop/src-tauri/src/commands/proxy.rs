@@ -152,20 +152,12 @@ pub async fn get_local_ip() -> Vec<String> {
 /// it re-sign host certs with the old root. Restarting rebuilds the server
 /// config from the freshly-installed `TlsManager`.
 ///
-/// No-op (returns Ok) when the proxy is not running. Errors propagate so the
-/// caller can surface a notification; on error the proxy is left stopped.
-pub(crate) async fn restart_proxy_if_running(state: Arc<AppState>) -> Result<(), String> {
-    restart_proxy_with_ssl_override(state, None).await
-}
-
-/// Same restart contract as [`restart_proxy_if_running`], but `ssl_override`
-/// replaces the workspace's persisted `ssl_enabled` for the restart. The
-/// certificate-removal flow passes `Some(false)`: the root CA files are gone,
-/// so restarting with SSL on would immediately fail with ERR_CERT_NOT_FOUND
-/// (see the TLS-manager resolution in `start_proxy_impl`).
-pub(crate) async fn restart_proxy_with_ssl_override(
-    state: Arc<AppState>,
+/// Certificate changes hold the lifecycle lock from the first file operation
+/// through this restart. Removal passes Some(false) because the CA is gone.
+pub(super) async fn restart_proxy_locked(
+    state: &Arc<AppState>,
     ssl_override: Option<bool>,
+    guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<(), String> {
     let status = state.read_status();
     if !status.running {
@@ -176,14 +168,19 @@ pub(crate) async fn restart_proxy_with_ssl_override(
         .clone()
         .unwrap_or_else(|| "default".to_string());
     let input = StartProxyInput {
-        workspace_id,
+        workspace_id: workspace_id.clone(),
         port: Some(status.port),
         enable_ssl: ssl_override.or(Some(status.ssl_enabled)),
         enable_http2: Some(status.http2_enabled),
     };
-    // start_proxy_impl shuts down any prior runtime before starting the new
-    // one, so this is a clean rebuild with the current TlsManager.
-    start_proxy_impl(input, state).await.map(|_| ())
+    // A same-port restart rebuilds the listener with the current TlsManager.
+    let result = start_proxy_locked(input, Arc::clone(state), guard).await;
+    if result.is_err() && status.ssl_enabled && state.read_status().running {
+        // Invalid saved upstream settings can fail preflight before the old
+        // listener is stopped. It must not keep signing with a retired root.
+        stop_proxy_locked(state, workspace_id, "certificate_restart_failed", guard).await;
+    }
+    result.map(|_| ())
 }
 
 pub(crate) async fn start_proxy_impl(
@@ -194,25 +191,34 @@ pub(crate) async fn start_proxy_impl(
     // AppState::proxy_op_lock). This is acquired before any state is observed so
     // a concurrent stop cannot interleave with the shutdown/bind/install
     // sequence below and get lost.
-    let _proxy_op_guard = state.proxy_op_lock().lock().await;
+    let guard = state.proxy_op_lock().lock().await;
+    start_proxy_locked(input, Arc::clone(&state), &guard).await
+}
 
-    // NOTE: do NOT snapshot `system_proxy_enabled` here. start/restart does
-    // substantial async work (shutdown prior runtime, bind, start collectors)
-    // before the system-proxy reapply decision; a concurrent enable/disable can
-    // change the flag during that window. The reapply decision is made at the
-    // very end, while holding `system_proxy_op_lock`, by re-reading the
-    // authoritative current state (see the reapply block near the end).
+pub(crate) async fn start_proxy_locked(
+    input: StartProxyInput,
+    state: Arc<AppState>,
+    _guard: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<BootstrapStatus, String> {
+    // Read the system proxy flag under system_proxy_op_lock after binding:
+    // a standalone disable may restore the original settings during startup.
     let port = input.port.unwrap_or(DEFAULT_PROXY_PORT);
     let enable_ssl = input.enable_ssl.unwrap_or(true);
 
-    let http2_enabled = input.enable_http2;
+    let workspace_for_config = state
+        .read_workspace_manager()
+        .load_for_start(&input.workspace_id)
+        .map_err(|error| app_error(ERR_INVALID_INPUT, error))?;
+    let http2_enabled = input
+        .enable_http2
+        .or(Some(workspace_for_config.http2_enabled));
 
     ProxyRuntimeConfig {
         port,
         ssl_enabled: enable_ssl,
         http2_enabled,
         // Pre-validation only checks the port; the real verify flag is
-        // resolved from the workspace below and passed to start_proxy_server.
+        // resolved from the workspace below and passed to prepare_proxy_server.
         verify_upstream_tls: false,
         tls_verify_hosts: std::sync::Arc::from(Vec::<String>::new()),
         ssl_blind_hosts: std::sync::Arc::from(Vec::<String>::new()),
@@ -230,30 +236,8 @@ pub(crate) async fn start_proxy_impl(
         "start_proxy_requested"
     );
 
-    // P1-2: remember whether anything was actually running before the teardown
-    // so a failed start can restore the reported state (see the guard below).
-    let was_running = state.read_status().running;
-    let previous_runtime_replaced = shutdown_proxy_runtime(Arc::clone(&state)).await;
-    if previous_runtime_replaced {
-        tracing::debug!(
-            component = "desktop.commands",
-            event = "previous_proxy_runtime_found",
-            workspace_id = %input.workspace_id,
-            "previous_proxy_runtime_found"
-        );
-    }
-
-    // P1-2: from here on the previous listener is gone. If any step below fails
-    // (missing root CA, port in use, invalid upstream proxy config, …) the guard
-    // resets the reported state instead of leaving the UI, the Agent status file
-    // and the system proxy pointing at a listener that no longer exists.
-    let mut start_rollback =
-        StartFailureRollback::new(Arc::clone(&state), input.workspace_id.clone());
-    if was_running || previous_runtime_replaced {
-        start_rollback.arm();
-    }
-
-    // Resolve TLS manager for SSL interception
+    // Resolve TLS and validate all workspace settings before disturbing a live listener.
+    let previous = state.read_status();
     let tls_manager = if enable_ssl {
         let existing = state.read_tls_manager();
         let h2 = http2_enabled.unwrap_or(true);
@@ -265,11 +249,12 @@ pub(crate) async fn start_proxy_impl(
             // Rebuild TLS manager with current http2_enabled (ALPN config is baked in).
             // set_tls_manager atomically replaces the old one on success;
             // if loading fails, the old manager is preserved.
-            match try_load_tls_manager(http2_enabled) {
-                Ok(m) => {
-                    state.set_tls_manager(Arc::clone(&m));
-                    Some(m)
-                }
+            match run_blocking_command("load_tls_manager", move || {
+                try_load_tls_manager(http2_enabled)
+            })
+            .await
+            {
+                Ok(m) => Some(m),
                 Err(_) => {
                     return Err(app_error(
                         ERR_CERT_NOT_FOUND,
@@ -296,28 +281,15 @@ pub(crate) async fn start_proxy_impl(
 
     let dns_manager = state.read_dns_manager();
 
-    // Load the workspace once and derive all runtime proxy configuration from
-    // it. Falls back to historical defaults (off/empty) if the workspace can't
-    // be loaded.
-    let workspace_for_config = state.read_workspace_manager().load(&input.workspace_id);
-    let (verify_upstream_tls, tls_verify_hosts, ssl_blind_hosts) = workspace_for_config
-        .as_ref()
-        .map(|ws| {
-            let mut seen = std::collections::HashSet::new();
-            let ssl_blind_hosts = ws
-                .ssl_blind_hosts
-                .iter()
-                .map(|host| host.trim().to_string())
-                .filter(|host| !host.is_empty() && seen.insert(host.clone()))
-                .collect::<Vec<_>>();
-            (
-                ws.verify_upstream_tls,
-                ws.tls_verify_hosts.clone(),
-                ssl_blind_hosts,
-            )
-        })
-        .unwrap_or_else(|| (false, Vec::new(), Vec::new()));
-
+    let verify_upstream_tls = workspace_for_config.verify_upstream_tls;
+    let tls_verify_hosts = workspace_for_config.tls_verify_hosts;
+    let mut seen = std::collections::HashSet::new();
+    let ssl_blind_hosts = workspace_for_config
+        .ssl_blind_hosts
+        .iter()
+        .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty() && seen.insert(host.clone()))
+        .collect::<Vec<_>>();
     // Resolve the per-workspace upstream (chained) proxy. `to_runtime_config`
     // returns None when the settings exist but are disabled, so a disabled
     // chain is indistinguishable from "never configured" at runtime.
@@ -326,8 +298,8 @@ pub(crate) async fn start_proxy_impl(
     // to direct egress: the user routed traffic through this proxy on purpose,
     // and quietly bypassing it would leak the traffic they meant to contain.
     let upstream_proxy = match workspace_for_config
+        .upstream_proxy
         .as_ref()
-        .and_then(|ws| ws.upstream_proxy.as_ref())
         .and_then(|settings| settings.to_runtime_config())
     {
         Some(config) => {
@@ -361,10 +333,7 @@ pub(crate) async fn start_proxy_impl(
     // interception on, so skip it entirely when SSL is off — otherwise the log
     // would claim a policy is in effect while nothing is being decrypted.
     let ssl_proxying = if enable_ssl {
-        let settings = workspace_for_config
-            .as_ref()
-            .and_then(|ws| ws.ssl_proxying.clone())
-            .unwrap_or_default();
+        let settings = workspace_for_config.ssl_proxying.unwrap_or_default();
         let config = settings.to_runtime_config();
         tracing::info!(
             component = "desktop.commands",
@@ -396,7 +365,25 @@ pub(crate) async fn start_proxy_impl(
         );
     }
 
-    let started_proxy_server = start_proxy_server(
+    // Only a same-port restart has to release the previous socket before bind.
+    let changing_port = previous.running && previous.port != port;
+    let mut start_rollback = StartFailureRollback::new(
+        Arc::clone(&state),
+        previous
+            .active_workspace_id
+            .clone()
+            .unwrap_or_else(|| input.workspace_id.clone()),
+    );
+    if !changing_port {
+        if previous.running {
+            start_rollback.arm();
+        }
+        if shutdown_proxy_runtime(Arc::clone(&state)).await {
+            start_rollback.arm();
+        }
+    }
+
+    let start_result = prepare_proxy_server(
         ProxyConfig {
             runtime: ProxyRuntimeConfig {
                 port,
@@ -412,7 +399,7 @@ pub(crate) async fn start_proxy_impl(
             event_emitter,
         },
         ProxyManagers {
-            tls: tls_manager,
+            tls: tls_manager.clone(),
             breakpoint: Some(breakpoint_manager),
             rewrite: Some(rewrite_manager),
             map: Some(map_manager),
@@ -421,24 +408,88 @@ pub(crate) async fn start_proxy_impl(
             dns: Some(dns_manager),
         },
     )
-    .await?;
+    .await;
+    let (started_proxy_server, activate_listener) = match start_result {
+        Ok(server) => server,
+        Err(error) => {
+            if start_rollback.armed {
+                let _system_guard = state.system_proxy_op_lock().lock().await;
+                if let Err(restore_error) = restore_after_listener_failure_locked(&state).await {
+                    tracing::error!(
+                        event = "restart_restore_failed",
+                        %restore_error,
+                        "Failed to restore system proxy after listener failure"
+                    );
+                }
+            }
+            return Err(error);
+        }
+    };
 
+    // Keep the original listener until the OS accepts the new endpoint.
+    // A platform rollback can itself fail after writing only some settings.
+    let _reapply_guard = state.system_proxy_op_lock().lock().await;
+    if changing_port {
+        if state.read_status().system_proxy_enabled {
+            let settings = SystemProxySettings::localhost(started_proxy_server.bound_port);
+            let backend = PlatformEnableSystemProxyBackend {
+                app_handle: state.read_app_handle(),
+            };
+            let switched = run_blocking_command("switch_system_proxy_port", move || {
+                Ok(switch_system_proxy_port(&backend, &settings))
+            })
+            .await
+            .unwrap_or_else(|error| {
+                Err(SystemProxyApplyFailure::apply_and_rollback_failed(
+                    error,
+                    "could not confirm the platform rollback",
+                ))
+            });
+            if let Err(failure) = switched {
+                let mut message = format!(
+                    "Could not switch the system proxy port. The previous listener is still running. {failure}"
+                );
+                if failure.rollback_error.is_some() {
+                    // The OS may still target the replacement port. Try the
+                    // original pre-enable snapshot before retiring that port.
+                    match restore_after_listener_failure_locked(&state).await {
+                        Ok(()) => message.push_str(" The original system settings were restored."),
+                        Err(error) => {
+                            message.push_str(&format!(
+                                " Restoring the original settings failed ({error}). Check the system proxy settings or retry disabling the system proxy."
+                            ));
+                            state.set_system_proxy_recovery_warning(Some(message.clone()));
+                        }
+                    }
+                } else if state.read_status().system_proxy_recovery_warning.is_none() {
+                    state.set_system_proxy_recovery_warning(Some(message.clone()));
+                }
+                started_proxy_server.server_handle.shutdown().await;
+                tracing::error!(
+                    event = "switch_system_proxy_port_failed",
+                    error = %message,
+                    "Keeping previous listener after system proxy switch failed"
+                );
+                return Err(app_error(ERR_INTERNAL, message));
+            }
+        }
+        start_rollback.arm();
+        shutdown_proxy_runtime(Arc::clone(&state)).await;
+    }
+    if let Some(manager) = tls_manager {
+        state.set_tls_manager(manager);
+    }
     started_proxy_server.server_handle.live_grpc().enable();
     let mut session_receiver = started_proxy_server.session_receiver;
     let mut ws_message_receiver = started_proxy_server.ws_message_receiver;
     let mut encrypted_tunnel_receiver = started_proxy_server.encrypted_tunnel_receiver;
     let state_for_collector = Arc::clone(&state);
     let state_for_ws = Arc::clone(&state);
-    let collector_handle = tauri::async_runtime::spawn(async move {
-        // H8: track in-flight WS insert tasks so persistence is decoupled from
-        // the receive loop. Previously each insert was awaited inline, so the
-        // loop could not recv() the next message until the DB insert (contending
-        // for the global Connection mutex) completed. We cap the in-flight count
-        // to apply backpressure (draining the oldest when full), mirroring how
-        // the session branch backpressures via upsert_session_batch_async.
-        const MAX_INFLIGHT_WS_INSERTS: usize = 64;
-        let mut inflight_ws_inserts: Vec<tauri::async_runtime::JoinHandle<()>> = Vec::new();
-
+    // Keep receiving during SQLite writes, but serialize frame commits and
+    // events in receive order. A full queue applies backpressure as before.
+    const MAX_INFLIGHT_WS_INSERTS: usize = 64;
+    let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(MAX_INFLIGHT_WS_INSERTS);
+    let receive = async move {
         // P2-23: drain BOTH channels to completion. The old loop broke as soon
         // as EITHER receiver returned None, so once the session channel closed
         // the WS channel's already-queued frames (and vice versa) were dropped
@@ -452,21 +503,18 @@ pub(crate) async fn start_proxy_impl(
             if !session_open && !ws_open && !encrypted_tunnels_open {
                 break;
             }
-            let session_generation = state_for_collector.session_generation();
             tokio::select! {
-                session = session_receiver.recv(), if session_open => {
+                session = session_receiver.recv_with_epoch(), if session_open => {
                     match session {
                         Some(first) => {
                             let mut batch = vec![first];
                             while batch.len() < SESSION_BATCH_SIZE {
-                                match session_receiver.try_recv() {
+                                match session_receiver.try_recv_with_epoch() {
                                     Ok(s) => batch.push(s),
                                     Err(_) => break,
                                 }
                             }
-                            state_for_collector
-                                .upsert_session_batch_async_at_generation(batch, session_generation)
-                                .await;
+                            state_for_collector.upsert_captured_sessions(batch).await;
                         }
                         None => session_open = false,
                     }
@@ -474,40 +522,27 @@ pub(crate) async fn start_proxy_impl(
                 ws_msg = ws_message_receiver.recv(), if ws_open => {
                     match ws_msg {
                         Some(msg) => {
-                            let row = aiproxy_capture_store::ws_message_to_row(&msg);
-                            // H8: do NOT await — spawn and track the handle so the
-                            // receive loop can pull the next message immediately.
-                            // The generation check shares the session lifecycle
-                            // lock, so clear/delete cannot race this insert.
-                            let state_for_ws_insert = Arc::clone(&state_for_ws);
-                            let handle = tauri::async_runtime::spawn(async move {
-                                state_for_ws_insert
-                                    .insert_ws_message_at_generation(row, session_generation)
-                                    .await;
-                            });
-                            inflight_ws_inserts.push(handle);
-                            // H8: backpressure — if too many inserts are in flight,
-                            // await the oldest to bound memory/task growth.
-                            while inflight_ws_inserts.len() > MAX_INFLIGHT_WS_INSERTS {
-                                if let Some(oldest) = inflight_ws_inserts.first_mut() {
-                                    let _ = oldest.await;
+                            // The proxy queues the handshake before the first frame, but
+                            // select! can poll the frame channel first. Drain just the
+                            // existing backlog in bounded batches until the parent exists.
+                            let mut queued = session_receiver.len();
+                            while queued > 0 && !state_for_collector.has_session(&msg.session_id) {
+                                let batch: Vec<_> = (0..queued.min(SESSION_BATCH_SIZE))
+                                    .map_while(|_| session_receiver.try_recv_with_epoch().ok())
+                                    .collect();
+                                if batch.is_empty() {
+                                    break;
                                 }
-                                inflight_ws_inserts.remove(0);
+                                queued -= batch.len();
+                                state_for_collector.upsert_captured_sessions(batch).await;
                             }
-
-                            // Emit to frontend immediately (decoupled from DB persist).
-                            if let Some(handle) = state_for_ws.read_app_handle() {
-                                let _ = handle.emit("ws-message", serde_json::json!({
-                                    "id": msg.id,
-                                    "sessionId": msg.session_id,
-                                    "direction": msg.direction,
-                                    "timestamp": msg.timestamp,
-                                    "opcode": msg.opcode,
-                                    "payloadText": msg.payload_text,
-                                    "payloadSize": msg.payload_size,
-                                    "fin": msg.fin,
-                                    "truncated": msg.truncated,
-                                }));
+                            let session_generation =
+                                aiproxy_proxy_core::CaptureReceiver::<ProxySessionDetail>::current_epoch();
+                            let row = aiproxy_capture_store::ws_message_to_row(&msg);
+                            drop(msg);
+                            if ws_tx.send((row, session_generation)).await.is_err() {
+                                tracing::error!(event = "ws_writer_closed", "WS writer closed");
+                                ws_open = false;
                             }
                         }
                         None => ws_open = false,
@@ -523,11 +558,19 @@ pub(crate) async fn start_proxy_impl(
                 }
             }
         }
-
-        // H8: drain remaining in-flight inserts before the collector task exits.
-        for handle in inflight_ws_inserts {
-            let _ = handle.await;
-        }
+        drop(ws_tx);
+    };
+    let collector_handle = tauri::async_runtime::spawn(async move {
+        // Normal shutdown drains queued frames. A forced abort cancels
+        // queued work, but an admitted blocking write keeps the lifecycle
+        // lock through commit and notification before releasing it.
+        tokio::join!(receive, async move {
+            while let Some((row, generation)) = ws_rx.recv().await {
+                state_for_ws
+                    .insert_ws_message_at_generation(row, generation)
+                    .await;
+            }
+        });
     });
 
     state.set_runtime(RuntimeHandles {
@@ -542,20 +585,26 @@ pub(crate) async fn start_proxy_impl(
         input.workspace_id,
     );
 
-    // System-proxy reapply. Always run this epilogue (not gated by a flag
-    // snapshot taken at the top): a concurrent enable/disable can flip
-    // `system_proxy_enabled` during the async start work above, in either
-    // direction. Holding the op lock and re-reading the authoritative current
-    // state covers every transition:
-    //   - true→true: re-apply to the new `status.port` (e.g. restart on a port
-    //     change, or root-CA rotation rebuild).
-    //   - false→true: a concurrent enable applied the OLD (now-stale) port;
-    //     re-apply to `status.port` so the OS proxy points at the live proxy.
-    //   - true→false: a concurrent disable restored+cleared the snapshot; skip
-    //     re-apply (do not re-enable the OS proxy the user just disabled).
-    let _reapply_guard = state.system_proxy_op_lock().lock().await;
+    // The two listeners share a breakpoint manager. No request on the new
+    // port may reach it before the old runtime's cancel_all and collector join.
+    if activate_listener.send(()).is_err() {
+        start_rollback.arm();
+        shutdown_proxy_runtime(Arc::clone(&state)).await;
+        if let Err(error) = restore_after_listener_failure_locked(&state).await {
+            tracing::error!(
+                event = "activation_restore_failed",
+                %error,
+                "Failed to restore system proxy after listener activation failure"
+            );
+        }
+        return Err(app_error(
+            ERR_INTERNAL,
+            "Proxy listener stopped before activation",
+        ));
+    }
+
     let system_proxy_enabled = state.read_status().system_proxy_enabled;
-    if system_proxy_enabled {
+    if system_proxy_enabled && !changing_port {
         // H11: apply spawns blocking platform I/O (networksetup/gsettings/
         // registry); offload so the tokio worker is not parked.
         let reapply_settings = SystemProxySettings::localhost(status.port);
@@ -583,13 +632,11 @@ pub(crate) async fn start_proxy_impl(
                     serde_json::json!({"reason": "reapply_failed", "error": &error}),
                 );
             }
+        } else if state.has_system_proxy_snapshot() {
+            state.clear_restart_warning();
         }
-    } else {
-        tracing::debug!(
-            component = "desktop.commands",
-            event = "start_proxy_system_proxy_reapply_skipped_disabled",
-            "system proxy disabled; skipping reapply"
-        );
+    } else if system_proxy_enabled && state.has_system_proxy_snapshot() {
+        state.clear_restart_warning();
     }
 
     tracing::info!(
@@ -601,22 +648,27 @@ pub(crate) async fn start_proxy_impl(
         "start_proxy_succeeded"
     );
 
-    crate::agent_status::write_from_state(&state);
+    publish_proxy_status(&state);
     // The runtime is installed and the status reports "running": nothing to roll
     // back on the way out (P1-2).
     start_rollback.disarm();
-    Ok(status)
+    Ok(state.read_status())
+}
+
+fn publish_proxy_status(state: &AppState) {
+    // Synthetic lifecycle tests must not overwrite the desktop's status file.
+    #[cfg(test)]
+    if state.read_app_handle().is_none() {
+        return;
+    }
+    crate::agent_status::write_from_state(state);
 }
 
 /// P1-2: resets the reported proxy state when a start/restart fails after the
 /// previous listener was already stopped.
 ///
-/// `start_proxy_impl` tears the old runtime down before it can know whether the
-/// new one binds, and its failure points are spread across TLS-manager
-/// resolution, upstream-proxy validation, port binding and runtime installation.
-/// A plain `?` cannot express "undo the teardown", so the guard performs it on
-/// drop for every early return; `disarm()` runs once a start installed its
-/// runtime.
+/// Same-port restarts must stop the old listener before binding. Keep a
+/// synchronous fallback for errors or cancellation during that interval.
 struct StartFailureRollback {
     state: Arc<AppState>,
     workspace_id: String,
@@ -655,7 +707,7 @@ impl Drop for StartFailureRollback {
             system_proxy_enabled = status.system_proxy_enabled,
             "start failed after the previous listener was stopped; reported state rolled back to stopped"
         );
-        crate::agent_status::write_from_state(&self.state);
+        publish_proxy_status(&self.state);
     }
 }
 
@@ -671,23 +723,31 @@ pub(crate) async fn stop_proxy_impl(
     // enable is still applying the OS proxy. Without that serialization stop
     // could see `false`, shut the listener down, and the enable would then
     // point the OS at a dead port.
-    let _proxy_op_guard = state.proxy_op_lock().lock().await;
+    let guard = state.proxy_op_lock().lock().await;
+    Ok(stop_proxy_locked(&state, input.workspace_id, "user_request", &guard).await)
+}
 
+pub(crate) async fn stop_proxy_locked(
+    state: &Arc<AppState>,
+    workspace_id: String,
+    reason: &'static str,
+    _guard: &tokio::sync::MutexGuard<'_, ()>,
+) -> BootstrapStatus {
     tracing::info!(
         component = "desktop.commands",
         event = "stop_proxy_requested",
-        workspace_id = %input.workspace_id,
-        reason = "user_request",
+        workspace_id = %workspace_id,
+        reason,
         "stop_proxy_requested"
     );
 
     if state.read_status().system_proxy_enabled
-        && let Err(error) = disable_system_proxy_impl(Arc::clone(&state)).await
+        && let Err(error) = disable_system_proxy_impl(Arc::clone(state)).await
     {
         tracing::warn!(
             component = "desktop.commands",
             event = "stop_proxy_system_proxy_restore_failed",
-            workspace_id = %input.workspace_id,
+            workspace_id = %workspace_id,
             error = %error,
             "stop_proxy_system_proxy_restore_failed"
         );
@@ -700,9 +760,9 @@ pub(crate) async fn stop_proxy_impl(
             )));
     }
 
-    let _ = shutdown_proxy_runtime(Arc::clone(&state)).await;
+    let _ = shutdown_proxy_runtime(Arc::clone(state)).await;
 
-    let status = state.stop_proxy(input.workspace_id);
+    let status = state.stop_proxy(workspace_id);
 
     tracing::info!(
         component = "desktop.commands",
@@ -712,8 +772,8 @@ pub(crate) async fn stop_proxy_impl(
         "stop_proxy_succeeded"
     );
 
-    crate::agent_status::write_from_state(&state);
-    Ok(status)
+    publish_proxy_status(state);
+    status
 }
 
 /// How long a stopping proxy may take to flush sessions it already captured
@@ -778,6 +838,8 @@ pub(crate) async fn shutdown_proxy_runtime_with_grace(
         // no old-runtime tunnel update may land after the interruption pass.
         let _ = collector.await;
     }
+
+    state.release_stopped_capture_removals();
 
     // The tunnel collector is gone, so no further relay update can arrive. Any
     // tunnel still marked active belongs to a connection this stop just cut
@@ -849,6 +911,36 @@ impl EnableSystemProxyBackend for PlatformEnableSystemProxyBackend {
             Some(handle) => system_proxy_recovery::clear_pending_snapshot(handle),
             None => Ok(()),
         }
+    }
+}
+
+/// Snapshot the current endpoint for this switch only. The original settings
+/// saved when the user enabled the proxy must survive failed port changes.
+fn switch_system_proxy_port(
+    backend: &impl EnableSystemProxyBackend,
+    settings: &SystemProxySettings,
+) -> Result<(), SystemProxyApplyFailure> {
+    let previous = backend
+        .capture_snapshot()
+        .map_err(SystemProxyApplyFailure::apply_failed)?;
+    match backend.apply_settings(settings, &previous) {
+        Err(failure) if failure.rollback_error.is_some() => {
+            match backend.restore_snapshot(&previous) {
+                Ok(()) => {
+                    tracing::warn!(
+                        event = "switch_system_proxy_rollback_retried",
+                        error = %failure,
+                        "Restored the previous proxy endpoint on retry"
+                    );
+                    Err(SystemProxyApplyFailure::apply_failed(failure.apply_error))
+                }
+                Err(error) => Err(SystemProxyApplyFailure::apply_and_rollback_failed(
+                    failure.to_string(),
+                    format!("restoring the previous endpoint failed again: {error}"),
+                )),
+            }
+        }
+        result => result,
     }
 }
 
@@ -1109,8 +1201,7 @@ pub(crate) async fn enable_system_proxy_impl(
         let state_for_persist = Arc::clone(&state);
         let result = run_blocking_command("enable_system_proxy_persist", move || {
             let conn = state_for_persist.lock_db_for_ipc()?;
-            aiproxy_db::workspaces::set_workspace_system_proxy_enabled(&conn, &workspace_id, true)
-                .map_err(|e| app_error(ERR_INTERNAL, format!("persist system_proxy_enabled: {e}")))
+            persist_proxy_preference(&state_for_persist, &conn, &workspace_id, true)
         })
         .await;
         if let Err(error) = &result {
@@ -1133,6 +1224,20 @@ pub(crate) async fn enable_system_proxy_impl(
         ));
     }
     Ok(status)
+}
+
+fn persist_proxy_preference(
+    state: &AppState,
+    conn: &aiproxy_db::rusqlite::Connection,
+    id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    aiproxy_db::workspaces::set_workspace_system_proxy_enabled(conn, id, enabled)
+        .map_err(|e| app_error(ERR_INTERNAL, format!("persist system_proxy_enabled: {e}")))?;
+    state
+        .read_workspace_manager()
+        .set_system_proxy_enabled(id, enabled)
+        .map_err(|e| app_error(ERR_INTERNAL, e))
 }
 
 fn build_disable_warning(
@@ -1184,7 +1289,23 @@ pub(crate) async fn disable_system_proxy_impl(
     // A standalone disable does not need the lifecycle lock: start re-reads
     // `system_proxy_enabled` under this lock before reapplying the OS proxy.
     let _op_guard = state.system_proxy_op_lock().lock().await;
+    disable_system_proxy_locked(&state).await
+}
 
+/// The caller holds system_proxy_op_lock through the snapshot check and
+/// restore. A concurrent disable can temporarily take the snapshot out of state.
+async fn restore_after_listener_failure_locked(state: &Arc<AppState>) -> Result<(), String> {
+    if !state.read_status().system_proxy_enabled {
+        return Ok(());
+    }
+    if !state.has_system_proxy_snapshot() {
+        // No evidence of restoration. Keep the flag, warning and recovery file.
+        return Err("The original system proxy snapshot is unavailable.".to_string());
+    }
+    disable_system_proxy_locked(state).await.map(|_| ())
+}
+
+async fn disable_system_proxy_locked(state: &Arc<AppState>) -> Result<BootstrapStatus, String> {
     // M9: capture the workspace id before the restore so we can persist the
     // toggle after the system-proxy restore succeeds.
     let workspace_id = state.read_status().active_workspace_id.clone();
@@ -1245,11 +1366,10 @@ pub(crate) async fn disable_system_proxy_impl(
     // for the full rationale.
     let persist_failed = if let Some(workspace_id) = &workspace_id {
         let workspace_id = workspace_id.clone();
-        let state_for_persist = Arc::clone(&state);
+        let state_for_persist = Arc::clone(state);
         let result = run_blocking_command("disable_system_proxy_persist", move || {
             let conn = state_for_persist.lock_db_for_ipc()?;
-            aiproxy_db::workspaces::set_workspace_system_proxy_enabled(&conn, &workspace_id, false)
-                .map_err(|e| app_error(ERR_INTERNAL, format!("persist system_proxy_enabled: {e}")))
+            persist_proxy_preference(&state_for_persist, &conn, &workspace_id, false)
         })
         .await;
         if let Err(error) = &result {
@@ -1265,7 +1385,7 @@ pub(crate) async fn disable_system_proxy_impl(
         false
     };
 
-    let status = finalize_disable_status(&state, persist_failed, pending_clear_error.as_deref());
+    let status = finalize_disable_status(state, persist_failed, pending_clear_error.as_deref());
     Ok(status)
 }
 
@@ -1497,10 +1617,12 @@ where
 mod tests {
     use super::{
         apply_enable_attempt_outcome, enable_system_proxy_attempt, enable_system_proxy_impl,
-        finalize_disable_status, pending_recovery_clear_warning, run_proxy_shutdown_cleanup,
-        run_proxy_shutdown_cleanup_with_timeout, shutdown_proxy_runtime, stop_proxy_impl,
-        EnableSystemProxyAttemptOutcome, EnableSystemProxyBackend, ShutdownSystemProxyOutcome,
-        StopProxyInput, ERR_PROXY_NOT_RUNNING,
+        finalize_disable_status, pending_recovery_clear_warning, persist_proxy_preference,
+        restart_proxy_locked, restore_after_listener_failure_locked, run_proxy_shutdown_cleanup,
+        run_proxy_shutdown_cleanup_with_timeout, shutdown_proxy_runtime, start_proxy_impl,
+        stop_proxy_impl, switch_system_proxy_port, EnableSystemProxyAttemptOutcome,
+        EnableSystemProxyBackend, ShutdownSystemProxyOutcome, StartProxyInput, StopProxyInput,
+        ERR_PROXY_NOT_RUNNING,
     };
     use crate::bootstrap::{AppState, RuntimeHandles};
     use crate::system_proxy::{SystemProxyApplyFailure, SystemProxySettings, SystemProxySnapshot};
@@ -1580,6 +1702,193 @@ mod tests {
         }
 
         panic!("could not start a test proxy server: {last_error}");
+    }
+
+    #[test]
+    fn certificate_removal_restarts_http_only_under_the_existing_lifecycle_lock() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            let original = start_test_proxy_server().await;
+            let port = original.bound_port;
+            state.set_runtime(RuntimeHandles {
+                collector_handle: tauri::async_runtime::spawn(async {}),
+                proxy_server_handle: original.server_handle,
+            });
+            state.start_proxy(port, true, false, "default".to_string());
+            let guard = state.proxy_op_lock().lock().await;
+
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                restart_proxy_locked(&state, Some(false), &guard),
+            )
+            .await
+            .expect("restart must not reacquire the lifecycle lock")
+            .expect("HTTP-only restart");
+
+            let status = state.read_status();
+            assert!(status.running);
+            assert!(!status.ssl_enabled);
+            assert!(!status.http2_enabled);
+            assert_eq!(status.port, port);
+            drop(guard);
+            assert!(shutdown_proxy_runtime(state).await);
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn failed_certificate_restart_does_not_keep_the_retired_tls_listener() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            let original = start_test_proxy_server().await;
+            state.start_proxy(original.bound_port, true, false, "default".to_string());
+            state.set_runtime(RuntimeHandles {
+                collector_handle: tauri::async_runtime::spawn(async {}),
+                proxy_server_handle: original.server_handle,
+            });
+            let manager = state.read_workspace_manager();
+            let mut saved = manager.load("default").unwrap();
+            saved.upstream_proxy = Some(aiproxy_proxy_core::UpstreamProxySettings {
+                enabled: true,
+                port: 0,
+                ..Default::default()
+            });
+            manager.restore(&saved).unwrap();
+            let guard = state.proxy_op_lock().lock().await;
+
+            let result = restart_proxy_locked(&state, Some(false), &guard).await;
+
+            assert!(result.unwrap_err().contains("upstream proxy port"));
+            assert!(!state.read_status().running);
+            assert!(state.take_runtime().is_none());
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn certificate_change_does_not_restart_a_stopped_proxy() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            state.start_proxy(8888, false, false, "default".to_string());
+            state.stop_proxy("default".to_string());
+            let guard = state.proxy_op_lock().lock().await;
+
+            restart_proxy_locked(&state, None, &guard).await.unwrap();
+
+            assert!(!state.read_status().running);
+            assert!(state.take_runtime().is_none());
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn occupied_replacement_port_leaves_the_original_listener_running() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            let original = start_test_proxy_server().await;
+            let previous_port = original.bound_port;
+            state.set_runtime(RuntimeHandles {
+                collector_handle: tauri::async_runtime::spawn(async {}),
+                proxy_server_handle: original.server_handle,
+            });
+            state.start_proxy(previous_port, false, false, "default".to_string());
+            let occupied = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+            let replacement = StartProxyInput {
+                workspace_id: "default".to_string(),
+                port: Some(occupied.local_addr().unwrap().port()),
+                enable_ssl: Some(false),
+                enable_http2: Some(false),
+            };
+
+            let result = start_proxy_impl(replacement, Arc::clone(&state)).await;
+
+            assert!(result.is_err());
+            assert!(state.read_status().running);
+            assert_eq!(state.read_status().port, previous_port);
+            let client = tokio::net::TcpStream::connect(("127.0.0.1", previous_port))
+                .await
+                .expect("the previous proxy must still accept connections");
+            drop(client);
+            assert!(shutdown_proxy_runtime(state).await);
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn restart_recovery_without_a_snapshot_keeps_the_warning_and_enabled_flag() {
+        tauri::async_runtime::block_on(async {
+            let (state, body_store_dir) = empty_state();
+            let state = Arc::new(state);
+            let _guard = state.system_proxy_op_lock().lock().await;
+            state.set_system_proxy_enabled(true);
+            state.set_system_proxy_recovery_warning(Some("recovery required".to_string()));
+
+            let restored = restore_after_listener_failure_locked(&state).await;
+
+            assert!(restored.is_err());
+            let status = state.read_status();
+            assert!(status.system_proxy_enabled);
+            assert_eq!(
+                status.system_proxy_recovery_warning.as_deref(),
+                Some("recovery required")
+            );
+            let _ = std::fs::remove_dir_all(body_store_dir);
+        });
+    }
+
+    #[test]
+    fn persisted_system_proxy_toggle_updates_only_the_matching_workspace() {
+        let (state, body_store_dir) = empty_state();
+        let manager = state.read_workspace_manager();
+        let target = manager.create("Target".to_string(), 8123, false, false);
+        let other = manager.create("Other".to_string(), 8124, true, true);
+        let conn = state.lock_db_for_ipc().unwrap();
+        for workspace in [&target, &other] {
+            conn.execute(
+                "INSERT INTO workspaces (id, name, proxy_port, ssl_enabled, system_proxy_enabled,
+                 storage_path, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, '', ?5, ?6)",
+                aiproxy_db::rusqlite::params![
+                    workspace.id,
+                    workspace.name,
+                    workspace.proxy_port,
+                    workspace.ssl_enabled,
+                    workspace.created_at,
+                    workspace.updated_at,
+                ],
+            )
+            .unwrap();
+        }
+
+        for enabled in [true, false] {
+            persist_proxy_preference(&state, &conn, &target.id, enabled).unwrap();
+
+            for (id, expected) in [(&target.id, enabled), (&other.id, false)] {
+                let stored = aiproxy_db::workspaces::load_workspace(&conn, id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.system_proxy_enabled, expected);
+                assert_eq!(manager.load(id).unwrap().system_proxy_enabled, expected);
+            }
+        }
+        let _ = std::fs::remove_dir_all(body_store_dir);
+    }
+
+    #[test]
+    fn failed_preference_write_keeps_the_workspace_cache_unchanged() {
+        let (state, body_store_dir) = empty_state();
+        let manager = state.read_workspace_manager();
+        let pending = manager.create("Not persisted".to_string(), 8123, false, false);
+        let conn = state.lock_db_for_ipc().unwrap();
+
+        let result = persist_proxy_preference(&state, &conn, &pending.id, true);
+
+        assert!(result.is_err());
+        assert!(!manager.load(&pending.id).unwrap().system_proxy_enabled);
+        let _ = std::fs::remove_dir_all(body_store_dir);
     }
 
     /// Bounded wait for another task to acquire `proxy_op_lock`. Used only to
@@ -1847,6 +2156,38 @@ mod tests {
             self.calls.borrow_mut().push("clear");
             self.clear_result.clone().unwrap_or(Ok(()))
         }
+    }
+
+    #[test]
+    fn port_switch_retries_rollback_without_clearing_the_original_snapshot() {
+        let mut backend = FakeEnableBackend::new();
+        backend.apply_result = Some(Err(SystemProxyApplyFailure::apply_and_rollback_failed(
+            "switch failed",
+            "first rollback failed",
+        )));
+
+        let failure =
+            switch_system_proxy_port(&backend, &SystemProxySettings::localhost(8123)).unwrap_err();
+
+        assert_eq!(failure.apply_error, "switch failed");
+        assert!(failure.rollback_error.is_none());
+        assert_eq!(backend.calls(), ["capture", "apply", "restore"]);
+    }
+
+    #[test]
+    fn port_switch_reports_when_the_previous_endpoint_could_not_be_restored() {
+        let mut backend = FakeEnableBackend::new();
+        backend.apply_result = Some(Err(SystemProxyApplyFailure::apply_and_rollback_failed(
+            "switch failed",
+            "first rollback failed",
+        )));
+        backend.restore_results = RefCell::new(vec![Err("retry failed".to_string())]);
+
+        let failure =
+            switch_system_proxy_port(&backend, &SystemProxySettings::localhost(8123)).unwrap_err();
+
+        assert!(failure.rollback_error.unwrap().contains("retry failed"));
+        assert_eq!(backend.calls(), ["capture", "apply", "restore"]);
     }
 
     #[test]

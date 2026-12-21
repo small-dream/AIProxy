@@ -647,12 +647,28 @@ fn emit_breakpoint_released(
     }
 }
 
+// A listener can retire between cancel_all and registration (a request may
+// still be uploading). Close only this waiter, never the replacement listener's.
+async fn wait_for_breakpoint(
+    mut receiver: oneshot::Receiver<BreakpointResolution>,
+    stopped: Option<&tokio::sync::watch::Receiver<()>>,
+) -> Result<BreakpointResolution, oneshot::error::RecvError> {
+    if let Some(mut stopped) = stopped.cloned() {
+        tokio::select! {
+            result = &mut receiver => return result,
+            _ = stopped.changed() => receiver.close(),
+        }
+    }
+    receiver.await
+}
+
 /// Check for a request-stage breakpoint. If matched, emits the event, waits for resolution,
 /// and returns the resolution. Returns `None` if no breakpoint rule matched.
 pub(crate) async fn intercept_request_stage(
     breakpoint_manager: &Option<Arc<BreakpointManager>>,
     event_emitter: &Option<BreakpointEventEmitter>,
     request: &mut ParsedProxyRequest,
+    stopped: Option<&tokio::sync::watch::Receiver<()>>,
 ) -> Result<Option<BreakpointResolution>, String> {
     let bp = match breakpoint_manager {
         Some(bp) => bp,
@@ -668,10 +684,12 @@ pub(crate) async fn intercept_request_stage(
         None => return Ok(None),
     };
 
+    let hit = build_request_stage_hit(request);
+    if stopped.is_some_and(|rx| rx.has_changed().is_err()) {
+        return Ok(None);
+    }
     let session_id = request.request_id.clone();
     let receiver = bp.register_pending(session_id.clone(), rule_id);
-
-    let hit = build_request_stage_hit(request);
     tracing::info!(
         event = "breakpoint_request_stage_hit",
         session_id = %session_id,
@@ -683,7 +701,7 @@ pub(crate) async fn intercept_request_stage(
 
     match tokio::time::timeout(
         crate::timeout_for(crate::TimeoutKind::BreakpointWait),
-        receiver,
+        wait_for_breakpoint(receiver, stopped),
     )
     .await
     {
@@ -739,6 +757,7 @@ pub(crate) async fn intercept_response_stage(
     status_code: u16,
     response_headers: &HeaderMap,
     response_body: &[u8],
+    stopped: Option<&tokio::sync::watch::Receiver<()>>,
 ) -> Result<Option<BreakpointResolution>, String> {
     let bp = match breakpoint_manager {
         Some(bp) => bp,
@@ -754,10 +773,12 @@ pub(crate) async fn intercept_response_stage(
         None => return Ok(None),
     };
 
+    let hit = build_response_stage_hit(request, status_code, response_headers, response_body);
+    if stopped.is_some_and(|rx| rx.has_changed().is_err()) {
+        return Ok(None);
+    }
     let session_id = request.request_id.clone();
     let receiver = bp.register_pending(session_id.clone(), rule_id);
-
-    let hit = build_response_stage_hit(request, status_code, response_headers, response_body);
     tracing::info!(
         event = "breakpoint_response_stage_hit",
         session_id = %session_id,
@@ -770,7 +791,7 @@ pub(crate) async fn intercept_response_stage(
 
     match tokio::time::timeout(
         crate::timeout_for(crate::TimeoutKind::BreakpointWait),
-        receiver,
+        wait_for_breakpoint(receiver, stopped),
     )
     .await
     {
@@ -1167,6 +1188,28 @@ mod tests {
         assert!(manager.should_break(&BreakpointStage::Request, "GET", "http://example.com/abc",));
     }
 
+    #[tokio::test]
+    async fn retiring_a_listener_releases_only_its_own_pending_breakpoint() {
+        let _bp_lock = crate::BREAKPOINT_WAIT_TEST_LOCK.lock().await;
+        let manager = Arc::new(BreakpointManager::new());
+        manager.set_rules(vec![make_rule("rule-a", true)]);
+        let _other = manager.register_pending("other".to_string(), "rule-a".to_string());
+        let (lifetime, stopped) = tokio::sync::watch::channel(());
+        let mut request = make_request("old");
+        let bp = Some(manager.clone());
+        let mut intercept = std::pin::pin!(intercept_request_stage(
+            &bp, &None, &mut request, Some(&stopped),
+        ));
+        assert!(futures_util::poll!(intercept.as_mut()).is_pending());
+        assert!(manager.pending_contains("old"));
+
+        drop(lifetime);
+
+        assert!(futures_util::poll!(intercept.as_mut()).is_ready());
+        assert!(!manager.pending_contains("old"));
+        assert!(manager.pending_contains("other"));
+    }
+
     /// When no resolver ever responds, the request-stage wait must time out
     /// (not hang forever) and remove the stale pending entry. The wait must
     /// also return None so the request forwards unmodified.
@@ -1182,7 +1225,7 @@ mod tests {
 
         let mut request = make_request("sess-timeout");
         // No emitter and no resolver: the wait must time out within the guard.
-        let result = intercept_request_stage(&Some(manager.clone()), &None, &mut request)
+        let result = intercept_request_stage(&Some(manager.clone()), &None, &mut request, None)
             .await
             .expect("intercept should not error on timeout");
 
@@ -1216,7 +1259,7 @@ mod tests {
         let manager_clone = manager.clone();
         let handle = tokio::spawn(async move {
             let mut request = make_request("sess-drop");
-            intercept_request_stage(&Some(manager_clone), &None, &mut request).await
+            intercept_request_stage(&Some(manager_clone), &None, &mut request, None).await
         });
 
         // Give the interceptor a moment to register its pending entry, then
@@ -1269,7 +1312,7 @@ mod tests {
         });
 
         let mut request = make_request("sess-released");
-        let result = intercept_request_stage(&Some(manager.clone()), &Some(emitter), &mut request)
+        let result = intercept_request_stage(&Some(manager.clone()), &Some(emitter), &mut request, None)
             .await
             .expect("intercept should not error on timeout");
         assert!(

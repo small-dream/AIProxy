@@ -5384,6 +5384,39 @@ async fn oversized_request_matching_response_stage_script_is_still_rejected_with
 }
 
 #[tokio::test]
+async fn pooled_h1_discards_unfinished_upload_on_early_keepalive_response() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy = start_plain_proxy_for_pool_test().await;
+    let mut client = TcpStream::connect(("127.0.0.1", proxy.bound_port)).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        let head = format!(
+            "POST http://{address}/upload HTTP/1.1\r\nHost: {address}\r\n\
+             Content-Type: text/plain\r\nContent-Length: {UPLOAD_TOTAL_OVER_LIMIT}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(upstream.read_u8().await.unwrap());
+        }
+        assert!(request.starts_with(b"POST /upload "));
+        // No Connection: close. The client has not sent any upload bytes yet.
+        upstream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut status = [0; 12];
+        client.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status, b"HTTP/1.1 401");
+        assert_eq!(upstream.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .expect("unfinished upload must not hold a pooled socket after a final response");
+    proxy.server_handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn early_upstream_response_keeps_declared_request_size_and_truncation() {
     let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
     let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -6604,7 +6637,7 @@ fn header_entry<'a>(headers: &'a [ProxyHeaderEntry], name: &str) -> Option<&'a s
         .map(|entry| entry.value.as_str())
 }
 
-fn build_test_request(url: &str) -> ParsedProxyRequest {
+pub(crate) fn build_test_request(url: &str) -> ParsedProxyRequest {
     let parsed_url = Url::parse(url).unwrap();
     let request_headers = vec![ProxyHeaderEntry {
         name: "Host".to_string(),

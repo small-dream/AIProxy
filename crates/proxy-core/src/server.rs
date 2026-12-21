@@ -82,8 +82,28 @@ pub async fn start_proxy_server(
         managers,
         DEFAULT_BIND_ADDRESS,
         crate::capture_budget::DEFAULT_CAPTURE_BYTE_BUDGET,
+        None,
     )
     .await
+}
+
+/// Bind the replacement port now, but defer accepting connections until the
+/// caller retires the old collector and its shared breakpoint waiters.
+/// Sending `()` starts the accept loop. Dropping the sender cancels it.
+pub async fn prepare_proxy_server(
+    config: ProxyConfig,
+    managers: ProxyManagers,
+) -> Result<(StartedProxyServer, oneshot::Sender<()>), String> {
+    let (activate, ready) = oneshot::channel();
+    let server = start_proxy_server_at(
+        config,
+        managers,
+        DEFAULT_BIND_ADDRESS,
+        crate::capture_budget::DEFAULT_CAPTURE_BYTE_BUDGET,
+        Some(ready),
+    )
+    .await?;
+    Ok((server, activate))
 }
 
 /// Start an explicit loopback proxy, permitting an ephemeral port.
@@ -96,6 +116,7 @@ pub async fn start_loopback_proxy_server(
         managers,
         "127.0.0.1",
         crate::capture_budget::DEFAULT_CAPTURE_BYTE_BUDGET,
+        None,
     )
     .await
 }
@@ -105,6 +126,7 @@ async fn start_proxy_server_at(
     managers: ProxyManagers,
     bind_addr: &str,
     capture_budget_bytes: usize,
+    ready: Option<oneshot::Receiver<()>>,
 ) -> Result<StartedProxyServer, String> {
     let port = config.runtime.port;
     config
@@ -113,10 +135,10 @@ async fn start_proxy_server_at(
     let listener = TcpListener::bind((bind_addr, port))
         .await
         .map_err(|error| format_listener_bind_error(bind_addr, port, &error))?;
-    let bound_port = listener
+    let bound_address = listener
         .local_addr()
-        .map_err(|error| format!("failed to read proxy listener address: {error}"))?
-        .port();
+        .map_err(|error| format!("failed to read proxy listener address: {error}"))?;
+    let bound_port = bound_address.port();
     config.runtime.port = bound_port;
     // Reclaim response spool files left by a previously crashed process before
     // accepting any new response that might need the spool directory.
@@ -141,33 +163,45 @@ async fn start_proxy_server_at(
     // 4096 outstanding updates is far more than a UI frame can consume.
     let (encrypted_tunnel_sender, encrypted_tunnel_receiver) = mpsc::channel(4096);
     let connection_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
-    let upstream_pool = Arc::new(crate::upstream_pool::UpstreamConnectionPool::new());
-    // Start background eviction of stale pooled connections every 60s.
-    {
-        let pool = Arc::clone(&upstream_pool);
-        pool.start_eviction_timer(
-            crate::timeout_for(crate::TimeoutKind::UpstreamPoolEvictionInterval),
-            crate::timeout_for(crate::TimeoutKind::UpstreamPoolEvictionMaxIdle),
-        );
-    }
-
-    tracing::info!(
-        event = "listener_started",
-        host = %bind_addr,
-        port = bound_port,
-        ssl_enabled = config.runtime.ssl_enabled,
-        max_connections = MAX_CONCURRENT_CONNECTIONS,
-        "listener_started"
-    );
-
+    let upstream_pool = Arc::new(crate::upstream_pool::UpstreamConnectionPool::with_http2(
+        config.runtime.http2_enabled.unwrap_or(true),
+    ));
     let listener_pool = Arc::clone(&upstream_pool);
     let listener_capture_budget = Arc::clone(&capture_budget);
     let grpc_live = crate::GrpcLiveStore::default();
     let listener_grpc_live = grpc_live.clone();
     let join_handle = tokio::spawn(async move {
+        if let Some(ready) = ready {
+            tokio::select! {
+                _ = &mut shutdown_receiver => return,
+                activation = ready => {
+                    if activation.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        // A cancelled preparation must not leave an eviction task holding
+        // the pool alive or report an active listener in diagnostics.
+        listener_pool.start_eviction_timer(
+            crate::timeout_for(crate::TimeoutKind::UpstreamPoolEvictionInterval),
+            crate::timeout_for(crate::TimeoutKind::UpstreamPoolEvictionMaxIdle),
+        );
+        tracing::info!(
+            event = "listener_started",
+            host = %bound_address.ip(),
+            port = bound_port,
+            ssl_enabled = config.runtime.ssl_enabled,
+            max_connections = MAX_CONCURRENT_CONNECTIONS,
+            "listener_started"
+        );
         let mut consecutive_accept_errors: u32 = 0;
+        // Dropping the sole sender also retires keep-alive clients and h2
+        // streams without interrupting upgraded WebSocket or blind relays.
+        let (listener_lifetime, _) = tokio::sync::watch::channel(());
         loop {
             tokio::select! {
+                biased;
                 _ = &mut shutdown_receiver => {
                     tracing::info!(
                         event = "listener_stopped",
@@ -202,6 +236,7 @@ async fn start_proxy_server_at(
                             let config = config.clone();
                             let upstream_pool = listener_pool.clone();
                             let connection_semaphore = connection_semaphore.clone();
+                            let stopped = listener_lifetime.subscribe();
 
                             tokio::spawn(async move {
                                 let _permit = permit;
@@ -217,6 +252,7 @@ async fn start_proxy_server_at(
                                     config,
                                     upstream_pool,
                                     connection_semaphore,
+                                    stopped,
                                 )
                                 .await
                                 {
@@ -333,6 +369,7 @@ async fn handle_connection(
     config: ProxyConfig,
     upstream_pool: Arc<crate::upstream_pool::UpstreamConnectionPool>,
     connection_semaphore: Arc<Semaphore>,
+    mut stopped: tokio::sync::watch::Receiver<()>,
 ) -> Result<(), ProxyError> {
     let ProxyManagers {
         tls: tls_manager,
@@ -359,7 +396,12 @@ async fn handle_connection(
     // Header-only probe — reads until \r\n\r\n, returns (request, consumed, leftover).
     // consumed = full header bytes up to and including \r\n\r\n.
     // leftover = bytes accidentally read past the header (body/TLS ClientHello).
-    let (mut request, consumed, leftover) = match read_header_only(&mut stream).await {
+    let header = tokio::select! {
+        biased;
+        _ = stopped.changed() => return Ok(()),
+        result = read_header_only(&mut stream) => result,
+    };
+    let (mut request, consumed, leftover) = match header {
         Ok(request) => request,
         Err(error) => {
             write_plain_text_response(
@@ -553,6 +595,7 @@ async fn handle_connection(
                     connection_semaphore,
                     capture_budget,
                     grpc_live,
+                    stopped,
                 )
                 .await;
             }
@@ -563,6 +606,7 @@ async fn handle_connection(
     // hyper needs the COMPLETE HTTP request — replay consumed + leftover.
     let ctx = Arc::new(ConnectionContext {
         mode: ConnectionMode::PlainHttp,
+        stopped: Some(stopped.clone()),
         client_addr,
         session_sender,
         capture_budget,
@@ -594,15 +638,37 @@ async fn handle_connection(
     // Installing TokioTimer activates hyper's default 30s header-read ceiling
     // for both the first request and every kept-alive request after it; set
     // it explicitly to stay in lockstep with the pre-hyper probe above.
-    hyper::server::conn::http1::Builder::new()
+    let connection = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(crate::timeout_for(crate::TimeoutKind::ClientHeaderRead))
         .serve_connection(io, service)
-        .with_upgrades()
+        .with_upgrades();
+    serve_until_retired(connection, stopped, |conn| conn.graceful_shutdown())
         .await
         .map_err(|e| ProxyError::Other(format!("HTTP/1.1 server error: {e}")))?;
 
     Ok(())
+}
+
+/// Stop accepting new requests on an established HTTP connection. Hyper
+/// drains work already in flight and sends GOAWAY for HTTP/2.
+pub(crate) async fn serve_until_retired<F>(
+    connection: F,
+    mut stopped: tokio::sync::watch::Receiver<()>,
+    shutdown: impl FnOnce(std::pin::Pin<&mut F>),
+) -> Result<(), hyper::Error>
+where
+    F: std::future::Future<Output = Result<(), hyper::Error>>,
+{
+    tokio::pin!(connection);
+    tokio::select! {
+        biased;
+        _ = stopped.changed() => {
+            shutdown(connection.as_mut());
+            connection.await
+        }
+        result = &mut connection => result,
+    }
 }
 
 /// Header-only probe to detect CONNECT / CA cert requests.
@@ -1049,6 +1115,156 @@ mod tests {
         assert_eq!(accept_error_backoff(u32::MAX), ACCEPT_ERROR_BACKOFF_MAX);
     }
 
+    fn loopback_fixture() -> (crate::ProxyConfig, crate::ProxyManagers) {
+        use crate::{ProxyConfig, ProxyManagers, ProxyRuntimeConfig};
+        let config = ProxyConfig {
+            runtime: ProxyRuntimeConfig {
+                port: 0,
+                ssl_enabled: false,
+                http2_enabled: None,
+                verify_upstream_tls: false,
+                tls_verify_hosts: std::sync::Arc::from(Vec::<String>::new()),
+                ssl_blind_hosts: std::sync::Arc::from(Vec::<String>::new()),
+                upstream_proxy: None,
+                ssl_proxying: None,
+            },
+            workspace_id: None,
+            event_emitter: None,
+        };
+        let managers = ProxyManagers {
+            tls: None,
+            breakpoint: None,
+            rewrite: None,
+            map: None,
+            script: None,
+            throttle: None,
+            dns: None,
+        };
+        (config, managers)
+    }
+
+    async fn prepare_loopback() -> (crate::StartedProxyServer, tokio::sync::oneshot::Sender<()>) {
+        let (config, managers) = loopback_fixture();
+        let (activate, ready) = tokio::sync::oneshot::channel();
+        let proxy = super::start_proxy_server_at(
+            config,
+            managers,
+            "127.0.0.1",
+            crate::capture_budget::DEFAULT_CAPTURE_BYTE_BUDGET,
+            Some(ready),
+        )
+        .await
+        .expect("reserve port");
+        (proxy, activate)
+    }
+
+    #[tokio::test]
+    async fn replacement_listener_defers_queued_requests_until_activation() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (proxy, activate) = prepare_loopback().await;
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy.bound_port))
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET /aiproxy-ca.crt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0; 12];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), client.read(&mut head))
+                .await
+                .is_err()
+        );
+
+        activate.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut head))
+            .await
+            .expect("queued request should now be served")
+            .unwrap();
+        assert_eq!(&head, b"HTTP/1.1 404");
+        proxy.server_handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn retiring_a_listener_closes_connections_waiting_for_a_header() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (proxy, activate) = prepare_loopback().await;
+        let address = ("127.0.0.1", proxy.bound_port);
+        activate.send(()).unwrap();
+        let mut pending = tokio::net::TcpStream::connect(address).await.unwrap();
+        // Wait for a later connection to be served before retiring the listener.
+        let mut probe = tokio::net::TcpStream::connect(address).await.unwrap();
+        probe
+            .write_all(b"GET /aiproxy-ca.crt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), probe.read_u8())
+            .await
+            .unwrap()
+            .unwrap();
+
+        proxy.server_handle.shutdown().await;
+
+        let mut byte = [0];
+        let read = tokio::time::timeout(Duration::from_secs(2), pending.read(&mut byte))
+            .await
+            .expect("the old listener must not wait for another request");
+        assert_eq!(read.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn retiring_a_listener_closes_established_keepalive_connections() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let upstream = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let (proxy, activate) = prepare_loopback().await;
+        activate.send(()).unwrap();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy.bound_port))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            client.write_all(
+                format!("GET http://{addr}/first HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+            ).await.unwrap();
+            let (mut peer, _) = upstream.accept().await.unwrap();
+            let mut request = [0; 512];
+            assert!(peer.read(&mut request).await.unwrap() > 0);
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            let mut response = Vec::new();
+            while !response.ends_with(b"\r\n\r\n") {
+                response.push(client.read_u8().await.unwrap());
+            }
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            assert!(futures_util::poll!(std::pin::pin!(client.read_u8())).is_pending());
+
+            proxy.server_handle.shutdown().await;
+
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        }).await.expect("keepalive client must see EOF when the listener retires");
+    }
+
+    #[tokio::test]
+    async fn failed_switch_can_shut_down_a_listener_before_activation() {
+        let (proxy, activate) = prepare_loopback().await;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            proxy.server_handle.shutdown(),
+        )
+        .await
+        .expect("shutdown must not wait for activation");
+
+        assert!(activate.send(()).is_err());
+    }
+
     /// P0-3 regression: a full capture byte budget must never stall the data
     /// path or let item count alone mirror large bodies into memory. The
     /// collector is intentionally not polled while eight 48 KiB POSTs run
@@ -1065,7 +1281,6 @@ mod tests {
     /// bytes return and a follow-up request captures pending + terminal again.
     #[tokio::test]
     async fn capture_budget_drops_overflow_without_stalling_forwarding() {
-        use crate::{ProxyConfig, ProxyManagers, ProxyRuntimeConfig};
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
@@ -1122,33 +1337,12 @@ mod tests {
             }
         });
 
-        let config = ProxyConfig {
-            runtime: ProxyRuntimeConfig {
-                port: 0,
-                ssl_enabled: false,
-                http2_enabled: None,
-                verify_upstream_tls: false,
-                tls_verify_hosts: std::sync::Arc::from(Vec::<String>::new()),
-                ssl_blind_hosts: std::sync::Arc::from(Vec::<String>::new()),
-                upstream_proxy: None,
-                ssl_proxying: None,
-            },
-            workspace_id: None,
-            event_emitter: None,
-        };
-        let managers = ProxyManagers {
-            tls: None,
-            breakpoint: None,
-            rewrite: None,
-            map: None,
-            script: None,
-            throttle: None,
-            dns: None,
-        };
+        let (config, managers) = loopback_fixture();
         const BUDGET_BYTES: usize = 64 * 1024;
-        let mut proxy = super::start_proxy_server_at(config, managers, "127.0.0.1", BUDGET_BYTES)
-            .await
-            .expect("loopback proxy starts");
+        let mut proxy =
+            super::start_proxy_server_at(config, managers, "127.0.0.1", BUDGET_BYTES, None)
+                .await
+                .expect("loopback proxy starts");
         let proxy_port = proxy.bound_port;
 
         let body = "x".repeat(48 * 1024);

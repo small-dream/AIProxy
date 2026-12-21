@@ -31,6 +31,7 @@ type Props = {
   generating: boolean;
   openingInstaller: boolean;
   startingProxy: boolean;
+  workspaceReady: boolean;
   enablingSystem: boolean;
   enablingSsl: boolean;
   onGenerate: () => void;
@@ -118,6 +119,7 @@ export function SetupWizardStepContent(props: Props) {
     generating,
     openingInstaller,
     startingProxy,
+    workspaceReady,
     enablingSystem,
     enablingSsl,
     onGenerate,
@@ -324,7 +326,7 @@ export function SetupWizardStepContent(props: Props) {
               <Button
                 variant="contained"
                 onClick={onStartProxy}
-                disabled={startingProxy}
+                disabled={startingProxy || !workspaceReady}
                 startIcon={
                   startingProxy ? <CircularProgress size={16} color="inherit" /> : undefined
                 }
@@ -366,7 +368,7 @@ export function SetupWizardStepContent(props: Props) {
               <Button
                 variant="contained"
                 onClick={onEnableSsl}
-                disabled={enablingSsl}
+                disabled={enablingSsl || !workspaceReady}
                 startIcon={enablingSsl ? <CircularProgress size={16} color="inherit" /> : undefined}
               >
                 {enablingSsl
@@ -399,7 +401,12 @@ export function SetupWizardStepContent(props: Props) {
               </Button>
             ) : (
               <Stack direction="row" spacing={1}>
-                <Button variant="text" color="inherit" onClick={onManualProxy}>
+                <Button
+                  variant="text"
+                  color="inherit"
+                  disabled={!workspaceReady}
+                  onClick={onManualProxy}
+                >
                   {t("setupWizard.routing.manual")}
                 </Button>
                 <Button

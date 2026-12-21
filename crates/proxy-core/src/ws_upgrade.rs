@@ -1942,6 +1942,7 @@ mod tests {
         let (session_sender, _) = mpsc::channel(1);
         let (ws_sender, _) = mpsc::channel(1);
         ConnectionContext {
+            stopped: None,
             mode: ConnectionMode::PlainHttp,
             client_addr: "127.0.0.1:0".parse().unwrap(),
             session_sender,

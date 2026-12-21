@@ -2,6 +2,7 @@ import type { SessionSummary } from "@aiproxy/shared-types";
 
 import { enMessages } from "@/i18n/messages/en";
 import { isClientCancelledStatus } from "./components/session-inspector.helpers";
+import type { SessionListOptions } from "./session-containers.helpers";
 import { isWebSocketSessionProtocol } from "./session-protocol.helpers";
 
 export type SessionExplorerResourceKind =
@@ -21,6 +22,8 @@ export type SessionExplorerResourceKind =
 
 export type SessionPathLeaf = {
   kind: "leaf";
+  pinned?: boolean;
+  marked?: boolean;
   searchText: string;
   segmentLabel: string;
   session: SessionSummary;
@@ -53,6 +56,7 @@ export type SessionHostGroup = {
 
 type BuildSessionHostGroupsOptions = {
   focusedHosts?: Iterable<string>;
+  listOptions?: SessionListOptions | undefined;
   unfocusedLabel?: string;
 };
 
@@ -84,7 +88,7 @@ export function buildSessionHostGroups(
 
   const normalizedFocusedHosts = normalizeOptionalHosts(options.focusedHosts);
   const hostGroups = Array.from(groupsByHost.entries()).map(([host, groupedSessions]) =>
-    createHostGroup(host, groupedSessions, normalizedFocusedHosts.has(host)),
+    createHostGroup(host, groupedSessions, normalizedFocusedHosts.has(host), options.listOptions),
   );
 
   if (normalizedFocusedHosts.size === 0) {
@@ -651,6 +655,7 @@ function createHostGroup(
   host: string,
   groupedSessions: SessionSummary[],
   isFocused: boolean,
+  options?: SessionListOptions,
 ): SessionHostGroup {
   const orderedSessions = [...groupedSessions];
 
@@ -664,7 +669,7 @@ function createHostGroup(
     searchText: buildSearchText(host),
     sessions: orderedSessions,
     totalCount: orderedSessions.length,
-    tree: buildPathTree(orderedSessions),
+    tree: buildPathTree(orderedSessions, options),
   };
 }
 
@@ -685,7 +690,10 @@ function createAggregateGroup(groups: SessionHostGroup[], label: string): Sessio
   };
 }
 
-function buildPathTree(sessions: SessionSummary[]): SessionPathNode[] {
+function buildPathTree(
+  sessions: SessionSummary[],
+  options?: SessionListOptions,
+): SessionPathNode[] {
   const root: MutablePathBranch = {
     children: new Map<string, MutablePathBranch>(),
     leaves: [],
@@ -745,15 +753,33 @@ function buildPathTree(sessions: SessionSummary[]): SessionPathNode[] {
     currentNode.leaves.push(session);
   }
 
-  return materializePathNodes(root);
+  return materializePathNodes(root, options);
 }
 
-function materializePathNodes(branch: MutablePathBranch): SessionPathNode[] {
+/** Compare UTC milliseconds separately from the RFC 3339 sub-millisecond
+ * fraction. Combining nanoseconds with the Unix epoch would lose precision. */
+function startTimeParts(value: string) {
+  // WebViews differ when Date.parse sees more or fewer than three digits.
+  // Normalize the millisecond part and compare the next six digits separately.
+  const parts = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d+)(Z|[+-]\d{2}:\d{2})$/i.exec(value);
+  if (!parts) return { milliseconds: Date.parse(value) || 0, nanoseconds: 0 };
+  const fraction = parts[2]!.slice(0, 9).padEnd(9, "0");
+  const milliseconds = `${parts[1]}.${fraction.slice(0, 3)}${parts[3]}`.toUpperCase();
+  return {
+    milliseconds: Date.parse(milliseconds) || 0,
+    nanoseconds: Number(fraction.slice(3)),
+  };
+}
+
+function materializePathNodes(
+  branch: MutablePathBranch,
+  options?: SessionListOptions,
+): SessionPathNode[] {
   const nodes: SessionPathNode[] = [];
   const branchEntries = Array.from(branch.children.entries());
 
   branchEntries.forEach(([, childBranch]) => {
-    const childNodes = materializePathNodes(childBranch);
+    const childNodes = materializePathNodes(childBranch, options);
 
     nodes.push({
       branchType: "path",
@@ -765,8 +791,40 @@ function materializePathNodes(branch: MutablePathBranch): SessionPathNode[] {
     });
   });
 
+  // Sort sibling requests only. Leave folder order and the capture-order
+  // session array (used by exports and comparisons) untouched. Stable ties
+  // preserve capture order, including ties between multiple pinned requests.
+  if (
+    options &&
+    branch.leaves.length > 1 &&
+    (options.sort !== "capture" || options.pinnedIds.size > 0)
+  ) {
+    const times = new Map<string, ReturnType<typeof startTimeParts>>();
+    if (options.sort === "newest") {
+      for (const session of branch.leaves) times.set(session.id, startTimeParts(session.startedAt));
+    }
+    branch.leaves.sort((left, right) => {
+      const pin = Number(options.pinnedIds.has(right.id)) - Number(options.pinnedIds.has(left.id));
+      if (pin) return pin;
+      switch (options.sort) {
+        case "newest": {
+          const a = times.get(left.id)!;
+          const b = times.get(right.id)!;
+          return b.milliseconds - a.milliseconds || b.nanoseconds - a.nanoseconds;
+        }
+        case "duration":
+          return right.durationMs - left.durationMs;
+        case "size":
+          return right.sizeBytes - left.sizeBytes;
+        case "capture":
+          return 0;
+      }
+    });
+  }
   const rootLeaves = branch.leaves.map((session) => ({
     kind: "leaf" as const,
+    ...(options?.pinnedIds.has(session.id) ? { pinned: true } : {}),
+    ...(options?.markedIds.has(session.id) ? { marked: true } : {}),
     searchText: buildSearchText(
       session.host,
       session.path,

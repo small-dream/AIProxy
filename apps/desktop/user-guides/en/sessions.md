@@ -44,6 +44,14 @@ Each row shows:
 - **Resource-type icon**: auto-detected from the response, e.g. JSON, JavaScript, CSS, HTML, image, text, WebSocket, file — color-coded
 - **Status**: "Pending" while in flight, the status code once complete; cancelled requests, HTTP errors, and connection failures use distinct indicators. DNS failures, refused connections, and TLS handshake failures that never produced an HTTP response remain visible as **Connection failed** instead of spinning forever.
 
+After two minutes, hover over the status icon to see a waiting hint. Long streams may still be active. The original status and details remain available. Only an actual HTTP 504 response is shown as 504.
+
+### Sort, pin and mark requests
+
+The menu next to the search field defaults to **Capture order**. Choose **Newest first**, **Longest first** or **Largest first** to sort requests within the same host and path folder. Folder order and your selected request stay unchanged. Newest first uses the recorded start time, including fractions of a millisecond when available.
+
+Right-click a request and choose **Pin in Group** to move it ahead of its peers. **Mark Request** adds a flag without changing the order. You can use both and undo each separately. These choices are local to each container. Closing the container or app, removing a request or clearing sessions removes the corresponding flags. Pins do not prevent automatic eviction. Exports omit both pins and flags.
+
 ### Encrypted (undecrypted hosts)
 
 When SSL decryption is on and the Include allowlist narrows what is decrypted, hosts that match no enabled Include rule are relayed blind. So those hosts are not hidden by the allowlist, the session tree adds an **Encrypted** group after normal hosts and **Unfocused**:
@@ -67,6 +75,8 @@ When SSL decryption is on and the Include allowlist narrows what is decrypted, h
 - **Focus / Ignore chips**: focused and ignored hosts render as removable chips above the list (an active throttle as a warning chip); a category with many hosts collapses into one summary chip whose popover lists each host individually
 - **Throttled / All Sessions**: toggle at the top to show only requests affected by [throttling](./throttling.md)
 - **Clear Session**: clears all sessions in the current container. The list empties immediately, Insights resets to zero/empty, and any earlier in-flight list response is discarded so cleared rows cannot reappear. Database rows and large body files finish deleting in the background right after, so the UI responds instantly no matter how many sessions are stored. Disk usage may stay elevated briefly until that finishes, and the next launch resumes cleanup of any temporary directory left behind. Tick "clear without asking again" in the confirm dialog to skip it from then on (re-enable the confirmation in Settings → Notifications & confirmations)
+- If the database rolls back a clear, AIProxy restores the session groups, imported HAR entries, sorting, pins and flags. A file cleanup warning after the database has committed does not restore deleted sessions.
+- HAR entries imported after you start clearing all sessions in the desktop app are kept. If the clear fails, rows from closed tabs stay out of the tabs you have open.
 
 ### Focus & ignore
 
@@ -133,7 +143,7 @@ Right-clicking a session offers actions grouped roughly as:
 - **Create rule**: Rewrite / Throttling Rule / Map Local are pre-filled from the request; **Breakpoints…** opens the Breakpoint tab without seeding a rule
 - **SSL decryption**: Enable/Disable SSL Decryption for this host — an excluded host is relayed blind (no MITM); a running proxy restarts to apply
 - **Host management**: Add/Remove Focus, Ignore/Stop Ignoring
-- **Clear others**: keep only the current session
+- **Clear Others** removes other sessions across containers. Temporary Repeat and Compose rows cannot be kept. If the target disappears, the action stops. Keeping an imported HAR request removes only other requests listed at the time of the action, preserving later captures.
 
 Copy actions show **Copied** only after the system/browser clipboard actually accepts the write. If the clipboard API is unavailable or permission is denied, AIProxy shows **Copy failed** instead.
 
@@ -150,7 +160,13 @@ AIProxy supports the **HAR** format:
 - **Export**: choose a scope — All Sessions / Filtered Sessions / Selected Domain / Selected Session — and export a `.har` file. The export dialog also has an **off-by-default** "Include decoded Protobuf results" option: when explicitly enabled, completed sessions with confirmed bindings get an additional `_aiproxy.protobuf` decode extension in their HAR entries while the original bodies stay unchanged. Enabling it adds sensitive content; see the [Protobuf / gRPC decoding guide](./protobuf-grpc.md)
 - **Import**: load a HAR file into the current workspace to keep viewing, filtering, and re-exporting
 
-HAR export loads details batch by batch without filling the query cache, using only one text or base64 representation per body, and writes compact JSON. Each exported body has a **20 MB** budget: bodies past that (or already capture-truncated) are cut on a safe text/base64 boundary and marked with a HAR `comment`; a captured binary body is exported from its base64 representation, not from a lossy text conversion.
+The desktop app streams the HAR to a temporary file in Downloads. Select **Cancel** or dismiss the dialog while loading, decoding or writing to discard the temporary file. Cancellation ends when **Saving…** appears. Wait until saving finishes before opening the `.har` file. On some drives AIProxy copies it into place during this step. A number is added if the name is taken.
+
+Each body has a **20 MiB** export limit. Text is clipped at UTF-8 character boundaries. Binary data is clipped by byte count and exported as valid Base64. AIProxy marks clipped bodies and bodies deleted during export as incomplete. After import you can still inspect the available content. **Repeat** blocks incomplete requests, including older HAR entries that declare a nonzero request body size but contain no body.
+
+If the capture queue reaches its memory limit and discards a request body, **Repeat** also blocks that request. Reduce concurrent traffic and capture the full request again.
+
+If a local write fails, recent details may be available temporarily in memory. Opening or exporting an unavailable detail shows an error. Check free disk space and capture the request again.
 
 At most **100 imported sessions** are kept in memory for the AIProxy process (shared across workspaces, not counted per workspace). When a new import pushes the total past that cap, the oldest imported sessions are evicted from the list, selection, detail cache, and Insights. Importing also invalidates an in-flight list refresh so a pre-import snapshot cannot overwrite the newly imported rows.
 
@@ -162,13 +178,13 @@ Right-click any path-folder node or host group → **Save All Files…**: choose
 
 ## Performance
 
-The session list uses virtual scrolling (only visible rows render), so even thousands of sessions scroll smoothly. WebSocket messages are kept in memory up to about 10,000 entries and trimmed automatically beyond that.
+The session list renders only visible rows. The WebSocket panel keeps up to **10,000** recent messages with a **64 MiB** payload budget. When either limit is reached, it omits older messages and shows a notice. These limits also apply while history loads or the window is hidden.
 
 ## FAQ
 
 ### Q: Why do some sessions show only "Pending"?
 
-The request has been sent but the response hasn't come back yet (or the connection hung), so the status is "Pending". After about two minutes without a response, a pending row flips to status 504 (Gateway Timeout) so it doesn't stay pending forever. A cancelled request shows "Cancelled".
+The request has no final result yet. A long-running stream can stay pending while it transfers data. After two minutes, hover over the status icon for a reminder. You can still inspect the available details. A cancelled request shows "Cancelled".
 
 ### Q: What is the difference between "Connection failed" and a normal 4xx / 5xx?
 

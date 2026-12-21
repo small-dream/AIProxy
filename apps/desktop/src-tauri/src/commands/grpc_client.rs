@@ -75,8 +75,17 @@ pub async fn start_grpc_client_call(
             "descriptorSetId must not be empty.",
         ));
     }
+    // Reserve before the first await. A protocol switch can then cancel the
+    // call while this command is queued, reading SQLite, or parsing the set.
+    let reservation = state
+        .grpc_client_calls()
+        .reserve(&call_id)
+        .map_err(grpc_client_error_to_app_error)?;
     let state_handle = Arc::clone(state.inner());
     run_blocking_command("start_grpc_client_call", move || {
+        reservation
+            .ensure_pending()
+            .map_err(grpc_client_error_to_app_error)?;
         let descriptor = {
             let conn = state_handle.lock_db_for_ipc()?;
             aiproxy_db::protobuf::get_descriptor_set(&conn, &descriptor_set_id)
@@ -89,6 +98,9 @@ pub async fn start_grpc_client_call(
                 serde_json::json!({ "descriptorSetId": descriptor_set_id }),
             )
         })?;
+        reservation
+            .ensure_pending()
+            .map_err(grpc_client_error_to_app_error)?;
         let descriptors = Arc::new(parse_stored_descriptor(&descriptor)?);
         let config = GrpcClientStartConfig {
             call_id,
@@ -102,8 +114,7 @@ pub async fn start_grpc_client_call(
                 .collect(),
             initial_message_json: input.initial_message_json,
         };
-        let manager = state_handle.grpc_client_calls().clone();
-        manager
+        reservation
             .start(config, move |event: GrpcClientEvent| {
                 let _ = app.emit(GRPC_CLIENT_EVENT_NAME, event);
             })

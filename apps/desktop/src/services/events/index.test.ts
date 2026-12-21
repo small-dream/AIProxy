@@ -38,6 +38,7 @@ import {
   onMenuEvent,
   onSessionCompleted,
   onSessionsCleared,
+  onSessionsClearCommitted,
   onSystemProxyWarning,
   onWsConnectionStatus,
   onWsMessage,
@@ -45,6 +46,14 @@ import {
 } from "./index";
 
 describe("Tauri event payload runtime guards (P1-8)", () => {
+  it("delivers the clear commit separately from the optimistic clear", async () => {
+    const committed = vi.fn();
+    await onSessionsClearCommitted(committed);
+    expect(listenState.eventName).toBe("sessions-clear-committed");
+    listenState.handler?.({ payload: null });
+    expect(committed).toHaveBeenCalledOnce();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     listenState.eventName = undefined;
@@ -265,7 +274,12 @@ describe("Tauri event payload runtime guards (P1-8)", () => {
     expect(clearedCallback).toHaveBeenNthCalledWith(1, "2026-12-17T04:00:00Z");
     expect(clearedCallback).toHaveBeenNthCalledWith(2, "");
     expect(clearedCallback).toHaveBeenNthCalledWith(3, "");
+    listenState.handler?.({ payload: { encryptedTunnelCutoff: "cutoff", importCutoff: 0 } });
+    expect(clearedCallback).toHaveBeenNthCalledWith(4, "cutoff", 0);
     expect(logDevWarn).toHaveBeenCalledTimes(2);
+    listenState.handler?.({ payload: { encryptedTunnelCutoff: "cutoff", importCutoff: -1 } });
+    expect(clearedCallback).toHaveBeenNthCalledWith(5, "cutoff", 0);
+    expect(logDevWarn).toHaveBeenCalledWith("events", "sessions_cleared_invalid_import_cutoff", {});
   });
 
   it("delivers committed session-completed records and skips malformed payloads", async () => {

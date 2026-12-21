@@ -845,6 +845,7 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
     // Byte budget shared with the capture queue, forwarded into the context.
     capture_budget: Option<Arc<crate::capture_budget::CaptureBudget>>,
     grpc_live: crate::GrpcLiveStore,
+    mut stopped: tokio::sync::watch::Receiver<()>,
 ) -> Result<(), ProxyError> {
     // Send 200 Connection Established. Bounded (P0-2 residual): a client that
     // stops reading must not pin this connection's permit forever.
@@ -864,12 +865,15 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
     // P1-3: bound the MITM TLS handshake. A client that completes the CONNECT
     // but then never sends the TLS ClientHello would otherwise hold this
     // future (and its connection permit) forever.
-    let tls_stream = match timeout(
-        crate::timeout_for(crate::TimeoutKind::ClientHeaderRead),
-        tls_acceptor.accept(stream),
-    )
-    .await
-    {
+    let handshake = tokio::select! {
+        biased;
+        _ = stopped.changed() => return Ok(()),
+        result = timeout(
+            crate::timeout_for(crate::TimeoutKind::ClientHeaderRead),
+            tls_acceptor.accept(stream),
+        ) => result,
+    };
+    let tls_stream = match handshake {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             match classify_client_handshake_error(&error) {
@@ -1004,6 +1008,7 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
 
     // Build shared connection context for this MITM connection.
     let ctx = Arc::new(ConnectionContext {
+        stopped: Some(stopped.clone()),
         mode: ConnectionMode::MitmHttps {
             host: host.clone(),
             port,
@@ -1047,7 +1052,7 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
         // PING frames so a half-open tunnel is detected and closed instead of
         // pinning its connection slot until the process exits.
         let executor = hyper_util::rt::TokioExecutor::new();
-        hyper::server::conn::http2::Builder::new(executor)
+        let connection = hyper::server::conn::http2::Builder::new(executor)
             .timer(hyper_util::rt::TokioTimer::new())
             .keep_alive_interval(crate::timeout_for(
                 crate::TimeoutKind::Http2KeepAliveInterval,
@@ -1055,7 +1060,8 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
             .keep_alive_timeout(crate::timeout_for(
                 crate::TimeoutKind::Http2KeepAliveTimeout,
             ))
-            .serve_connection(io, service)
+            .serve_connection(io, service);
+        crate::server::serve_until_retired(connection, stopped, |conn| conn.graceful_shutdown())
             .await
             .map_err(|e| {
                 tracing::warn!(
@@ -1074,11 +1080,12 @@ pub(crate) async fn handle_connect_mitm<S: AsyncRead + AsyncWrite + Unpin + Send
         // request headers pins the connection forever. Mirror the plain-HTTP
         // path: TokioTimer + explicit 30s header-read ceiling covering every
         // request on the kept-alive connection.
-        hyper::server::conn::http1::Builder::new()
+        let connection = hyper::server::conn::http1::Builder::new()
             .timer(hyper_util::rt::TokioTimer::new())
             .header_read_timeout(crate::timeout_for(crate::TimeoutKind::ClientHeaderRead))
             .serve_connection(io, service)
-            .with_upgrades()
+            .with_upgrades();
+        crate::server::serve_until_retired(connection, stopped, |conn| conn.graceful_shutdown())
             .await
             .map_err(|e| {
                 tracing::warn!(

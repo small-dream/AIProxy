@@ -113,8 +113,9 @@ pub async fn get_insights(
     }
     let started_after = match request.since.as_deref() {
         Some(value) => Some(super::sessions::parse_since(value)?),
-        None => request.started_after,
+        None => super::sessions::normalize_time(request.started_after.as_deref())?,
     };
+    let started_before = super::sessions::normalize_time(request.started_before.as_deref())?;
 
     let has_scope = request
         .host
@@ -132,13 +133,8 @@ pub async fn get_insights(
         || !request.methods.is_empty()
         || request.status_min.is_some()
         || request.status_max.is_some()
-        || started_after
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-        || request
-            .started_before
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
+        || started_after.is_some()
+        || started_before.is_some();
     if !has_scope {
         return Err(ToolError::invalid(
             "get_insights requires at least one host, time, method, or status filter.",
@@ -180,7 +176,7 @@ pub async fn get_insights(
         status_min: request.status_min,
         status_max: request.status_max,
         started_after,
-        started_before: request.started_before,
+        started_before,
         group_by: request.group_by.into(),
         group_query_param: request.group_query_param,
         top_n: Some(top_n + 1),

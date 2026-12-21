@@ -879,7 +879,7 @@ export const enMessages = {
     saving: "Saving...",
     http2Enabled: "HTTP/2 Support",
     http2EnabledDescription:
-      "Enable HTTP/2 protocol for captured connections. When disabled, all connections fall back to HTTP/1.1.",
+      "When off, the proxy uses HTTP/1.1 with both the client and the upstream server for intercepted HTTPS traffic.",
     sslEnabled: "SSL Enabled",
     runningHint: "Saving restarts the running proxy immediately.",
     stoppedHint: "Saved settings will be used the next time the proxy starts.",
@@ -1057,6 +1057,8 @@ export const enMessages = {
       },
       directNotice: "Direct local call. Not captured, persisted, exported, or sent to MCP.",
       droppedEvents: "{{count}} older events are no longer shown in this live view.",
+      metadataTruncated:
+        "Only the first {{limit}} entries of each response header or trailer list are shown.",
       duration: "{{ms}} ms",
       empty: "Start a call to see its messages, headers, and status here.",
       errorCode: "Client error: {{code}}",
@@ -1069,6 +1071,8 @@ export const enMessages = {
       importingProto: "Compiling .proto...",
       listenerStarting: "Preparing the local event listener...",
       messageHint: "Protobuf JSON for {{type}}. Unknown fields and type mismatches are rejected.",
+      streamMessageHint:
+        "Enter Protobuf JSON for {{type}} or leave blank to open the stream first. {} sends an empty message.",
       messageHintNoType: "Select a descriptor set and RPC method before sending a message.",
       messageLabel: "Message (Protobuf JSON)",
       messageMeta: "Message #{{index}} · +{{ms}} ms · {{size}} bytes",
@@ -1638,11 +1642,15 @@ export const enMessages = {
         windowsLocalMachine:
           "Admin PowerShell: Remove-Item -Path 'Cert:\\LocalMachine\\Root\\<thumbprint>'",
       },
-      partialTitle: "Certificate deleted; some trust stores could not be revoked automatically",
+      partialTitle: "Certificate removal needs attention",
+      fileErrorHint:
+        "Some root certificate files could not be deleted. Check file permissions and retry. {{error}}",
+      restartErrorHint:
+        "The HTTP-only proxy could not restart. Check the listening port and start the proxy again. {{error}}",
       systemProxyErrorHint:
         'The system proxy could not be handed back ({{error}}). Your machine may still be routed through AIProxy and HTTPS browsing will fail — turn off "System Proxy" from the status bar or Settings manually.',
       workspacePersistWarningHint:
-        "The certificate was removed and SSL was disabled for this run, but the workspace setting could not be saved ({{error}}). After restarting AIProxy, SSL interception may be enabled again without a valid certificate; turn SSL off again if needed.",
+        "The workspace could not save the SSL change ({{error}}). After restarting AIProxy, check that SSL interception is off.",
       removing: "Removing...",
       storeLabel: "{{store}}: {{error}}",
       successBody:
@@ -2243,6 +2251,7 @@ export const enMessages = {
     protobufDecodeFailed: "Unable to decode the Protobuf payload for comparison.",
   },
   sessionsExport: {
+    saving: "Saving…",
     allDescription: "{{count}} captured sessions are ready for export.",
     exportHar: "Export HAR",
     filteredDescription: "{{count}} sessions match the current filters.",
@@ -2467,6 +2476,15 @@ export const enMessages = {
     focusedHostsSummary: "Focused ({{count}})",
     ignoredHostsSummary: "Ignored ({{count}})",
     loading: "Loading captured sessions...",
+    marked: "Marked",
+    pinned: "Pinned",
+    sortLabel: "Sort requests within each group",
+    sort: {
+      capture: "Capture order",
+      newest: "Newest first",
+      duration: "Longest first",
+      size: "Largest first",
+    },
     pending: "Pending",
     resourceKinds: {
       cancelled: "Cancelled",
@@ -2487,6 +2505,9 @@ export const enMessages = {
     showAllSessions: "Show all sessions",
     stopIgnoringHost: "Stop ignoring {{host}}",
     tooltipPending: "{{method}} {{url}} · Pending",
+    tooltipWaiting:
+      "{{method}} {{url}} · Still waiting for a final result. The stream may be active.",
+    tooltipConnectionFailed: "{{method}} {{url}} · Connection failed",
     tooltipResolved: "{{method}} {{url}} · {{statusCode}} · {{kind}}",
     tooltipShortcuts: "↑/↓ navigate · ⌘/Ctrl+click multi-select",
     unknownHost: "<unknown>",
@@ -3015,6 +3036,10 @@ export const enMessages = {
   contextMenu: {
     addToIncludeList: "Add to Include list",
     clearOthers: "Clear Others",
+    pinSession: "Pin in Group",
+    unpinSession: "Unpin",
+    markSession: "Mark Request",
+    unmarkSession: "Unmark Request",
     compose: "Compose",
     copy: "Copy",
     copyAsCurl: "Copy cURL",
@@ -3050,6 +3075,7 @@ export const enMessages = {
   websocket: {
     messagesTab: "Messages",
     messagesListLabel: "WebSocket messages",
+    windowTrimmed: "Some messages were omitted to stay within the display limit.",
     directionAll: "All",
     directionSent: "Sent",
     directionReceived: "Received",
@@ -3084,6 +3110,7 @@ export const enMessages = {
       "Large frame: hex view shows the first {{size}} ({{shownLines}} of {{totalLines}} lines). Copy still copies the full hex payload.",
     connectionActive: "Active",
     connectionClosed: "Closed",
+    connectionUnknown: "Unknown",
     connectionStatusTooltip: "Connection status: {{status}}",
     composeTitle: "Compose Message",
     sendToServer: "Send to Server",

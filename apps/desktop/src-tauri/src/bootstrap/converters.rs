@@ -23,55 +23,47 @@ use crate::workspace::WorkspaceData;
 // Conversion helpers: DB rows <-> domain types
 // ---------------------------------------------------------------------------
 
+fn decode_workspace_setting<T: serde::de::DeserializeOwned>(
+    raw: &str,
+    field: &'static str,
+    invalid: &mut Vec<&'static str>,
+) -> Option<T> {
+    // An empty column is the legacy "never configured" sentinel. Keep a
+    // malformed value distinct so the editor can repair it without allowing
+    // capture with a substituted policy. Avoid logging untrusted input.
+    if raw.is_empty() {
+        return None;
+    }
+    serde_json::from_str(raw)
+        .map_err(|_| invalid.push(field))
+        .ok()
+}
+
 pub(crate) fn workspace_row_to_data(row: WorkspaceRow) -> WorkspaceData {
-    // The DB column stores tls_verify_hosts as a JSON-encoded string (so it
-    // round-trips a list through a TEXT column). The IPC-facing WorkspaceData
-    // exposes a Vec<String>, so deserialize here. A malformed/empty column
-    // degrades to an empty list rather than poisoning the workspace.
-    let tls_verify_hosts: Vec<String> =
-        serde_json::from_str(&row.tls_verify_hosts).unwrap_or_default();
-    let ssl_blind_hosts: Vec<String> =
-        serde_json::from_str(&row.ssl_blind_hosts).unwrap_or_default();
-    // The upstream proxy column is an empty string for workspaces that never
-    // configured one. A malformed payload degrades to "not configured" (and is
-    // logged) rather than poisoning the whole workspace load — the user can
-    // re-enter the settings, but losing the workspace would be unrecoverable.
-    let upstream_proxy = if row.upstream_proxy.trim().is_empty() {
-        None
-    } else {
-        match serde_json::from_str(&row.upstream_proxy) {
-            Ok(settings) => Some(settings),
-            Err(error) => {
-                tracing::warn!(
-                    event = "workspace_upstream_proxy_decode_failed",
-                    workspace_id = %row.id,
-                    error = %error,
-                    "workspace_upstream_proxy_decode_failed"
-                );
-                None
-            }
-        }
-    };
-    // Same empty-string-means-unconfigured convention as the upstream proxy
-    // column. `None` here resolves to the built-in defaults at start time, so an
-    // existing workspace picks up the recommended exclusions.
-    let ssl_proxying = if row.ssl_proxying.trim().is_empty() {
-        None
-    } else {
-        match serde_json::from_str(&row.ssl_proxying) {
-            Ok(settings) => Some(settings),
-            Err(error) => {
-                tracing::warn!(
-                    event = "workspace_ssl_proxying_decode_failed",
-                    workspace_id = %row.id,
-                    error = %error,
-                    "workspace_ssl_proxying_decode_failed"
-                );
-                None
-            }
-        }
-    };
+    let mut invalid_settings = Vec::new();
+    let tls_verify_hosts = decode_workspace_setting(
+        &row.tls_verify_hosts,
+        "tlsVerifyHosts",
+        &mut invalid_settings,
+    )
+    .unwrap_or_default();
+    let ssl_blind_hosts =
+        decode_workspace_setting(&row.ssl_blind_hosts, "sslBlindHosts", &mut invalid_settings)
+            .unwrap_or_default();
+    let upstream_proxy =
+        decode_workspace_setting(&row.upstream_proxy, "upstreamProxy", &mut invalid_settings);
+    let ssl_proxying =
+        decode_workspace_setting(&row.ssl_proxying, "sslProxying", &mut invalid_settings);
+    if !invalid_settings.is_empty() {
+        tracing::error!(
+            event = "workspace_settings_decode_failed",
+            workspace_id = %row.id,
+            fields = ?invalid_settings,
+            "Capture is disabled until invalid workspace settings are repaired"
+        );
+    }
     WorkspaceData {
+        invalid_settings,
         id: row.id,
         name: row.name,
         proxy_port: row.proxy_port,

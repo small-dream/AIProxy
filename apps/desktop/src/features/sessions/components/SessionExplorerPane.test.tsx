@@ -165,6 +165,8 @@ function basePaneProps() {
     onSelectSession: () => {},
     onSelectEncryptedTunnel: () => {},
     onSearchValueChange: () => {},
+    onSortChange: () => {},
+    sort: "capture" as const,
     onStopIgnoringHost: () => {},
     onToggleHost: () => {},
     onUnfocusHost: () => {},
@@ -251,6 +253,32 @@ beforeEach(() => {
 });
 
 describe("SessionExplorerPane", () => {
+  it("shows pins and marks only on their own rows without changing selection", () => {
+    const groups = buildSessionHostGroups(
+      [createSessionSummary({ id: "a" }), createSessionSummary({ id: "b" })],
+      "",
+      { listOptions: { sort: "size", pinnedIds: new Set(["b"]), markedIds: new Set(["a"]) } },
+    );
+    render(
+      <StatefulExplorer
+        groups={groups}
+        initialExpandedHosts={["api.example.com"]}
+        initialSelectedSessionId="a"
+      />,
+    );
+    expect(within(getSessionTreeItem("b")).getByTitle("Pinned")).toBeInTheDocument();
+    expect(within(getSessionTreeItem("a")).getByTitle("Marked")).toBeInTheDocument();
+    expect(getSessionTreeItem("a")).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("switches sorting from the search bar", () => {
+    const onSortChange = vi.fn();
+    render(<StatefulExplorer groups={[]} onSortChange={onSortChange} />);
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "Sort requests within each group" }));
+    fireEvent.click(screen.getByRole("option", { name: "Newest first" }));
+    expect(onSortChange).toHaveBeenCalledWith("newest");
+  });
+
   it("renders a JSON icon for successful JSON responses", () => {
     const groups = buildSessionHostGroups([createSessionSummary({})], "");
 

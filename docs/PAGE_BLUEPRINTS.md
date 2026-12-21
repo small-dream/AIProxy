@@ -202,6 +202,11 @@ type SessionsPageState = {
   };
   tree: {
     expandedKeys: string[]; // host key + host::path branch key + "__encrypted__"
+    listOptions: {
+      sort: "capture" | "newest" | "duration" | "size";
+      pinnedIds: ReadonlySet<string>;
+      markedIds: ReadonlySet<string>;
+    };
   };
   hostFilters: {
     focusedHost: string | null;
@@ -266,7 +271,11 @@ Sessions polling returns captured sessions
    (Encrypted tunnels are cleared with sessions in the same operation)
 ```
 
-**事件批处理（M1）：** `useSessionEvents`（由 `AppShell` 挂载）订阅会话事件，`session-upsert` 与 `session-remove` 共用 100ms 批处理缓冲区。单次批处理刷新中，容器状态和 React Query 缓存同时更新。
+桌面全量清空保留命令发出后导入的 HAR、所属标签和详情。数据库回滚时，之前关闭的标签只恢复全局记录，等待刷新到界面的新抓包继续进入活动标签。更换端口未成功时，向导和清单卡都使用实际监听端口确认手动代理，启用 SSL 直接交给原生启动命令执行预检与重启。
+
+**事件批处理**　`AppShell` 挂载 `useSessionEvents`，在 100ms 窗口内批量合并 `session-upsert`、`session-remove` 与 `session-completed`。容器状态和 React Query 缓存同步更新。完成索引只接收已提交的完成记录，同一会话保留最高序号，供 Inspector 与 Compare 按会话 ID 订阅。删除、容量回收和清空同步清理索引及待处理事件，清空会使先前的历史请求失效。清空失败收到 `sessions-restored` 后重新读取已提交的完成记录。
+
+**组内排序与单条标记**　每个 `SessionContainer` 独立维护 `listOptions`。搜索框旁的下拉菜单控制同一目录下请求的排序。默认按抓包顺序，也可按开始时间、耗时或体积降序显示，值相同则保留抓包顺序。置顶优先于排序，旗帜只作提示。两种状态均按 ID 维护，不改变摘要内容、导出顺序和容量回收规则。移除请求或关闭容器时清理对应状态。
 
 **搜索/筛选防抖（M1）：** SessionExplorer 全字段搜索输入和 WS Messages 搜索输入均使用 `useDebouncedValue` hook（150ms 延迟），避免高频输入触发不必要的重新渲染或查询。全字段搜索词随会话容器存储（`searchValue`），切换容器各自保留。
 
@@ -288,6 +297,7 @@ User right clicks a session leaf node
    compose from session
    repeat request directly
    export selected session
+   pin or unpin within group / mark or unmark request
    clear all other sessions
    focus or unfocus host
    ignore or stop ignoring host
@@ -380,6 +390,8 @@ User double clicks a token in the JSON Text view
 
 ### 4.8 当前实现说明
 
+- 「清除其他会话」会检查目标是否仍在活动容器中。临时行不可用，目标消失时菜单关闭。保留已抓包会话时由后端在锁内复核目标，保留仅存在于前端的 HAR 会话时用 `delete_sessions` 提交操作时已有的其他会话 ID，排除临时行。
+- `statusCode=0` 且无 `failure` 的可见请求行在两分钟后显示等待提示。计时只更新悬浮文案，不修改摘要、停用详情查询或影响长流检视。收到带 `failure` 的零状态码终态时也会刷新已打开的详情。
 - Inspector Response Overview 的「时序」分组顶部内嵌 `WaterfallChart` 组件：一条 10px 高的细条水平堆叠图（连接等待 / dns / connect / tls / request_send / waiting / response_read），阶段使用低饱和主题色区分、Tooltip 显示「阶段 · 耗时 · 占比」。总耗时不再悬浮在条尾，而是显示在该分组标题的数值列（与其它字段共用键值网格）。每个阶段在下方字段行行首对应一个同色圆点，悬停该行会高亮对应阶段、其余阶段降透明度（行内联动，无需独立图例）。阶段字段行的排列顺序与时间轴一致，文案与字段行复用同一套 `inspector.request.overview.fields.*`。未采集到、以及耗时为 0 ms 的阶段都不绘制色块（0 ms 阶段若绘制会因 2px 最小宽度被误读成「花掉了时间」），仅在字段行给出取值。WaterfallChart 根据 `timingSource` 自动调整展示粒度：`"proxy"` 显示已采集的连接/等待/响应阶段，`"compose"` 仅显示已采集的阶段，`"har-import"` 取决于导入数据。
 - 「时序」分组的连接类阶段（DNS / Connect / TLS Handshake）使用三态取值，避免同一件事出现三种说法：新建连接 → 实测毫秒；`connectionReused` 为 `true`（复用连接池连接）→「复用连接」，此时 DNS/Connect 不再显示 0 ms、TLS 不再显示缺数据；未观测到出网连接（mock / Map Local / script 合成响应、Compose）或字段缺省 → `N/A`。纯 HTTP 会话的 TLS 行始终为 `N/A`。`Request`（请求发送耗时）、`Request End Time`、`Request Speed` 三行仅在 `timing.requestSendMs` 有值时渲染——代理捕获会话无法观测「请求写完」边界，这三行此前对每条代理会话都恒显示 `Unavailable`。
 - 「时序」分组在 `timing.connectionWaitMs > 0` 时增加一行「连接等待」，排在 DNS 之前（时间轴顺序：先等连接就绪，才轮到自己拨号或直接复用），色带同步多一段同色块。这段等待来自连接池（等另一条同主机请求的在途拨号完成，或等 h1 连接释放），并发冷连接时可达数百毫秒；它不属于本请求的 DNS/连接/TLS（本请求没有拨号，那三行只显示「复用连接」），也不属于 `Latency`，此前完全没有表达，导致「总时长 > 各阶段之和」。稳态下该值为 0，行与色块都不出现，界面不变。
@@ -469,6 +481,8 @@ UI 布局：
 ```
 
 **虚拟滚动（M1）：** WS Messages 消息列表使用 `@tanstack/react-virtual` 渲染，常量 `MESSAGE_ROW_HEIGHT = 42`，`MESSAGE_ROW_OVERSCAN = 8`。即使消息量达到上千条，滚动仍保持流畅。
+
+先订阅实时帧再查询历史，合并后按 ID 去重。面板保留最多 10,000 帧，估算载荷最多 64 MiB。连接状态独立订阅，实时状态优先于迟到的查询结果。状态未知或关闭时仍可查看历史，禁用发送和重放。
 
 **WS 重组截断标记（P2 4.1-7）：** 分片消息重组超过 20 MiB 捕获上限时，捕获负载仅为原始消息的精确前缀，`WsMessage.truncated` 置为 `true`；列表行显示 warning Chip「已截断」，详情视图顶部显示 Alert 提示。该标志经持久化（`ws_messages.truncated` 列）与实时 `ws-message` 事件全链路贯通，旧数据库通过迁移补列。
 
@@ -582,6 +596,8 @@ interface ProtobufInspectorState {
 
 ## 5. Compose Page — `已实现`
 
+gRPC 模式的 `GrpcComposeWorkspace` 在客户端流或双向流消息框留空时省略 `initialMessageJson`。用户仍可随后发送、半关闭或取消。
+
 ### 5.1 页面目标
 
 提供主动构造请求、发送请求、查看响应的完整工作台；顶部协议切换支持 **HTTP** 与 **gRPC**，gRPC 模式可直连发送一元、服务端流、客户端流与双向流 RPC。
@@ -668,7 +684,7 @@ ComposePage
 | `features/compose/components/ComposeResponseSection.tsx` | 响应预览区（复用 Inspector） |
 | `features/compose/components/EditableKeyValueTable.tsx` | 可编辑键值对组件（Headers/Query/form-data 共用） |
 | `features/compose/components/GrpcComposeWorkspace.tsx` | gRPC 模式的描述符/方法选择、metadata/JSON 编辑、调用控制、逐条消息与最终状态展示 |
-| `features/compose/grpc-client-call.ts`、`use-grpc-client-call.ts` | gRPC 调用视图 reducer（按 sequence 排序/去重、保留最近 1024 事件、requestOpen/ended、headers/trailers）与事件订阅/命令流程 hook；缓冲 `start` 返回前的事件，卸载时取消活动调用 |
+| `features/compose/grpc-client-call.ts`、`use-grpc-client-call.ts` | gRPC 调用视图 reducer（按 sequence 排序/去重、最多 1024 条事件，消息历史预算 16 MiB，保留最新消息、requestOpen/ended、headers/trailers）与事件订阅/命令流程 hook；缓冲 `start` 返回前的事件，卸载时取消准备中和活动调用 |
 
 ### 5.5 页面状态模型
 
@@ -700,6 +716,12 @@ type GrpcClientCallView = {
   callId: string;
   started: GrpcClientStarted;   // 含 inputType/outputType/clientStreaming/serverStreaming
   events: GrpcClientEvent[];    // 按 sequence 升序、最多 1024 条
+  retainedMessageBytes: number;
+  droppedThroughSequence: number;
+  requestCount: number;
+  responseCount: number;
+  responseHeaders: Extract<GrpcClientEvent, { kind: "responseHeaders" }> | undefined;
+  finished: Extract<GrpcClientEvent, { kind: "finished" }> | undefined;
   droppedEvents: number;
   lastSequence: number;
   requestOpen: boolean;         // 非 client-streaming 初始为 false；Finished 后强制 false
@@ -1172,6 +1194,8 @@ User wants to inspect impact
 | `features/sessions/session-export.helpers.ts` | 生成会话快照 JSON、HAR、cURL bundle；显式开启且存在已确认绑定结果时写入 `_aiproxy.protobuf` 扩展（快照为 `protobuf` 字段），原始 `postData` / `content` 不变；未确认 / 解码失败只写错误占位；批量解码受并发与预算约束，部分结果带 `partial` / `bodyCoverage` / `termination` |
 
 ### 6.7.4 页面事件流
+
+桌面 HAR 使用 `services/commands/files.ts` 的分块写入流程。每次打开导出任务都分配独立的取消信号。取消、关闭、卸载均中止未提交的任务并丢弃临时文件，旧任务结束时不会关闭新对话框。最终提交时显示“正在保存…”，此时不可再取消。
 
 ```text
 User clicks Export in Sessions header

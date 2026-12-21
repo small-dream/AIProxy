@@ -8,7 +8,7 @@ use aiproxy_db::session_search::{
 };
 use aiproxy_db::DbError;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::Utc;
 use hmac::Mac;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ use super::protobuf::{
     is_protobuf_requested, load_record_sync, protobuf_state_digest, require_protobuf_schema,
     DecodeKind, ProtobufDecodeOptions, PROTOBUF_BATCH_DECODE_BUDGET_BYTES,
 };
-use super::sessions::parse_since_duration;
+use super::sessions::{normalize_time, parse_since_duration, timestamp};
 
 const MAX_CANDIDATES: usize = 100;
 const MAX_TARGET_BYTES: usize = 1024;
@@ -457,10 +457,6 @@ fn validate_target_length(target: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn timestamp(time: DateTime<Utc>) -> String {
-    time.to_rfc3339_opts(SecondsFormat::AutoSi, true)
-}
-
 impl FieldSearchFilter {
     fn normalize(&mut self, redactor: &Redactor) -> Result<Option<chrono::Duration>, ToolError> {
         for value in [
@@ -512,20 +508,6 @@ impl FieldSearchFilter {
         self.since = lookback.map(|duration| format!("{}s", duration.num_seconds()));
         Ok(lookback)
     }
-}
-
-fn normalize_time(value: Option<&str>) -> Result<Option<String>, ToolError> {
-    value
-        .map(|value| {
-            DateTime::parse_from_rfc3339(value.trim())
-                .map(|time| timestamp(time.with_timezone(&Utc)))
-                .map_err(|_| {
-                    ToolError::invalid(
-                        "startedAfter and startedBefore must use RFC 3339 timestamps.",
-                    )
-                })
-        })
-        .transpose()
 }
 
 fn normalize_text(value: Option<String>) -> Option<String> {

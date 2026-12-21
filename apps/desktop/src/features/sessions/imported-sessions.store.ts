@@ -1,14 +1,21 @@
 import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
 
 const MAX_IMPORTED_SESSION_DETAILS = 100;
-const importedSessionDetails = new Map<string, SessionDetail>();
+const importedSessionDetails = new Map<string, { detail: SessionDetail; revision: number }>();
+let importRevision = 0;
+
+// A local sequence avoids comparing renderer and native wall clocks. Do not
+// reset it on clear: a late clear event may still carry an older revision.
+export function currentImportRevision() {
+  return importRevision;
+}
 
 export function clearImportedSessions() {
   importedSessionDetails.clear();
 }
 
 export function getImportedSessionDetail(sessionId: string) {
-  return importedSessionDetails.get(sessionId);
+  return importedSessionDetails.get(sessionId)?.detail;
 }
 
 export function hasImportedSession(sessionId: string) {
@@ -29,8 +36,12 @@ export function removeImportedSessions(sessionIds: string[]) {
   }
 }
 
-export function listImportedSessionSummaries(): SessionSummary[] {
-  return Array.from(importedSessionDetails.values(), (detail) => detail.summary);
+export function listImportedSessionSummaries(throughRevision = importRevision): SessionSummary[] {
+  const summaries: SessionSummary[] = [];
+  for (const { detail, revision } of importedSessionDetails.values()) {
+    if (revision <= throughRevision) summaries.push(detail.summary);
+  }
+  return summaries;
 }
 
 /**
@@ -42,8 +53,9 @@ export function listImportedSessionSummaries(): SessionSummary[] {
  * — a summary without a detail is not a session the app can serve (P2-26).
  */
 export function upsertImportedSessions(details: SessionDetail[]): string[] {
+  const revision = ++importRevision;
   for (const detail of details) {
-    importedSessionDetails.set(detail.id, detail);
+    importedSessionDetails.set(detail.id, { detail, revision });
   }
   const evicted: string[] = [];
   while (importedSessionDetails.size > MAX_IMPORTED_SESSION_DETAILS) {

@@ -104,7 +104,7 @@ export function AppShell() {
     port,
     isProxyBusy,
     isBusy,
-    isWorkspacesError,
+    workspaceConfigUnavailable,
     systemProxyActionDisabled,
     portDialogOpen,
     portDraft,
@@ -216,7 +216,7 @@ export function AppShell() {
       <AppShellTopControls
         headerActions={headerActions}
         isProxyBusy={isProxyBusy}
-        workspaceConfigUnavailable={isWorkspacesError}
+        workspaceConfigUnavailable={workspaceConfigUnavailable}
         macosTitlebarEnabled={macosTitlebarEnabled}
         onMenuAction={handleMenuCommand}
         onStartProxy={() => {

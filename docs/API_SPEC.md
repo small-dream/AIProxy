@@ -950,23 +950,26 @@ type GrpcClientStarted = {
 };
 
 type GrpcClientEvent =
-  | { callId: string; sequence: number; elapsedMs: number; kind: "responseHeaders"; headers: HeaderEntry[] }
+  | { callId: string; sequence: number; elapsedMs: number; kind: "responseHeaders"; headers: HeaderEntry[]; metadataTruncated?: boolean }
   | { callId: string; sequence: number; elapsedMs: number; kind: "requestMessage"; index: number; sizeBytes: number; message: unknown }
   | { callId: string; sequence: number; elapsedMs: number; kind: "responseMessage"; index: number; sizeBytes: number;
       message?: unknown; decodeError?: string; decodeErrorMessage?: string }
   | { callId: string; sequence: number; elapsedMs: number; kind: "finished"; ok: boolean;
       statusCode?: number; statusName?: string; statusMessage?: string; errorCode?: string;
-      trailers: HeaderEntry[]; durationMs: number };
+      trailers: HeaderEntry[]; metadataTruncated?: boolean; durationMs: number };
 
 const GRPC_CLIENT_EVENT_NAME = "grpc-client-event";
 const GRPC_CLIENT_MAX_MESSAGE_JSON_BYTES = 8 * 1024 * 1024;
 const GRPC_CLIENT_MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 const GRPC_CLIENT_MAX_ACTIVE_CALLS = 16;
+const GRPC_CLIENT_MAX_METADATA_ENTRIES = 256;
 ```
 
-- `parseGrpcClientStarted` / `parseGrpcClientEvent` 严格校验字段类型、安全整数、事件 kind、Metadata 列表（≤256 项）、`finished.ok` 时必须有 `statusCode=0` 且无 `errorCode`、响应消息的 `message` 与 `decodeError` 互斥；解析失败抛 `INVALID_GRPC_CLIENT_PAYLOAD`，**错误 details 不包含原始 message 内容**。
+- `parseGrpcClientStarted` / `parseGrpcClientEvent` 严格校验字段类型、安全整数、事件 kind、Metadata 列表的每一项和可选的 `metadataTruncated` 标志、`finished.ok` 时必须有 `statusCode=0` 且无 `errorCode`、响应消息的 `message` 与 `decodeError` 互斥；解析失败抛 `INVALID_GRPC_CLIENT_PAYLOAD`，**错误 details 不包含原始 message 内容**。
 - 事件 `sequence` 在同一调用内从 1 单调递增，`elapsedMs` 从调用开始计时；前端只接受匹配当前 `callId` 且未重复的 sequence，并按 sequence 排序。发送事件前会先缓冲后端在 `start` 返回前产生的事件。
 - `responseHeaders.headers`、`trailers` 使用现有 `HeaderEntry`；二进制值以标准 Base64 文本表示。最终 gRPC 状态由 `finished.statusCode/statusName/statusMessage` 表达，不以是否存在 `grpc-status` 文本头替代。
+- 二进制元数据按逗号拆分后，响应头和尾部元数据分别最多显示 256 项。超出时仅保留前 256 项并标记 `metadataTruncated=true`，调用的最终状态仍然有效。前端兼容旧版发送的超长列表。
+- 直连 gRPC 的非空错误详情以 Base64 追加为 `grpc-status-details-bin`，计入尾部元数据限额。传输驱动发生可展开的 panic 时使用 `GRPC_CLIENT_DRIVER_FAILED` 结束调用，并按调用实例释放注册表名额。
 
 ## 6. Command Specification
 
@@ -1000,13 +1003,13 @@ type StartProxyOutput = ProxyStatus;
 失败场景：
 
 - 端口被占用
-- 代理预设不存在（底层错误仍可能表现为 workspace 不存在）
+- 代理预设不存在或持久化策略解析失败。上游代理、TLS 校验与 SSL 规则损坏时拒绝启动，待修复对应字段后再试。
 - 代理启动失败
 
 失败时状态约定（P1-2）：
 
 - 若失败发生在**旧监听器已关闭之后**（重启/换端口场景），命令返回 `Err`，同时把状态复位的效果写入 `get_bootstrap_status`：`running = false`、`startedAt = null`，并刷新 `agent-status.json`。
-- `systemProxyEnabled` 保持原值（用户重试启动时会重新 apply）；此时响应中的 `systemProxyRecoveryWarning` 会带一条提示，说明系统代理可能仍指向已停止的代理，需要重试启动或在设置里关闭系统代理。
+- 若重启失败且旧监听已关闭，会尝试交还系统代理。以刷新后的 `systemProxyEnabled` 和 `systemProxyRecoveryWarning` 判断是否需要手动恢复。
 - 若失败发生在关闭旧监听器之前（如端口参数非法），旧代理保持运行，状态不变。
 
 ### `stop_proxy`
@@ -1027,8 +1030,8 @@ type StopProxyOutput = ProxyStatus;
 
 停止顺序与收尾（P2-1）：
 
-- 先关闭监听器（不再接受新连接），再等待采集器把已排队但未落库的会话 / WebSocket 帧写完（最多 3 秒），最后才在超时情况下强制终止采集器。
-- 因此 Stop / 重启最多可能多花约 3 秒；这段时间内已捕获的数据不会丢失，`session-upsert` 会在停止返回前后照常到达。
+- 关闭监听器后，旧 HTTP/1.1 与 HTTP/2 连接不再接纳新的请求，停止接受新的上游拨号。
+- 采集器最多等待 3 秒排空队列。超时会取消尚未进入写入阶段的工作，已经持有生命周期锁的写入会继续收尾，完成通知可能晚于停止返回。后续删除、清空和写入均需等待它释放锁。
 - 已建立的连接（长连接 WebSocket、挂起的上游请求）不保证在停止时立即关闭；它们持有的发送端会让采集器继续存活，直到宽限期结束。
 
 ### `get_bootstrap_status`
@@ -1317,10 +1320,10 @@ type ListSessionsOutput = SessionSummary[];
 
 会话保留（P2-3）：
 
-- 该命令返回内存中的摘要列表，单次运行最多保留 `15000` 条；超出后按「最久远且未被 focus 的主机优先」淘汰。
-- 淘汰是**真正的回收**：对应 `session_summaries` / `session_details` / `ws_messages` 行与 body 文件会一并删除，并发出 `session-remove`。因此列表、`get_insights`、`search_sessions`、body 目录与磁盘占用始终一致。
+- 该命令按加入缓存的先后顺序返回摘要。相同 ID 更新时位置不变。单次运行的保留上限为 `15000` 条，超出时优先淘汰最早加入且主机未被聚焦的会话。全部主机都被聚焦时淘汰最早加入的会话。
+- 同一批次内移出后又重新加入的会话会保留。最终淘汰的会话在 SQLite 删除提交后发出 `session-remove`，同时清理对应的详情、WebSocket 消息及正文文件。提交失败会恢复摘要并在后续写入时重试，期间可能暂时超过上限。
 - 会话本身不跨启动持久：桌面端启动时会清空会话存储，因此上述上限是「单次运行」的保留窗口，而不是跨启动的历史配额。
-- 淘汰会在会话写入路径上同步完成（持会话生命周期锁），属低频事件；发生时会写入 `session_summary_evicted_and_deleted` 警告日志。
+- 淘汰在会话生命周期锁内完成。数据库删除成功后记录 `session_summary_evicted_and_deleted`。正文回收失败会单独记录，残留文件在清空或下次启动时清理。
 
 ### `list_encrypted_tunnels`
 
@@ -1372,6 +1375,10 @@ type ListEncryptedTunnelsOutput = EncryptedTunnelSummary[];
 名称去掉首尾空白后为 1–256 字节。可选 ID 支持 1–128 个 ASCII 字母、数字、连字符和下划线，缺省时由桌面生成。同一 ID 和相同参数重试返回原记录；元数据不同则返回 `INVALID_ARGUMENT`。重复结束保留首次结束时间。
 
 ### `get_session_detail`
+
+桌面库在一次查询中读取详情与摘要。若最近一次写入失败，优先返回未持久化的最新详情，临时缓存最多保留 50 条且估算总量不超过 16 MiB。超限后返回 `INTERNAL_ERROR`，不会回读上一版等待中的详情。未提交的终态不会触发 `session-completed`。
+
+请求或响应正文的捕获状态为 `Dropped`，或为 `Present` 但缺少正文引用时，返回 `{ inlineText: "", sizeBytes: 0, truncated: true }`。此处的 0 仅表示没有可用字节，原始长度未知。HAR 导出保留不完整标记，导入后 Repeat 仍禁止发送这类请求。已确认的空正文保持原有语义。
 
 请求：
 
@@ -1450,7 +1457,7 @@ type SaveMediaFileOutput = string; // 保存的文件路径
 请求：
 
 ```ts
-type ClearSessionsInput = Record<string, never>;
+type ClearSessionsInput = { importCutoff?: number };
 ```
 
 响应：
@@ -1461,12 +1468,13 @@ type ClearSessionsOutput = void;
 
 说明：
 
-- 清空全局全部会话（含 SQLite 与 Body Store）；内部会统计实际删除的数据库 Session 数供 Agent 控制返回。UI 侧需先做危险操作确认。
+- 清空全部会话及关联的测试时间线、用例标记。会话、详情、WebSocket 消息与测试时间线数据在同一个 SQLite 事务中删除。任何一步失败都会回滚整个事务并保留正文文件。Agent 控制返回实际删除的会话数。界面按用户的确认设置处理清空操作。
+- 桌面调用时传入渲染进程当前 HAR 导入序号 `importCutoff`，原生层通过 `sessions-cleared` 原样传回。序号之后的导入保留在原标签中。Agent 和旧版未传序号时以事件送达时的导入集合为准。
 - 响应速度与持久性解耦：缓存镜像与 `sessions-cleared` 事件在 SQLite 删除**开始前**发出，界面列表立即清空（SQLite 的级联删除耗时随历史数据总量线性增长，列表不应等待它）；命令本身仍在事务提交后才返回，成功返回即代表清空已持久化，Agent 控制语义不变。
 - SQLite 删除在命令内同步提交，提交成功后旧会话不会在重启后复活。Body Store 不再逐个同步删除消息体文件：后端把整个 `bodies/` 目录原子重命名为同级的 GC tombstone，并立即重建空目录，然后由后台线程删除 tombstone。因此清空耗时不随消息体文件数量线性增长，命令返回也不依赖所有文件已从磁盘释放。
 - 后台删除失败不会把已经提交的数据库清空回滚：旧消息体已不在活动目录中，残留 tombstone 会在下次启动时继续清理；只有目录摘除失败且同步回退删除也失败时，才返回 `BODY_DELETE_FAILED`。
 - 数据库清理失败时，后端把清空前的缓存快照重新写回缓存，并发射 `sessions-restored`（携带仍然存活的摘要列表）让前端重建列表，命令仍返回结构化错误。数据库已提交但 Body 清理失败时返回 `BODY_DELETE_FAILED`，`details` 含 `deletedCount`、`sessionsCleared=true` 和 `bodyCleanupError`；此时缓存与 `sessions-cleared` 事件仍按数据库的最终状态同步，避免 UI 长期显示已不存在的 Session。
-- Session 生命周期锁覆盖持久化、缓存和 Body 写入，保证清理期间不会与新的 Session 写入交叉污染。
+- 桌面端在取得会话生命周期锁时划定清空边界，事务提交成功后才启用该边界。清空前已进入捕获队列的会话及其迟到终态不会重新出现。清空后产生的新抓包可以与旧消息同批到达，逐项处理。清空失败时原有请求继续接收终态。
 - 可观测性：清空命令记录 `clear_sessions_started`、`clear_sessions_completed`、`clear_sessions_completed_with_body_cleanup_error` 与 `clear_sessions_failed`；完成日志包含 `lock_wait_ms`、`db_lock_wait_ms`、`db_delete_ms`、`body_detach_ms`、`cache_clear_ms`、`gc_scheduled` 与 `total_ms`。后台 GC 记录 `body_gc_started` / `body_gc_succeeded` / `body_gc_failed`，启动清理记录 `body_gc_startup_cleanup_*`。
 
 ### `delete_sessions`
@@ -1488,7 +1496,7 @@ type DeleteSessionsOutput = void;
 说明：
 
 - 按 id 批量删除会话（多选删除），含持久化数据与 Body 文件；内部严格结果包含删除数与不存在的 ID，供 Agent 控制返回，UI command 契约仍为 `void`。
-- 成功后后端发射 `sessions-removed`（回显请求的 id 列表，含后端未持有的导入会话 id），前端依赖该事件更新本地状态并对这些 id 记录 tombstone，防止进行中的会话被后续 `session-upsert` 复活
+- 成功后后端发出 `sessions-removed`，回显请求的 ID 列表，含仅在前端存在的导入项。前端据此移除对应记录。后端只拦截已删除的进行中会话的迟到终态，同批其他会话和保留会话的 WebSocket 消息仍可正常写入。
 - 数据库删除失败时不更新缓存；数据库已提交但某个已存在 Session 的 Body 目录删除失败时返回 `BODY_DELETE_FAILED`，`details` 含 `deletedCount`、`missingSessionIds`、`sessionsDeleted=true` 与 `bodyDeleteFailures`，同时缓存和事件按数据库状态同步。仅对数据库中真实存在的 id 清理 Body，未知 id 只计入 `missingSessionIds`，不会因非法路径段被误报为 Body 错误。
 
 ### `delete_sessions_except`
@@ -1509,7 +1517,8 @@ type DeleteSessionsExceptOutput = void;
 
 说明：
 
-- 保留 `keepSessionId`，删除其余持久化会话与 Body 文件；与 `delete_sessions` 共用严格删除路径：数据库提交成功后才移除缓存、发射 `sessions-removed` 并对真实存在的行清理 Body。
+- `keepSessionId` 必须同时存在于桌面摘要缓存和 SQLite。保留目标已被替换、已被淘汰、仅在前端存在或尚未落库时，命令返回 `SESSION_NOT_FOUND`，保留已有数据且不发出删除事件。要保留仅在前端存在的记录，调用方应通过 `delete_sessions` 明确指定待删除的 ID。
+- 在生命周期锁内校验保留目标并确定其他会话的 ID。与 `delete_sessions` 共用严格删除路径，数据库提交后才移除缓存、发出 `sessions-removed` 并对真实存在的行清理正文。只有保留目标时直接返回成功，不发出删除事件。
 - 数据库删除失败（含锁等待超时/中毒）时返回结构化错误，缓存、UI、数据库行与正文均保持不变，不发射 `sessions-removed`；前端现有 catch 会展示 `clearOthersFailed`。
 - 数据库已提交但部分 Body 清理失败时返回 `BODY_DELETE_FAILED`，`details` 含 `deletedCount`、`missingSessionIds`、`sessionsDeleted=true` 与 `bodyDeleteFailures`；此时缓存与事件已按已提交状态更新，前端会像 `delete_sessions` 一样清理对应的 HAR 导入会话。
 - 会话缓存达到上限时触发的淘汰复用同一严格删除结果：数据库失败时正文不会被删除，已移出缓存的摘要会立即恢复到队首并重新发射 `session-upsert`，并在下一次 upsert 重试删除；因此淘汰进行中/失败回滚窗口内仍持久化的会话可能短暂从缓存视图中缺席，但不会丢正文，也不会产生没有终态的删除事件。
@@ -1646,7 +1655,7 @@ type WsMessage = {
 实现说明：
 - 消息存储在 SQLite `ws_messages` 表中，通过 `session_id` 关联父会话
 - WebSocket 会话优先通过 `applicationProtocol: "websocket"` 识别，旧数据仍可回退到 `protocol: "ws" | "wss"` 或 `responseMimeType: "websocket"`
-- 消息帧在代理实时中继时同步写入数据库并推送 `ws-message` 事件
+- 桌面采集器在后台写入帧记录。若帧先于握手记录被取出，采集器会先处理已排队的父会话。仅当父会话仍被保留且写入成功后才推送 `ws-message`。
 
 ### `get_ws_connection_status` — `已实现`
 
@@ -2271,6 +2280,8 @@ type GenerateRootCertificateOutput = CertificateStatus;
 
 ### `remove_certificate_trust`
 
+单次平台信任命令限时 10 秒。若根证书文件仅部分删除，仍会清理旧签发器、尝试关闭 SSL 并处理运行中的代理。文件删除或重启失败时返回 `INTERNAL_ERROR`，`details` 中的 `fileRemovalError`、`restartError`、`systemProxyHandbackError` 与 `workspacePersistWarning` 为字符串或 null，`trustRemoval` 保留各系统信任存储的处理结果。前端同时刷新证书、工作区与代理状态。
+
 请求：无参数。端到端移除根证书：撤销系统信任 → 删除本地证书文件 → 工作区降级为 HTTP-only → 交还系统代理 → 运行中的代理以仅 HTTP 模式重启。证书文件不存在时（手动删除/半删除状态）仅跳过"平台信任撤销"（各平台撤销命令都需要证书文件定位目标），**运行态与配置清理照常执行**——运行中的代理仍持有启动时捕获的 `Arc<TlsManager>`，会继续用内存里的根 CA 签发，必须清理。
 
 响应：
@@ -2611,7 +2622,22 @@ type RulesExportFile = {
 workspaceId=default；breakpoint 走"读现有 + 追加 + set_breakpoint_rules"；
 throttleProfiles 按 id 仅补缺失。不做替换全部、不脱敏（M6 范围外）。
 
-当前没有注册 `export_sessions` 后端命令。Sessions 导出由前端 `session-export.helpers.ts` 生成 Session Snapshot / HAR / cURL 文本，再通过 `save_text_file` 写入用户 Downloads 目录。
+Sessions 导出由前端 `session-export.helpers.ts` 生成内容。桌面 HAR 通过 `write_har_export` 顺序分块写入，其余单次文本保存继续使用 `save_text_file`。
+
+### `write_har_export`
+
+```ts
+type HarExportInput =
+  | { action: "begin"; fileName: string }
+  | { action: "append"; id: number; chunk: string }
+  | { action: "finish"; id: number }
+  | { action: "cancel"; id: number };
+```
+
+- `begin` 只接受单个 `.har` 文件名，在 Downloads 新建独占临时文件，返回当前 Webview 的资源 ID。其余操作成功返回 `null`。
+- 按顺序等待每次 `append` 完成，每块最多 1 MiB UTF-8 数据。前端按最多 256 Ki 个 UTF-16 码元拆分，避开代理对边界。
+- `finish` 消耗句柄，刷新文件并以不覆盖现有文件的方式发布。同名时自动选择带序号的名称。优先以硬链接发布，文件系统不支持时独占新建目标并流式复制。保存后尝试显示文件位置。`cancel` 丢弃未发布的数据。失败时释放资源，关闭 Webview 也释放其资源。
+- `postData` 和 `content` 在捕获或导出截断时带 `_aiproxyTruncated: true` 和可读的 `comment`。导入兼容旧版 AIProxy 截断注释，恢复 `BodyReference.truncated`，请求正文被截断时禁止 Repeat。
 
 ### `save_text_file`
 
@@ -3501,7 +3527,8 @@ Body 与字段提取：
 
 聚合与比较：
 
-- `get_insights` 支持 `since`（相对时长，例如 `2h`）或 `startedAfter` / `startedBefore`；两者互斥。另支持 `pathContains`、`queryParams` 和 `groupBy=host|path|queryParam`；`queryParam` 需提供 `groupQueryParam`。每组返回 `key`、`requestCount`、`errorCount`、`errorRate`、`avgDurationMs`、`p50DurationMs`、`p95DurationMs`、`totalBytes`。
+- 会话搜索、快照过滤与洞察统计按 RFC 3339 对应的 UTC 时刻比较 `startedAfter` 和 `startedBefore`，上下限均包含边界。等价时区写法得到相同结果，毫秒以下最多保留六位小数。分页沿用同一时间排序并以 ID 打破并列。 MCP 搜索、字段搜索与洞察入口会把时间参数转为 UTC，无法解析的时间返回参数错误。`since` 计算保留查询时刻的小数秒。
+- `get_insights` 支持 `since`（相对时长，例如 `2h`）、`startedAfter` 与 `startedBefore`，其中 `since` 和 `startedAfter` 互斥。另支持 `pathContains`、`queryParams` 和 `groupBy=host|path|queryParam`；`queryParam` 需提供 `groupQueryParam`。每组返回 `key`、`requestCount`、`errorCount`、`errorRate`、`avgDurationMs`、`p50DurationMs`、`p95DurationMs`、`totalBytes`。
 - `compare_sessions` 支持 `jsonPaths` 与 `diffMode=auto|json|text`。`diffMode=json` 对非 JSON 返回 `BODY_NOT_JSON`；任一侧 Body 扫描超过 8 MiB 返回 `BODY_TOO_LARGE`，不比较不完整内容。比较路径仍沿用 8 MiB 完整解析上限，错误提示不得建议改用 `jsonPaths` 绕过该上限。
 - `compare_sessions` 可选 `ignoreHeaders`（最多 30 项，大小写不敏感的完整 Header 名称）只过滤请求/响应 Header 差异；未传或传 `[]` 时保持原结果（包含 `ETag`、`Content-Length`、`Date` 与追踪头）。Body 比较仍由 `includeBody` / `bodyPart` / `jsonPaths` / `diffMode` 控制。可选 `decode: "protobuf"`（要求 `includeBody=true`）只比较两侧已确认绑定的投影解码结构，结果分离可见字段、省略字段、schema 差异与覆盖范围，见下文「Protobuf / gRPC 解码」。
 - `list_workspaces` 是可选工具，不是检索入口：会话全局存储、不能按 workspace 过滤。它额外返回全局 `sessionCount`、`latestSessionAt`、`latestSessionId`、`sessionScope="global"`；控制通道可用时，当前激活工作区返回真实 `runtimeStatus`，否则为 `unknown`。数据库缺少工作区列时返回 `SCHEMA_INCOMPATIBLE`。
@@ -3967,7 +3994,8 @@ stdio 模式下 stdout 只输出协议消息；日志固定写 stderr。
 - 入参：无。
 - 返回：`SessionCompletionRecord[]`（`{ sessionId, sequence }`，按 `sequence ASC, session_id ASC`）。读取已提交的 `session_completions` 全量记录，供前端历史初始化完成状态仓库。
 - 旧库无 `session_completions` 表时返回空数组（不报错）；数据库读取失败返回 `INTERNAL_ERROR`。
-- 与实时事件 `session-completed` 配合：前端首次加载用本命令初始化，之后只接受 `session-completed` 更新；`session-upsert`、详情缓存或普通摘要更新不改变完成状态。实现见 `bootstrap/repository.rs` 与 `bootstrap/mod.rs`。
+- 前端先订阅 `session-completed` 再用本命令初始化。实时记录与会话事件共用 100 毫秒批处理窗口，每个会话保留已提交的最大序号。移除、淘汰或清空会话时同步清理对应记录，清空前发起的查询即使迟到也会被丢弃。
+- 清空失败收到 `sessions-restored` 时，前端先恢复这些 ID 已确认的序号，再调用本命令补全。补查失败仍保留已确认的序号。`session-upsert`、详情缓存或普通摘要更新均不能证明会话已完成。实现见 `bootstrap/repository.rs`、`bootstrap/mod.rs` 与 `hooks/protobuf/use-session-completion.ts`。
 - 前端：`listSessionCompletionRecords()`。
 
 ### 错误码与状态映射速查
@@ -3990,20 +4018,20 @@ stdio 模式下 stdout 只输出协议消息；日志固定写 stderr。
 
 通用限制与行为：
 
-- 调用注册表最多 **16** 个活动调用（`MAX_CONCURRENT_GRPC_CLIENT_CALLS`）。每个调用有前端生成的 `callId`；调用在 `finished` 或 `cancel` 后从注册表移除。响应 HTTP 层之前失败时也发送 `finished`，不留下永久 loading。
+- 调用注册表最多 **16** 个准备中或活动调用（`MAX_CONCURRENT_GRPC_CLIENT_CALLS`）。每个调用有前端生成的 `callId`；准备阶段在读取描述符之前占用名额，启动失败或取消时随准备任务退出释放。活动调用在 `finished` 或 `cancel` 后从注册表移除。响应 HTTP 层之前失败时也发送 `finished`，不留下永久 loading。
 - 只支持 HTTP/2 gRPC：`http://` 为 h2c prior knowledge，`https://` 走系统/内置 Mozilla 根证书的 TLS + h2，校验证书与主机名；没有跳过证书校验的选项，不跟随重定向，不经过 HTTP/1.1 或 gRPC-Web。服务器返回的 `content-type` 必须为 `application/grpc` 或 `application/grpc+*`，否则 `finished{errorCode:"GRPC_CLIENT_INVALID_CONTENT_TYPE"}`。
 - protojson：使用 `prost-reflect` 标准映射，要求顶层 JSON 对象，`deny_unknown_fields=true`；JSON 输入/解码输出上限 **8 MiB**（`MAX_GRPC_CLIENT_MESSAGE_JSON_BYTES`），单帧 protobuf payload 上限 **4 MiB**（`MAX_FRAME_BYTES`，发送前与 Tonic 接收均强制）。响应 `grpc-encoding: gzip` 由 Tonic 解码并受同一 4 MiB 上限约束；出站不压缩。单条消息解码/输出失败只产生 `responseMessage.decodeError`，不终止 RPC。
 - 资源与超时：消息队列容量 32 帧；连接/响应头等待复用 `UpstreamRequest`（120 秒）与 `ConnectTunnelConnect` 连接超时，响应流单次等待复用 `GrpcIdle`（10 分钟，每个响应消息/结束事件续期）；这些是默认值，暂无 per-call 超时 UI。`grpc-accept-encoding: gzip`、`content-type`、`te: trailers` 等协议头自动管理。
-- 自定义 metadata：名称去空白/规范化为小写后按 `HeaderName` 校验；禁止伪头、空白/控制字符及保留头 `content-type`、`content-length`、`te`、`host`、`connection`、`transfer-encoding`、`upgrade`、`grpc-encoding`、`grpc-accept-encoding`、`grpc-timeout`、`grpc-status`、`grpc-message`、`grpc-status-details-bin`。以 `-bin` 结尾的值按标准 Base64 解码为原始字节；其他值必须是合法 ASCII header value。响应 headers/trailers 中二进制值重新按标准 Base64 输出。
+- 自定义 metadata：名称去空白/规范化为小写后按 `HeaderName` 校验；禁止伪头、空白/控制字符及保留头 `content-type`、`content-length`、`te`、`host`、`connection`、`transfer-encoding`、`upgrade`、`grpc-encoding`、`grpc-accept-encoding`、`grpc-timeout`、`grpc-status`、`grpc-message`、`grpc-status-details-bin`。以 `-bin` 结尾的值支持带或不带填充的标准 Base64，解码后以 tonic 二进制元数据类型写入；其他值必须是合法 ASCII header value。响应 headers/trailers 中二进制值重新按标准 Base64 输出。
 - 事件通过全局 Tauri 事件 `grpc-client-event` 发送；前端应在调用 `start_grpc_client_call` **之前**监听并使用自己生成的 `callId`。后端可能在 `start` 返回前先发出初始 `requestMessage` 事件，前端按 `callId` 缓冲后合并。事件负载为共享类型 `GrpcClientEvent`（camelCase，字段扁平）。
 
 ### `start_grpc_client_call`
 
 - 入参：`StartGrpcClientCallInput`。`descriptorSetId` 必须指向存在的已导入描述符集，否则 `PROTOBUF_DESCRIPTOR_NOT_FOUND`；描述符经 `ParsedDescriptorSet::parse` 与存储 SHA/大小完整性校验。
 - 方法校验：`methodPath` 必须在所选描述符集中存在；否则 `INVALID_INPUT`。`clientStreaming`/`serverStreaming` 取自描述符方法，不接受调用参数覆盖。
-- 初始消息：非 client-streaming 方法必须提供 `initialMessageJson`（`INVALID_INPUT` 否则）；client-streaming / bidirectional 可省略或用首条消息启动。初始 JSON 立即按输入类型编码；未知字段/类型不匹配返回 Protobuf 映射的 `INVALID_ARGUMENT`。编码成功后在注册表中预留调用并启动传输任务；非 client-streaming 方法自动关闭客户端请求半边（等价 half-close）。
+- 初始消息：非 client-streaming 方法必须提供 `initialMessageJson`（`INVALID_INPUT` 否则）；client-streaming / bidirectional 可省略或用首条消息启动。初始 JSON 立即按输入类型编码；未知字段/类型不匹配返回 Protobuf 映射的 `INVALID_ARGUMENT`。编码成功并确认预留仍有效后，将预留转为活动调用并启动传输任务；非 client-streaming 方法自动关闭客户端请求半边（等价 half-close）。
 - 返回：`GrpcClientStarted`（含 service/method/path/inputType/outputType/两种 streaming 标记）。`callId` 已存在或非法返回 `INVALID_INPUT`；超过并发上限返回 `TOO_MANY_GRPC_CALLS`。
-- 副作用：初始 `requestMessage{index:0}` 在启动前发出；随后由传输层发出 `responseHeaders`（若收到响应头）、`requestMessage`（仅后续 `send`）、`responseMessage` 与唯一的最终 `finished`。连接/TLS/超时等本地失败通过 `finished.errorCode` 报告：`GRPC_CLIENT_INVALID_ENDPOINT`、`GRPC_CLIENT_TLS_ERROR`、`GRPC_CLIENT_CONNECT_FAILED`、`GRPC_CLIENT_TIMEOUT`、`GRPC_CLIENT_INVALID_CONTENT_TYPE`、`GRPC_CLIENT_IDLE_TIMEOUT`。
+- 副作用：提供首条消息时，初始 `requestMessage{index:0}` 在启动前发出；随后由传输层发出 `responseHeaders`（若收到响应头）、`requestMessage`（仅后续 `send`）、`responseMessage` 与唯一的最终 `finished`。连接/TLS/超时等本地失败通过 `finished.errorCode` 报告：`GRPC_CLIENT_INVALID_ENDPOINT`、`GRPC_CLIENT_TLS_ERROR`、`GRPC_CLIENT_CONNECT_FAILED`、`GRPC_CLIENT_TIMEOUT`、`GRPC_CLIENT_INVALID_CONTENT_TYPE`、`GRPC_CLIENT_IDLE_TIMEOUT`。
 - gRPC 状态：成功路径用共享解码器同源的 `grpc_status_name` 生成规范名称；非零状态由 Tonic Status 映射到 `finished{ok:false,statusCode,statusName,statusMessage,trailers}`，HTTP 状态缺失映射规则由 Tonic 实现（200 且缺 `grpc-status` 视为协议错误，不显示成功）。`finished.statusCode=1` 用于本地取消。
 - 前端：`startGrpcClientCall(input)`，返回经 `parseGrpcClientStarted` 校验。
 
@@ -4022,13 +4050,13 @@ stdio 模式下 stdout 只输出协议消息；日志固定写 stderr。
 
 ### `cancel_grpc_client_call`
 
-- 入参：`{ callId }`。若调用活动则立即从注册表移除：丢弃请求 sender、发出且仅发出一个 `finished{ok:false,statusCode:1,statusName:"CANCELLED",statusMessage:"The call was cancelled.",trailers:[],durationMs}`，然后 abort 传输任务（释放响应流/连接）。若调用已经结束或不存在返回 `false`，不重复发终态。
-- 返回：`boolean`（是否取消了活动调用）。取消不等待服务器确认、不把取消当作 gRPC 服务端错误。
-- 前端：`cancelGrpcClientCall({callId})`；页面卸载/切换协议时调用活动调用取消，终态后保留结果供查看，下一次 Start 使用新 `callId`。
+- 入参：`{ callId }`。若正在准备调用，首次取消将预留标为已取消，后续不能启动传输，无需等待阻塞线程退出。已取消的预留在激活时返回 `GRPC_CALL_NOT_FOUND`，未激活的调用不发终态事件。若调用已激活，立即从注册表移除，中止传输、丢弃请求 sender，发出且仅发出一个 `finished{ok:false,statusCode:1,statusName:"CANCELLED",statusMessage:"The call was cancelled.",trailers:[],durationMs}`。若调用已经结束或不存在返回 `false`，不重复发终态。
+- 返回：`boolean`（是否取消了准备中或活动调用）。取消不等待服务器确认、不把取消当作 gRPC 服务端错误。
+- 前端：`cancelGrpcClientCall({callId})`；页面卸载或切换协议时取消准备中及活动调用。若卸载后才收到启动成功响应，按原 `callId` 再次取消。终态后保留结果供查看，下一次 Start 使用新 `callId`。
 
 ### 客户端 UI 契约（Compose）
 
-`pages/compose/index.tsx` 顶部新增 `HTTP | gRPC` 协议切换；`GrpcComposeWorkspace`（`features/compose/components/`）在 gRPC 模式替代 HTTP 工具栏/请求响应区，使用同一 Compose 分栏页面和环境变量替换。支持选择已导入描述符集/RPC 方法、服务器 origin、metadata、Protobuf JSON、发起调用、继续发送（client-streaming/bidi）、结束请求发送、取消，以及响应 headers/trailers、逐条请求/响应消息和最终状态展示。描述符为空时可在本面板点击“导入描述符集”（复用 `.pb`/`.protoset` 导入）或“导入 .proto 源码”（本地根文件编译，见 `import_protobuf_proto_file`）。事件仅前端内存保留，最多 1024 条并在超限时显示省略计数；调用不写入会话列表。该模式仅桌面运行时可用。前端 composable 状态/排序/去重位于 `features/compose/grpc-client-call.ts`、`use-grpc-client-call.ts`。
+`pages/compose/index.tsx` 顶部新增 `HTTP | gRPC` 协议切换；`GrpcComposeWorkspace`（`features/compose/components/`）在 gRPC 模式替代 HTTP 工具栏/请求响应区，使用同一 Compose 分栏页面和环境变量替换。支持选择已导入描述符集/RPC 方法、服务器 origin、metadata、Protobuf JSON、发起调用、继续发送（client-streaming/bidi）、结束请求发送、取消，以及响应 headers/trailers、逐条请求/响应消息和最终状态展示。描述符为空时可在本面板点击“导入描述符集”（复用 `.pb`/`.protoset` 导入）或“导入 .proto 源码”（本地根文件编译，见 `import_protobuf_proto_file`）。事件仅前端内存保留，每次调用最多 1024 条，启动返回前的事件也受同一限制。消息另有 16 MiB 历史预算，逐条取 `sizeBytes` 和格式化文本 UTF-8 字节数的较大值。超限时保留响应头、终态及最新一条消息，按序移除较早的消息并显示省略数量。请求和响应总数包含已省略的消息；调用不写入会话列表。该模式仅桌面运行时可用。前端 composable 状态/排序/去重位于 `features/compose/grpc-client-call.ts`、`use-grpc-client-call.ts`。
 
 ## 7. Event Specification
 
@@ -4069,10 +4097,15 @@ type SessionRemoveEvent = string;
 
 ```ts
 type SessionsClearedEvent = {
+  importCutoff?: number;
   /** 后端执行本次清空时记录的 RFC 3339 cutoff；前端不得改用事件接收时刻。 */
   encryptedTunnelCutoff: string;
 };
 ```
+
+### `sessions-clear-committed`
+
+无载荷。全量清空事务提交后发出一次，包含数据库已清空但正文清理失败的情况。前端此时释放清空前的容器和完成序号快照，仅移除清空范围内的导入项。事务回滚时仅发出 `sessions-restored` 恢复这些状态。
 
 ### `sessions-restored`
 
@@ -4108,7 +4141,7 @@ type EncryptedTunnelsRemovedEvent = string[];
 - `encrypted-tunnel-upsert` 使用同一 100ms 周期按连接 ID 合并；迟到的命令快照或乱序快照以 `lastActivityAt` 较新者、终态粘滞、字节数取最大值处理
 - 同一窗口内的多个 session upsert / remove 事件会合并为一次状态更新，避免高频事件（如突发流量）触发逐事件的 UI 刷新。摘要缓存达到 15000 条上限后，每条新请求都会伴随一次淘汰（`session-remove`），逐事件处理会让 WebView 跟不上事件流、内存持续上涨
 - 批量刷新时先应用 session remove、再应用 session upsert，同步更新 Zustand 容器状态和 React Query 缓存；缓冲期间已被 remove 的会话不会被之前缓冲的 upsert 复活
-- `sessions-removed`、`sessions-cleared`、`sessions-restored` 的会话状态更新立即生效；Encrypted 隧道仍按独立的 100ms 缓冲窗口处理
+- `sessions-removed`、`sessions-cleared`、`sessions-clear-committed`、`sessions-restored` 的会话状态更新立即生效；Encrypted 隧道仍按独立的 100ms 缓冲窗口处理
 
 触发时机：
 
@@ -4178,7 +4211,7 @@ type BreakpointReleasedEvent = {
 
 ### `ws-message` — `已实现`
 
-每个 WebSocket 帧被捕获时实时推送。
+桌面端在 WebSocket 消息成功落库后推送该事件。
 
 ```ts
 type WsMessageEvent = WsMessage;
@@ -4197,8 +4230,8 @@ type WsMessageEvent = WsMessage;
 
 触发时机：
 
-- 代理中继捕获到每个 WebSocket 帧
-- 注入（重放）的帧也会触发此事件
+- 父会话已清空、删除或淘汰时，迟到的帧不会重新写入或触发事件。
+- 注入（重放）捕获的帧遵循相同的写入顺序。
 
 前端处理：
 

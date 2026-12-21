@@ -351,6 +351,22 @@ mod tests {
         make_session_detail_for("session-1", via_upstream_proxy)
     }
 
+    #[test]
+    fn a_dropped_request_stays_incomplete_while_an_empty_response_has_no_payload() {
+        use aiproxy_proxy_core::BodyCaptureState;
+        let mut detail = make_session_detail(None);
+        detail.request_body_state = Some(BodyCaptureState::Dropped);
+        detail.response_body_state = Some(BodyCaptureState::Empty);
+
+        let payload = build_session_detail_payload(&detail);
+
+        let request = payload.request_body.expect("dropped request must block repeat");
+        assert_eq!(request.truncated, Some(true));
+        assert_eq!(request.size_bytes, 0);
+        assert_eq!(request.base64_deferred, None);
+        assert!(payload.response_body.is_none());
+    }
+
     fn make_session_detail_for(
         session_id: &str,
         via_upstream_proxy: Option<bool>,
@@ -1265,15 +1281,9 @@ fn build_session_detail_payload(detail: &ProxySessionDetail) -> SessionDetailPay
             .flatten(),
         raw_response_deferred: (!include_raw_response && detail.raw_response_head.is_some())
             .then_some(true),
-        request_body: detail
-            .request_body
-            .as_ref()
-            .map(build_lightweight_body_payload),
+        request_body: captured_body_payload(detail.request_body.as_ref(), detail.request_body_state),
         request_headers: detail.request_headers.clone(),
-        response_body: detail
-            .response_body
-            .as_ref()
-            .map(build_lightweight_body_payload),
+        response_body: captured_body_payload(detail.response_body.as_ref(), detail.response_body_state),
         response_headers: detail.response_headers.clone(),
         map_traces: detail.map_traces.clone(),
         rewrite_traces: detail.rewrite_traces.clone(),
@@ -1290,6 +1300,31 @@ fn build_session_detail_payload(detail: &ProxySessionDetail) -> SessionDetailPay
         via_upstream_proxy: detail.via_upstream_proxy,
         failure: detail.failure.clone(),
     }
+}
+
+fn captured_body_payload(
+    body: Option<&aiproxy_proxy_core::ProxyBodyReference>,
+    state: Option<aiproxy_proxy_core::BodyCaptureState>,
+) -> Option<SessionBodyPayload> {
+    use aiproxy_proxy_core::BodyCaptureState;
+    if let Some(body) = body {
+        return Some(build_lightweight_body_payload(body));
+    }
+    // A capture budget drop can remove every byte. Preserve the incomplete
+    // marker through IPC and HAR without requesting nonexistent deferred data.
+    matches!(state, Some(BodyCaptureState::Dropped | BodyCaptureState::Present)).then(|| {
+        SessionBodyPayload {
+            base64_deferred: None,
+            base64_text: None,
+            body_layer_source: None,
+            encoding: None,
+            inline_text: Some(String::new()),
+            mime_type: None,
+            size_bytes: 0,
+            text_deferred: None,
+            truncated: Some(true),
+        }
+    })
 }
 
 fn build_lightweight_body_payload(
@@ -1395,9 +1430,12 @@ fn estimate_session_body_content_patch_bytes(
 }
 
 #[tauri::command]
-pub async fn clear_sessions(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+pub async fn clear_sessions(
+    state: State<'_, Arc<AppState>>,
+    import_cutoff: Option<u64>,
+) -> Result<(), String> {
     let state = Arc::clone(state.inner());
-    state.clear_sessions().await?;
+    state.clear_sessions_with_import_cutoff(import_cutoff).await?;
     Ok(())
 }
 

@@ -69,6 +69,18 @@ beforeEach(() => {
 });
 
 describe("SslProxyingSection", () => {
+  it("keeps unsaved rules when only the system proxy preference changes", () => {
+    const workspace = buildWorkspace({ includeEnabled: true });
+    state.workspace = workspace;
+    const { rerender } = render(<SslProxyingSection />, { wrapper: AppProviders });
+    fireEvent.click(screen.getByLabelText("Disable *.planetart.com"));
+
+    state.workspace = { ...structuredClone(workspace), systemProxyEnabled: true };
+    rerender(<SslProxyingSection />);
+
+    expect(screen.getByLabelText("Enable *.planetart.com")).toBeInTheDocument();
+  });
+
   it("disables the entry switches while the Include master switch is off", () => {
     state.workspace = buildWorkspace({ includeEnabled: false });
 

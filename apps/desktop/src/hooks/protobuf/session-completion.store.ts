@@ -11,9 +11,15 @@ import { create } from "zustand";
  * lower the stored version.
  */
 type SessionCompletionStoreState = {
-  sequencesBySessionId: Record<string, number>;
+  sequenceFor: (sessionId: string) => number | undefined;
+  size: number;
+  revision: number;
   recordSessionCompletion: (record: SessionCompletionRecord) => void;
   hydrateSessionCompletions: (records: readonly SessionCompletionRecord[]) => void;
+  removeSessionCompletions: (ids: Iterable<string>) => void;
+  takeSessionCompletions: (
+    pending: Iterable<SessionCompletionRecord>,
+  ) => ReadonlyMap<string, number>;
   resetSessionCompletions: () => void;
 };
 
@@ -21,57 +27,70 @@ function isValidCompletionSequence(sequence: number): boolean {
   return Number.isInteger(sequence) && sequence >= 0;
 }
 
-export const useSessionCompletionStore = create<SessionCompletionStoreState>((set) => ({
-  sequencesBySessionId: {},
-  recordSessionCompletion: (record) => {
-    if (!record.sessionId || !isValidCompletionSequence(record.sequence)) {
-      return;
-    }
-    set((state) => {
-      const current = state.sequencesBySessionId[record.sessionId];
-      if (current !== undefined && current >= record.sequence) {
-        return state;
+export const useSessionCompletionStore = create<SessionCompletionStoreState>((set) => {
+  // Keep the mutable index private. Consumers select a scalar sequence, never a
+  // map reference; publish one revision per batch without copying every old key.
+  let sequences = new Map<string, number>();
+  function publish() {
+    set((state) => ({ revision: state.revision + 1, size: sequences.size }));
+  }
+
+  function hydrateSessionCompletions(records: readonly SessionCompletionRecord[]) {
+    let changed = false;
+    for (const { sessionId, sequence } of records) {
+      if (!sessionId || !isValidCompletionSequence(sequence)) continue;
+      const current = sequences.get(sessionId);
+      if (current === undefined || sequence > current) {
+        sequences.set(sessionId, sequence);
+        changed = true;
       }
-      return {
-        sequencesBySessionId: {
-          ...state.sequencesBySessionId,
-          [record.sessionId]: record.sequence,
-        },
-      };
-    });
-  },
-  hydrateSessionCompletions: (records) => {
-    if (records.length === 0) {
-      return;
     }
-    set((state) => {
+    if (changed) publish();
+  }
+
+  return {
+    revision: 0,
+    size: 0,
+    sequenceFor: (id) => sequences.get(id),
+    recordSessionCompletion: (record) => hydrateSessionCompletions([record]),
+    hydrateSessionCompletions,
+    removeSessionCompletions: (ids) => {
       let changed = false;
-      const next = { ...state.sequencesBySessionId };
-      for (const record of records) {
-        if (!record.sessionId || !isValidCompletionSequence(record.sequence)) {
-          continue;
-        }
-        const current = next[record.sessionId];
-        if (current === undefined || record.sequence > current) {
-          next[record.sessionId] = record.sequence;
-          changed = true;
+      for (const id of ids) {
+        if (sequences.delete(id)) changed = true;
+      }
+      if (changed) publish();
+    },
+    takeSessionCompletions: (pending) => {
+      const previous = sequences;
+      sequences = new Map();
+      if (previous.size) publish();
+      for (const { sessionId, sequence } of pending) {
+        if (
+          sessionId &&
+          isValidCompletionSequence(sequence) &&
+          sequence > (previous.get(sessionId) ?? -1)
+        ) {
+          previous.set(sessionId, sequence);
         }
       }
-      return changed ? { sequencesBySessionId: next } : state;
-    });
-  },
-  resetSessionCompletions: () => {
-    set({ sequencesBySessionId: {} });
-  },
-}));
+      return previous;
+    },
+    resetSessionCompletions: () => {
+      if (sequences.size === 0) return;
+      sequences.clear();
+      publish();
+    },
+  };
+});
 
 /** Non-reactive selector usable outside React (Compare, tests, helpers). */
 export function getSessionCompletionSequence(sessionId: string): number | undefined {
-  return useSessionCompletionStore.getState().sequencesBySessionId[sessionId];
+  return useSessionCompletionStore.getState().sequenceFor(sessionId);
 }
 
 export function selectSessionCompletionSequence(
   sessionId: string | undefined,
 ): (state: SessionCompletionStoreState) => number | undefined {
-  return (state) => (sessionId === undefined ? undefined : state.sequencesBySessionId[sessionId]);
+  return (state) => (sessionId === undefined ? undefined : state.sequenceFor(sessionId));
 }

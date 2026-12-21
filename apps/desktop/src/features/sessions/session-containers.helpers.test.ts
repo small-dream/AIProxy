@@ -11,6 +11,8 @@ import {
   removeSessionContainerSummary,
   seedSessionContainers,
   setActiveSessionContainer,
+  toggleSessionFlag,
+  updateActiveSessionContainer,
   upsertSessionContainerSummaries,
   upsertSessionContainerSummary,
 } from "./session-containers.helpers";
@@ -33,6 +35,26 @@ function createSessionSummary(overrides: Partial<SessionSummary>): SessionSummar
 }
 
 describe("session-containers.helpers", () => {
+  it("keeps flags with their session across updates and prunes them on removal", () => {
+    const summary = createSessionSummary({ id: "target" });
+    let state = seedSessionContainers(createInitialSessionContainerState(), [summary]);
+    state = updateActiveSessionContainer(state, (container) =>
+      toggleSessionFlag(
+        toggleSessionFlag(container, summary.id, "pinnedIds"),
+        summary.id,
+        "markedIds",
+      ),
+    );
+    state = createAdditionalSessionContainer(state);
+    state = upsertSessionContainerSummary(state, { ...summary, statusCode: 201 });
+    expect(state.containers[0]?.listOptions.pinnedIds.has(summary.id)).toBe(true);
+    expect(state.containers[1]?.listOptions.markedIds.size).toBe(0);
+
+    state = removeSessionContainerSummary(state, summary.id);
+    expect(state.containers[0]?.listOptions.pinnedIds.size).toBe(0);
+    expect(state.containers[0]?.listOptions.markedIds.size).toBe(0);
+  });
+
   it("defaults the request inspector tab to query", () => {
     const state = createInitialSessionContainerState();
 

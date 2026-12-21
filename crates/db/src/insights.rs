@@ -244,7 +244,7 @@ fn build_where(filter: &InsightsFilter) -> (String, Vec<rusqlite::types::Value>)
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {
-        conditions.push(format!("started_at >= ?{param_idx}"));
+        conditions.push(crate::session_search::request_time_bound("started_at", param_idx, true));
         params.push(rusqlite::types::Value::Text(started_after.to_string()));
         param_idx += 1;
     }
@@ -255,7 +255,7 @@ fn build_where(filter: &InsightsFilter) -> (String, Vec<rusqlite::types::Value>)
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {
-        conditions.push(format!("started_at <= ?{param_idx}"));
+        conditions.push(crate::session_search::request_time_bound("started_at", param_idx, false));
         params.push(rusqlite::types::Value::Text(started_before.to_string()));
         param_idx += 1;
     }
@@ -318,6 +318,7 @@ pub fn compute_insights(
     filter: &InsightsFilter,
 ) -> Result<InsightsResult, DbError> {
     let (where_clause, where_params) = build_where(filter);
+    let (start_ms, start_ns) = crate::session_search::request_time_parts("started_at");
     let params = || -> Vec<rusqlite::types::Value> { where_params.clone() };
     let ranking_limit = filter.top_n.map(|limit| limit.clamp(1, 101));
     let ranking_limit_clause = if let Some(limit) = ranking_limit {
@@ -553,7 +554,7 @@ pub fn compute_insights(
             .prepare(&format!(
                 "SELECT id, url, method, status_code, duration_ms, size_bytes
                  FROM session_summaries{where_clause}
-                 ORDER BY duration_ms DESC, started_at DESC, id{ranking_limit_clause}"
+                 ORDER BY duration_ms DESC, {start_ms} DESC, {start_ns} DESC, id{ranking_limit_clause}"
             ))
             .map_err(|e| DbError::query("insights slow_requests prepare", e))?;
 
@@ -580,7 +581,7 @@ pub fn compute_insights(
             .prepare(&format!(
                 "SELECT id, url, method, status_code, duration_ms, size_bytes
                  FROM session_summaries{where_clause}
-                 ORDER BY size_bytes DESC, started_at DESC, id{ranking_limit_clause}"
+                 ORDER BY size_bytes DESC, {start_ms} DESC, {start_ns} DESC, id{ranking_limit_clause}"
             ))
             .map_err(|e| DbError::query("insights largest_requests prepare", e))?;
 
@@ -918,6 +919,22 @@ mod tests {
     // tied rows whenever it flips between the backend and frontend paths. These
     // tests pin the shared tiebreaker rule (started_at DESC, then id ASC for the
     // request lists; the natural key ASC for the distributions).
+    #[test]
+    fn insights_time_bounds_compare_instants_across_offsets() {
+        let conn = test_conn();
+        insert_session_started_at(&conn, "a", "test", "GET", 200, 10, 1, "2026-12-21T11:00:00+01:00");
+        insert_session_started_at(&conn, "b", "test", "GET", 200, 10, 1, "2026-12-21T10:00:00.500+00:00");
+        let boundary = Some("2026-12-21T10:00:00Z".to_string());
+        let filter = InsightsFilter {
+            started_after: boundary.clone(), started_before: boundary, ..Default::default()
+        };
+
+        let result = compute_insights(&conn, &filter).unwrap();
+
+        assert_eq!(result.total_requests, 1);
+        assert_eq!(result.slow_requests[0].session_id, "a");
+    }
+
     #[test]
     fn slow_requests_tiebreak_follows_started_at_then_id() {
         let conn = test_conn();

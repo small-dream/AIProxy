@@ -1059,9 +1059,8 @@ pub(crate) struct UpstreamResponse {
 impl UpstreamResponse {
     pub(crate) fn clear_spooled_response(&mut self) {
         if let Some(path) = self.spooled_response_path.take() {
-            // Release the spool quota immediately on this drop path; the
-            // ledger also self-heals missing files on the next reservation,
-            // but an explicit release avoids holding quota until then.
+            // Quota follows the response owner, even if the path disappeared.
+            // Release it before dispatching the best-effort file removal.
             crate::upstream::release_response_spool_bytes(&path);
             // L1: this is invoked from the Drop impl, which runs on the Tokio
             // worker thread that owned the UpstreamResponse. A blocking

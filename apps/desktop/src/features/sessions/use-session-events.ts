@@ -3,15 +3,21 @@ import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useSessionContainerStore } from "./session-container.store";
+import type { SessionClearSnapshot } from "./session-containers.helpers";
+import { listImportedSessionSummaries, removeImportedSessions } from "./imported-sessions.store";
 import { isEncryptedTunnelBeforeCutoff } from "./encrypted-tunnels.helpers";
 import {
   beginSessionsListInvalidation,
   invalidateInsightsCache,
   invalidateSessionsDerivedCaches,
+  isPendingSession,
   markSessionsSnapshotGeneration,
+  registerSessionClearBuffers,
   registerSessionsListTombstones,
   removeSessionSummaries,
   SESSIONS_QUERY_KEY,
+  settleSessionClear,
+  trackSessionClear,
   unregisterSessionsListTombstones,
   upsertSessionSummaries,
 } from "./session-cache.helpers";
@@ -23,10 +29,11 @@ import {
   onSessionUpsert,
   onSessionRemove,
   onSessionsCleared,
+  onSessionsClearCommitted,
   onSessionsRemoved,
   onSessionsRestored,
 } from "@/services/events";
-import { useSessionCompletionSync } from "@/hooks/protobuf/use-session-completion";
+import { startSessionCompletionSync } from "@/hooks/protobuf/use-session-completion";
 
 const FLUSH_INTERVAL_MS = 100;
 
@@ -60,7 +67,6 @@ export function rememberRemovedSessionIds(tombstones: Set<string>, newIds: Itera
 
 export function useSessionEvents() {
   const queryClient = useQueryClient();
-  useSessionCompletionSync();
 
   useEffect(() => {
     let cancelled = false;
@@ -76,7 +82,13 @@ export function useSessionEvents() {
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
     let encryptedBuffer: EncryptedTunnelSummary[] = [];
     let encryptedFlushTimer: ReturnType<typeof setTimeout> | null = null;
-    let encryptedClearRollback: { cutoff: string; addedTombstoneIds: string[] } | null = null;
+    let clearRollback:
+      | (SessionClearSnapshot & {
+          cutoff: string;
+          addedTombstoneIds: string[];
+          importedIds: Set<string>;
+        })
+      | null = null;
     // Session IDs are UUIDs and are never reused. Keep tombstones for IDs
     // removed by a destructive operation so an already-queued backend upsert
     // cannot resurrect the deleted session after the remove/clear event.
@@ -96,7 +108,25 @@ export function useSessionEvents() {
       }
     }
 
+    const completions = startSessionCompletionSync(removedSessionIds, scheduleFlush);
+    // A missing sessions-cleared event leaves both timers running. Snapshot
+    // buffered rows before IPC, then discard only those ids on success.
+    const unregisterClearBuffers = registerSessionClearBuffers(queryClient, {
+      collect(ids, tunnelIds) {
+        for (const row of upsertBuffer) ids.add(row.id);
+        for (const tunnel of encryptedBuffer) tunnelIds.add(tunnel.id);
+      },
+      discard(ids, tunnelIds) {
+        rememberRemovedSessionIds(removedSessionIds, ids);
+        rememberRemovedSessionIds(removedEncryptedTunnelIds, tunnelIds);
+        upsertBuffer = upsertBuffer.filter(({ id }) => !ids.has(id));
+        encryptedBuffer = encryptedBuffer.filter(({ id }) => !tunnelIds.has(id));
+        completions.remove([...ids]);
+      },
+    });
+
     function applyRemovals(ids: string[]) {
+      completions.remove(ids);
       useSessionContainerStore.getState().removeSummaries(ids);
       queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (currentSessions = []) =>
         removeSessionSummaries(currentSessions, ids),
@@ -121,6 +151,7 @@ export function useSessionEvents() {
       if (removedIds.size > 0) {
         applyRemovals([...removedIds]);
       }
+      completions.flush();
       if (batch.length === 0) return;
 
       useSessionContainerStore.getState().upsertSummaries(batch);
@@ -135,13 +166,28 @@ export function useSessionEvents() {
         // nobody is inspecting and re-parsing the inspector's memos. When
         // nothing is cached there is no consumer — an inspector that opens
         // later fetches on mount — so skip entirely.
-        const existingDetail = queryClient.getQueryData<SessionDetail>([
-          SESSION_DETAIL_QUERY_KEY,
-          summary.id,
-        ]);
-        if (!existingDetail) continue;
-        const completedNow = existingDetail.summary.statusCode <= 0 && summary.statusCode > 0;
-        queryClient.setQueryData<SessionDetail>([SESSION_DETAIL_QUERY_KEY, summary.id], {
+        const key = [SESSION_DETAIL_QUERY_KEY, summary.id];
+        const detailQuery = queryClient.getQueryState<SessionDetail>(key);
+        const existingDetail = detailQuery?.data;
+        if (!existingDetail) {
+          if (!detailQuery || isPendingSession(summary)) continue;
+          if (detailQuery.fetchStatus !== "idle") {
+            // Invalidating alone would reuse the first request while it has
+            // no data. Detach that pre-terminal result (including a late 404)
+            // before refetching only if the inspector is still mounted.
+            const filters = { queryKey: key, exact: true };
+            void queryClient.cancelQueries(filters).then(() => {
+              if (!cancelled && !removedSessionIds.has(summary.id)) {
+                void queryClient.invalidateQueries(filters);
+              }
+            });
+          } else if (detailQuery.status === "error") {
+            void queryClient.invalidateQueries({ queryKey: key });
+          }
+          continue;
+        }
+        const completedNow = isPendingSession(existingDetail.summary) && !isPendingSession(summary);
+        queryClient.setQueryData<SessionDetail>(key, {
           ...existingDetail,
           summary,
         });
@@ -152,7 +198,7 @@ export function useSessionEvents() {
         // in-flight→completed transition so an open inspector refetches the
         // full detail; later upserts see a completed cached summary and never
         // reach this point, keeping the old batch-frequency refetch storm out.
-        queryClient.invalidateQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY, summary.id] });
+        void queryClient.invalidateQueries({ queryKey: key });
       }
     }
 
@@ -194,7 +240,7 @@ export function useSessionEvents() {
       else fn();
     });
 
-    onSessionsCleared((encryptedTunnelCutoff) => {
+    onSessionsCleared((encryptedTunnelCutoff, importCutoff) => {
       if (cancelled) return;
       // A clear is a destructive boundary for derived caches: advance the list
       // generation, cancel in-flight list requests and drop old insights so a
@@ -206,22 +252,33 @@ export function useSessionEvents() {
         encryptedTunnelCutoff.length === 0 ||
         isEncryptedTunnelBeforeCutoff(tunnel, encryptedTunnelCutoff);
       const currentStore = useSessionContainerStore.getState();
+      const globalRows = queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY) ?? [];
+      const importedIds = new Set(listImportedSessionSummaries(importCutoff).map(({ id }) => id));
+      const retainedImports = listImportedSessionSummaries().filter(
+        ({ id }) => !importedIds.has(id),
+      );
+      const retainedIds = new Set(retainedImports.map(({ id }) => id));
       const knownTunnels = Object.values(currentStore.encryptedTunnelById);
       const clearedTunnelIds = knownTunnels.filter(clearedByCutoff).map((tunnel) => tunnel.id);
       const addedTombstoneIds = clearedTunnelIds.filter((id) => !removedEncryptedTunnelIds.has(id));
-      encryptedClearRollback = {
+      clearRollback = {
         cutoff: currentStore.encryptedTunnelCutoff,
         addedTombstoneIds,
+        containers: currentStore.containers,
+        encryptedTunnelOwnerById: currentStore.encryptedTunnelOwnerById,
+        importedIds,
+        closedSessionIds: currentStore.closedSessionIds,
       };
+      trackSessionClear(queryClient, commitClear);
       const retainedTunnelsFromStore = knownTunnels.filter((tunnel) => !clearedByCutoff(tunnel));
       const currentIds = new Set([
-        ...currentStore.activeSessionIds,
+        ...Object.keys(currentStore.sessionSummaryById),
         ...upsertBuffer.map((summary) => summary.id),
-        ...(queryClient.getQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY) ?? []).map(
-          (summary) => summary.id,
-        ),
+        ...globalRows.map((summary) => summary.id),
       ]);
+      for (const id of retainedIds) currentIds.delete(id);
       rememberRemovedSessionIds(removedSessionIds, currentIds);
+      completions.clear();
       rememberRemovedSessionIds(removedEncryptedTunnelIds, clearedTunnelIds);
       currentStore.rememberRemovedEncryptedTunnels(clearedTunnelIds);
       // Use the backend's cutoff. A receipt-time cutoff is later than the
@@ -241,16 +298,47 @@ export function useSessionEvents() {
         clearTimeout(encryptedFlushTimer);
         encryptedFlushTimer = null;
       }
-      currentStore.clearSessions();
+      currentStore.hideSessionsForClear(retainedIds);
       if (retainedTunnelsFromStore.length > 0) {
         useSessionContainerStore.getState().seedEncryptedTunnels(retainedTunnelsFromStore);
       }
-      queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, []);
+      queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, retainedImports);
       queryClient.setQueryData<EncryptedTunnelSummary[]>(
         ENCRYPTED_TUNNELS_QUERY_KEY,
         (currentTunnels = []) => currentTunnels.filter((tunnel) => !clearedByCutoff(tunnel)),
       );
-      queryClient.removeQueries({ queryKey: [SESSION_DETAIL_QUERY_KEY] });
+      queryClient.removeQueries({
+        queryKey: [SESSION_DETAIL_QUERY_KEY],
+        predicate: (query) => !retainedIds.has(String(query.queryKey[1])),
+      });
+    }).then((fn) => {
+      if (!cancelled) unlistenFns.push(fn);
+      else fn();
+    });
+
+    function commitClear() {
+      const rollback = clearRollback;
+      clearRollback = null;
+      completions.commit();
+      if (!rollback) return;
+      removeImportedSessions([...rollback.importedIds]);
+      const current = useSessionContainerStore.getState();
+      // The old single-tab reset is safe only if nothing new appeared while
+      // the database was clearing. Do not erase a new import or a new tunnel.
+      if (
+        current.containers.length === rollback.containers.length &&
+        current.containers.every(
+          (tab, index) => !tab.sessionIds.length && rollback.containers[index]?.id === tab.id,
+        ) &&
+        Object.keys(current.encryptedTunnelById).length === 0
+      ) {
+        const tab = current.containers.find(({ id }) => id === current.activeContainerId);
+        current.clearSessions(tab);
+      }
+    }
+
+    onSessionsClearCommitted(() => {
+      if (!cancelled) settleSessionClear(queryClient, true);
     }).then((fn) => {
       if (!cancelled) unlistenFns.push(fn);
       else fn();
@@ -269,15 +357,19 @@ export function useSessionEvents() {
       invalidateInsightsCache(queryClient);
       // The clear failed, so its optimistic tunnel tombstones must not block
       // the snapshots the backend re-emits right after this event.
-      const rollback = encryptedClearRollback;
-      encryptedClearRollback = null;
+      const rollback = clearRollback;
+      clearRollback = null;
+      settleSessionClear(queryClient, false);
+      const openTabs = new Set(useSessionContainerStore.getState().containers.map((tab) => tab.id));
       if (rollback) {
-        for (const id of rollback.addedTombstoneIds) {
+        const restoredTunnelIds = rollback.addedTombstoneIds.filter((id) => {
+          const owner = rollback.encryptedTunnelOwnerById[id];
+          return !owner || openTabs.has(owner);
+        });
+        for (const id of restoredTunnelIds) {
           removedEncryptedTunnelIds.delete(id);
         }
-        useSessionContainerStore
-          .getState()
-          .forgetRemovedEncryptedTunnels(rollback.addedTombstoneIds);
+        useSessionContainerStore.getState().forgetRemovedEncryptedTunnels(restoredTunnelIds);
         // The backend restores its previous cutoff too. Keep the earlier
         // generation boundary and eviction tombstones instead of widening the
         // accepted set to everything.
@@ -289,13 +381,22 @@ export function useSessionEvents() {
       }
       // Nothing was deleted by the failed clear: restored ids are alive again
       // and must not stay filtered out of later list snapshots or events.
-      for (const summary of summaries) {
+      // Imported rows have no SQLite counterpart. The import store remains
+      // authoritative if another import evicted a row while the clear ran.
+      const restoredImports = listImportedSessionSummaries().filter(({ id }) =>
+        rollback?.importedIds.has(id),
+      );
+      const restored = [...summaries, ...restoredImports];
+      for (const summary of restored) {
         removedSessionIds.delete(summary.id);
       }
-      useSessionContainerStore.getState().upsertSummaries(summaries);
+      completions.restore(summaries.map(({ id }) => id));
+      useSessionContainerStore.getState().restoreSessions(rollback, restored);
+      const visible = Object.values(useSessionContainerStore.getState().sessionSummaryById);
       queryClient.setQueryData<SessionSummary[]>(
         SESSIONS_QUERY_KEY,
-        markSessionsSnapshotGeneration(summaries),
+        // Restore the original order before appending concurrent arrivals.
+        markSessionsSnapshotGeneration(upsertSessionSummaries(restored, visible)),
       );
     }).then((fn) => {
       if (!cancelled) unlistenFns.push(fn);
@@ -356,6 +457,9 @@ export function useSessionEvents() {
         clearTimeout(encryptedFlushTimer);
         flushEncryptedBuffer();
       }
+      completions.stop();
+      unregisterClearBuffers();
+      settleSessionClear(queryClient, false);
       for (const fn of unlistenFns) {
         fn();
       }

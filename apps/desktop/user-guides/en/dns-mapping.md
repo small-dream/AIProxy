@@ -34,6 +34,8 @@ DNS mapping lets you resolve a given hostname to a custom IP address, without ed
 
 3. Click **Save** — the rule takes effect immediately
 
+After you change the target IP or disable a rule, the next proxied HTTP or decrypted HTTPS request uses the current mapping. AIProxy keeps HTTP/1.1 and HTTP/2 connections separate for each mapping target. Requests already in progress keep their original connection. Reconnect existing WebSockets and undecrypted HTTPS tunnels to apply the change.
+
 ## Hostname pattern
 
 The default **Contains** type checks whether the request's target hostname *contains* the pattern string.
