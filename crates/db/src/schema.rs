@@ -519,7 +519,8 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
         "CREATE INDEX IF NOT EXISTS idx_session_summaries_timeline_v2
              ON session_summaries({request_time}, id);
          DROP INDEX IF EXISTS idx_session_summaries_timeline;"
-    )).map_err(|e| DbError::query("index request start times for test timelines", e))?;
+    ))
+    .map_err(|e| DbError::query("index request start times for test timelines", e))?;
 
     // Historical column migrations. All use the strict helper that ignores
     // only the idempotent "duplicate column name" error and propagates

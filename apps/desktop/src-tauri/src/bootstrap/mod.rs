@@ -17,8 +17,8 @@ mod repository;
 use cache::SessionCache;
 use converters::{
     breakpoint_row_to_rule, detail_row_to_proxy, dns_mapping_row_to_rule, map_row_to_rule,
-    rewrite_row_to_rule, script_row_to_rule, throttle_row_to_profile,
-    throttle_row_to_rule, workspace_row_to_data,
+    rewrite_row_to_rule, script_row_to_rule, throttle_row_to_profile, throttle_row_to_rule,
+    workspace_row_to_data,
 };
 use encrypted_tunnels::{
     merge_clear_rollback_snapshot, EncryptedTunnelCache, EncryptedTunnelClearState,
@@ -1029,9 +1029,8 @@ impl AppState {
         // If an entry was evicted twice, keep the newest snapshot for rollback.
         let mut removed_set = HashSet::new();
         evicted_summaries.reverse();
-        evicted_summaries.retain(|s| {
-            !self.cache.contains_summary(&s.id) && removed_set.insert(s.id.clone())
-        });
+        evicted_summaries
+            .retain(|s| !self.cache.contains_summary(&s.id) && removed_set.insert(s.id.clone()));
         evicted_summaries.reverse();
 
         if evicted_summaries.is_empty() {
@@ -1336,10 +1335,14 @@ impl AppState {
     /// (such as a failed preference write) still need user attention.
     pub(crate) fn clear_restart_warning(&self) {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        if status.system_proxy_recovery_warning.as_deref().is_some_and(|warning| {
-            warning.starts_with("Proxy start failed after the previous listener was stopped.")
-                || warning.starts_with("Could not switch the system proxy port.")
-        }) {
+        if status
+            .system_proxy_recovery_warning
+            .as_deref()
+            .is_some_and(|warning| {
+                warning.starts_with("Proxy start failed after the previous listener was stopped.")
+                    || warning.starts_with("Could not switch the system proxy port.")
+            })
+        {
             status.system_proxy_recovery_warning = None;
         }
     }
@@ -2208,24 +2211,29 @@ mod tests {
         use aiproxy_db::test_timelines::{self, MarkerMetadata};
         tauri::async_runtime::block_on(async {
             let (state, dir) = empty_state();
-            state.upsert_session_async(spilled_detail("old", "a.example")).await;
+            state
+                .upsert_session_async(spilled_detail("old", "a.example"))
+                .await;
             let epoch = state.session_generation();
             {
                 let mut conn = state.lock_db_for_ipc().unwrap();
                 test_timelines::create(&conn, "run", "Run", 1).unwrap();
-                test_timelines::mark(
-                    &mut conn, "m", "run", "Case", MarkerMetadata::default(), 2,
-                ).unwrap();
+                test_timelines::mark(&mut conn, "m", "run", "Case", MarkerMetadata::default(), 2)
+                    .unwrap();
                 conn.execute_batch(
                     "CREATE TRIGGER reject_timeline_delete BEFORE DELETE ON test_timelines
                      BEGIN SELECT RAISE(ABORT, 'injected timeline failure'); END;",
-                ).unwrap();
+                )
+                .unwrap();
             }
 
             state.take_session_events();
             let error = state.clear_sessions().await.unwrap_err();
 
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&error).unwrap()["code"], "DB_ERROR");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&error).unwrap()["code"],
+                "DB_ERROR"
+            );
             assert!(state.take_session_events().is_empty());
             assert_eq!(state.session_generation(), epoch);
             assert_eq!(session_ids(&state), ["old"]);
@@ -2245,13 +2253,21 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let (state, dir) = empty_state();
             for id in ["original", "repeat"] {
-                state.upsert_session_async(spilled_detail(id, "a.example")).await;
+                state
+                    .upsert_session_async(spilled_detail(id, "a.example"))
+                    .await;
             }
             state.take_session_events();
 
-            let error = state.delete_sessions_except("pending-repeat-expired").await.unwrap_err();
+            let error = state
+                .delete_sessions_except("pending-repeat-expired")
+                .await
+                .unwrap_err();
 
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&error).unwrap()["code"], "SESSION_NOT_FOUND");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&error).unwrap()["code"],
+                "SESSION_NOT_FOUND"
+            );
             assert_eq!(session_ids(&state), ["original", "repeat"]);
             assert_eq!(session_row_count(&state), 2);
             assert!(dir.join("original").is_dir() && dir.join("repeat").is_dir());
@@ -2264,7 +2280,9 @@ mod tests {
     fn clear_others_rejects_a_cached_target_missing_from_storage() {
         tauri::async_runtime::block_on(async {
             let (state, dir) = empty_state();
-            state.upsert_session_async(spilled_detail("saved", "a.example")).await;
+            state
+                .upsert_session_async(spilled_detail("saved", "a.example"))
+                .await;
             state.cache.seed_summaries(vec![
                 build_summary("saved", "a.example"),
                 build_summary("failed", "b.example"),
@@ -2272,7 +2290,10 @@ mod tests {
 
             let error = state.delete_sessions_except("failed").await.unwrap_err();
 
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&error).unwrap()["code"], "SESSION_NOT_FOUND");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&error).unwrap()["code"],
+                "SESSION_NOT_FOUND"
+            );
             assert_eq!(session_row_count(&state), 1);
             assert!(state.read_session_detail("saved").unwrap().is_some());
             assert!(dir.join("saved").is_dir());
@@ -2303,7 +2324,9 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let (state, dir) = empty_state();
             let epoch = state.session_generation();
-            state.upsert_captured_sessions(vec![(epoch, pending_detail("old"))]).await;
+            state
+                .upsert_captured_sessions(vec![(epoch, pending_detail("old"))])
+                .await;
             state.take_session_events();
 
             cancel_admitted_write(
@@ -2333,7 +2356,9 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let (state, dir) = empty_state();
             let epoch = state.session_generation();
-            state.upsert_captured_sessions(vec![(epoch, pending_detail("ws"))]).await;
+            state
+                .upsert_captured_sessions(vec![(epoch, pending_detail("ws"))])
+                .await;
             let frame = aiproxy_db::sessions::WsMessageRow {
                 id: "frame".into(),
                 session_id: "ws".into(),
@@ -2351,7 +2376,10 @@ mod tests {
 
             assert_eq!(session_row_count(&state), 0);
             let conn = state.lock_db_for_ipc().unwrap();
-            assert_eq!(aiproxy_db::sessions::count_ws_messages(&conn, "ws").unwrap(), 0);
+            assert_eq!(
+                aiproxy_db::sessions::count_ws_messages(&conn, "ws").unwrap(),
+                0
+            );
             drop(conn);
             let _ = std::fs::remove_dir_all(dir);
         });
@@ -2370,10 +2398,14 @@ mod tests {
                 .await;
             let warm = state.read_session_detail("warm").unwrap().unwrap();
             assert_eq!(warm.summary.status_code, 0);
-            state.lock_db_for_ipc().unwrap().execute_batch(
-                "CREATE TRIGGER reject_terminal BEFORE INSERT ON session_details
+            state
+                .lock_db_for_ipc()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER reject_terminal BEFORE INSERT ON session_details
                  BEGIN SELECT RAISE(ABORT, 'injected terminal failure'); END;",
-            ).unwrap();
+                )
+                .unwrap();
 
             state
                 .upsert_captured_sessions(vec![
@@ -2383,7 +2415,11 @@ mod tests {
                 .await;
 
             for id in ["cold", "warm"] {
-                let (_, stored) = state.repository.load_session_snapshot_for_ipc(id).unwrap().unwrap();
+                let (_, stored) = state
+                    .repository
+                    .load_session_snapshot_for_ipc(id)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(stored.status_code, 0);
                 assert!(completion_sequence(&state, id).is_none());
                 let visible = state.read_session_detail(id).unwrap().unwrap();
@@ -2399,11 +2435,17 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let (state, dir) = empty_state();
             state.upsert_session_async(pending_detail("id")).await;
-            state.lock_db_for_ipc().unwrap().execute_batch(
-                "CREATE TRIGGER reject_terminal BEFORE INSERT ON session_details
+            state
+                .lock_db_for_ipc()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER reject_terminal BEFORE INSERT ON session_details
                  BEGIN SELECT RAISE(ABORT, 'injected terminal failure'); END;",
-            ).unwrap();
-            state.upsert_session_async(spilled_detail("id", "a.example")).await;
+                )
+                .unwrap();
+            state
+                .upsert_session_async(spilled_detail("id", "a.example"))
+                .await;
             install_delete_abort_trigger(&state, "1");
 
             assert!(state.clear_sessions().await.is_err());
@@ -2438,7 +2480,10 @@ mod tests {
             state.release_stopped_capture_removals();
 
             assert!(state.pending_captures().ids.is_empty());
-            state.delete_sessions(vec!["retained".into()]).await.unwrap();
+            state
+                .delete_sessions(vec!["retained".into()])
+                .await
+                .unwrap();
             assert!(state.pending_captures().ids.is_empty());
             state
                 .upsert_captured_sessions(vec![(epoch, pending_detail("new"))])
@@ -2523,26 +2568,36 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let (state, dir) = empty_state();
             let epoch = state.session_generation();
-            state.upsert_captured_sessions(vec![
-                (epoch, pending_detail("a")),
-                (epoch, pending_detail("b")),
-            ]).await;
+            state
+                .upsert_captured_sessions(vec![
+                    (epoch, pending_detail("a")),
+                    (epoch, pending_detail("b")),
+                ])
+                .await;
             state.delete_sessions(vec!["a".into()]).await.unwrap();
             state.take_session_events();
 
-            state.upsert_captured_sessions(vec![
-                (epoch, spilled_detail("a", "a.example")),
-                (epoch, spilled_detail("b", "a.example")),
-            ]).await;
+            state
+                .upsert_captured_sessions(vec![
+                    (epoch, spilled_detail("a", "a.example")),
+                    (epoch, spilled_detail("b", "a.example")),
+                ])
+                .await;
 
             assert_eq!(session_ids(&state), ["b"]);
             assert!(!dir.join("a").exists());
             assert_eq!(session_row_count(&state), 1);
             let sequence = completion_sequence(&state, "b").unwrap();
-            assert_eq!(state.take_session_events(), vec![
-                SessionEventRecord::SessionUpsert("b".into()),
-                SessionEventRecord::SessionCompleted { session_id: "b".into(), sequence },
-            ]);
+            assert_eq!(
+                state.take_session_events(),
+                vec![
+                    SessionEventRecord::SessionUpsert("b".into()),
+                    SessionEventRecord::SessionCompleted {
+                        session_id: "b".into(),
+                        sequence
+                    },
+                ]
+            );
             let _ = std::fs::remove_dir_all(dir);
         });
     }
@@ -2585,7 +2640,10 @@ mod tests {
             assert_eq!(session_row_count(&state), 1);
             assert!(completion_sequence(&state, "keep").is_some());
             let conn = state.lock_db_for_ipc().unwrap();
-            assert_eq!(aiproxy_db::sessions::count_ws_messages(&conn, "keep").unwrap(), 1);
+            assert_eq!(
+                aiproxy_db::sessions::count_ws_messages(&conn, "keep").unwrap(),
+                1
+            );
             drop(conn);
             let _ = std::fs::remove_dir_all(dir);
         });
@@ -2596,11 +2654,15 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let (state, dir) = empty_state();
             let epoch = state.session_generation();
-            state.upsert_captured_sessions(vec![(epoch, pending_detail("a"))]).await;
+            state
+                .upsert_captured_sessions(vec![(epoch, pending_detail("a"))])
+                .await;
             install_delete_abort_trigger(&state, "OLD.id = 'a'");
 
             assert!(state.delete_sessions(vec!["a".into()]).await.is_err());
-            state.upsert_captured_sessions(vec![(epoch, spilled_detail("a", "a.example"))]).await;
+            state
+                .upsert_captured_sessions(vec![(epoch, spilled_detail("a", "a.example"))])
+                .await;
 
             assert!(completion_sequence(&state, "a").is_some());
             assert_eq!(state.read_sessions()[0].status_code, 200);
@@ -2613,19 +2675,24 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let (state, dir) = empty_state();
             let before = state.session_generation();
-            state.upsert_captured_sessions(vec![(before, pending_detail("old"))]).await;
+            state
+                .upsert_captured_sessions(vec![(before, pending_detail("old"))])
+                .await;
             state.clear_sessions().await.unwrap();
             let after = state.session_generation();
             let mut failure = pending_detail("fresh");
             failure.set_failure(Some(aiproxy_proxy_core::SessionFailure::proxy(
-                "connect_failed", "Synthetic CONNECT failure",
+                "connect_failed",
+                "Synthetic CONNECT failure",
             )));
 
-            state.upsert_captured_sessions(vec![
-                (before, pending_detail("queued")),
-                (after, failure),
-                (before, spilled_detail("old", "a.example")),
-            ]).await;
+            state
+                .upsert_captured_sessions(vec![
+                    (before, pending_detail("queued")),
+                    (after, failure),
+                    (before, spilled_detail("old", "a.example")),
+                ])
+                .await;
 
             assert_eq!(session_ids(&state), ["fresh"]);
             assert_eq!(session_row_count(&state), 1);
@@ -2641,12 +2708,16 @@ mod tests {
             let (state, dir) = empty_state();
             state.set_summary_max_for_tests(1);
             let epoch = state.session_generation();
-            state.upsert_captured_sessions(vec![(epoch, pending_detail("old"))]).await;
+            state
+                .upsert_captured_sessions(vec![(epoch, pending_detail("old"))])
+                .await;
 
-            state.upsert_captured_sessions(vec![
-                (epoch, spilled_detail("new", "a.example")),
-                (epoch, spilled_detail("old", "a.example")),
-            ]).await;
+            state
+                .upsert_captured_sessions(vec![
+                    (epoch, spilled_detail("new", "a.example")),
+                    (epoch, spilled_detail("old", "a.example")),
+                ])
+                .await;
 
             assert_eq!(session_ids(&state), ["old"]);
             assert_eq!(session_row_count(&state), 1);

@@ -72,7 +72,11 @@ pub struct GrpcMetadataEntry {
 const MAX_GRPC_METADATA_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum GrpcClientEventKind {
     ResponseHeaders {
         headers: Vec<GrpcMetadataEntry>,
@@ -626,7 +630,10 @@ impl Driver {
             .await
             .is_err()
         {
-            tracing::error!(event = "grpc_client_driver_failed", "gRPC driver terminated unexpectedly");
+            tracing::error!(
+                event = "grpc_client_driver_failed",
+                "gRPC driver terminated unexpectedly"
+            );
             self.finish_transport_error(
                 "GRPC_CLIENT_DRIVER_FAILED",
                 "The gRPC transport terminated unexpectedly.".into(),
@@ -903,9 +910,8 @@ fn build_request_headers(metadata: &[(String, String)]) -> Result<MetadataMap, G
                 "gRPC metadata header '{raw_name}' is reserved or invalid."
             )));
         }
-        let invalid_key = |_| {
-            GrpcClientError::InvalidInput(format!("Invalid gRPC metadata name '{raw_name}'."))
-        };
+        let invalid_key =
+            |_| GrpcClientError::InvalidInput(format!("Invalid gRPC metadata name '{raw_name}'."));
         if name.ends_with("-bin") {
             let key = MetadataKey::<Binary>::from_bytes(name.as_bytes()).map_err(invalid_key)?;
             let bytes = decode_binary_metadata(raw_value.trim()).map_err(|error| {
@@ -1173,7 +1179,11 @@ mod tests {
     ) -> Result<hyper::Response<TestBody>, std::convert::Infallible> {
         let path = request.uri().path().to_string();
         if path.ends_with("/Fail") || path.ends_with("/Malformed") {
-            let details = if path.ends_with("/Malformed") { "!" } else { "AP8=" };
+            let details = if path.ends_with("/Malformed") {
+                "!"
+            } else {
+                "AP8="
+            };
             let body =
                 StreamBody::new(stream::empty::<Result<Frame<Bytes>, hyper::Error>>().boxed())
                     .boxed_unsync();
@@ -1422,7 +1432,9 @@ mod tests {
         assert_eq!(code, Some(5));
         assert_eq!(name.as_deref(), Some("NOT_FOUND"));
         assert!(error_code.is_none());
-        assert!(trailers.iter().any(|t| t.name == "grpc-status-details-bin" && t.value == "AP8="));
+        assert!(trailers
+            .iter()
+            .any(|t| t.name == "grpc-status-details-bin" && t.value == "AP8="));
 
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         manager
@@ -1454,14 +1466,20 @@ mod tests {
         let manager = GrpcClientManager::default();
         let (tx, mut rx) = mpsc::unbounded_channel();
         manager
-            .start(config("bad", &url, "/test.EchoService/Malformed", Some("{}")), move |event| {
-                let _ = tx.send(event);
-            })
+            .start(
+                config("bad", &url, "/test.EchoService/Malformed", Some("{}")),
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
             .unwrap();
         let (ok, _, _, error_code, _) = next_finished(&mut rx).await;
         assert!(!ok);
         assert_eq!(error_code.as_deref(), Some("GRPC_CLIENT_DRIVER_FAILED"));
-        assert!(tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().is_none());
+        assert!(tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(manager.active_count(), 0);
         assert!(manager.reserve("bad").is_ok());
         server.abort();

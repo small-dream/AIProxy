@@ -1799,7 +1799,9 @@ fn open_spool_file(
                 fresh
             }
         };
-        let path = instance.dir.join(format!("{request_id}-{}.body", Uuid::new_v4()));
+        let path = instance
+            .dir
+            .join(format!("{request_id}-{}.body", Uuid::new_v4()));
         match options.open(&path) {
             Ok(file) => {
                 register_response_spool_path(request_id, &path, Arc::clone(&instance));
@@ -1958,8 +1960,11 @@ fn cleanup_response_spool_with(
             .to_str()
             .and_then(|name| name.strip_prefix(SPOOL_INSTANCE_PREFIX))
             .is_some_and(|id| Uuid::parse_str(id).is_ok())
-            || SPOOL_INSTANCE.lock().unwrap_or_else(|e| e.into_inner())
-                .as_ref().is_some_and(|current| current.dir == path)
+            || SPOOL_INSTANCE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|current| current.dir == path)
         {
             continue;
         }
@@ -1993,7 +1998,10 @@ fn cleanup_abandoned_spool(
     if !metadata.is_file() || metadata.len() != 1 {
         return Ok(());
     }
-    let owner = fs::File::options().read(true).write(true).open(&lock_path)?;
+    let owner = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
     match owner.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Ok(()),
@@ -2040,7 +2048,8 @@ async fn cleanup_expired_response_spool_files(dir: &Path) -> io::Result<()> {
             Err(error) => return Err(error),
         };
         if !metadata.is_file()
-            || now.duration_since(metadata.modified()?).unwrap_or_default() <= RESPONSE_SPOOL_FILE_TTL
+            || now.duration_since(metadata.modified()?).unwrap_or_default()
+                <= RESPONSE_SPOOL_FILE_TTL
         {
             continue;
         }
@@ -2094,7 +2103,13 @@ pub(crate) mod spool_test_support {
     use super::*;
 
     pub(crate) fn dir() -> PathBuf {
-        SPOOL_INSTANCE.lock().unwrap().as_ref().expect("initialized spool").dir.clone()
+        SPOOL_INSTANCE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("initialized spool")
+            .dir
+            .clone()
     }
 
     pub(crate) async fn create_file(request_id: &str) -> (tokio::fs::File, PathBuf) {
@@ -2220,7 +2235,10 @@ mod spool_guard_tests {
             .expect_err("an unlinked file can still consume space through its open handle");
 
         assert!(error.contains(RESPONSE_SPOOL_QUOTA_ERROR_PREFIX));
-        assert_eq!(spool_test_support::usage_bytes_for_request(&request_id), 600);
+        assert_eq!(
+            spool_test_support::usage_bytes_for_request(&request_id),
+            600
+        );
         drop(guard);
         assert_eq!(spool_test_support::usage_bytes_for_request(&request_id), 0);
     }

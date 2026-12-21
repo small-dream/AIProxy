@@ -5389,7 +5389,9 @@ async fn pooled_h1_discards_unfinished_upload_on_early_keepalive_response() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     let proxy = start_plain_proxy_for_pool_test().await;
-    let mut client = TcpStream::connect(("127.0.0.1", proxy.bound_port)).await.unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", proxy.bound_port))
+        .await
+        .unwrap();
     timeout(Duration::from_secs(5), async {
         let head = format!(
             "POST http://{address}/upload HTTP/1.1\r\nHost: {address}\r\n\
@@ -5403,7 +5405,8 @@ async fn pooled_h1_discards_unfinished_upload_on_early_keepalive_response() {
         }
         assert!(request.starts_with(b"POST /upload "));
         // No Connection: close. The client has not sent any upload bytes yet.
-        upstream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+        upstream
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
             .await
             .unwrap();
         let mut status = [0; 12];

@@ -274,7 +274,12 @@ const MAX_HAR_CHUNK_BYTES: usize = 1024 * 1024;
 impl HarExport {
     fn begin(directory: &Path, file_name: &str) -> Result<Self, String> {
         let name = validate_export_basename(file_name)?;
-        let stem = name.split('.').next().unwrap_or_default().trim().to_ascii_lowercase();
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
         if !is_har_extension(Path::new(name))
             || name.contains(':')
             || WINDOWS_RESERVED_STEMS.contains(&stem.as_str())
@@ -352,14 +357,13 @@ impl HarExport {
             use std::io::Seek;
             tracing::debug!(event = "har_export_copy_fallback", %link_error,
                 "Publishing HAR with an exclusive copy");
-            file.rewind().map_err(|error| {
-                app_error(ERR_INTERNAL, format!("Rewind HAR export: {error}"))
-            })?;
+            file.rewind()
+                .map_err(|error| app_error(ERR_INTERNAL, format!("Rewind HAR export: {error}")))?;
             let mut destination = Self::create_private_file(&target).map_err(|error| {
                 app_error(ERR_INTERNAL, format!("Create HAR destination: {error}"))
             })?;
-            let copied = std::io::copy(&mut file, &mut destination)
-                .and_then(|_| destination.sync_all());
+            let copied =
+                std::io::copy(&mut file, &mut destination).and_then(|_| destination.sync_all());
             if let Err(error) = copied {
                 drop(destination);
                 if let Err(cleanup) = std::fs::remove_file(&target) {
@@ -375,7 +379,10 @@ impl HarExport {
 
 impl Drop for HarExport {
     fn drop(&mut self) {
-        self.file.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        self.file
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Err(error) = std::fs::remove_file(&self.path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -385,12 +392,25 @@ impl Drop for HarExport {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum HarExportInput {
-    Begin { file_name: String },
-    Append { id: tauri::ResourceId, chunk: String },
-    Finish { id: tauri::ResourceId },
-    Cancel { id: tauri::ResourceId },
+    Begin {
+        file_name: String,
+    },
+    Append {
+        id: tauri::ResourceId,
+        chunk: String,
+    },
+    Finish {
+        id: tauri::ResourceId,
+    },
+    Cancel {
+        id: tauri::ResourceId,
+    },
 }
 
 #[tauri::command]
@@ -1647,7 +1667,10 @@ mod tests {
         });
 
         assert!(result.is_err());
-        assert_eq!(std::fs::read_to_string(dir.path().join("export.har")).unwrap(), "existing");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("export.har")).unwrap(),
+            "existing"
+        );
     }
 
     #[test]

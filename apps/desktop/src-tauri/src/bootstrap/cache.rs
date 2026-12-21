@@ -35,7 +35,10 @@ struct DetailState {
 impl DetailState {
     fn forget_failure(&mut self, id: &str) {
         if self.failed_writes.remove(id)
-            && let Some(index) = self.fallbacks.iter().position(|(_, detail)| detail.id == id)
+            && let Some(index) = self
+                .fallbacks
+                .iter()
+                .position(|(_, detail)| detail.id == id)
             && let Some((bytes, _)) = self.fallbacks.remove(index)
         {
             self.fallback_bytes -= bytes;
@@ -172,7 +175,10 @@ impl SessionCache {
                 summaries.order.iter().map(|id| &summaries.map[id]),
                 focused_hosts,
             );
-            let id = summaries.order.remove(idx).expect("non-empty summary queue");
+            let id = summaries
+                .order
+                .remove(idx)
+                .expect("non-empty summary queue");
             removed.push(summaries.map.remove(&id).expect("queued summary exists"));
         }
         removed
@@ -255,7 +261,11 @@ impl SessionCache {
 
             let result = load();
             let mut state = self.details();
-            if !state.loading.get(id).is_some_and(|current| Arc::ptr_eq(current, &token)) {
+            if !state
+                .loading
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(current, &token))
+            {
                 continue;
             }
             if let Ok(Some(detail)) = &result {

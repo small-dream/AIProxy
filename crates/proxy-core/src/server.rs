@@ -1223,7 +1223,9 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
-        let upstream = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
         let addr = upstream.local_addr().unwrap();
         let (proxy, activate) = prepare_loopback().await;
         activate.send(()).unwrap();
@@ -1231,13 +1233,18 @@ mod tests {
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            client.write_all(
-                format!("GET http://{addr}/first HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
-            ).await.unwrap();
+            client
+                .write_all(
+                    format!("GET http://{addr}/first HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
             let (mut peer, _) = upstream.accept().await.unwrap();
             let mut request = [0; 512];
             assert!(peer.read(&mut request).await.unwrap() > 0);
-            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
             let mut response = Vec::new();
             while !response.ends_with(b"\r\n\r\n") {
                 response.push(client.read_u8().await.unwrap());
@@ -1248,7 +1255,9 @@ mod tests {
             proxy.server_handle.shutdown().await;
 
             assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
-        }).await.expect("keepalive client must see EOF when the listener retires");
+        })
+        .await
+        .expect("keepalive client must see EOF when the listener retires");
     }
 
     #[tokio::test]

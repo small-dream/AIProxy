@@ -360,7 +360,9 @@ mod tests {
 
         let payload = build_session_detail_payload(&detail);
 
-        let request = payload.request_body.expect("dropped request must block repeat");
+        let request = payload
+            .request_body
+            .expect("dropped request must block repeat");
         assert_eq!(request.truncated, Some(true));
         assert_eq!(request.size_bytes, 0);
         assert_eq!(request.base64_deferred, None);
@@ -1281,9 +1283,15 @@ fn build_session_detail_payload(detail: &ProxySessionDetail) -> SessionDetailPay
             .flatten(),
         raw_response_deferred: (!include_raw_response && detail.raw_response_head.is_some())
             .then_some(true),
-        request_body: captured_body_payload(detail.request_body.as_ref(), detail.request_body_state),
+        request_body: captured_body_payload(
+            detail.request_body.as_ref(),
+            detail.request_body_state,
+        ),
         request_headers: detail.request_headers.clone(),
-        response_body: captured_body_payload(detail.response_body.as_ref(), detail.response_body_state),
+        response_body: captured_body_payload(
+            detail.response_body.as_ref(),
+            detail.response_body_state,
+        ),
         response_headers: detail.response_headers.clone(),
         map_traces: detail.map_traces.clone(),
         rewrite_traces: detail.rewrite_traces.clone(),
@@ -1312,18 +1320,20 @@ fn captured_body_payload(
     }
     // A capture budget drop can remove every byte. Preserve the incomplete
     // marker through IPC and HAR without requesting nonexistent deferred data.
-    matches!(state, Some(BodyCaptureState::Dropped | BodyCaptureState::Present)).then(|| {
-        SessionBodyPayload {
-            base64_deferred: None,
-            base64_text: None,
-            body_layer_source: None,
-            encoding: None,
-            inline_text: Some(String::new()),
-            mime_type: None,
-            size_bytes: 0,
-            text_deferred: None,
-            truncated: Some(true),
-        }
+    matches!(
+        state,
+        Some(BodyCaptureState::Dropped | BodyCaptureState::Present)
+    )
+    .then(|| SessionBodyPayload {
+        base64_deferred: None,
+        base64_text: None,
+        body_layer_source: None,
+        encoding: None,
+        inline_text: Some(String::new()),
+        mime_type: None,
+        size_bytes: 0,
+        text_deferred: None,
+        truncated: Some(true),
     })
 }
 
@@ -1435,7 +1445,9 @@ pub async fn clear_sessions(
     import_cutoff: Option<u64>,
 ) -> Result<(), String> {
     let state = Arc::clone(state.inner());
-    state.clear_sessions_with_import_cutoff(import_cutoff).await?;
+    state
+        .clear_sessions_with_import_cutoff(import_cutoff)
+        .await?;
     Ok(())
 }
 

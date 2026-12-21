@@ -93,7 +93,11 @@ fn grpc_client_events_match_the_desktop_parser_fixture() {
         })
         .collect();
 
-    assert_matches_fixture(&payloads, &fixture!("grpc-client-events.json"), "grpc-client-event");
+    assert_matches_fixture(
+        &payloads,
+        &fixture!("grpc-client-events.json"),
+        "grpc-client-event",
+    );
 }
 
 fn text(value: &Value, key: &str) -> String {

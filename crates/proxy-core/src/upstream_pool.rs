@@ -527,7 +527,9 @@ impl UpstreamConnectionPool {
                             + crate::timeout_for(crate::TimeoutKind::UpstreamPoolH1LeaseWait)
                     });
                     if tokio::time::Instant::now() >= deadline
-                        || tokio::time::timeout_at(deadline, lease_available).await.is_err()
+                        || tokio::time::timeout_at(deadline, lease_available)
+                            .await
+                            .is_err()
                     {
                         return Err(format!(
                             "timed out waiting for an available upstream h1 connection ({:?})",
@@ -1043,12 +1045,10 @@ mod tests {
             .unwrap();
         let (tx, mut rx) = watch::channel(None);
         let mut notified = std::pin::pin!(rx.changed());
-        assert!(
-            notified
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending()
-        );
+        assert!(notified
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
 
         let first = pool
             .publish_connection(&key, pooled, timing, Some(tx))
@@ -1058,7 +1058,10 @@ mod tests {
         assert!(waiter.woke.load(Ordering::Acquire));
         assert!(matches!(
             first,
-            UpstreamConnection::H1 { timing: Some(_), .. }
+            UpstreamConnection::H1 {
+                timing: Some(_),
+                ..
+            }
         ));
         drop(first);
         let (next, _) = pool
@@ -1077,7 +1080,8 @@ mod tests {
         struct OnRelease(Arc<H1PooledConnection>, AtomicBool);
         impl Wake for OnRelease {
             fn wake(self: Arc<Self>) {
-                self.1.store(self.0.sender.try_lock().is_ok(), Ordering::Release);
+                self.1
+                    .store(self.0.sender.try_lock().is_ok(), Ordering::Release);
             }
         }
 
@@ -1094,12 +1098,10 @@ mod tests {
         let waker = Waker::from(Arc::clone(&observer));
         let notify = Arc::clone(&pool.connections.read().await[&key].notify);
         let mut notified = std::pin::pin!(notify.notified());
-        assert!(
-            notified
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending()
-        );
+        assert!(notified
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
 
         drop(first);
 
@@ -1114,7 +1116,8 @@ mod tests {
         struct OnRelease(Arc<H1PooledConnection>, AtomicBool);
         impl Wake for OnRelease {
             fn wake(self: Arc<Self>) {
-                self.1.store(self.0.closed.load(Ordering::Acquire), Ordering::Release);
+                self.1
+                    .store(self.0.closed.load(Ordering::Acquire), Ordering::Release);
             }
         }
 
@@ -1130,16 +1133,27 @@ mod tests {
         let observer = Arc::new(OnRelease(lease.connection(), AtomicBool::new(false)));
         drop(first);
         let notify = Arc::clone(&pool.connections.read().await[&key].notify);
-        let request = crate::tests::build_test_request(&format!("http://{}:{}/", key.host, key.port));
+        let request =
+            crate::tests::build_test_request(&format!("http://{}:{}/", key.host, key.port));
         let mut pending = Box::pin(crate::upstream::forward_request(
-            &request, &None, "test", Some(pool.clone()), false, Arc::from([]), None,
-            crate::streaming::ResponseMode::Passthrough, None,
+            &request,
+            &None,
+            "test",
+            Some(pool.clone()),
+            false,
+            Arc::from([]),
+            None,
+            crate::streaming::ResponseMode::Passthrough,
+            None,
         ));
         assert!(futures_util::poll!(pending.as_mut()).is_pending());
         assert!(observer.0.sender.try_lock().is_err());
         let waker = Waker::from(Arc::clone(&observer));
         let mut notified = std::pin::pin!(notify.notified());
-        assert!(notified.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+        assert!(notified
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
 
         drop(pending);
 
@@ -1175,7 +1189,13 @@ mod tests {
             .get_or_connect(&key, false, Arc::from([]), None)
             .await
             .unwrap();
-        assert!(matches!(next, UpstreamConnection::H1 { timing: Some(_), .. }));
+        assert!(matches!(
+            next,
+            UpstreamConnection::H1 {
+                timing: Some(_),
+                ..
+            }
+        ));
         assert!(old.closed.load(Ordering::Acquire));
         pool.shutdown().await;
     }
@@ -1197,13 +1217,23 @@ mod tests {
         let pool = Arc::new(UpstreamConnectionPool::with_http2(false));
         let mut busy = Vec::new();
         for _ in 0..MAX_H1_CONNECTIONS_PER_KEY {
-            busy.push(pool.get_or_connect(&key, false, Arc::from([]), None).await.unwrap());
+            busy.push(
+                pool.get_or_connect(&key, false, Arc::from([]), None)
+                    .await
+                    .unwrap(),
+            );
         }
-        let other = pool.get_or_connect(&other_key, false, Arc::from([]), None).await.unwrap();
+        let other = pool
+            .get_or_connect(&other_key, false, Arc::from([]), None)
+            .await
+            .unwrap();
         let waiter = Arc::new(Waiter::default());
         let waker = Waker::from(Arc::clone(&waiter));
         let mut waiting = std::pin::pin!(pool.get_or_connect(&key, false, Arc::from([]), None));
-        assert!(waiting.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+        assert!(waiting
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
 
         drop(other);
         assert!(!waiter.0.load(Ordering::Acquire));
@@ -1217,7 +1247,11 @@ mod tests {
     async fn h1_checkout_includes_time_waiting_for_pool_access() {
         let (_peer, key) = loopback_h1_peer().await;
         let pool = Arc::new(UpstreamConnectionPool::with_http2(false));
-        drop(pool.get_or_connect(&key, false, Arc::from([]), None).await.unwrap());
+        drop(
+            pool.get_or_connect(&key, false, Arc::from([]), None)
+                .await
+                .unwrap(),
+        );
         let lock = pool.connections.write().await;
         let mut checkout = std::pin::pin!(pool.get_or_connect(&key, false, Arc::from([]), None));
         assert!(futures_util::poll!(checkout.as_mut()).is_pending());
@@ -1233,11 +1267,20 @@ mod tests {
     async fn retired_pool_rejects_late_dials_and_new_checkouts() {
         let (_peer, key) = loopback_h1_peer().await;
         let pool = Arc::new(UpstreamConnectionPool::with_http2(false));
-        let (pooled, timing) = pool.do_connect(&key, false, Arc::from([]), None).await.unwrap();
+        let (pooled, timing) = pool
+            .do_connect(&key, false, Arc::from([]), None)
+            .await
+            .unwrap();
         pool.shutdown().await;
 
-        assert!(pool.publish_connection(&key, pooled, timing, None).await.is_err());
-        assert!(pool.get_or_connect(&key, false, Arc::from([]), None).await.is_err());
+        assert!(pool
+            .publish_connection(&key, pooled, timing, None)
+            .await
+            .is_err());
+        assert!(pool
+            .get_or_connect(&key, false, Arc::from([]), None)
+            .await
+            .is_err());
         assert!(pool.connections.read().await.is_empty());
     }
 
@@ -1253,7 +1296,9 @@ mod tests {
         pooled.mark_closed();
         let (tx, mut rx) = watch::channel(None);
 
-        let result = pool.publish_connection(&key, pooled, timing, Some(tx)).await;
+        let result = pool
+            .publish_connection(&key, pooled, timing, Some(tx))
+            .await;
 
         assert!(result.is_err());
         assert!(rx.changed().await.is_ok());
@@ -1312,7 +1357,10 @@ mod tests {
 
         assert!(matches!(
             unmapped,
-            UpstreamConnection::H1 { timing: Some(_), .. }
+            UpstreamConnection::H1 {
+                timing: Some(_),
+                ..
+            }
         ));
         pool.shutdown().await;
     }

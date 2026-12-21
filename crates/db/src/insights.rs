@@ -244,7 +244,11 @@ fn build_where(filter: &InsightsFilter) -> (String, Vec<rusqlite::types::Value>)
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {
-        conditions.push(crate::session_search::request_time_bound("started_at", param_idx, true));
+        conditions.push(crate::session_search::request_time_bound(
+            "started_at",
+            param_idx,
+            true,
+        ));
         params.push(rusqlite::types::Value::Text(started_after.to_string()));
         param_idx += 1;
     }
@@ -255,7 +259,11 @@ fn build_where(filter: &InsightsFilter) -> (String, Vec<rusqlite::types::Value>)
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {
-        conditions.push(crate::session_search::request_time_bound("started_at", param_idx, false));
+        conditions.push(crate::session_search::request_time_bound(
+            "started_at",
+            param_idx,
+            false,
+        ));
         params.push(rusqlite::types::Value::Text(started_before.to_string()));
         param_idx += 1;
     }
@@ -922,11 +930,31 @@ mod tests {
     #[test]
     fn insights_time_bounds_compare_instants_across_offsets() {
         let conn = test_conn();
-        insert_session_started_at(&conn, "a", "test", "GET", 200, 10, 1, "2026-12-21T11:00:00+01:00");
-        insert_session_started_at(&conn, "b", "test", "GET", 200, 10, 1, "2026-12-21T10:00:00.500+00:00");
+        insert_session_started_at(
+            &conn,
+            "a",
+            "test",
+            "GET",
+            200,
+            10,
+            1,
+            "2026-12-21T11:00:00+01:00",
+        );
+        insert_session_started_at(
+            &conn,
+            "b",
+            "test",
+            "GET",
+            200,
+            10,
+            1,
+            "2026-12-21T10:00:00.500+00:00",
+        );
         let boundary = Some("2026-12-21T10:00:00Z".to_string());
         let filter = InsightsFilter {
-            started_after: boundary.clone(), started_before: boundary, ..Default::default()
+            started_after: boundary.clone(),
+            started_before: boundary,
+            ..Default::default()
         };
 
         let result = compute_insights(&conn, &filter).unwrap();

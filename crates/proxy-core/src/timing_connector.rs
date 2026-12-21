@@ -500,7 +500,10 @@ mod tests {
             "self-signed certificate must still fail verification"
         );
         let verifying = connector.verifying_tls_connector.get().unwrap();
-        assert_eq!(verifying.config().alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert_eq!(
+            verifying.config().alpn_protocols,
+            vec![b"http/1.1".to_vec()]
+        );
     }
 
     #[tokio::test]

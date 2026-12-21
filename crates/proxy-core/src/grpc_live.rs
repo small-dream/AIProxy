@@ -190,7 +190,9 @@ impl GrpcLiveStore {
     /// A successful clear also retires live calls whose pending summaries
     /// are still in the capture queue. Calls admitted during the clear survive.
     pub fn remove_before_epoch(&self, cutoff: u64) {
-        lock(&self.0).sessions.retain(|_, entry| entry.epoch >= cutoff);
+        lock(&self.0)
+            .sessions
+            .retain(|_, entry| entry.epoch >= cutoff);
     }
 
     pub(crate) fn begin(

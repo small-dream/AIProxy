@@ -629,7 +629,10 @@ impl Repository {
                     session_id = %session_id,
                     "session_detail_db_hit"
                 );
-                Ok(Some((detail, super::converters::summary_row_to_proxy(summary))))
+                Ok(Some((
+                    detail,
+                    super::converters::summary_row_to_proxy(summary),
+                )))
             }
             Ok(None) => {
                 tracing::warn!(
@@ -658,12 +661,19 @@ impl Repository {
 
     #[cfg(test)]
     fn load_session_detail_for_ipc(&self, id: &str) -> Result<Option<SessionDetailRow>, String> {
-        Ok(self.load_session_snapshot_for_ipc(id)?.map(|(detail, _)| detail))
+        Ok(self
+            .load_session_snapshot_for_ipc(id)?
+            .map(|(detail, _)| detail))
     }
 
     #[cfg(test)]
-    fn load_session_summary_for_ipc(&self, id: &str) -> Result<Option<ProxySessionSummary>, String> {
-        Ok(self.load_session_snapshot_for_ipc(id)?.map(|(_, summary)| summary))
+    fn load_session_summary_for_ipc(
+        &self,
+        id: &str,
+    ) -> Result<Option<ProxySessionSummary>, String> {
+        Ok(self
+            .load_session_snapshot_for_ipc(id)?
+            .map(|(_, summary)| summary))
     }
 
     // -- low-level accessors (kept for callers that need raw Result) -----
@@ -1089,16 +1099,17 @@ fn persist_session_rows(
         // Do not attach new traces to an older pending row after a rollback.
         return PersistedSessionOutcome::uncommitted(detail);
     }
-    let completion_sequence = session_completion_sequence(conn, &detail.id).unwrap_or_else(|error| {
-        tracing::error!(
-            component = "desktop.persistence",
-            event = "session_completion_sequence_read_failed",
-            session_id = %detail.id,
-            %error,
-            "session_completion_sequence_read_failed"
-        );
-        None
-    });
+    let completion_sequence =
+        session_completion_sequence(conn, &detail.id).unwrap_or_else(|error| {
+            tracing::error!(
+                component = "desktop.persistence",
+                event = "session_completion_sequence_read_failed",
+                session_id = %detail.id,
+                %error,
+                "session_completion_sequence_read_failed"
+            );
+            None
+        });
     persist_all_traces(
         conn,
         &detail.id,
@@ -1273,7 +1284,10 @@ fn delete_sessions_impl(
             )
             .map_err(|e| persistence_error("DB_ERROR", format!("check retained session: {e}")))?;
         if !exists || ids.iter().any(|deleted| deleted == id) {
-            return Err(persistence_error("SESSION_NOT_FOUND", "Retained session is unavailable."));
+            return Err(persistence_error(
+                "SESSION_NOT_FOUND",
+                "Retained session is unavailable.",
+            ));
         }
     }
     let mut existing = Vec::new();

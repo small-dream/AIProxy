@@ -19,7 +19,7 @@ fn command_output_with_timeout(
     use std::io::{self, Read};
     use std::process::{Output, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{mpsc, Arc};
     use std::thread;
 
     // A descendant can keep a pipe open after the direct child exits. Retain

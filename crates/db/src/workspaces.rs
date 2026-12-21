@@ -134,26 +134,27 @@ pub fn update_workspace(
     let upstream_proxy = upstream_proxy.unwrap_or(&existing.upstream_proxy);
     let ssl_proxying = ssl_proxying.unwrap_or(&existing.ssl_proxying);
 
-    let updated = conn.execute(
-        "UPDATE workspaces SET name=?1, proxy_port=?2, ssl_enabled=?3, http2_enabled=?4,
+    let updated = conn
+        .execute(
+            "UPDATE workspaces SET name=?1, proxy_port=?2, ssl_enabled=?3, http2_enabled=?4,
             verify_upstream_tls=?5, tls_verify_hosts=?6, ssl_blind_hosts=?7,
             upstream_proxy=?8, ssl_proxying=?9, updated_at=?10
          WHERE id=?11",
-        params![
-            name,
-            proxy_port,
-            ssl_enabled as i32,
-            http2_enabled as i32,
-            verify_upstream_tls as i32,
-            tls_verify_hosts,
-            ssl_blind_hosts,
-            upstream_proxy,
-            ssl_proxying,
-            updated_at,
-            id,
-        ],
-    )
-    .map_err(|e| DbError::query("update workspace", e))?;
+            params![
+                name,
+                proxy_port,
+                ssl_enabled as i32,
+                http2_enabled as i32,
+                verify_upstream_tls as i32,
+                tls_verify_hosts,
+                ssl_blind_hosts,
+                upstream_proxy,
+                ssl_proxying,
+                updated_at,
+                id,
+            ],
+        )
+        .map_err(|e| DbError::query("update workspace", e))?;
     if updated == 0 {
         return Err(DbError::not_found("workspace", id));
     }
@@ -173,11 +174,12 @@ pub fn set_workspace_system_proxy_enabled(
     id: &str,
     enabled: bool,
 ) -> Result<(), DbError> {
-    let updated = conn.execute(
-        "UPDATE workspaces SET system_proxy_enabled=?1 WHERE id=?2",
-        params![enabled as i32, id],
-    )
-    .map_err(|e| DbError::query("set workspace system_proxy_enabled", e))?;
+    let updated = conn
+        .execute(
+            "UPDATE workspaces SET system_proxy_enabled=?1 WHERE id=?2",
+            params![enabled as i32, id],
+        )
+        .map_err(|e| DbError::query("set workspace system_proxy_enabled", e))?;
     if updated == 0 {
         return Err(DbError::not_found("workspace", id));
     }

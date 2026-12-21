@@ -524,7 +524,8 @@ fn query_sessions(
         }
         conditions.push(format!(
             "({column_prefix}{ms}, {ns}, s.id) {comparison} \
-             ({param_prefix}{cursor_ms}, {cursor_ns}, ?{})", index + 1
+             ({param_prefix}{cursor_ms}, {cursor_ns}, ?{})",
+            index + 1
         ));
         values.push(Value::Text(cursor.started_at));
         values.push(Value::Text(cursor.id));
@@ -554,7 +555,9 @@ fn query_sessions(
     } else {
         let direction = filter.sort_order.sql();
         let (ms, ns) = request_time_parts("s.started_at");
-        let primary = filter.sort_by.sql_column()
+        let primary = filter
+            .sort_by
+            .sql_column()
             .map(|column| format!("{column} {direction}, "))
             .unwrap_or_default();
         let order_clause = format!("{primary}{ms} {direction}, {ns} {direction}, s.id {direction}");
@@ -777,7 +780,13 @@ mod tests {
         let conn = open_in_memory().unwrap();
         insert_session(&conn, "a", "test", "2026-12-21T10:00:00Z", 200);
         insert_session(&conn, "b", "test", "2026-12-21T10:00:00.500+00:00", 200);
-        insert_session(&conn, "c", "test", "2026-12-21T11:00:00.500000001+01:00", 200);
+        insert_session(
+            &conn,
+            "c",
+            "test",
+            "2026-12-21T11:00:00.500000001+01:00",
+            200,
+        );
         let filter = SessionSearchFilter {
             started_after: Some("2026-12-21T10:00:00Z".into()),
             started_before: Some("2026-12-21T10:00:00.500Z".into()),

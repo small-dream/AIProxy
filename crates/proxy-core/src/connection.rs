@@ -87,7 +87,9 @@ pub(crate) struct ConnectionContext {
 
 impl ConnectionContext {
     pub(crate) fn retired(&self) -> bool {
-        self.stopped.as_ref().is_some_and(|rx| rx.has_changed().is_err())
+        self.stopped
+            .as_ref()
+            .is_some_and(|rx| rx.has_changed().is_err())
     }
 
     /// Send one session capture through the byte-budgeted side channel.

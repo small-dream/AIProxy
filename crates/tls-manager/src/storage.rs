@@ -623,12 +623,12 @@ fn restrict_windows_ca_acl(path: &Path, target: WindowsAclTarget) -> Result<(), 
             .unwrap_or_default();
         let output = crate::trust::certificate_command_output(Command::new("icacls").args(&args))
             .map_err(|error| {
-                ca_acl_error(
-                    target_name,
-                    path,
-                    format!("failed to run icacls ({step}): {error}"),
-                )
-            })?;
+            ca_acl_error(
+                target_name,
+                path,
+                format!("failed to run icacls ({step}): {error}"),
+            )
+        })?;
         if output.status.success() {
             continue;
         }

@@ -130,6 +130,9 @@ mod tests {
             .unwrap()
         };
         assert_eq!(event(Some(0))["importCutoff"], 0);
-        assert_eq!(event(None), serde_json::json!({ "encryptedTunnelCutoff": "cutoff" }));
+        assert_eq!(
+            event(None),
+            serde_json::json!({ "encryptedTunnelCutoff": "cutoff" })
+        );
     }
 }

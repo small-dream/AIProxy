@@ -433,7 +433,10 @@ pub fn load_migrated_session_snapshot(
     let mut rows = statement
         .query([id])
         .map_err(|e| DbError::query("query session snapshot", e))?;
-    let Some(row) = rows.next().map_err(|e| DbError::query("read session snapshot", e))? else {
+    let Some(row) = rows
+        .next()
+        .map_err(|e| DbError::query("read session snapshot", e))?
+    else {
         return Ok(None);
     };
     let detail = row_to_detail(row).map_err(|e| DbError::query("load session detail", e))?;
@@ -1122,7 +1125,9 @@ mod tests {
         let mut detail = test_detail("s1");
         summary.status_code = 0;
         upsert_session(&conn, &summary, &detail).unwrap();
-        let pending = load_migrated_session_snapshot(&conn, "s1").unwrap().unwrap();
+        let pending = load_migrated_session_snapshot(&conn, "s1")
+            .unwrap()
+            .unwrap();
         assert_eq!(pending.1.status_code, 0);
 
         summary.status_code = 502;
@@ -1135,8 +1140,9 @@ mod tests {
         detail.via_upstream_proxy = Some(true);
         upsert_session(&conn, &summary, &detail).unwrap();
 
-        let (snapshot_detail, snapshot_summary) =
-            load_migrated_session_snapshot(&conn, "s1").unwrap().unwrap();
+        let (snapshot_detail, snapshot_summary) = load_migrated_session_snapshot(&conn, "s1")
+            .unwrap()
+            .unwrap();
         let expected_detail = load_session_detail(&conn, "s1").unwrap().unwrap();
         let expected_summary = load_session_summary(&conn, "s1").unwrap().unwrap();
         assert_eq!(snapshot_detail, expected_detail);

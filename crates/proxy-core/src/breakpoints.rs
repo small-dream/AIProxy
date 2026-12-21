@@ -1198,7 +1198,10 @@ mod tests {
         let mut request = make_request("old");
         let bp = Some(manager.clone());
         let mut intercept = std::pin::pin!(intercept_request_stage(
-            &bp, &None, &mut request, Some(&stopped),
+            &bp,
+            &None,
+            &mut request,
+            Some(&stopped),
         ));
         assert!(futures_util::poll!(intercept.as_mut()).is_pending());
         assert!(manager.pending_contains("old"));
@@ -1312,9 +1315,10 @@ mod tests {
         });
 
         let mut request = make_request("sess-released");
-        let result = intercept_request_stage(&Some(manager.clone()), &Some(emitter), &mut request, None)
-            .await
-            .expect("intercept should not error on timeout");
+        let result =
+            intercept_request_stage(&Some(manager.clone()), &Some(emitter), &mut request, None)
+                .await
+                .expect("intercept should not error on timeout");
         assert!(
             result.is_none(),
             "timeout must forward without modification"

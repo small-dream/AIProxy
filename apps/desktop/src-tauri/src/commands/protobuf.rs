@@ -3178,7 +3178,10 @@ mod tests {
             let ok = http_summary("s-ok", 200, None);
             let fail = http_summary("s-fail", 200, None);
             let epoch = state.session_generation();
-            let sessions = vec![(epoch, base_http_detail(&ok)), (epoch, base_http_detail(&fail))];
+            let sessions = vec![
+                (epoch, base_http_detail(&ok)),
+                (epoch, base_http_detail(&fail)),
+            ];
             state.upsert_captured_sessions(sessions).await;
 
             let ok_sequence = completion_sequence(&state, "s-ok")
