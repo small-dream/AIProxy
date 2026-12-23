@@ -5,6 +5,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+aiproxy-adb = { path = "../adb" }
 aiproxy-capture-store = { path = "../capture-store" }
 aiproxy-db = { path = "../db" }
 aiproxy-mcp = { path = "../mcp-server" }

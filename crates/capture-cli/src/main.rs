@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use aiproxy_adb::{validate_proxy_host, Adb};
 use aiproxy_db::body_store::BodyStore;
 use aiproxy_db::connection::{self, DataDirOwner};
 use aiproxy_mcp::config::{write_config, AgentAccessConfig, AgentAccessPermissions};
@@ -48,6 +49,50 @@ enum Command {
         /// An exact DNS hostname or IP address to decrypt. Repeat for multiple hosts.
         #[arg(long, value_name = "HOST", value_parser = parse_host)]
         intercept_host: Vec<String>,
+        /// Forward the loopback proxy over `adb reverse` and set the Android device proxy.
+        #[arg(long)]
+        usb: bool,
+        /// Android device serial; required when more than one ready device is connected.
+        #[arg(long, value_name = "SERIAL", requires = "usb")]
+        serial: Option<String>,
+        /// Device-side loopback port for USB capture. Defaults to the proxy's bound port.
+        #[arg(long, value_name = "PORT", value_parser = parse_nonzero_port, requires = "usb")]
+        device_port: Option<u16>,
+    },
+    /// Prepare an Android device for capture through adb.
+    Adb {
+        #[command(subcommand)]
+        action: AdbAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AdbAction {
+    /// List adb devices, including unauthorized and offline states.
+    Devices,
+    /// Push this data directory's CA to Downloads and open Android Security settings.
+    InstallCert {
+        /// Target device serial when more than one ready device is connected.
+        #[arg(long, value_name = "SERIAL")]
+        serial: Option<String>,
+    },
+    /// Set the Android global HTTP proxy.
+    SetProxy {
+        /// Target device serial when more than one ready device is connected.
+        #[arg(long, value_name = "SERIAL")]
+        serial: Option<String>,
+        /// Proxy hostname or IP address reachable by the device.
+        #[arg(long, value_name = "HOST")]
+        host: String,
+        /// Proxy port.
+        #[arg(long, value_name = "PORT", value_parser = parse_nonzero_port)]
+        port: u16,
+    },
+    /// Clear the Android global HTTP proxy.
+    ClearProxy {
+        /// Target device serial when more than one ready device is connected.
+        #[arg(long, value_name = "SERIAL")]
+        serial: Option<String>,
     },
 }
 
@@ -132,12 +177,67 @@ fn execute(cli: Cli) -> Result<()> {
         Command::Run {
             port,
             intercept_host,
+            usb,
+            serial,
+            device_port,
         } => {
             let _owner = claim(&paths.data_dir)?;
             let runtime = tokio::runtime::Runtime::new()?;
-            let result = runtime.block_on(capture::run(paths, port, intercept_host));
+            let usb = usb.then_some(capture::UsbCaptureOptions {
+                serial,
+                device_port,
+            });
+            let result = runtime.block_on(capture::run(paths, port, intercept_host, usb));
             runtime.shutdown_timeout(std::time::Duration::from_secs(1));
             result
+        }
+        Command::Adb { action } => run_adb_command(&paths, action),
+    }
+}
+
+fn run_adb_command(paths: &AppPaths, action: AdbAction) -> Result<()> {
+    match action {
+        AdbAction::Devices => {
+            let adb = Adb::discover()?;
+            let devices = adb.list_devices()?;
+            print_json(json!({ "devices": devices }))
+        }
+        AdbAction::InstallCert { serial } => {
+            let storage = cert_storage(&paths.data_dir);
+            if !storage.root_cert_exists() {
+                return Err("No certificate found. Run `aiproxy-capture ca init` first.".into());
+            }
+            storage.ensure_root_cert_install_copy()?;
+            let local_cert = storage.root_cert_install_path();
+            let adb = Adb::discover()?;
+            let device_serial = adb.resolve_device(serial.as_deref())?;
+            let report = adb.install_certificate(&device_serial, local_cert)?;
+            print_json(json!({
+                "success": true,
+                "deviceSerial": report.device_serial,
+                "remotePath": report.remote_path,
+            }))
+        }
+        AdbAction::SetProxy { serial, host, port } => {
+            let host = validate_proxy_host(&host)?;
+            let adb = Adb::discover()?;
+            let device_serial = adb.resolve_device(serial.as_deref())?;
+            let proxy_address = adb.set_proxy(&device_serial, host, port)?;
+            print_json(json!({
+                "success": true,
+                "deviceSerial": device_serial,
+                "proxyAddress": proxy_address,
+            }))
+        }
+        AdbAction::ClearProxy { serial } => {
+            let adb = Adb::discover()?;
+            let device_serial = adb.resolve_device(serial.as_deref())?;
+            adb.clear_proxy(&device_serial)?;
+            print_json(json!({
+                "success": true,
+                "deviceSerial": device_serial,
+                "proxyAddress": null,
+            }))
         }
     }
 }
@@ -222,6 +322,17 @@ fn parse_host(value: &str) -> std::result::Result<String, String> {
         .ok_or_else(|| "expected an exact hostname or IP address without a port".to_owned())
 }
 
+fn parse_nonzero_port(value: &str) -> std::result::Result<u16, String> {
+    let port = value
+        .parse::<u16>()
+        .map_err(|_| "expected a port between 1 and 65535".to_string())?;
+    if port == 0 {
+        Err("port must be between 1 and 65535".to_string())
+    } else {
+        Ok(port)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,12 +357,114 @@ mod tests {
         let Command::Run {
             port,
             intercept_host,
+            usb,
+            serial,
+            device_port,
         } = cli.command
         else {
             panic!("expected run")
         };
         assert_eq!(port, 0);
         assert_eq!(intercept_host, ["first.test", "second.test"]);
+        assert!(!usb);
+        assert!(serial.is_none());
+        assert!(device_port.is_none());
+    }
+
+    #[test]
+    fn cli_accepts_usb_capture_options_and_fixed_adb_actions() {
+        let cli = Cli::try_parse_from([
+            "aiproxy-capture",
+            "--data-dir",
+            "dir",
+            "run",
+            "--usb",
+            "--serial",
+            "SERIAL",
+            "--device-port",
+            "9001",
+        ])
+        .unwrap();
+        let Command::Run {
+            usb,
+            serial,
+            device_port,
+            ..
+        } = cli.command
+        else {
+            panic!("expected run")
+        };
+        assert!(usb);
+        assert_eq!(serial.as_deref(), Some("SERIAL"));
+        assert_eq!(device_port, Some(9001));
+
+        let cli = Cli::try_parse_from([
+            "aiproxy-capture",
+            "--data-dir",
+            "dir",
+            "adb",
+            "set-proxy",
+            "--serial",
+            "SERIAL",
+            "--host",
+            "desktop.lan",
+            "--port",
+            "8888",
+        ])
+        .unwrap();
+        let Command::Adb {
+            action: AdbAction::SetProxy { serial, host, port },
+        } = cli.command
+        else {
+            panic!("expected adb set-proxy")
+        };
+        assert_eq!(serial.as_deref(), Some("SERIAL"));
+        assert_eq!(host, "desktop.lan");
+        assert_eq!(port, 8888);
+    }
+
+    #[test]
+    fn cli_rejects_usb_options_without_usb_and_zero_ports() {
+        for args in [
+            vec![
+                "aiproxy-capture",
+                "--data-dir",
+                "dir",
+                "run",
+                "--serial",
+                "S",
+            ],
+            vec![
+                "aiproxy-capture",
+                "--data-dir",
+                "dir",
+                "run",
+                "--device-port",
+                "9001",
+            ],
+            vec![
+                "aiproxy-capture",
+                "--data-dir",
+                "dir",
+                "run",
+                "--usb",
+                "--device-port",
+                "0",
+            ],
+            vec![
+                "aiproxy-capture",
+                "--data-dir",
+                "dir",
+                "adb",
+                "set-proxy",
+                "--host",
+                "desktop.lan",
+                "--port",
+                "0",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
     }
 
     #[test]

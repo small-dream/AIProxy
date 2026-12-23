@@ -142,7 +142,7 @@ aiproxy-capture --data-dir DIR agent-access enable
 aiproxy-capture --data-dir DIR run --port 0
 ```
 
-Read `proxyUrl` from stdout and point the test client explicitly at that proxy; configure the MCP client with `aiproxy-mcp --data-dir DIR`. No desktop app or system proxy takeover is required. HTTPS passes through by default, and only explicitly authorized hosts are decrypted. MCP exposes a read-only subset and does not include Protobuf / gRPC field decoding. See the [Headless capture guide](./apps/desktop/user-guides/en/agent-access.md#headless-capture-in-a-terminal-or-ci) for full steps, CA setup, and permission boundaries.
+Read `proxyUrl` from stdout and point the test client explicitly at that proxy; configure the MCP client with `aiproxy-mcp --data-dir DIR`. No desktop app or system proxy takeover is required. HTTPS passes through by default, and only explicitly authorized hosts are decrypted. MCP exposes a read-only subset and does not include Protobuf / gRPC field decoding. For Android, the CLI can also run fixed `adb` actions and use `run --usb` to forward device traffic to the local proxy over USB without requiring the same Wi-Fi. See the [Headless capture guide](./apps/desktop/user-guides/en/agent-access.md#headless-capture-in-a-terminal-or-ci) for full steps, CA setup, and permission boundaries.
 
 ## Download
 
@@ -235,6 +235,7 @@ crates/            Rust core modules
   db/              SQLite persistence layer
   capture-store/   Shared storage conversions for desktop and headless capture
   capture-cli/     Headless capture process
+  adb/             Shared Android ADB actions and USB reverse forwarding
   mcp-server/      Local MCP server for AI agents
   agent-control/   Shared local IPC protocol for Agent control
   sys-util/        Cross-platform child process helpers

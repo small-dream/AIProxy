@@ -3331,9 +3331,19 @@ type AgentAuditLog = {
 | `init` | 初始化空目录，创建 `.aiproxy-headless`、数据库和 Body 目录，输出 `dataDir`。重复执行保留历史及权限。 |
 | `agent-access enable` / `agent-access disable` | 开关只读访问并返回 `enabled`，默认关闭，允许在抓包期间执行，下一次调用重新读配置。 |
 | `ca init` | 生成或复用专用根证书，输出 `certPath`，不修改系统信任。 |
-| `run [--port 8888] [--intercept-host HOST]...` | 仅绑定 `127.0.0.1`，端口 0 由 OS 分配。默认 CONNECT 透传；仅解密明确列出的主机，内置排除优先，校验上游证书。就绪输出 `{"event":"ready","proxyUrl":"http://127.0.0.1:8888","dataDir":"/absolute/path"}`。Ctrl+C、Unix SIGTERM 或 Windows Ctrl+Break 停止监听并限时排空写入。 |
+| `run [--port 8888] [--intercept-host HOST]... [--usb [--serial SERIAL] [--device-port PORT]]` | 仅绑定 `127.0.0.1`，端口 0 由 OS 分配。默认 CONNECT 透传；仅解密明确列出的主机，内置排除优先，校验上游证书。就绪输出 `{"event":"ready","proxyUrl":"http://127.0.0.1:8888","dataDir":"/absolute/path"}`；带 `--usb` 时额外包含 `usb: {"serial","devicePort","proxyAddress"}`。Ctrl+C、Unix SIGTERM 或 Windows Ctrl+Break 停止监听并限时排空写入。 |
+| `adb devices` | 输出 `{"devices":[...]}`，含 `serial`、`state` 及可用的 `model`、`product`、`device`、`transportId`；保留 `unauthorized`、`offline` 等状态。 |
+| `adb install-cert [--serial SERIAL]` | 使用该目录已生成的 CA，推送为 `/sdcard/Download/aiproxy-ca.crt`，尽力触发媒体扫描并打开 Android 安全设置，输出 `success`、`deviceSerial`、`remotePath`。成功仅表示推送并打开界面，仍需在设备上确认安装和信任。 |
+| `adb set-proxy [--serial SERIAL] --host HOST --port PORT` | 校验 HOST 后写入设备全局 `http_proxy`，输出 `success`、`deviceSerial`、`proxyAddress`。`--port` 必须非零。设备拒绝 `WRITE_SECURE_SETTINGS` 时返回权限拒绝错误。 |
+| `adb clear-proxy [--serial SERIAL]` | 将设备全局 `http_proxy` 写为 `:0`，输出 `success`、`deviceSerial`、`proxyAddress: null`。权限拒绝行为与设置代理相同。 |
 
 `aiproxy-mcp --data-dir <同一目录>` 在独立模式下仅接受该目录内的权限配置。`tools/list` 与 `tools/call` 使用同一清单：`get_app_status`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`compare_sessions`、`get_insights`。未授权返回 `AGENT_ACCESS_DISABLED`，清单外工具返回 `FEATURE_NOT_AVAILABLE`。始终禁止原文权限、临时授权和控制写入，沿用 4.2 的输出预算、脱敏与元数据审计。
+
+**Android ADB 与 USB**：所有命令仍要求已初始化的独立 `--data-dir`。ADB 只暴露上表固定动作，不支持任意参数透传或通用端口映射。未指定 `--serial` 时只有恰好一个状态为 `device` 的设备才能自动选中；设备缺失、未授权、离线或有多个就绪设备时报错。`adb` 发现顺序与桌面一致：PATH、`ANDROID_HOME`/`ANDROID_SDK_ROOT`、平台常见安装目录。
+
+`run --usb` 先校验设备、空代理和端口映射，再启动本机代理；取得实际绑定端口后创建 `adb reverse tcp:<devicePort> tcp:<boundPort>`，再把设备代理写为 `127.0.0.1:<devicePort>`。`--device-port` 必须非零，缺省等于实际绑定端口。设备已有非空全局代理，或目标设备端口已有反向映射时拒绝启动且不修改设备；`--serial`、`--device-port` 单独出现而没有 `--usb` 时由参数解析拒绝。两步均成功后才发布 ready 与 `capturing` 心跳，任一步失败都撤销本次已做的修改、关闭代理且不输出 ready。
+
+停止时先清除仍等于本次写入值的设备代理（停止产生新流量），排空已建立连接后再清理反向映射。删除前连续读取两次 `adb reverse --list`：只要任一次发现映射已不存在或指向其他 host 端口，就不执行删除并输出告警。但 `adb reverse --remove` 只按设备端口定位，不支持原子的比较并删除；若映射在第二次读取后到删除之间被其他进程替换为不同 host 端点，仍会被删除。因此每次实际删除都会在 stderr 输出这一限制告警；删除后若同一设备端口又出现映射，则保留新映射并告警。清理前已观察到的用户改动会被保留；该流程不提供并发替换下的原子所有权保证。两项清理独立尝试，任一项失败都使命令以非零状态退出并报告原因；强制结束进程、设备断开、断电或 adb server 重启可能遗留设备代理，需手工清除。该流程只改变 Android 到本机代理的 TCP 传输，不自动信任 CA、不 root 设备、不捕获绕过全局代理的应用或 UDP/QUIC，也不修改 Wi-Fi/局域网代理或暴露非回环监听。
 
 **headless 与 Protobuf**：`list_protobuf_descriptors`、`decode_session_protobuf` 不加入 headless 清单；`get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 在 headless 模式下带 `decode: "protobuf"` 时，在读取正文、申请临时授权、解析会话或检查权限之前直接返回 `FEATURE_NOT_AVAILABLE`。不带 `decode`（或 `decode` 不是 `"protobuf"`）时保持原行为。首版没有独立目录描述符供给方式，因此不开放 headless 字段解码。
 

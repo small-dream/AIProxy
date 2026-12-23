@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aiproxy_adb::{prepare_usb_capture, Adb, ReverseCleanupReport, UsbProxySession};
 use aiproxy_capture_store::{
     proxy_detail_to_row, proxy_summary_to_row, spill_session_bodies_to_disk, ws_message_to_row,
 };
@@ -20,7 +21,18 @@ use crate::{cert_storage, load_ca, print_json, Result};
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 
-pub async fn run(paths: AppPaths, port: u16, intercept_hosts: Vec<String>) -> Result<()> {
+#[derive(Debug, Clone)]
+pub struct UsbCaptureOptions {
+    pub serial: Option<String>,
+    pub device_port: Option<u16>,
+}
+
+pub async fn run(
+    paths: AppPaths,
+    port: u16,
+    intercept_hosts: Vec<String>,
+    usb: Option<UsbCaptureOptions>,
+) -> Result<()> {
     let db = Arc::new(Mutex::new(open_database_in(&paths.data_dir)?));
     let bodies = Arc::new(BodyStore::new(paths.body_dir));
     bodies.ensure_dir()?;
@@ -79,6 +91,18 @@ pub async fn run(paths: AppPaths, port: u16, intercept_hosts: Vec<String>) -> Re
         _ = std::future::ready(()) => {}
     }
     write_headless_status(&paths.data_dir, None)?;
+    let usb_plan = if let Some(options) = usb {
+        Some(
+            tokio::task::spawn_blocking(move || {
+                let adb = Adb::discover()?;
+                prepare_usb_capture(&adb, options.serial.as_deref(), options.device_port)
+            })
+            .await
+            .map_err(|error| format!("USB preflight task failed: {error}"))??,
+        )
+    } else {
+        None
+    };
     let StartedProxyServer {
         bound_port,
         server_handle,
@@ -87,6 +111,22 @@ pub async fn run(paths: AppPaths, port: u16, intercept_hosts: Vec<String>) -> Re
         mut encrypted_tunnel_receiver,
     } = start_loopback_proxy_server(config, managers).await?;
     let proxy_url = format!("http://127.0.0.1:{bound_port}");
+    let usb_start: std::result::Result<Option<UsbProxySession>, String> =
+        if let Some(plan) = usb_plan {
+            tokio::task::spawn_blocking(move || plan.start(bound_port).map(Some))
+                .await
+                .map_err(|error| format!("USB setup task failed: {error}"))
+                .and_then(|result| result.map_err(|error| error.to_string()))
+        } else {
+            Ok(None)
+        };
+    let usb_session = match usb_start {
+        Ok(session) => session,
+        Err(error) => {
+            server_handle.shutdown().await;
+            return Err(error.into());
+        }
+    };
     let (stop_writer, mut stop_requested) = oneshot::channel();
     let mut writer = tokio::spawn(async move {
         let mut stopping = false;
@@ -150,10 +190,25 @@ pub async fn run(paths: AppPaths, port: u16, intercept_hosts: Vec<String>) -> Re
     });
 
     let mut writer_finished = false;
+    let usb_ready = usb_session.as_ref().map(|session| {
+        json!({
+            "serial": session.serial(),
+            "devicePort": session.device_port(),
+            "proxyAddress": session.proxy_address(),
+        })
+    });
     let ready = write_headless_status(&paths.data_dir, Some(&proxy_url))
         .map_err(crate::Error::from)
         .and_then(|()| {
-            print_json(json!({"event": "ready", "proxyUrl": proxy_url, "dataDir": paths.data_dir}))
+            let mut event = json!({
+                "event": "ready",
+                "proxyUrl": proxy_url,
+                "dataDir": paths.data_dir,
+            });
+            if let Some(usb) = usb_ready {
+                event["usb"] = usb;
+            }
+            print_json(event)
         });
     let outcome = match ready {
         Err(error) => Err(error),
@@ -183,6 +238,16 @@ pub async fn run(paths: AppPaths, port: u16, intercept_hosts: Vec<String>) -> Re
         }
     };
 
+    let usb_session = usb_session.map(|session| Arc::new(Mutex::new(session)));
+    let proxy_cleanup_error = if let Some(session) = usb_session.as_ref() {
+        restore_usb_proxy(session)
+            .await
+            .err()
+            .map(|error| format!("restore Android proxy failed: {error}"))
+    } else {
+        None
+    };
+
     let drain = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
         server_handle.shutdown().await;
         let _ = stop_writer.send(());
@@ -195,11 +260,78 @@ pub async fn run(paths: AppPaths, port: u16, intercept_hosts: Vec<String>) -> Re
     if drain.is_err() {
         writer.abort();
     }
+    let (reverse_cleanup_error, reverse_cleanup_warnings) =
+        if let Some(session) = usb_session.as_ref() {
+            match remove_usb_reverse(session).await {
+                Ok(report) => (None, report.warnings),
+                Err(error) => (
+                    Some(format!("remove USB reverse mapping failed: {error}")),
+                    Vec::new(),
+                ),
+            }
+        } else {
+            (None, Vec::new())
+        };
+    for warning in &reverse_cleanup_warnings {
+        tracing::warn!(
+            component = "capture.usb",
+            event = "usb_cleanup_warning",
+            warning = %warning,
+            "USB cleanup warning"
+        );
+    }
     let stopped = write_headless_status(&paths.data_dir, None);
-    outcome?;
-    drain.map_err(|_| "timed out while draining captured traffic")??;
-    stopped?;
+
+    let mut failures = Vec::new();
+    if let Err(error) = outcome {
+        failures.push(error.to_string());
+    }
+    if let Some(error) = proxy_cleanup_error {
+        failures.push(error);
+    }
+    match drain {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => failures.push(error.to_string()),
+        Err(_) => failures.push("timed out while draining captured traffic".to_string()),
+    }
+    if let Some(error) = reverse_cleanup_error {
+        failures.push(error);
+    }
+    if let Err(error) = stopped {
+        failures.push(error.to_string());
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; ").into())
+    }
+}
+
+async fn restore_usb_proxy(session: &Arc<Mutex<UsbProxySession>>) -> Result<()> {
+    let session = Arc::clone(session);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut session = session
+            .lock()
+            .map_err(|_| "USB proxy state lock was poisoned")?;
+        session.restore_proxy()?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("USB proxy cleanup task failed: {error}"))??;
     Ok(())
+}
+
+async fn remove_usb_reverse(session: &Arc<Mutex<UsbProxySession>>) -> Result<ReverseCleanupReport> {
+    let session = Arc::clone(session);
+    let report = tokio::task::spawn_blocking(move || -> Result<ReverseCleanupReport> {
+        let mut session = session
+            .lock()
+            .map_err(|_| "USB reverse state lock was poisoned")?;
+        Ok(session.remove_reverse()?)
+    })
+    .await
+    .map_err(|error| format!("USB reverse cleanup task failed: {error}"))??;
+    Ok(report)
 }
 
 enum Captured {

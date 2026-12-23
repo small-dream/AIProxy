@@ -19,6 +19,23 @@ aiproxy-capture --data-dir DIR run --port 0
 3. HTTPS 默认透传。只对授权测试主机解密时，先停止抓包，运行 `aiproxy-capture --data-dir DIR ca init`，只让测试客户端信任 `certPath` 指向的公开证书。再用 `run --port 0 --intercept-host api.example.test` 启动，多个主机重复传参。不接受通配符，内置排除优先。上游证书必须有效；不自动安装证书，勿共享 CA 私钥。
 4. Ctrl+C 或 Unix SIGTERM 停止，等待写入结束。历史会话保留，重复 `init` 不清空。心跳超过 120 秒后为 `unknown`，不要将历史数据当作实时抓包。
 
+### <a id="android-usb-capture"></a>通过 USB 抓取 Android 流量（headless）
+
+`run --usb` 通过 `adb reverse` 把设备本地端口转发到本机回环代理，再把设备全局 HTTP 代理设为 `127.0.0.1:<devicePort>`，因此不要求手机与电脑在同一 Wi-Fi。它只操作通过 adb 连接、状态为 `device` 的 Android 设备，需要本机可用的 `adb`，不会 root 设备，也不会自动信任证书。
+
+1. 连接设备并确认已授权 USB 调试：`aiproxy-capture --data-dir DIR adb devices`。`unauthorized` 表示需要在手机上允许 USB 调试；多台就绪设备用 `--serial SERIAL` 指定目标。
+2. 准备并信任 CA。`run --usb` 只改变传输路径，不解密 HTTPS；需要解密时，先在 `DIR` 执行 `ca init`，再运行 `aiproxy-capture --data-dir DIR adb install-cert --serial SERIAL`，在手机上确认安装并信任根证书（通常还需在受信任凭据中确认）。`install-cert` 成功只表示证书已推送并打开设置界面，仍需手动确认。只信任自己的测试设备。
+3. 启动 USB 抓包：
+
+   ```text
+   aiproxy-capture --data-dir DIR run --port 8888 --intercept-host api.example.test --usb --serial SERIAL
+   ```
+
+   `--intercept-host` 按需重复传入；不传时 HTTPS 仍透传。`--device-port` 可省略，默认使用代理实际绑定的端口，因此 `--port 0` 也可用；多台设备必须指定 `--serial`。ready JSON 的 `usb` 字段包含 `serial`、`devicePort` 和 `proxyAddress`。
+4. 正常停止（Ctrl+C、Unix SIGTERM 或 Windows Ctrl+Break）时，会先清除仍为本次写入值的设备代理，排空本机代理后清理 `adb reverse` 映射。清理前如发现代理或映射已被改成其他值，会保留改动并输出告警；删除前还会再次核对映射是否仍指向本次 host 端口。adb 不能原子地比较并删除映射，若映射在最后一次核对与删除之间被其他进程替换，仍可能被删除；每次实际删除都会在 stderr 说明这一限制，删除后新出现的映射不会被删除并会告警。清理失败时命令非零退出并列出每项失败；强制结束进程、断电、拔出设备或 adb server 重启可能留下代理，重新连接后可运行 `aiproxy-capture --data-dir DIR adb clear-proxy --serial SERIAL`，并检查 `adb reverse --list`。
+
+设备已有非空全局 HTTP 代理，或目标设备端口已有反向映射时，`run --usb` 会拒绝启动，避免覆盖现有配置；请先清理，或用 `--device-port` 选择另一个未映射的端口。也可单独使用 `adb set-proxy --host HOST --port PORT` 和 `adb clear-proxy` 管理设备代理。只有遵循系统全局代理的 TCP 流量会被抓取，绕过代理的应用和 UDP/QUIC 不在范围内。
+
 **并行抓包与大响应**　桌面端与 CLI 可使用不同端口和数据目录同时抓包。超过 20 MiB 的缓冲响应会暂存到系统临时目录下的 `aiproxy-response-spool`。每个进程使用独立子目录，按写入量累计，活跃文件合计上限为 1 GiB。启动时只清理能确认所属进程已退出的实例，保留其他进程正在使用的文件和旧版无锁文件。超出配额或无法重新读取完整临时文件时，客户端收到 HTTP 502。可减少并发大文件下载后重试。
 
 Agent 接入默认关闭。启用后只读会话元数据、脱敏正文和 WebSocket 消息，不能读取原文、启停代理、重放或改规则。运行 `aiproxy-capture --data-dir DIR agent-access disable` 可在抓包期间撤销，下一次调用生效。**本地文件可能含原始凭据，模型服务商会收到所查询的内容。** 限制目录访问，测试结束后妥善清理，不要上传抓包目录或私钥。以下桌面入口、自动启动与审批说明不适用于此模式。

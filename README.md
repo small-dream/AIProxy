@@ -142,7 +142,7 @@ aiproxy-capture --data-dir DIR agent-access enable
 aiproxy-capture --data-dir DIR run --port 0
 ```
 
-读取 stdout 中的 `proxyUrl`，将测试客户端显式指向该代理；MCP 客户端配置 `aiproxy-mcp --data-dir DIR`。无需运行桌面应用，也不接管系统代理。HTTPS 默认透传，仅对显式指定的授权主机解密；MCP 提供只读子集，不开放 Protobuf / gRPC 字段解码。完整步骤、CA 配置与权限边界见[无界面抓包指南](./apps/desktop/user-guides/zh-CN/agent-access.md#终端与-ci无界面抓包)。
+读取 stdout 中的 `proxyUrl`，将测试客户端显式指向该代理；MCP 客户端配置 `aiproxy-mcp --data-dir DIR`。无需运行桌面应用，也不接管系统代理。HTTPS 默认透传，仅对显式指定的授权主机解密；MCP 提供只读子集，不开放 Protobuf / gRPC 字段解码。Android 还可以在终端用 `adb` 固定动作准备设备，并通过 `run --usb` 将设备流量经 USB 转发到本机代理，无需同一 Wi-Fi。完整步骤、CA 配置与权限边界见[无界面抓包指南](./apps/desktop/user-guides/zh-CN/agent-access.md#终端与-ci无界面抓包)。
 
 ## 下载安装
 
@@ -235,6 +235,7 @@ crates/            Rust 核心模块
   db/              SQLite 持久化层
   capture-store/   桌面与独立抓包共用的存储转换
   capture-cli/     独立抓包进程
+  adb/             桌面与 headless 共用的 Android ADB 动作与 USB 反向转发
   mcp-server/      面向 AI Agent 的本地 MCP Server
   agent-control/   Agent 控制共用的本地 IPC 协议
   sys-util/        跨平台子进程辅助

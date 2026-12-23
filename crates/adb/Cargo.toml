@@ -1,0 +1,15 @@
+[package]
+name = "aiproxy-adb"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aiproxy-sys-util = { path = "../sys-util" }
+dirs = "7"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"

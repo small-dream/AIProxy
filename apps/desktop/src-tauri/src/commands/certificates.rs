@@ -1,4 +1,5 @@
 use super::common::*;
+use aiproxy_adb::{validate_proxy_host, Adb, AdbError};
 use aiproxy_sys_util::CommandExt;
 
 #[derive(Debug, Deserialize)]
@@ -43,16 +44,7 @@ pub struct AndroidAdbProxyResult {
     pub proxy_address: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct AndroidAdbDevice {
-    pub serial: String,
-    pub state: String,
-    pub model: Option<String>,
-    pub product: Option<String>,
-    pub device: Option<String>,
-    pub transport_id: Option<String>,
-}
+pub use aiproxy_adb::AdbDevice as AndroidAdbDevice;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -435,7 +427,7 @@ fn diagnose_certificate_setup_impl() -> Result<SetupDiagnostic, String> {
     } else {
         (false, false, None)
     };
-    let adb_available = resolve_adb_path().is_ok();
+    let adb_available = Adb::discover().is_ok();
     let hdc_available = resolve_hdc_path().is_ok();
     let ios_simulator_tooling = ios_simctl_available();
 
@@ -923,7 +915,22 @@ pub(crate) fn launch_certificate_installer_impl(state: Arc<AppState>) -> Result<
 }
 
 fn list_android_adb_devices_impl() -> Result<Vec<AndroidAdbDevice>, String> {
-    read_adb_devices()
+    let adb = Adb::discover().map_err(map_adb_error)?;
+    adb.list_devices().map_err(map_adb_error)
+}
+
+fn map_adb_error(error: AdbError) -> String {
+    let message = error.to_string();
+    match error {
+        AdbError::ProxyPermissionDenied {
+            serial,
+            shell_command,
+            output,
+        } => adb_proxy_permission_denied_error(&serial, &shell_command, &output),
+        AdbError::Spawn(cause) => app_error(ERR_INTERNAL, format!("failed to run adb: {cause}")),
+        AdbError::InvalidInput(message) => app_error(ERR_INVALID_INPUT, message),
+        _ => app_error(ERR_INTERNAL, message),
+    }
 }
 
 fn install_android_certificate_via_adb_impl(
@@ -947,124 +954,29 @@ fn install_android_certificate_via_adb_impl(
         )
     })?;
 
-    let device_serial = resolve_adb_target_device(input.device_serial.as_deref())?;
-    // Push as `.crt` (not `.cer`) and nudge MediaStore afterward. Android's
-    // "Install from storage" file picker reads from MediaStore, which a raw
-    // `adb push` does NOT refresh, and OEM cert pickers recognize `.crt` far
-    // more reliably than `.cer`. Both come for free on the browser-download
-    // path (http://<ip>:<port>/aiproxy-ca.crt) via the download manager, which
-    // is why that route installs cleanly while a raw push ended up invisible
-    // or "unable to install". Match that route's filename exactly.
-    let remote_path = "/sdcard/Download/aiproxy-ca.crt";
-
-    let adb = resolve_adb_path()?;
-    let push_output = std::process::Command::new(&adb)
-        .args(["-s", &device_serial, "push"])
-        .arg(storage.root_cert_install_path())
-        .arg(remote_path)
-        .no_window()
-        .output()
-        .map_err(adb_spawn_error)?;
-
-    if !push_output.status.success() {
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Failed to push certificate to Android device: {}",
-                format_command_output(&push_output)
-            ),
-        ));
-    }
-
-    // Best-effort: ask MediaStore to index the freshly pushed file so the
-    // "Install from storage" picker lists it. The broadcast is honored on
-    // Android <= 10 and silently ignored on some 11+ builds, so failure here
-    // is non-fatal — the file is still on disk and reachable manually. Never
-    // block the install flow on this.
-    let scan_uri = format!("file://{remote_path}");
-    match std::process::Command::new(&adb)
-        .args([
-            "-s",
-            &device_serial,
-            "shell",
-            "am",
-            "broadcast",
-            "-a",
-            "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-            "-d",
-            &scan_uri,
-        ])
-        .no_window()
-        .output()
-    {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => {
-            tracing::warn!(
-                component = "desktop.commands",
-                event = "android_media_scan_non_success",
-                device_serial = %device_serial,
-                output = %format_command_output(&output),
-                "media scan broadcast reported non-success; the pushed file may not appear in the Install-from-storage picker"
-            );
-        }
-        Err(error) => {
-            tracing::warn!(
-                component = "desktop.commands",
-                event = "android_media_scan_spawn_failed",
-                device_serial = %device_serial,
-                error = %error,
-                "media scan broadcast failed to spawn; the pushed file may not appear in the Install-from-storage picker"
-            );
-        }
-    }
-
-    let launch_output = std::process::Command::new(&adb)
-        .args([
-            "-s",
-            &device_serial,
-            "shell",
-            "am",
-            "start",
-            "-a",
-            "android.settings.SECURITY_SETTINGS",
-        ])
-        .no_window()
-        .output()
-        .map_err(adb_spawn_error)?;
-
-    if !launch_output.status.success() {
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Failed to open Android Security settings: {}",
-                format_command_output(&launch_output)
-            ),
-        ));
-    }
-
-    let launch_text = format_command_output(&launch_output);
-    if launch_text.contains("Error:") {
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Android reported an error while opening Security settings: {}",
-                launch_text
-            ),
-        ));
-    }
+    let adb = Adb::discover().map_err(map_adb_error)?;
+    let device_serial = adb
+        .resolve_device(input.device_serial.as_deref())
+        .map_err(map_adb_error)?;
+    // The shared action pushes the installable copy as `.crt`, nudges
+    // MediaStore, then opens Android's Security settings for confirmation.
+    let local_cert = storage.root_cert_install_path();
+    let report = adb
+        .install_certificate(&device_serial, local_cert)
+        .map_err(map_adb_error)?;
 
     tracing::info!(
         component = "desktop.commands",
         event = "install_android_certificate_via_adb_succeeded",
         device_serial = %device_serial,
-        remote_path = %remote_path,
+        remote_path = %report.remote_path,
         "install_android_certificate_via_adb_succeeded"
     );
 
     Ok(AndroidAdbInstallResult {
         success: true,
         device_serial,
-        remote_path: remote_path.to_string(),
+        remote_path: report.remote_path,
     })
 }
 
@@ -1121,58 +1033,17 @@ fn install_ios_certificate_via_simulator_impl(
     })
 }
 
-/// Validates a proxy host before it is spliced into an `adb shell` command.
-///
-/// `adb -s <serial> shell <args...>` joins its arguments into one shell string
-/// on the device side, so shell metacharacters inside the host would run as
-/// device-side commands. Only hostname / IPv4 / IPv6 characters are accepted
-/// as defense-in-depth; the frontend input is already restricted.
-fn is_safe_proxy_host(host: &str) -> bool {
-    // Accept bracketed IPv6 literals (`[::1]`) by validating the inner text;
-    // an unbalanced bracket fails the whitelist below because `[` / `]` are
-    // not in the allowed set for the unstripped form.
-    let inner = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host);
-
-    let mut bytes = inner.bytes();
-    match bytes.next() {
-        // Hostnames / IPv4 start with an alphanumeric, IPv6 literals with a
-        // hex digit or `:` (bracketed `[::1]` strips to `::1`). A leading `-`
-        // or `.` stays rejected so the value can never look like a flag.
-        Some(first) if first.is_ascii_alphanumeric() || first == b':' => {}
-        _ => return false,
-    }
-
-    !inner.is_empty()
-        && inner.len() <= 253
-        && inner.bytes().all(|byte| {
-            matches!(
-                byte,
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b':'
-            )
-        })
-}
-
 fn set_android_proxy_via_adb_impl(
     input: SetAndroidProxyViaAdbInput,
 ) -> Result<AndroidAdbProxyResult, String> {
-    let host = input.host.trim();
-    if !is_safe_proxy_host(host) {
-        return Err(app_error(
-            ERR_INVALID_INPUT,
-            format!("Invalid Android proxy host `{host}`: expected a hostname or IP address."),
-        ));
-    }
-
-    let device_serial = resolve_adb_target_device(input.device_serial.as_deref())?;
-    let proxy_address = format!("{host}:{}", input.port);
-
-    run_adb_shell_command(
-        &device_serial,
-        &["settings", "put", "global", "http_proxy", &proxy_address],
-    )?;
+    let host = validate_proxy_host(&input.host).map_err(map_adb_error)?;
+    let adb = Adb::discover().map_err(map_adb_error)?;
+    let device_serial = adb
+        .resolve_device(input.device_serial.as_deref())
+        .map_err(map_adb_error)?;
+    let proxy_address = adb
+        .set_proxy(&device_serial, host, input.port)
+        .map_err(map_adb_error)?;
 
     tracing::info!(
         component = "desktop.commands",
@@ -1192,12 +1063,11 @@ fn set_android_proxy_via_adb_impl(
 fn clear_android_proxy_via_adb_impl(
     input: ClearAndroidProxyViaAdbInput,
 ) -> Result<AndroidAdbProxyResult, String> {
-    let device_serial = resolve_adb_target_device(input.device_serial.as_deref())?;
-
-    run_adb_shell_command(
-        &device_serial,
-        &["settings", "put", "global", "http_proxy", ":0"],
-    )?;
+    let adb = Adb::discover().map_err(map_adb_error)?;
+    let device_serial = adb
+        .resolve_device(input.device_serial.as_deref())
+        .map_err(map_adb_error)?;
+    adb.clear_proxy(&device_serial).map_err(map_adb_error)?;
 
     tracing::info!(
         component = "desktop.commands",
@@ -1375,80 +1245,6 @@ fn open_certificate_file(cert_path: &str) -> Result<(), String> {
             "Certificate launcher is not supported on this platform.",
         ))
     }
-}
-
-fn read_adb_devices() -> Result<Vec<AndroidAdbDevice>, String> {
-    let adb = resolve_adb_path()?;
-    let output = std::process::Command::new(&adb)
-        .args(["devices", "-l"])
-        .no_window()
-        .output()
-        .map_err(adb_spawn_error)?;
-
-    if !output.status.success() {
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Failed to query adb devices: {}",
-                format_command_output(&output)
-            ),
-        ));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut devices = Vec::new();
-
-    for line in stdout.lines().skip(1) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let mut parts = trimmed.split_whitespace();
-        let serial = parts.next().unwrap_or_default();
-        let state = parts.next().unwrap_or_default();
-
-        if serial.is_empty() || state.is_empty() {
-            continue;
-        }
-
-        let mut model = None;
-        let mut product = None;
-        let mut device = None;
-        let mut transport_id = None;
-
-        for segment in parts {
-            if let Some(value) = segment.strip_prefix("model:") {
-                model = Some(value.replace('_', " "));
-                continue;
-            }
-
-            if let Some(value) = segment.strip_prefix("product:") {
-                product = Some(value.to_string());
-                continue;
-            }
-
-            if let Some(value) = segment.strip_prefix("device:") {
-                device = Some(value.to_string());
-                continue;
-            }
-
-            if let Some(value) = segment.strip_prefix("transport_id:") {
-                transport_id = Some(value.to_string());
-            }
-        }
-
-        devices.push(AndroidAdbDevice {
-            serial: serial.to_string(),
-            state: state.to_string(),
-            model,
-            product,
-            device,
-            transport_id,
-        });
-    }
-
-    Ok(devices)
 }
 
 /// Parse `hdc list targets -v` output into HarmonyOS devices.
@@ -1686,78 +1482,6 @@ fn read_ios_simulators() -> Result<Vec<IosSimulatorDevice>, String> {
     }
 }
 
-fn resolve_adb_target_device(requested_serial: Option<&str>) -> Result<String, String> {
-    let devices = read_adb_devices()?;
-    let ready_devices = devices
-        .iter()
-        .filter(|device| device.state == "device")
-        .collect::<Vec<_>>();
-
-    if let Some(requested_serial) = requested_serial {
-        let Some(device) = devices
-            .iter()
-            .find(|device| device.serial == requested_serial)
-        else {
-            return Err(app_error(
-                ERR_INVALID_INPUT,
-                format!(
-                    "Android device `{requested_serial}` was not found in adb devices. Refresh the device list and try again."
-                ),
-            ));
-        };
-
-        if device.state != "device" {
-            return Err(app_error(
-                ERR_INVALID_INPUT,
-                format!(
-                    "Android device `{requested_serial}` is in `{}` state. Unlock the phone, accept the USB debugging prompt if shown, then try again.",
-                    device.state
-                ),
-            ));
-        }
-
-        return Ok(device.serial.clone());
-    }
-
-    if ready_devices.is_empty() {
-        let unavailable_devices = devices
-            .iter()
-            .map(|device| format!("{} ({})", device.serial, device.state))
-            .collect::<Vec<_>>();
-
-        if unavailable_devices.is_empty() {
-            return Err(app_error(
-                ERR_INVALID_INPUT,
-                "No Android device found via adb. Connect one device and enable USB debugging, then try again.",
-            ));
-        }
-
-        return Err(app_error(
-            ERR_INVALID_INPUT,
-            format!(
-                "No ready Android device found via adb. Current device states: {}. Unlock the phone, accept the USB debugging prompt if shown, then try again.",
-                unavailable_devices.join(", ")
-            ),
-        ));
-    }
-
-    if ready_devices.len() > 1 {
-        return Err(app_error(
-            ERR_INVALID_INPUT,
-            format!(
-                "Multiple ready Android devices are connected via adb ({}). Choose one device in the Certificates page, then try again.",
-                ready_devices
-                    .iter()
-                    .map(|device| device.serial.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ));
-    }
-
-    Ok(ready_devices[0].serial.clone())
-}
-
 fn resolve_ios_simulator(requested_udid: Option<&str>) -> Result<IosSimulatorDevice, String> {
     let simulators = read_ios_simulators()?;
 
@@ -1874,60 +1598,6 @@ fn resolve_harmony_target_device(requested_serial: Option<&str>) -> Result<Strin
     }
 
     Ok(ready_devices[0].serial.clone())
-}
-
-fn resolve_adb_path() -> Result<std::path::PathBuf, String> {
-    // 1. Try bare "adb" from PATH
-    if let Ok(output) = std::process::Command::new("adb")
-        .arg("--version")
-        .no_window()
-        .output()
-        && output.status.success()
-    {
-        return Ok(std::path::PathBuf::from("adb"));
-    }
-
-    // 2. Check ANDROID_HOME / ANDROID_SDK_ROOT
-    for env_var in &["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Ok(sdk_dir) = std::env::var(env_var) {
-            let adb = std::path::Path::new(&sdk_dir)
-                .join("platform-tools")
-                .join("adb");
-            if adb.exists() {
-                return Ok(adb);
-            }
-        }
-    }
-
-    // 3. Check common install locations per platform
-    if let Some(home) = dirs::home_dir() {
-        let candidates: Vec<std::path::PathBuf> = if cfg!(target_os = "macos") {
-            vec![home.join("Library/Android/sdk/platform-tools/adb")]
-        } else if cfg!(target_os = "linux") {
-            vec![
-                home.join("Android/Sdk/platform-tools/adb"),
-                home.join(".android/sdk/platform-tools/adb"),
-            ]
-        } else {
-            vec![]
-        };
-
-        for adb in candidates {
-            if adb.exists() {
-                return Ok(adb);
-            }
-        }
-    }
-
-    Err(app_error(ERR_INTERNAL, "adb was not found. Install Android Platform Tools (https://developer.android.com/tools/releases/platform-tools) and ensure `adb` is on PATH or ANDROID_HOME is set."))
-}
-
-fn adb_spawn_error(error: std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        return app_error(ERR_INTERNAL, "adb was not found in PATH. Install Android Platform Tools and make sure the `adb` command is available.");
-    }
-
-    app_error(ERR_INTERNAL, format!("failed to run adb: {error}"))
 }
 
 fn xcrun_spawn_error(error: std::io::Error) -> String {
@@ -2182,20 +1852,11 @@ fn hdc_spawn_error(error: std::io::Error) -> String {
     app_error(ERR_INTERNAL, format!("failed to run hdc: {error}"))
 }
 
-/// Some vendor ROMs withhold `WRITE_SECURE_SETTINGS` from the adb shell. The
-/// exact wording varies across Android versions/OEMs, but `settings put` then
-/// exits with a Java `SecurityException` that names the missing permission.
-fn is_adb_settings_permission_denied(output_text: &str) -> bool {
-    output_text.contains("WRITE_SECURE_SETTINGS")
-        || (output_text.contains("SecurityException") && output_text.contains("Permission denial"))
-}
-
 fn adb_proxy_permission_denied_error(
     device_serial: &str,
-    shell_args: &[&str],
+    shell_command: &str,
     output_text: &str,
 ) -> String {
-    let shell_command = shell_args.join(" ");
     tracing::warn!(
         component = "desktop.commands",
         event = "adb_proxy_permission_denied",
@@ -2211,62 +1872,6 @@ fn adb_proxy_permission_denied_error(
             "Android device `{device_serial}` denied `adb shell {shell_command}`: the adb shell lacks android.permission.WRITE_SECURE_SETTINGS. Enable the device's USB-debugging security option that allows modifying system settings, or configure the HTTP proxy manually in the phone's Wi-Fi settings."
         ),
     )
-}
-
-fn run_adb_shell_command(device_serial: &str, shell_args: &[&str]) -> Result<(), String> {
-    let adb = resolve_adb_path()?;
-    let output = std::process::Command::new(&adb)
-        .args(["-s", device_serial, "shell"])
-        .args(shell_args)
-        .no_window()
-        .output()
-        .map_err(adb_spawn_error)?;
-
-    let output_text = format_command_output(&output);
-
-    if !output.status.success() {
-        if is_adb_settings_permission_denied(&output_text) {
-            return Err(adb_proxy_permission_denied_error(
-                device_serial,
-                shell_args,
-                &output_text,
-            ));
-        }
-
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Failed to run `adb shell {}` on Android device `{}`: {}",
-                shell_args.join(" "),
-                device_serial,
-                output_text
-            ),
-        ));
-    }
-
-    if output_text.contains("Exception occurred while executing")
-        || output_text.starts_with("Error:")
-    {
-        if is_adb_settings_permission_denied(&output_text) {
-            return Err(adb_proxy_permission_denied_error(
-                device_serial,
-                shell_args,
-                &output_text,
-            ));
-        }
-
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Android rejected `adb shell {}` on `{}`: {}",
-                shell_args.join(" "),
-                device_serial,
-                output_text
-            ),
-        ));
-    }
-
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2424,65 +2029,10 @@ mod tests {
     }
 
     #[test]
-    fn is_safe_proxy_host_accepts_hostnames_and_ips() {
-        assert!(is_safe_proxy_host("192.168.1.10"));
-        assert!(is_safe_proxy_host("desktop.lan"));
-        assert!(is_safe_proxy_host("My-PC"));
-        assert!(is_safe_proxy_host("[::1]"));
-        assert!(is_safe_proxy_host("fe80::1"));
-    }
-
-    #[test]
-    fn is_safe_proxy_host_rejects_shell_metacharacters_and_garbage() {
-        // adb joins shell args on the device side, so each of these could
-        // otherwise smuggle device-side shell syntax.
-        assert!(!is_safe_proxy_host(""));
-        assert!(!is_safe_proxy_host("127.0.0.1; reboot"));
-        assert!(!is_safe_proxy_host("$(reboot)"));
-        assert!(!is_safe_proxy_host("`id`"));
-        assert!(!is_safe_proxy_host("host name"));
-        assert!(!is_safe_proxy_host("a\tb"));
-        assert!(!is_safe_proxy_host("[::1"));
-        assert!(!is_safe_proxy_host("-x"));
-        assert!(!is_safe_proxy_host(&"a".repeat(254)));
-    }
-
-    #[test]
-    fn adb_settings_permission_denial_is_recognized() {
-        // Modern settings provider wording (the reported failure).
-        assert!(is_adb_settings_permission_denied(
-            "Exception occurred while executing 'put': java.lang.SecurityException: Permission denial, must have one of: [android.permission.WRITE_SECURE_SETTINGS]"
-        ));
-        // Older wording that only carries the permission constant.
-        assert!(is_adb_settings_permission_denied(
-            "Security exception: Permission denial: writing to settings requires:android.permission.WRITE_SECURE_SETTINGS"
-        ));
-        // A generic SecurityException without the settings permission wording.
-        assert!(is_adb_settings_permission_denied(
-            "java.lang.SecurityException: Permission denial"
-        ));
-    }
-
-    #[test]
-    fn adb_settings_permission_denial_ignores_unrelated_failures() {
-        assert!(!is_adb_settings_permission_denied("error: device offline"));
-        assert!(!is_adb_settings_permission_denied(
-            "Exception occurred while executing 'put': java.lang.IllegalArgumentException: bad value"
-        ));
-        assert!(!is_adb_settings_permission_denied("no output"));
-    }
-
-    #[test]
     fn adb_proxy_permission_denied_error_uses_dedicated_code() {
         let error = adb_proxy_permission_denied_error(
             "BASG7HHM5XAY7HXG",
-            &[
-                "settings",
-                "put",
-                "global",
-                "http_proxy",
-                "192.168.0.107:8888",
-            ],
+            "settings put global http_proxy 192.168.0.107:8888",
             "java.lang.SecurityException: Permission denial ... WRITE_SECURE_SETTINGS",
         );
         let parsed: serde_json::Value = serde_json::from_str(&error).expect("valid JSON error");

@@ -1,6 +1,6 @@
 {
   "name": "aiproxy",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "private": true,
   "description": "A modern, cross-platform proxy debugging tool for developers",
   "license": "Apache-2.0",
@@ -41,5 +41,10 @@
   "devDependencies": {
     "husky": "^9.1.7",
     "lint-staged": "^17.7.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "hast-util-raw": "9.2.2"
+    }
   }
 }
