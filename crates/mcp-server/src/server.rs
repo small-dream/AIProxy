@@ -2331,6 +2331,8 @@ impl ServerHandler for AiProxyMcpServer {
                     || (HEADLESS_CONTROL_TOOLS.contains(&tool.name.as_ref())
                         && crate::tools::headless::tool_allowed(&self.state, &tool.name))
             });
+        } else {
+            tools.retain(|tool| !HEADLESS_CONTROL_TOOLS.contains(&tool.name.as_ref()));
         }
         Ok(ListToolsResult::with_all_items(tools))
     }
