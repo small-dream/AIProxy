@@ -1,6 +1,7 @@
 pub mod ai;
 pub mod automation;
 pub mod body_store;
+pub mod capture_runs;
 pub mod collections;
 pub mod connection;
 pub mod environments;

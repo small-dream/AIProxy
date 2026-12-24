@@ -7,6 +7,7 @@ pub mod control;
 pub mod curl;
 pub mod diagnostics;
 mod field_search_stream;
+pub mod headless;
 pub mod insights;
 pub mod protobuf;
 pub mod session_field_search;

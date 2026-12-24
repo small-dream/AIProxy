@@ -9,7 +9,7 @@ name = "aiproxy-mcp"
 path = "src/bin/aiproxy-mcp.rs"
 
 [dependencies]
-aiproxy-agent-control = { version = "0.20.0", path = "../agent-control" }
+aiproxy-agent-control = { version = "0.21.0", path = "../agent-control" }
 aiproxy-db = { path = "../db" }
 aiproxy-protobuf = { path = "../protobuf" }
 base64 = "0.23"
@@ -23,7 +23,7 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "process", "sync", "time", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"

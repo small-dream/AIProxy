@@ -506,6 +506,27 @@ CREATE TABLE IF NOT EXISTS automation_verifications (
 );
 CREATE INDEX IF NOT EXISTS idx_automation_verifications_experiment
     ON automation_verifications(experiment_id, created_at);
+
+CREATE TABLE IF NOT EXISTS capture_runs (
+    id          TEXT NOT NULL PRIMARY KEY,
+    status      TEXT NOT NULL,
+    started_at  TEXT NOT NULL,
+    ready_at    TEXT,
+    ended_at    TEXT,
+    proxy_url   TEXT,
+    stop_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_capture_runs_status
+    ON capture_runs(status, started_at);
+
+CREATE TABLE IF NOT EXISTS capture_run_sessions (
+    session_id TEXT NOT NULL PRIMARY KEY,
+    run_id     TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES session_summaries(id) ON DELETE CASCADE,
+    FOREIGN KEY (run_id) REFERENCES capture_runs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_capture_run_sessions_run
+    ON capture_run_sessions(run_id);
 ";
 
 pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {

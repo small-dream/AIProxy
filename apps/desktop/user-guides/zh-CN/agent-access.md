@@ -15,9 +15,38 @@ aiproxy-capture --data-dir DIR run --port 0
 ```
 
 1. 读取 stdout 的 `ready` JSON，把 `proxyUrl` 设为测试客户端的 HTTP 和 HTTPS 代理。代理仅监听本机，不改系统代理。端口 `0` 自动分配，省略时使用 `8888`。同一目录只能运行一个抓包进程。
-2. 在 MCP 客户端新建本地 stdio 服务，命令为 `aiproxy-mcp` 的绝对路径，参数为 `["--data-dir", "DIR"]`。重载后可以问：“等待下一条失败请求，引用 sessionId 说明原因。”`runtimeKind=headless` 时桌面和控制通道均为关闭状态，这是正常的。
+2. 在 MCP 客户端新建本地 stdio 服务，命令为 `aiproxy-mcp` 的绝对路径，参数为 `["--data-dir", "DIR"]`。重载后可以问：“等待下一条失败请求，引用 sessionId 说明原因。”`runtimeKind=headless` 时桌面不可用是正常的；`controlAvailable` 只会在此目录明确允许控制抓包后为 true。
 3. HTTPS 默认透传。只对授权测试主机解密时，先停止抓包，运行 `aiproxy-capture --data-dir DIR ca init`，只让测试客户端信任 `certPath` 指向的公开证书。再用 `run --port 0 --intercept-host api.example.test` 启动，多个主机重复传参。不接受通配符，内置排除优先。上游证书必须有效；不自动安装证书，勿共享 CA 私钥。
 4. Ctrl+C 或 Unix SIGTERM 停止，等待写入结束。历史会话保留，重复 `init` 不清空。心跳超过 120 秒后为 `unknown`，不要将历史数据当作实时抓包。
+
+如果希望 Agent 自己启动和停止隔离抓包，先执行 `aiproxy-capture --data-dir DIR agent-access enable --control`；不带 `--control` 的 enable 仍只读。重新加载 MCP 后，`get_app_status` 会显示 `controlAvailable=true`，工具清单增加 `headless_start` 和 `headless_stop`。前者只绑定回环地址，可传精确的 `interceptHosts`；缺少 CA 时只为该目录生成证书并返回 `certPath`，不会安装或信任。后者只停止本 MCP 进程拥有的运行并等待写入结束；终端已启动的运行不会被接管。MCP 退出时子进程收到管道关闭并正常排空。该授权不允许重发、系统代理或系统证书操作，也不会绕过终端启动的 `run`。要创建随本次运行消失的改写，再用 `--rules` 开放 `manageRules`；可用工具为 `headless_create_rule`、`headless_list_rules`、`headless_remove_rule`，仅支持设置/移除响应头、替换响应正文和映射到现有本地文件，TTL 为 1–3600 秒。期限由抓包子进程执行，规则不写桌面数据库；停止后不再保留。`verify` 遇到带有改写或映射痕迹的会话会以 `RULE_INTERVENTION` 判为证据不足，不能作为干净基线。
+
+### <a id="headless-verify"></a>按运行检查 CI 证据（headless）
+
+每次 `run` 创建独立运行。就绪 JSON、心跳和状态工具会返回 `runId`；也可传 `--run-id` 指定 1–128 位字母、数字、`-` 或 `_` 组成的 ID，同一目录不能复用已有 ID。强制结束、崩溃或仍在运行的运行不是正常结束的运行。正常停止后，`verify` 只读检查该运行，不启动代理、不发请求，也不接受未被本次运行写入、或仅有草稿的断言作为成功。
+
+检查文件必须是 `confirmed` 案例；`draft` 不算已确认断言。`request` 按精确方法、主机和路径选已完成的会话；没有 `occurrence` 时命中多条不能自动选一条，需填从 1 开始的序号。`jsonPath` 只检查完整、可解析且不超过 20 MiB 的已解码响应正文；捕获截断、正文未解码、损坏或没有正文都不能通过。
+
+```json
+{
+  "schemaVersion": 1,
+  "cases": [{
+    "id": "orders",
+    "status": "confirmed",
+    "steps": [{
+      "id": "fetch",
+      "request": {"method": "GET", "host": "api.example.test", "path": "/orders"},
+      "assertions": [
+        {"id": "status", "type": "status", "equals": 200},
+        {"id": "offer", "type": "jsonPath", "path": "$.offer", "equals": true},
+        {"id": "fast", "type": "durationMs", "atMost": 800}
+      ]
+    }]
+  }]
+}
+```
+
+在测试命令结束后执行 `aiproxy-capture --data-dir DIR verify --run-id RUN --check check.json --report-dir reports`。JSONPath 可用 `equals`（包括 `null`）或 `exists` 二选一；耗时断言用 `atLeast` / `atMost`。退出码 `0` 只表示至少一项已确认断言且全部必需断言通过；`1` 为断言失败或证据不足；`2` 为检查文件错误；`3` 为运行未找到、未正常结束、数据库不可用或报告写入失败。`reports/report.json` 和 `report.junit.xml` 按案例、步骤、断言与会话 ID 定位；默认不写响应中的任意字符串或对象值，JUnit 将无法判定写成 error。不要把未脱敏的响应值写进检查文件；本版检查不执行规则、不重放请求，也不代替 MCP 的脱敏读取。
 
 ### <a id="android-usb-capture"></a>通过 USB 抓取 Android 流量（headless）
 

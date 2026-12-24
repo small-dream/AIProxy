@@ -14,6 +14,8 @@ pub struct CaptureStatus {
     /// Desktop process only, independent of standalone capture.
     pub app_running: bool,
     pub proxy_url: Option<String>,
+    /// Present only for a run started by the standalone capture process.
+    pub run_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +28,7 @@ struct StatusFile {
     capturing: bool,
     updated_at: Option<String>,
     proxy_url: Option<String>,
+    run_id: Option<String>,
 }
 
 /// Read the capture heartbeat. A missing, unreadable or stale file is `unknown`.
@@ -38,6 +41,7 @@ pub fn read_capture_status(data_dir: &Path) -> CaptureStatus {
             updated_at: None,
             app_running: false,
             proxy_url: None,
+            run_id: None,
         };
     };
     let Ok(file) = serde_json::from_str::<StatusFile>(&contents) else {
@@ -46,6 +50,7 @@ pub fn read_capture_status(data_dir: &Path) -> CaptureStatus {
             updated_at: None,
             app_running: false,
             proxy_url: None,
+            run_id: None,
         };
     };
     let updated_at = file.updated_at.clone();
@@ -55,6 +60,7 @@ pub fn read_capture_status(data_dir: &Path) -> CaptureStatus {
             updated_at,
             app_running: false,
             proxy_url: None,
+            run_id: file.run_id,
         };
     }
     // Older standalone writers set appRunning=true and omitted runtimeKind.
@@ -70,11 +76,21 @@ pub fn read_capture_status(data_dir: &Path) -> CaptureStatus {
         updated_at,
         app_running: !headless && file.app_running,
         proxy_url: file.proxy_url,
+        run_id: file.run_id,
     }
 }
 
 /// Publish an atomic heartbeat for the dedicated capture process.
 pub fn write_headless_status(data_dir: &Path, proxy_url: Option<&str>) -> io::Result<()> {
+    write_headless_status_for_run(data_dir, proxy_url, None)
+}
+
+/// Publish a heartbeat that remains associated with one capture run.
+pub fn write_headless_status_for_run(
+    data_dir: &Path,
+    proxy_url: Option<&str>,
+    run_id: Option<&str>,
+) -> io::Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(data_dir)?;
     serde_json::to_writer(
         &mut temporary,
@@ -83,6 +99,7 @@ pub fn write_headless_status(data_dir: &Path, proxy_url: Option<&str>) -> io::Re
             "appRunning": false,
             "capturing": proxy_url.is_some(),
             "proxyUrl": proxy_url,
+            "runId": run_id,
             "updatedAt": Utc::now().to_rfc3339(),
         }),
     )?;

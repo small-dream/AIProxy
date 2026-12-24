@@ -2464,6 +2464,14 @@ fn parse_json_path(path: &str) -> Result<Vec<JsonPathSegment>, String> {
     Ok(segments)
 }
 
+/// Evaluate the same JSONPath syntax used by session field extraction without
+/// the response-size projection. Callers that need a size-bounded tool result
+/// must still use the normal extraction path.
+pub fn json_path_matches<'a>(value: &'a Value, path: &str) -> Result<Vec<&'a Value>, String> {
+    let segments = parse_json_path(path)?;
+    Ok(extract_matches(value, &segments))
+}
+
 fn parse_bracket_segment(path: &str, open: usize) -> Result<(JsonPathSegment, usize), String> {
     let inner_start = open + 1;
     if inner_start >= path.len() {

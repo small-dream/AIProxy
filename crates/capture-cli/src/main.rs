@@ -1,4 +1,5 @@
 mod capture;
+mod verify;
 
 use std::fs;
 use std::io::{self, Write};
@@ -46,6 +47,12 @@ enum Command {
     Run {
         #[arg(long, default_value_t = 8888)]
         port: u16,
+        /// Caller-chosen run identifier. Defaults to a new UUID for every start.
+        #[arg(long, value_name = "RUN_ID", value_parser = parse_run_id)]
+        run_id: Option<String>,
+        /// Stop when the owning process closes stdin. Used by the local MCP controller.
+        #[arg(long, hide = true)]
+        agent_controlled: bool,
         /// An exact DNS hostname or IP address to decrypt. Repeat for multiple hosts.
         #[arg(long, value_name = "HOST", value_parser = parse_host)]
         intercept_host: Vec<String>,
@@ -58,6 +65,15 @@ enum Command {
         /// Device-side loopback port for USB capture. Defaults to the proxy's bound port.
         #[arg(long, value_name = "PORT", value_parser = parse_nonzero_port, requires = "usb")]
         device_port: Option<u16>,
+    },
+    /// Check completed evidence from one run without sending requests.
+    Verify {
+        #[arg(long, value_name = "RUN_ID")]
+        run_id: String,
+        #[arg(long, value_name = "FILE")]
+        check: PathBuf,
+        #[arg(long, value_name = "DIRECTORY")]
+        report_dir: PathBuf,
     },
     /// Prepare an Android device for capture through adb.
     Adb {
@@ -98,7 +114,14 @@ enum AdbAction {
 
 #[derive(Subcommand)]
 enum AgentAccess {
-    Enable,
+    Enable {
+        /// Allow this directory's MCP service to own a loopback capture run.
+        #[arg(long)]
+        control: bool,
+        /// Allow temporary in-memory rules in an MCP-owned headless run.
+        #[arg(long)]
+        rules: bool,
+    },
     Disable,
 }
 
@@ -147,19 +170,24 @@ fn execute(cli: Cli) -> Result<()> {
             print_json(json!({"dataDir": paths.data_dir}))
         }
         Command::AgentAccess { action } => {
-            let enabled = matches!(action, AgentAccess::Enable);
+            let (enabled, control, rules) = match action {
+                AgentAccess::Enable { control, rules } => (true, control, rules),
+                AgentAccess::Disable => (false, false, false),
+            };
             write_config(
                 &paths.config_path,
                 &AgentAccessConfig {
                     enabled,
                     permissions: AgentAccessPermissions {
                         read_web_socket: enabled,
+                        control_capture: control,
+                        manage_rules: rules,
                         ..Default::default()
                     },
                     ..Default::default()
                 },
             )?;
-            print_json(json!({"enabled": enabled}))
+            print_json(json!({"enabled": enabled, "controlCapture": control, "manageRules": rules}))
         }
         Command::Ca { action: Ca::Init } => {
             let _owner = claim(&paths.data_dir)?;
@@ -176,6 +204,8 @@ fn execute(cli: Cli) -> Result<()> {
         }
         Command::Run {
             port,
+            run_id,
+            agent_controlled,
             intercept_host,
             usb,
             serial,
@@ -187,9 +217,28 @@ fn execute(cli: Cli) -> Result<()> {
                 serial,
                 device_port,
             });
-            let result = runtime.block_on(capture::run(paths, port, intercept_host, usb));
+            let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let result = runtime.block_on(capture::run(
+                paths,
+                port,
+                intercept_host,
+                usb,
+                &run_id,
+                agent_controlled,
+            ));
             runtime.shutdown_timeout(std::time::Duration::from_secs(1));
             result
+        }
+        Command::Verify {
+            run_id,
+            check,
+            report_dir,
+        } => {
+            let code = verify::run(&paths, &run_id, &check, &report_dir);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         Command::Adb { action } => run_adb_command(&paths, action),
     }
@@ -333,6 +382,17 @@ fn parse_nonzero_port(value: &str) -> std::result::Result<u16, String> {
     }
 }
 
+fn parse_run_id(value: &str) -> std::result::Result<String, String> {
+    let valid = !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    valid
+        .then(|| value.to_owned())
+        .ok_or_else(|| "run id must use 1-128 ASCII letters, digits, '-' or '_'".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,19 +416,73 @@ mod tests {
         .unwrap();
         let Command::Run {
             port,
+            run_id,
             intercept_host,
             usb,
             serial,
             device_port,
+            agent_controlled: _,
         } = cli.command
         else {
             panic!("expected run")
         };
         assert_eq!(port, 0);
+        assert!(run_id.is_none());
         assert_eq!(intercept_host, ["first.test", "second.test"]);
         assert!(!usb);
         assert!(serial.is_none());
         assert!(device_port.is_none());
+    }
+
+    #[test]
+    fn cli_accepts_a_bounded_run_id_and_read_only_verify() {
+        let cli = Cli::try_parse_from([
+            "aiproxy-capture",
+            "--data-dir",
+            "dir",
+            "run",
+            "--run-id",
+            "ci-2026_12",
+        ])
+        .unwrap();
+        let Command::Run { run_id, .. } = cli.command else {
+            panic!("expected run")
+        };
+        assert_eq!(run_id.as_deref(), Some("ci-2026_12"));
+        assert!(Cli::try_parse_from([
+            "aiproxy-capture",
+            "--data-dir",
+            "dir",
+            "run",
+            "--run-id",
+            "contains/slash",
+        ])
+        .is_err());
+
+        let cli = Cli::try_parse_from([
+            "aiproxy-capture",
+            "--data-dir",
+            "dir",
+            "verify",
+            "--run-id",
+            "ci-2026_12",
+            "--check",
+            "check.json",
+            "--report-dir",
+            "reports",
+        ])
+        .unwrap();
+        let Command::Verify {
+            run_id,
+            check,
+            report_dir,
+        } = cli.command
+        else {
+            panic!("expected verify")
+        };
+        assert_eq!(run_id, "ci-2026_12");
+        assert_eq!(check, PathBuf::from("check.json"));
+        assert_eq!(report_dir, PathBuf::from("reports"));
     }
 
     #[test]

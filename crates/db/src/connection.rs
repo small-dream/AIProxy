@@ -108,6 +108,8 @@ pub struct SchemaCapabilities {
     pub session_failures: bool,
     pub session_completions: bool,
     pub test_timelines: bool,
+    /// Standalone capture runs and their immutable session attribution.
+    pub capture_runs: bool,
     /// Protobuf descriptor sets and confirmed session bindings. Databases
     /// created before protobuf support report this as false until a writable
     /// launch runs the additive migration.
@@ -262,6 +264,21 @@ pub fn inspect_schema(conn: &Connection) -> Result<SchemaCapabilities, DbError> 
         ],
     )?;
 
+    let capture_runs =
+        table_has_columns(
+            conn,
+            "capture_runs",
+            &[
+                "id",
+                "status",
+                "started_at",
+                "ready_at",
+                "ended_at",
+                "proxy_url",
+                "stop_reason",
+            ],
+        )? && table_has_columns(conn, "capture_run_sessions", &["session_id", "run_id"])?;
+
     Ok(SchemaCapabilities {
         core_sessions,
         session_details,
@@ -272,6 +289,7 @@ pub fn inspect_schema(conn: &Connection) -> Result<SchemaCapabilities, DbError> 
         session_failures,
         session_completions: crate::session_completion::completion_schema_available(conn)?,
         test_timelines,
+        capture_runs,
         protobuf_descriptors,
     })
 }

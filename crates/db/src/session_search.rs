@@ -81,6 +81,8 @@ pub enum SessionSearchField {
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionSearchFilter {
+    /// Only sessions attributed to this standalone capture run.
+    pub run_id: Option<String>,
     pub host: Option<String>,
     pub host_contains: Option<String>,
     pub path_contains: Option<String>,
@@ -250,6 +252,28 @@ fn query_sessions(
             "session_summaries",
             &["failure_origin", "failure_kind"],
         )? && crate::connection::table_has_columns(conn, "session_details", &["failure_message"])?;
+    let run_filter_available =
+        crate::connection::table_has_columns(conn, "capture_run_sessions", &["run_id"])?;
+
+    if let Some(run_id) = filter
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if run_filter_available {
+            conditions.push(format!(
+                "EXISTS (SELECT 1 FROM capture_run_sessions association \
+                 WHERE association.session_id = s.id AND association.run_id = ?{index})"
+            ));
+            values.push(Value::Text(run_id.to_string()));
+            index += 1;
+        } else {
+            // Older databases have no run attribution; never match them by
+            // guessing from timestamps.
+            conditions.push("0".to_string());
+        }
+    }
 
     match completion_range {
         Some(CompletionRange::After(sequence)) => {
@@ -1065,5 +1089,54 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, DbError::Validation(_)));
+    }
+
+    #[test]
+    fn run_filter_uses_immutable_attribution_and_fails_closed_without_the_table() {
+        let conn = open_in_memory().unwrap();
+        insert_session(
+            &conn,
+            "inside",
+            "api.example.com",
+            "2026-10-17T10:00:00Z",
+            200,
+        );
+        insert_session(
+            &conn,
+            "outside",
+            "api.example.com",
+            "2026-10-17T10:00:01Z",
+            200,
+        );
+        crate::capture_runs::start_run(&conn, "run-1", "2026-10-17T09:59:59Z").unwrap();
+        crate::capture_runs::associate_session(&conn, "run-1", "inside").unwrap();
+        let filter = SessionSearchFilter {
+            run_id: Some("run-1".into()),
+            ..SessionSearchFilter::default()
+        };
+        let page = search_sessions(&conn, &filter, 20, None).unwrap();
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["inside"]
+        );
+        let missing = search_sessions(
+            &conn,
+            &SessionSearchFilter {
+                run_id: Some("missing".into()),
+                ..SessionSearchFilter::default()
+            },
+            20,
+            None,
+        )
+        .unwrap();
+        assert!(missing.items.is_empty());
+
+        conn.execute_batch("DROP TABLE capture_run_sessions;")
+            .unwrap();
+        let legacy = search_sessions(&conn, &filter, 20, None).unwrap();
+        assert!(legacy.items.is_empty());
     }
 }

@@ -1088,9 +1088,10 @@ erDiagram
 ### 独立抓包进程
 
 - `aiproxy-capture` 不依赖 Tauri。显式数据目录的 `.aiproxy-headless` 标记隔离桌面启动时的会话清理，两个入口共用 `DataDirOwner` 文件锁。只有抓包进程执行建库和迁移；MCP 仍以只读方式打开 SQLite。桌面安装包通过 Tauri `externalBin` 附带同版本 CLI 并在设置诊断中显示其路径；`AIPROXY_MCP_PATH` 只覆盖 MCP sidecar，不改变 CLI 路径。CLI 仍只由用户在终端运行，桌面进程不启动它。
+- 独立运行与证据归因由 `aiproxy-db::capture_runs` 集中处理：抓包进程取得目录所有权后创建运行，ready 前转为 `running`，收到正常停止信号后先转为 `stopping`，监听关闭、写入任务排空并写完终态才由 CLI 标为 `completed`；失败标为 `failed`。异常退出留下活动状态，下一次取得所有权的进程将其标为 `interrupted`。会话在写入时通过 `capture_run_sessions` 固定归属，不能用开始/结束时间重算；删除会话级联清理归属。`aiproxy-capture verify` 只以只读连接读取 `completed` 运行，复用共享 JSONPath 解析，直接读取正文引用并验证完整、已解码的响应；它不发请求、不启动代理或执行规则。报告默认不复制响应字符串，不等于 MCP 的脱敏投影；它不回写数据库。
 - `aiproxy-capture-store` 在桌面和 CLI 间共享会话行、Body 外置与 WebSocket 转换。CLI 使用代理核心的回环监听入口，启用上游证书验证，不注册桌面规则、断点、IPC 或系统代理。写入任务依次保存握手与帧；停止时先关闭监听，再限时排空队列。
 - 桌面 ADB 快捷动作和 headless 的固定 ADB 子命令共用 `aiproxy-adb`：它集中解析设备与反向映射列表、调用 adb、识别 Android 权限拒绝，并只生成 AIProxy 需要的命令。`run --usb` 在代理绑定后创建 `adb reverse` 并写入设备代理，就绪事件仅在两步成功后发布；退出时先清除仍等于本次写入值的设备代理，排空代理，再对映射做尽力清理。删除前连续确认两次，观察到映射已变化就保留并告警；但 adb 只能按设备端口删除，没有原子 compare-and-remove，最终确认与删除之间的并发替换仍可能被删除，因此每次实际删除都会报告这一限制，删除后新出现的映射会保留并告警。领域层返回每项清理失败与告警，不把 list-then-remove 当作强所有权保证。
-- 独立模式由终端管理权限，MCP 仅查询本地历史和 `agent-status.json` 心跳；独立心跳以 `runtimeKind: "headless"` 标识来源，`appRunning: false` 仅表示桌面未运行，`capturing` 表示代理是否抓包。读取旧心跳时通过独立目录标记区分桌面进程。工具清单和时效见 `API_SPEC.md`。不开放 MCP 网络端口。
+- 独立模式由终端管理权限，MCP 查询本地历史和 `agent-status.json` 心跳；目录配置明确允许 `controlCapture` 时，它还可通过同目录的 `aiproxy-capture` 子进程启动/停止自己拥有的回环运行，控制只走标准输入输出，不开放 MCP 网络端口，也不接管终端的运行。子进程在 stdin 收到 `stop` 或 EOF 后走正常排空。独立心跳以 `runtimeKind: "headless"` 标识来源，`appRunning: false` 仅表示桌面未运行，`capturing` 表示代理是否抓包。读取旧心跳时通过独立目录标记区分桌面进程。工具清单和时效见 `API_SPEC.md`。
 
 ## 13. 目录职责说明
 

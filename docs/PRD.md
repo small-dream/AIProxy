@@ -271,7 +271,7 @@ flowchart LR
 
 #### 9.1.1 独立抓包与 Agent 只读分析
 
-开发者可在 Windows、macOS、Linux 终端或 CI 前台运行 `aiproxy-capture`，无需桌面环境。测试客户端显式使用本机代理。支持 HTTP、WebSocket 和按主机选择的 HTTPS 解密；不接管系统代理，不自动安装证书。每次测试可使用独立目录，停止和重启均保留会话。终端还可执行固定的 Android ADB 动作（列设备、推送证书、设置/清除代理），并通过 `run --usb` 用 `adb reverse` 将设备流量经 USB 转发到本机回环代理，从而不依赖同网段 Wi-Fi；该流程只在代理和转发成功后报告就绪，退出时清除仍等于本次写入值的设备代理，并对反向映射做带告警的尽力清理（adb 只能按设备端口删除，无法原子比较并删除），不开放任意 adb 命令透传，也不自动信任证书或 root 设备。用户通过终端授权后，现有 MCP 客户端可以等待新请求、查看脱敏字段并引用会话 ID；不能通过 MCP 启停抓包或写入规则。桌面安装包同时附带同版本 CLI，并在设置诊断中展示其路径供终端使用。
+开发者可在 Windows、macOS、Linux 终端或 CI 前台运行 `aiproxy-capture`，无需桌面环境。测试客户端显式使用本机代理。支持 HTTP、WebSocket 和按主机选择的 HTTPS 解密；不接管系统代理，不自动安装证书。每次启动生成独立运行标识，只有正常停止并排空写入的运行可被 `verify` 只读检查；检查用版本化草稿/已确认案例评估状态码、JSON 路径和耗时，证据缺失、截断或无法解析不能通过，并输出脱敏 JSON 与 JUnit。每次测试可使用独立目录，停止和重启均保留会话。终端还可执行固定的 Android ADB 动作（列设备、推送证书、设置/清除代理），并通过 `run --usb` 用 `adb reverse` 将设备流量经 USB 转发到本机回环代理，从而不依赖同网段 Wi-Fi；该流程只在代理和转发成功后报告就绪，退出时清除仍等于本次写入值的设备代理，并对反向映射做带告警的尽力清理（adb 只能按设备端口删除，无法原子比较并删除），不开放任意 adb 命令透传，也不自动信任证书或 root 设备。用户通过终端授权后，现有 MCP 客户端可以等待新请求、按运行筛选、查看脱敏字段并引用会话 ID。仅当该目录明确允许 `controlCapture` 时，MCP 可以启动和停止自己拥有的独立回环抓包，不能接管终端运行；明确允许 `manageRules` 时可创建和删除随该运行消失的临时响应头、响应正文和本地文件映射规则。重发仍不在本期。桌面安装包同时附带同版本 CLI，并在设置诊断中展示其路径供终端使用。
 
 ### 9.2 会话列表
 
@@ -482,7 +482,7 @@ flowchart LR
 - Codex / Claude Code / Cursor / Google Antigravity / DeepSeek Harness 五客户端配置指引；均使用用户级全局配置，Claude Code 写入 `.claude.json`（遵循 `CLAUDE_CONFIG_DIR`），Antigravity 写入 `~/.gemini/config/mcp_config.json`，DeepSeek Harness 写入 `$DSH_HOME/cordis.patch.yml` 的受管 insert 段（默认 `~/.dsh/cordis.patch.yml`，遵循 `DSH_HOME`）
 - 连接前选择权限预设（只读分析（默认值）/ 完全控制 / 自定义），新配置默认“只读分析”；首次选择“自定义”复制只读分析，预设只填写权限草稿且必须精确匹配，Body 关闭时提示 Agent 无法分析响应体
 - MCP 结果 `meta` 返回 `latestSessionAt`、`captureStatus` 与 `captureUpdatedAt`，让 Agent 能说明“数据截止 12:03”而不是假装实时
-- Agent Skill 使用英文 canonical 正文 + 中英双语触发词，并在 frontmatter 中版本化；当前 Skill 版本为 `4.5`（`mcpSchemaMin: 4.2`，与工具契约 `4.2` 同步）
+- Agent Skill 使用英文 canonical 正文 + 中英双语触发词，并在 frontmatter 中版本化；当前 Skill 版本为 `4.6`（`mcpSchemaMin: 4.2`，与工具契约 `4.2` 同步）
 - AIProxy 管理的旧 Skill 在应用启动时自动升级；缺失文件不创建、自定义 Skill 不覆盖，旧版应用不会降级更新版 Skill
 - 默认脱敏，支持 JWT/PII/设备 ID 格式识别与稳定哈希关联；`readRawBodies` 为独立高风险开关
 - 明确数据流向：AIProxy 不上传抓包，但 Agent 读取后会把内容发送给对应模型服务商；`始终允许` 的控制操作不弹应用内确认，`请求时询问` 的控制必须先通过全局审批卡；删除类和撤销证书信任仍要求当前对话明确请求

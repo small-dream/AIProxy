@@ -3329,25 +3329,40 @@ type AgentAuditLog = {
 | 子命令 | 行为 |
 | --- | --- |
 | `init` | 初始化空目录，创建 `.aiproxy-headless`、数据库和 Body 目录，输出 `dataDir`。重复执行保留历史及权限。 |
-| `agent-access enable` / `agent-access disable` | 开关只读访问并返回 `enabled`，默认关闭，允许在抓包期间执行，下一次调用重新读配置。 |
+| `agent-access enable [--control] [--rules]` / `agent-access disable` | 开关访问并返回 `enabled`；`--control` 额外开放 `controlCapture`，`--rules` 额外开放 `manageRules`。默认只读并关闭，允许在抓包期间执行，下一次调用重新读配置。 |
 | `ca init` | 生成或复用专用根证书，输出 `certPath`，不修改系统信任。 |
-| `run [--port 8888] [--intercept-host HOST]... [--usb [--serial SERIAL] [--device-port PORT]]` | 仅绑定 `127.0.0.1`，端口 0 由 OS 分配。默认 CONNECT 透传；仅解密明确列出的主机，内置排除优先，校验上游证书。就绪输出 `{"event":"ready","proxyUrl":"http://127.0.0.1:8888","dataDir":"/absolute/path"}`；带 `--usb` 时额外包含 `usb: {"serial","devicePort","proxyAddress"}`。Ctrl+C、Unix SIGTERM 或 Windows Ctrl+Break 停止监听并限时排空写入。 |
+| `run [--port 8888] [--run-id RUN_ID] [--intercept-host HOST]... [--usb [--serial SERIAL] [--device-port PORT]]` | 仅绑定 `127.0.0.1`，端口 0 由 OS 分配。默认 CONNECT 透传；仅解密明确列出的主机，内置排除优先，校验上游证书。每次启动创建独立运行；`--run-id` 可省略，由 CLI 生成 UUID。就绪输出 `{"event":"ready","proxyUrl":"http://127.0.0.1:8888","dataDir":"/absolute/path","runId":"..."}`；带 `--usb` 时额外包含 `usb: {"serial","devicePort","proxyAddress"}`。Ctrl+C、Unix SIGTERM 或 Windows Ctrl+Break 停止监听并限时排空写入。 |
+| `verify --run-id RUN_ID --check FILE --report-dir DIR` | 只读检查一个已正常结束的运行。不启动代理、不发请求、不执行规则。写入 `DIR/report.json` 与 `DIR/report.junit.xml`，stdout 输出单行判定摘要；退出 0 仅表示至少一项已确认断言且全部必需断言通过。 |
 | `adb devices` | 输出 `{"devices":[...]}`，含 `serial`、`state` 及可用的 `model`、`product`、`device`、`transportId`；保留 `unauthorized`、`offline` 等状态。 |
 | `adb install-cert [--serial SERIAL]` | 使用该目录已生成的 CA，推送为 `/sdcard/Download/aiproxy-ca.crt`，尽力触发媒体扫描并打开 Android 安全设置，输出 `success`、`deviceSerial`、`remotePath`。成功仅表示推送并打开界面，仍需在设备上确认安装和信任。 |
 | `adb set-proxy [--serial SERIAL] --host HOST --port PORT` | 校验 HOST 后写入设备全局 `http_proxy`，输出 `success`、`deviceSerial`、`proxyAddress`。`--port` 必须非零。设备拒绝 `WRITE_SECURE_SETTINGS` 时返回权限拒绝错误。 |
 | `adb clear-proxy [--serial SERIAL]` | 将设备全局 `http_proxy` 写为 `:0`，输出 `success`、`deviceSerial`、`proxyAddress: null`。权限拒绝行为与设置代理相同。 |
 
-`aiproxy-mcp --data-dir <同一目录>` 在独立模式下仅接受该目录内的权限配置。`tools/list` 与 `tools/call` 使用同一清单：`get_app_status`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`compare_sessions`、`get_insights`。未授权返回 `AGENT_ACCESS_DISABLED`，清单外工具返回 `FEATURE_NOT_AVAILABLE`。始终禁止原文权限、临时授权和控制写入，沿用 4.2 的输出预算、脱敏与元数据审计。
+`aiproxy-mcp --data-dir <同一目录>` 在独立模式下仅接受该目录内的权限配置。默认 `tools/list` 与 `tools/call` 使用只读清单：`get_app_status`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`compare_sessions`、`get_insights`。未授权返回 `AGENT_ACCESS_DISABLED`，清单外工具返回 `FEATURE_NOT_AVAILABLE`。目录配置用 `agent-access enable --control` 明确开放 `controlCapture` 后，清单才会增加 `headless_start` 和 `headless_stop`；其它控制、原文权限、临时授权与规则写入仍不开放。
+
+`headless_start` 接受可选 `interceptHosts`（最多 64 个精确主机）与 `port`（省略或 0 由系统分配）。它只在自己的 MCP 进程尚未拥有活动运行且数据目录由本进程取得所有权时启动 CLI 子进程；需要解密主机但尚无 CA 时只在该目录生成 CA 并返回 `certPath`，不安装或信任。返回 `runId`、`proxyUrl`、`interceptHosts`。与终端已拥有的运行冲突时返回 `HEADLESS_RUNTIME_BUSY`，不接管。`headless_stop` 只向本进程拥有的子进程发送正常停止请求并等待排空，返回 `{stopped,run}`；没有自有运行时 `stopped=false`，不触碰终端运行。运行由 MCP 进程持有，子进程通过标准输入收到 `stop` 或 EOF 后正常停止；MCP 退出会关闭该管道。
+
+`manageRules` 再开放 `headless_list_rules`、`headless_create_rule` 和 `headless_remove_rule`。规则只属于这次 MCP 拥有的运行：`urlPattern` 必须含精确主机，方法可为空或大写 HTTP 方法，TTL 1–3600 秒（默认 600），动作白名单为设置/移除响应头、替换响应正文、映射现有本地文件。规则通过数据目录内的版本化文件交给子进程，子进程确认应用后工具才成功；过期规则由子进程移除，`headless_stop`、MCP 退出或运行失败后文件及内存规则都消失。没有自有运行不能创建规则；`headless_remove_rule` 接受 1–20 个 ID。规则不能写桌面数据库，也不含脚本、断点、跨主机映射或请求重发。规则执行留在会话的规则痕迹中；`verify` 遇到带有改写或映射痕迹的会话会以 `RULE_INTERVENTION` 判为证据不足，不能作为干净基线通过。
 
 **Android ADB 与 USB**：所有命令仍要求已初始化的独立 `--data-dir`。ADB 只暴露上表固定动作，不支持任意参数透传或通用端口映射。未指定 `--serial` 时只有恰好一个状态为 `device` 的设备才能自动选中；设备缺失、未授权、离线或有多个就绪设备时报错。`adb` 发现顺序与桌面一致：PATH、`ANDROID_HOME`/`ANDROID_SDK_ROOT`、平台常见安装目录。
 
 `run --usb` 先校验设备、空代理和端口映射，再启动本机代理；取得实际绑定端口后创建 `adb reverse tcp:<devicePort> tcp:<boundPort>`，再把设备代理写为 `127.0.0.1:<devicePort>`。`--device-port` 必须非零，缺省等于实际绑定端口。设备已有非空全局代理，或目标设备端口已有反向映射时拒绝启动且不修改设备；`--serial`、`--device-port` 单独出现而没有 `--usb` 时由参数解析拒绝。两步均成功后才发布 ready 与 `capturing` 心跳，任一步失败都撤销本次已做的修改、关闭代理且不输出 ready。
 
+**运行与检查**：`capture_runs` 为每次独立启动保存状态、开始/就绪/结束时间和停止原因，`capture_run_sessions` 在请求写入时把会话归入且只归入一个运行；归属不按时间范围推断，旧会话没有运行归属。同一数据目录只允许一个抓包所有者；下一次打开会把上次遗留在活动状态的运行标为 `interrupted`。只有正常停止、监听关闭、连接排空、正文和完成记录写完的运行是 `completed`；其余运行不能用于 `verify`。就绪 JSON、心跳和 `get_app_status.data.capture.runId` 返回当前运行；`search_sessions` 与 `wait_for_sessions` 增加可选 `runId` 过滤，旧数据库没有该表或字段时不匹配任何会话。
+
+`verify` 的检查文件是带版本的 `AIPROXY_HEADLESS_CHECK` v1：顶层 `schemaVersion=1`、`cases`；每例包含唯一 `id`、`status`（`confirmed` 或 `draft`）、`steps`；每步包含唯一 `id`、`request`（精确 `method`、`host`、`path` 和可选从 1 开始的 `occurrence`）及 `assertions`。没有 `occurrence` 时匹配多于一条会选择不出证据；存在多条时用 `occurrence` 按 `startedAt`、会话 ID 升序选择。断言只检查该运行的已完成会话：
+
+- `{"id":"...","type":"status","equals":200}`：HTTP 状态码精确匹配，`equals` 范围 100–599。
+- `{"id":"...","type":"durationMs","atLeast":0,"atMost":800}`：至少给一个界限，单位毫秒。
+- `{"id":"...","type":"jsonPath","path":"$.offer","equals":true}` 或 `"exists":true|false`：只读取完整、可解析且不超过 20 MiB 的捕获响应正文，沿用 MCP 的 JSONPath 子集；路径命中多个值时不能判定。捕获截断、正文未解码、引用丢失、数据库不可读等均不得按通过处理。
+
+案例必须显式为 `confirmed` 才计入结论；`draft`、没有任何断言、只有草稿、证据缺失、选择器命中多个会话、值不符及证据不完整均非成功。`verify` 不写数据库、不改变运行证据，报告只写入显式指定的 `--report-dir`。退出码：0 为全部已确认必需断言通过；1 为失败或无法判定（存在断言失败或证据不足）；2 为参数或检查文件错误；3 为运行未找到、未正常结束、数据库不可用或报告无法写入。报告为稳定 `schemaVersion=1` JSON 与 JUnit XML，按案例、步骤、断言和会话引用定位；默认输出不包含响应中的任意字符串或对象值，JUnit 将无法判定记为带稳定原因码的 error。
+
 停止时先清除仍等于本次写入值的设备代理（停止产生新流量），排空已建立连接后再清理反向映射。删除前连续读取两次 `adb reverse --list`：只要任一次发现映射已不存在或指向其他 host 端口，就不执行删除并输出告警。但 `adb reverse --remove` 只按设备端口定位，不支持原子的比较并删除；若映射在第二次读取后到删除之间被其他进程替换为不同 host 端点，仍会被删除。因此每次实际删除都会在 stderr 输出这一限制告警；删除后若同一设备端口又出现映射，则保留新映射并告警。清理前已观察到的用户改动会被保留；该流程不提供并发替换下的原子所有权保证。两项清理独立尝试，任一项失败都使命令以非零状态退出并报告原因；强制结束进程、设备断开、断电或 adb server 重启可能遗留设备代理，需手工清除。该流程只改变 Android 到本机代理的 TCP 传输，不自动信任 CA、不 root 设备、不捕获绕过全局代理的应用或 UDP/QUIC，也不修改 Wi-Fi/局域网代理或暴露非回环监听。
 
 **headless 与 Protobuf**：`list_protobuf_descriptors`、`decode_session_protobuf` 不加入 headless 清单；`get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 在 headless 模式下带 `decode: "protobuf"` 时，在读取正文、申请临时授权、解析会话或检查权限之前直接返回 `FEATURE_NOT_AVAILABLE`。不带 `decode`（或 `decode` 不是 `"protobuf"`）时保持原行为。首版没有独立目录描述符供给方式，因此不开放 headless 字段解码。
 
-独立模式 `get_app_status.data`：`runtimeKind: "headless"`、`appRunning: false`（无桌面）、`controlAvailable: false`，`capture` 含 `status`、`updatedAt` 和 `proxyUrl`（停止或过期时为 null）。每 30 秒更新心跳；正常停止为 `stopped`，缺失、无效或超过 120 秒的心跳为 `unknown`，历史会话仍可查询。下文关于自动拉起、审批和控制的约定只适用于桌面模式。
+独立模式 `get_app_status.data`：`runtimeKind: "headless"`、`appRunning: false`（无桌面）、`controlAvailable` 仅在目录配置同时启用访问并允许 `controlCapture` 时为 true，`availableTools` 同步包含两个受控生命周期工具；`capture` 含 `status`、`updatedAt`、`proxyUrl`（停止或过期时为 null）和 `runId`。每 30 秒更新心跳；正常停止为 `stopped`，缺失、无效或超过 120 秒的心跳为 `unknown`，历史会话仍可查询。`capabilities.captureRuns` 表示独立运行归因表是否可用。桌面自动拉起、审批与系统级控制的约定不适用于此模式。
 
 ### MCP stdio tool contract
 
@@ -3361,7 +3376,7 @@ type AgentAuditLog = {
 - 3 个弱网工具：`get_throttle_status`、`set_throttle_profile`、`set_throttle_endpoint`。
 - [测试时间线](#测试时间线mcp)的读取工具为 `list_test_timelines`、`list_test_case_markers`、`list_test_case_requests`，写入工具为 `create_test_timeline`、`mark_test_case`、`finish_test_timeline`。
 
-`v4.0` 是同步升级的破坏性工具合约：`apply_automation_plan` 只接受 `{planId}`，`create_session_patch` 同时承担单字段与多字段改写，`extend_session_patch` 与 `wait_for_session_patch` 取代旧续期 / 等待工具，退役的三个旧工具名不再注册。`get_session_body` 的 `findKeys` / `part="both"` 与 `compare_sessions.ignoreHeaders` 保持 v3.4 形态。`v4.1` 是 additive 升级，只新增 `send_request`，不改变既有工具参数与结果。`v4.2` 是 additive 升级：新增只读工具 `list_protobuf_descriptors`、`decode_session_protobuf`，并给 `get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 增加可选 `decode: "protobuf"`（以及仅在 Protobuf 解码时生效的 `redactionMode`）；省略新参数时旧工具的参数与结果不变。Schema 版本常量 `MCP_TOOL_SCHEMA_VERSION = "4.2"`，所有 `meta.schemaVersion` 为 `"4.2"`；随包 Skill 版本为 `4.5`、`mcpSchemaMin: 4.2`（`AGENT_SKILL_VERSION` 同步），旧 sidecar 无法识别 4.2 工具时由客户端报告并按升级提示处理。
+`v4.0` 是同步升级的破坏性工具合约：`apply_automation_plan` 只接受 `{planId}`，`create_session_patch` 同时承担单字段与多字段改写，`extend_session_patch` 与 `wait_for_session_patch` 取代旧续期 / 等待工具，退役的三个旧工具名不再注册。`get_session_body` 的 `findKeys` / `part="both"` 与 `compare_sessions.ignoreHeaders` 保持 v3.4 形态。`v4.1` 是 additive 升级，只新增 `send_request`，不改变既有工具参数与结果。`v4.2` 是 additive 升级：新增只读工具 `list_protobuf_descriptors`、`decode_session_protobuf`，并给 `get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 增加可选 `decode: "protobuf"`（以及仅在 Protobuf 解码时生效的 `redactionMode`）；省略新参数时旧工具的参数与结果不变。Schema 版本常量 `MCP_TOOL_SCHEMA_VERSION = "4.2"`，所有 `meta.schemaVersion` 为 `"4.2"`；随包 Skill 版本为 `4.6`、`mcpSchemaMin: 4.2`（`AGENT_SKILL_VERSION` 同步），旧 sidecar 无法识别 4.2 工具时由客户端报告并按升级提示处理。
 
 所有工具都声明 `title`、`description` 与 MCP annotations。读取工具为只读；配置、抓包、系统代理、证书和自动化写入关闭 `openWorldHint`；`generate_certificate`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`remove_agent_rules`、`rollback_automation_change` 与 `clear_agent_automation` 标记为破坏性；`replay_session` 与 `send_request` 标记为 `openWorldHint=true` 且非幂等，客户端应据此提示用户确认。`apply_automation_plan` 为幂等写操作，`verify_automation_change` 为非幂等写操作（代理模式会发起真实受控请求），但它不是破坏性操作。
 
@@ -3506,6 +3521,7 @@ type DiagnoseAiProxyIssueOutput = {
 
 - `sessionId` 先做精确匹配；失败后允许至少 8 字符的唯一前缀。0 条返回 `SESSION_NOT_FOUND`，多条返回 `SESSION_ID_AMBIGUOUS`，`details.candidates` 最多 5 条。
 - `search_sessions` 支持 `pathContains`、`queryParams`、`since`、`compact`、`fields`。`queryParams` 同时匹配参数名和值；损坏的 query JSON 会被跳过。`compact=true` 默认返回 `sessionId`、`method`、`host`、`path`、`statusCode`、`durationMs`、`sizeBytes`、`startedAt`，跨 host 分析不会丢维度。
+- `search_sessions` 与 `wait_for_sessions` 支持可选 `runId`，只返回独立抓包运行在写入时归属到该运行的会话；`capabilities.captureRuns=false` 或旧库没有运行表时该条件不匹配任何会话，不按时间推断归属。这是 4.2 契约内的可选增量；不传时行为不变。
 - `searchIn` 严格取值为 `url`、`host`、`path`、`method`、`headers`、`query`。
 
 Body 与字段提取：

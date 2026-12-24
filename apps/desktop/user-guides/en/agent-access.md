@@ -15,9 +15,38 @@ aiproxy-capture --data-dir DIR run --port 0
 ```
 
 1. Read the `ready` JSON on stdout and use `proxyUrl` as the test client's HTTP and HTTPS proxy. The proxy listens on loopback only and does not change the system proxy. Port `0` selects an available port; omitting it uses `8888`. Only one capture process can own the directory.
-2. Add a local stdio server in your MCP client with the absolute path to `aiproxy-mcp` and arguments `["--data-dir", "DIR"]`. Reload the client and ask: “Wait for the next failed request and explain why it failed, citing its sessionId.” When `runtimeKind=headless`, the desktop and control channel are expected to be off.
+2. Add a local stdio server in your MCP client with the absolute path to `aiproxy-mcp` and arguments `["--data-dir", "DIR"]`. Reload the client and ask: “Wait for the next failed request and explain why it failed, citing its sessionId.” When `runtimeKind=headless`, the desktop being unavailable is expected; `controlAvailable` becomes true only when this directory explicitly permits capture control.
 3. HTTPS is tunneled by default. To decrypt authorized test hosts, stop capture, run `aiproxy-capture --data-dir DIR ca init` and trust the public certificate at `certPath` only in the test client. Start with `run --port 0 --intercept-host api.example.test`, repeating the flag for additional hosts. Wildcards are rejected and built-in exclusions win. Upstream certificates must be valid. No certificates are installed automatically. Never share the CA private key.
 4. Stop with Ctrl+C or Unix SIGTERM and wait for queued writes. History survives stops and repeated `init`. A heartbeat older than 120 seconds is `unknown`; don't describe historical results as live traffic.
+
+To let the Agent start and stop an isolated capture, run `aiproxy-capture --data-dir DIR agent-access enable --control`; enabling without `--control` remains read-only. After reloading the MCP client, `get_app_status` reports `controlAvailable=true` and the tool list adds `headless_start` and `headless_stop`. Start binds loopback only and accepts exact `interceptHosts`. When a CA is needed it is generated only in this directory and returned as `certPath`; it is never installed or trusted. Stop affects only the run owned by this MCP process and waits for queued writes; it cannot take over a terminal-owned run. MCP exit closes the child pipe and follows the normal drain path. This grant does not permit replay, the system proxy or certificate trust changes, and it does not bypass a terminal `run`. Add `--rules` to grant `manageRules` for rules that disappear with this run: `headless_create_rule`, `headless_list_rules` and `headless_remove_rule`. They support setting/removing response headers, replacing response bodies and mapping to an existing local file, with a 1–3600 second TTL enforced by the capture child. They are never written to the desktop database. `verify` treats a session with rewrite or map traces as insufficient evidence (`RULE_INTERVENTION`), so intervened traffic cannot serve as a clean baseline.
+
+### <a id="headless-verify"></a>Check the evidence of one run in CI (headless)
+
+Every `run` creates a distinct run. The ready JSON, heartbeat and status tool return `runId`. You can pass `--run-id` with 1–128 ASCII letters, digits, `-` or `_`; an existing ID in the directory cannot be reused. A process that crashes, is force-killed or is still running is not a completed run. After a normal stop, `verify` reads that completed run without starting a proxy or sending requests. Draft cases and sessions written outside this run can never supply a passing result.
+
+A check file contains `confirmed` cases; `draft` cases do not count. `request` selects completed sessions by exact method, host and path. If several sessions match and `occurrence` is omitted, no session is selected; supply a 1-based occurrence instead. A `jsonPath` assertion reads only a complete, parsed, decoded response body up to 20 MiB. A truncated capture, an undecoded body, invalid JSON or a missing body cannot pass.
+
+```json
+{
+  "schemaVersion": 1,
+  "cases": [{
+    "id": "orders",
+    "status": "confirmed",
+    "steps": [{
+      "id": "fetch",
+      "request": {"method": "GET", "host": "api.example.test", "path": "/orders"},
+      "assertions": [
+        {"id": "status", "type": "status", "equals": 200},
+        {"id": "offer", "type": "jsonPath", "path": "$.offer", "equals": true},
+        {"id": "fast", "type": "durationMs", "atMost": 800}
+      ]
+    }]
+  }]
+}
+```
+
+After your test command, run `aiproxy-capture --data-dir DIR verify --run-id RUN --check check.json --report-dir reports`. A JSONPath assertion uses either `equals` (including `null`) or `exists`; a duration assertion uses `atLeast` and/or `atMost`. Exit code `0` means there was at least one confirmed assertion and every required assertion passed; `1` means an assertion failed or evidence was insufficient; `2` means the check file was invalid; `3` means the run was missing, not completed, the database was unavailable or a report could not be written. `reports/report.json` and `report.junit.xml` identify the case, step, assertion and session ID. By default they copy no arbitrary response strings or objects, and JUnit reports an indeterminate check as an error. Do not put raw response values in a check file. This version does not execute rules or replay requests, and it is not a substitute for redacted MCP reads.
 
 ### <a id="android-usb-capture"></a>Capture Android traffic over USB (headless)
 

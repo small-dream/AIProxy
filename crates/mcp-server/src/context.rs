@@ -42,6 +42,7 @@ pub struct AppContext {
     pub plan_handles: Arc<PlanHandleCache>,
     schema: Arc<Mutex<SchemaProbe>>,
     pub sidecar_version: String,
+    pub headless_control: Arc<crate::headless_runtime::HeadlessController>,
 }
 
 pub struct AuditRecord<'a> {
@@ -104,6 +105,7 @@ impl AppContext {
             paths,
             schema,
             sidecar_version: env!("CARGO_PKG_VERSION").to_string(),
+            headless_control: Arc::new(crate::headless_runtime::HeadlessController::default()),
         }
     }
 
@@ -208,6 +210,8 @@ impl AppContext {
             read_sessions: config.permissions.read_sessions,
             read_bodies: config.permissions.read_bodies,
             read_web_socket: config.permissions.read_web_socket,
+            control_capture: config.permissions.control_capture,
+            manage_rules: config.permissions.manage_rules,
             ..Default::default()
         };
         config.grant_request_policy.clear();
@@ -407,7 +411,18 @@ impl AppContext {
                 "schemaCompatible": schema_compatible,
                 "capabilities": capabilities.map(capabilities_json),
                 "permissions": permissions,
-                "availableTools": if self.is_headless() { crate::server::HEADLESS_TOOLS.to_vec() } else { available_tools() },
+                "availableTools": if self.is_headless() {
+                    let mut tools = crate::server::HEADLESS_TOOLS.to_vec();
+                    tools.extend(
+                        crate::tools::headless::HEADLESS_CONTROL_TOOLS
+                            .iter()
+                            .copied()
+                            .filter(|name| crate::tools::headless::tool_allowed(self, name)),
+                    );
+                    tools
+                } else {
+                    available_tools()
+                },
             },
         });
         if let Some(error) = &probe.startup_error {
@@ -431,6 +446,7 @@ fn capabilities_json(capabilities: SchemaCapabilities) -> Value {
         "workspaces": capabilities.workspaces,
         "sessionCompletions": capabilities.session_completions,
         "testTimelines": capabilities.test_timelines,
+        "captureRuns": capabilities.capture_runs,
         "protobufDescriptors": capabilities.protobuf_descriptors,
     })
 }
@@ -508,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_access_ignores_external_config_and_never_grants_control_or_raw_reads() {
+    fn headless_access_ignores_external_config_and_only_honors_directory_grant() {
         use crate::config::write_config;
         use aiproxy_db::connection::{mark_headless_dir, DataDirOwner};
         let root = tempfile::tempdir().unwrap();
@@ -530,12 +546,22 @@ mod tests {
         write_config(&data_dir.join("agent-access.json"), &config).unwrap();
         let effective = context.config().unwrap();
         assert!(effective.permissions.read_web_socket);
-        assert!(!effective.permissions.control_capture);
+        assert!(effective.permissions.control_capture);
         assert!(!effective.permissions.read_raw_bodies);
         assert!(effective.grant_request_policy.is_empty());
+        let expected = crate::server::HEADLESS_TOOLS
+            .iter()
+            .copied()
+            .chain(
+                crate::tools::headless::HEADLESS_CONTROL_TOOLS
+                    .iter()
+                    .copied()
+                    .filter(|name| crate::tools::headless::tool_allowed(&context, name)),
+            )
+            .collect::<Vec<_>>();
         assert_eq!(
             context.doctor_result()["data"]["availableTools"],
-            json!(crate::server::HEADLESS_TOOLS)
+            json!(expected)
         );
     }
 

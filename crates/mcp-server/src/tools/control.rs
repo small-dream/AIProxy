@@ -104,17 +104,23 @@ pub async fn get_app_status(state: &AppContext) -> ToolResult {
     state.config()?;
     if state.is_headless() {
         let capture = read_capture_status(&state.paths.data_dir);
+        let control = crate::tools::headless::control_allowed(state);
         return Ok((
             json!({
                 "runtimeKind": "headless",
                 "appRunning": capture.app_running,
-                "controlAvailable": false,
+                "controlAvailable": control,
                 "capture": {
                     "status": capture.status,
                     "updatedAt": capture.updated_at,
                     "proxyUrl": capture.proxy_url,
+                    "runId": capture.run_id,
                 },
-                "nextSteps": ["Start or stop capture in the terminal with aiproxy-capture."],
+                "nextSteps": if control {
+                    vec!["Call headless_start to own an isolated capture, or use headless_stop before changing to a terminal-owned capture."]
+                } else {
+                    vec!["Start or stop capture in the terminal with aiproxy-capture. An explicit controlCapture grant is required before this MCP process can own a headless capture."]
+                },
             }),
             ToolMeta::new(false, false, None),
         ));

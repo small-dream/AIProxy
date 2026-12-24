@@ -128,6 +128,8 @@ impl SummaryField {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SearchSessionsRequest {
+    /// Only sessions attributed to this standalone capture run.
+    pub run_id: Option<String>,
     /// Exact host match, case-insensitive. Do not include a scheme or path.
     pub host: Option<String>,
     /// Case-insensitive host substring match.
@@ -225,6 +227,8 @@ pub struct GetSessionRequest {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct WaitForSessionsRequest {
+    /// Only completed sessions attributed to this standalone capture run.
+    pub run_id: Option<String>,
     /// Exact host match, case-insensitive. Do not include a scheme or path.
     pub host: Option<String>,
     /// Case-insensitive host substring match.
@@ -412,6 +416,7 @@ pub async fn search(
     };
 
     let filter = SessionSearchFilter {
+        run_id: request.run_id,
         host: request.host,
         host_contains: request.host_contains,
         path_contains: request.path_contains,
@@ -537,6 +542,7 @@ pub async fn wait_for_sessions(
         None => latest,
     };
     let filter = SessionSearchFilter {
+        run_id: request.run_id,
         host: request.host,
         host_contains: request.host_contains,
         path_contains: request.path_contains,
