@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-adb"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "aiproxy-sys-util",
  "dirs",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-agent-control"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-capture"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "aiproxy-adb",
  "aiproxy-capture-store",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-capture-store"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "aiproxy-db",
  "aiproxy-proxy-core",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-db"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "base64 0.23.1",
  "dirs",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-desktop"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "aiproxy-adb",
  "aiproxy-agent-control",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-mcp"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "aiproxy-agent-control",
  "aiproxy-db",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-protobuf"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-proxy-core"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "aiproxy-protobuf",
  "aiproxy-rule-engine",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-rule-engine"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "base64 0.23.1",
  "deno_ast",
@@ -255,11 +255,11 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-sys-util"
-version = "0.21.0"
+version = "0.21.1"
 
 [[package]]
 name = "aiproxy-tls-manager"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "aiproxy-sys-util",
  "base64 0.23.1",
