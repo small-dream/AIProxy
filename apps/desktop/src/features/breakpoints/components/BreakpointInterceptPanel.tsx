@@ -256,14 +256,14 @@ function HeaderEditor({
           bgcolor: "action.hover",
         }}
       >
-        <Typography id={headerId} sx={{ fontSize: 12, fontWeight: 700 }}>
+        <Typography id={headerId} sx={{ fontSize: 12, fontWeight: 600 }}>
           {title}
         </Typography>
         <Typography
           sx={{
             color: "text.secondary",
             flex: 1,
-            fontSize: 11,
+            fontSize: 12,
           }}
         >
           {countLabel}
@@ -578,7 +578,7 @@ function BodyEditor({
               alignItems: "center",
             }}
           >
-            <Typography component="span" sx={{ fontWeight: 700 }}>
+            <Typography component="span" sx={{ fontWeight: 600 }}>
               {label}
             </Typography>
             <Typography
@@ -712,12 +712,12 @@ function BodyEditorToolbar({
         flexShrink: 0,
       }}
     >
-      <Typography sx={{ fontSize: 12, fontWeight: 700 }}>{label}</Typography>
+      <Typography sx={{ fontSize: 12, fontWeight: 600 }}>{label}</Typography>
       <Typography
         sx={{
           color: "text.secondary",
           flex: 1,
-          fontSize: 11,
+          fontSize: 12,
         }}
       >
         {activeMetadata}
@@ -1515,7 +1515,7 @@ export function BreakpointInterceptPanel() {
           label={activeHit.method}
           size="small"
           color={methodColor(activeHit.method)}
-          sx={{ fontWeight: 700, fontFamily: fontFamilies.mono, fontSize: 11 }}
+          sx={{ fontWeight: 600, fontFamily: fontFamilies.mono, fontSize: 12 }}
         />
         <BreakpointCountdownChip receivedAt={activeHit.receivedAt} />
         {mockMode && (
@@ -1524,7 +1524,7 @@ export function BreakpointInterceptPanel() {
             size="small"
             color="warning"
             variant="outlined"
-            sx={{ fontSize: 11 }}
+            sx={{ fontSize: 12 }}
           />
         )}
         <Stack direction="row" spacing={1} sx={{ flex: 1, minWidth: 0, overflow: "hidden" }}>
@@ -1534,9 +1534,10 @@ export function BreakpointInterceptPanel() {
               flex: "0 0 auto",
               fontFamily: fontFamilies.mono,
               fontSize: 12,
-              fontWeight: 700,
-              maxWidth: "30%",
+              fontWeight: 600,
+              maxWidth: "50%",
             }}
+            title={activeHit.host}
           >
             {activeHit.host}
           </Typography>
@@ -1549,6 +1550,7 @@ export function BreakpointInterceptPanel() {
               color: "text.secondary",
               minWidth: 0,
             }}
+            title={activeHit.path}
           >
             {activeHit.path}
           </Typography>
@@ -1805,7 +1807,7 @@ export function BreakpointInterceptPanel() {
                       bgcolor: "action.hover",
                     }}
                   >
-                    <Typography sx={{ fontSize: 12, fontWeight: 700 }}>
+                    <Typography sx={{ fontSize: 12, fontWeight: 600 }}>
                       {t("breakpointPanel.statusLabel")}
                     </Typography>
                   </Stack>

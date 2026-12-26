@@ -17,6 +17,8 @@ import {
   MenuItem,
   Popover,
   Stack,
+  SvgIcon,
+  type SvgIconProps,
   Tooltip,
   Typography,
 } from "@mui/material";
@@ -24,6 +26,7 @@ import { alpha, useTheme } from "@mui/material/styles";
 import type { SxProps, Theme } from "@mui/material/styles";
 import {
   Fragment,
+  type ReactNode,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -66,21 +69,102 @@ export const INSPECTOR_CODE_FONT_SIZE = 12.5;
 export function getWorkbenchFontSize(theme: Theme, basePx: number): string {
   return `${(theme.typography.fontSize / defaultAppFontSize) * basePx}px`;
 }
+
+export function SessionFolderIcon(props: SvgIconProps) {
+  return (
+    <SvgIcon
+      {...props}
+      viewBox="0 0 17 17"
+      sx={(theme) => ({
+        color: theme.palette.mode === "dark" ? "#78D1FA" : "#67C3F2",
+        fontSize: 17,
+      })}
+    >
+      <path
+        fill="#318FCA"
+        d="M1 4a1.5 1.5 0 0 1 1.5-1.5h3.8c.5 0 .8.15 1.2.5l1 1h6A1.5 1.5 0 0 1 16 5.5V13a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 1 13Z"
+      />
+      <rect x="2" y="5" width="13" height="4" rx="1" fill="#D7F3FF" />
+      <rect x="1" y="6" width="15" height="8.5" rx="1.5" fill="currentColor" />
+    </SvgIcon>
+  );
+}
+
+export function SessionEmptyState({
+  description,
+  icon,
+  tip,
+  title,
+}: {
+  description: string;
+  icon: ReactNode;
+  tip?: string;
+  title: string;
+}) {
+  return (
+    <Stack
+      sx={{
+        alignItems: "center",
+        justifyContent: "center",
+        minHeight: "100%",
+        p: 2.5,
+        textAlign: "center",
+        textWrap: "balance",
+      }}
+    >
+      <Box
+        sx={{
+          alignItems: "center",
+          bgcolor: "action.selected",
+          borderRadius: "50%",
+          color: "primary.main",
+          display: "flex",
+          height: 44,
+          justifyContent: "center",
+          mb: 1.5,
+          width: 44,
+          "& .MuiSvgIcon-root": { fontSize: 24 },
+        }}
+      >
+        {icon}
+      </Box>
+      <Typography
+        variant="h6"
+        sx={(theme) => ({
+          fontSize: getWorkbenchFontSize(theme, 16),
+          fontWeight: 600,
+          lineHeight: 1.5,
+        })}
+      >
+        {title}
+      </Typography>
+      <Typography variant="body2" sx={{ color: "text.secondary", maxWidth: 360, mt: 0.5 }}>
+        {description}
+      </Typography>
+      {tip ? (
+        <Typography variant="caption" sx={{ color: "text.secondary", maxWidth: 320, mt: 1.5 }}>
+          {tip}
+        </Typography>
+      ) : null}
+    </Stack>
+  );
+}
+
 export const inspectorTabsSx = {
   flex: 1,
   minHeight: 36,
   minWidth: 0,
   px: 0.75,
   "& .MuiTab-root": {
-    borderRadius: 1,
+    borderRadius: 0.75,
     color: "text.secondary",
     fontSize: (theme: Theme) => getWorkbenchFontSize(theme, INSPECTOR_UI_FONT_SIZE),
     fontWeight: 500,
     letterSpacing: 0,
     lineHeight: 1.25,
     minHeight: 30,
-    mx: 0.125,
-    px: 1.15,
+    mx: 0.25,
+    px: 1.25,
     py: 0.75,
     transition: "background-color 140ms ease, color 140ms ease",
     "&:hover": {
@@ -89,8 +173,9 @@ export const inspectorTabsSx = {
     },
   },
   "& .MuiTab-root.Mui-selected": {
-    color: "primary.main",
+    color: "var(--aiproxy-selected-text)",
     bgcolor: "action.selected",
+    fontWeight: 600,
   },
   "& .MuiTabs-indicator": {
     display: "none",
@@ -212,7 +297,7 @@ export function InspectorSummaryBar({
                 color: "text.primary",
                 flex: "1 1 auto",
                 fontSize: (theme: Theme) => getWorkbenchFontSize(theme, 15),
-                fontWeight: 650,
+                fontWeight: 600,
                 lineHeight: 1.25,
                 minWidth: 0,
                 overflow: "hidden",
@@ -232,7 +317,12 @@ export function InspectorSummaryBar({
               flexShrink: 0,
             }}
           >
-            <Chip color="warning" label={durationLabel} size="small" variant="outlined" />
+            <Chip
+              label={durationLabel}
+              size="small"
+              variant="outlined"
+              sx={{ color: "text.secondary" }}
+            />
             {isMediaResponse ? null : (
               <Chip
                 color={getMethodColor(session.method)}
@@ -693,24 +783,23 @@ export function InspectorKeyValueTable({
   title?: string;
 }) {
   const { t } = useI18n();
+  const heading = title ? (
+    <Typography
+      variant="caption"
+      sx={{
+        color: "text.secondary",
+        fontSize: (theme: Theme) => getWorkbenchFontSize(theme, INSPECTOR_AUX_FONT_SIZE),
+        fontWeight: 600,
+      }}
+    >
+      {title}
+    </Typography>
+  ) : null;
 
   if (items.length === 0) {
     return (
       <Stack spacing={0.75}>
-        {title ? (
-          <Typography
-            sx={{
-              color: "text.secondary",
-              fontSize: (theme: Theme) => getWorkbenchFontSize(theme, INSPECTOR_AUX_FONT_SIZE),
-              fontWeight: 700,
-              letterSpacing: 0,
-              textTransform: "uppercase",
-            }}
-            variant="overline"
-          >
-            {title}
-          </Typography>
-        ) : null}
+        {heading}
         <Typography
           variant="body2"
           sx={{
@@ -725,20 +814,7 @@ export function InspectorKeyValueTable({
 
   return (
     <Stack spacing={0.75}>
-      {title ? (
-        <Typography
-          sx={{
-            color: "text.secondary",
-            fontSize: (theme: Theme) => getWorkbenchFontSize(theme, INSPECTOR_AUX_FONT_SIZE),
-            fontWeight: 700,
-            letterSpacing: 0,
-            textTransform: "uppercase",
-          }}
-          variant="overline"
-        >
-          {title}
-        </Typography>
-      ) : null}
+      {heading}
       <InspectorFlatTable columnTemplate={INSPECTOR_KEY_VALUE_GRID_TEMPLATE}>
         {items.map((item, index) => {
           const isPseudo = isPseudoItem(item) && item.isPseudo === true;
@@ -755,7 +831,7 @@ export function InspectorKeyValueTable({
                     alignItems: "center",
                     display: "flex",
                     gap: 0.5,
-                    ...(isPseudo ? { fontStyle: "italic", opacity: 0.86 } : {}),
+                    ...(isPseudo ? { fontStyle: "italic" } : {}),
                     wordBreak: "break-all",
                   }}
                   variant="body2"
@@ -770,8 +846,8 @@ export function InspectorKeyValueTable({
                       sx={{
                         bgcolor: "action.hover",
                         borderRadius: 0.75,
-                        color: "text.disabled",
-                        fontSize: (theme: Theme) => getWorkbenchFontSize(theme, 10.5),
+                        color: "text.secondary",
+                        fontSize: (theme: Theme) => getWorkbenchFontSize(theme, 11.5),
                         fontStyle: "normal",
                         fontWeight: 600,
                         height: 18,

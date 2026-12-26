@@ -160,7 +160,7 @@ function MobileCaptureCallout({ onOpen }: { onOpen: () => void }) {
         alignItems: { xs: "flex-start", sm: "center" },
         border: "1px solid",
         borderColor: "divider",
-        borderRadius: 1.25,
+        borderRadius: "8px",
         px: 1.5,
         py: 1.25,
         bgcolor: (theme) =>
@@ -343,24 +343,13 @@ export function CertificatesPage() {
     <Stack spacing={0.375} sx={{ height: "100%", minHeight: 0 }}>
       <Paper
         elevation={0}
-        sx={(theme) => ({
-          bgcolor: alpha(
-            theme.palette.background.paper,
-            theme.palette.mode === "dark" ? 0.94 : 0.98,
-          ),
-          border: "1px solid",
-          borderColor: alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.78 : 0.92),
-          borderRadius: 1.25,
-          boxShadow:
-            theme.palette.mode === "dark"
-              ? "0 16px 44px rgba(0, 0, 0, 0.28)"
-              : "0 16px 40px rgba(15, 23, 42, 0.08)",
+        sx={{
           display: "flex",
           flex: 1,
           flexDirection: "column",
           minHeight: 0,
           overflow: "hidden",
-        })}
+        }}
         variant="outlined"
       >
         <Box
@@ -373,8 +362,7 @@ export function CertificatesPage() {
             borderColor: "divider",
             minWidth: 0,
             px: 1.5,
-            pt: 1.25,
-            pb: 1.25,
+            py: 1.5,
           }}
         >
           <CaptureTargetSelector

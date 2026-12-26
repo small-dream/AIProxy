@@ -45,9 +45,7 @@ export function ComparePage() {
         }}
       >
         <Stack spacing={0.25}>
-          <Typography variant="h4" sx={{ fontSize: 28, lineHeight: 1.15 }}>
-            {t("comparePage.title")}
-          </Typography>
+          <Typography variant="h4">{t("comparePage.title")}</Typography>
           <Typography
             variant="body2"
             sx={{
@@ -94,7 +92,7 @@ export function ComparePage() {
         sx={{
           border: 1,
           borderColor: "divider",
-          borderRadius: 2,
+          borderRadius: 1,
           p: 1.5,
           ...(cmp.isSessionsError ? { opacity: 0.4, pointerEvents: "none" } : {}),
         }}
@@ -166,7 +164,7 @@ export function ComparePage() {
           sx={{
             border: 1,
             borderColor: "divider",
-            borderRadius: 2,
+            borderRadius: 1,
             minHeight: 0,
             overflow: "hidden",
           }}
@@ -184,7 +182,7 @@ export function ComparePage() {
               }}
             >
               <CompareArrowsRoundedIcon sx={{ color: "primary.main", fontSize: 20 }} />
-              <Typography variant="subtitle1" sx={{ fontWeight: 750 }}>
+              <Typography variant="subtitle1">
                 {cmp.compareMode === "request"
                   ? t("comparePage.diffWorkbench")
                   : t("comparePage.behaviorWorkbench")}

@@ -77,6 +77,14 @@ describe("RuleEditor methods field (H13)", () => {
     return { ...utils, onChange };
   }
 
+  it("keeps the method label above the all-methods hint when the selection is empty", () => {
+    renderStateful(makeRule({ methods: [] }));
+
+    const label = screen.getByText("throttlingPage.ruleFields.methods", { selector: "label" });
+
+    expect(label).toHaveAttribute("data-shrink", "true");
+  });
+
   it("lets the user select multiple HTTP methods without losing earlier ones", async () => {
     const { onChange } = renderStateful(makeRule({ methods: [] }));
 

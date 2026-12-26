@@ -2,7 +2,6 @@ import LanguageRoundedIcon from "@mui/icons-material/LanguageRounded";
 import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
 import StopRoundedIcon from "@mui/icons-material/StopRounded";
 import { Box, Stack } from "@mui/material";
-import { alpha } from "@mui/material/styles";
 import type { ReactNode } from "react";
 
 import {
@@ -69,43 +68,21 @@ export function AppShellTopControls({
     return (
       <Stack
         direction="row"
-        spacing={variant === "floating" ? 1.25 : 0.75}
-        sx={[
-          {
-            alignItems: "center",
-          },
-          (theme) => ({
-            ...(variant === "floating"
-              ? {
-                  backdropFilter: "blur(18px)",
-                  bgcolor: alpha(
-                    theme.palette.background.paper,
-                    theme.palette.mode === "dark" ? 0.68 : 0.76,
-                  ),
-                  border: "1px solid",
-                  borderColor: alpha(
-                    theme.palette.divider,
-                    theme.palette.mode === "dark" ? 0.58 : 0.78,
-                  ),
-                  borderRadius: 999,
-                  boxShadow:
-                    theme.palette.mode === "dark"
-                      ? "0 8px 22px rgba(0, 0, 0, 0.20)"
-                      : "0 8px 22px rgba(15, 23, 42, 0.06)",
-                  px: 0.4,
-                  py: 0.25,
-                }
-              : {
-                  bgcolor: "transparent",
-                  borderRadius: 1,
-                  px: 0,
-                  py: 0,
-                }),
-            flexWrap: "wrap",
-            justifyContent: "center",
-            rowGap: 0.5,
+        spacing={0.75}
+        sx={{
+          alignItems: "center",
+          justifyContent: "center",
+          flexWrap: "wrap",
+          rowGap: 0.5,
+          ...(variant === "floating" && {
+            bgcolor: "background.paper",
+            border: 1,
+            borderColor: "divider",
+            borderRadius: 999,
+            px: 0.5,
+            py: 0.25,
           }),
-        ]}
+        }}
       >
         {proxyRunning ? (
           <TopBarActionButton
@@ -149,8 +126,7 @@ export function AppShellTopControls({
     return (
       <Box
         sx={{
-          backdropFilter: "blur(14px)",
-          bgcolor: "transparent",
+          bgcolor: "background.default",
           height: 38,
           left: 0,
           position: "fixed",

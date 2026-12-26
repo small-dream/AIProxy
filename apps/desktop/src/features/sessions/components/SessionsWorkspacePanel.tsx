@@ -145,24 +145,13 @@ export function SessionsWorkspacePanel({
 
       <Paper
         elevation={0}
-        sx={(theme) => ({
-          bgcolor: alpha(
-            theme.palette.background.paper,
-            theme.palette.mode === "dark" ? 0.94 : 0.98,
-          ),
+        sx={{
           flex: 1,
-          border: "1px solid",
-          borderColor: alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.78 : 0.92),
-          borderRadius: 1.25,
-          boxShadow:
-            theme.palette.mode === "dark"
-              ? "0 16px 44px rgba(0, 0, 0, 0.28)"
-              : "0 16px 40px rgba(15, 23, 42, 0.08)",
           display: "flex",
           flexDirection: "column",
           minHeight: 0,
           overflow: "hidden",
-        })}
+        }}
         variant="outlined"
       >
         <Box

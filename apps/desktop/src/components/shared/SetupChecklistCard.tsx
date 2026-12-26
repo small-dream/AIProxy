@@ -56,7 +56,7 @@ export function SetupChecklistCard() {
   }
 
   return (
-    <Paper variant="outlined" sx={{ p: 2 }}>
+    <Paper variant="outlined" sx={{ px: 2, py: 1.5 }}>
       <Stack spacing={1.5}>
         <Stack spacing={0.25}>
           <Typography
@@ -77,7 +77,7 @@ export function SetupChecklistCard() {
           </Typography>
         </Stack>
 
-        <Stack spacing={0.5}>
+        <Stack direction="row" useFlexGap sx={{ columnGap: 2.5, rowGap: 1, flexWrap: "wrap" }}>
           {STEP_ORDER.map((step) => {
             const done = progress.steps[step];
             const current = progress.nextAction === step;
@@ -92,16 +92,16 @@ export function SetupChecklistCard() {
               <Stack
                 key={step}
                 direction="row"
-                spacing={1}
+                spacing={0.75}
                 sx={{
                   alignItems: "center",
                 }}
               >
-                <Icon sx={{ fontSize: 20, color }} />
+                <Icon sx={{ fontSize: 17, color }} />
                 <Typography
                   variant="body2"
-                  color={done ? "text.secondary" : "text.primary"}
-                  sx={{ textDecoration: done ? "line-through" : "none" }}
+                  color={current ? "text.primary" : "text.secondary"}
+                  sx={{ fontWeight: current ? 600 : 400 }}
                 >
                   {t(STEP_LABEL_KEYS[step])}
                 </Typography>
@@ -129,7 +129,7 @@ export function SetupChecklistCard() {
           </Alert>
         ) : null}
 
-        <Stack direction="row" spacing={1}>
+        <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap" }}>
           {isProxyStep ? (
             <Button
               variant="contained"

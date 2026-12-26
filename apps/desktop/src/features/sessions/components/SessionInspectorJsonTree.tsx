@@ -2,7 +2,6 @@ import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import DataObjectRoundedIcon from "@mui/icons-material/DataObjectRounded";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
-import FolderRoundedIcon from "@mui/icons-material/FolderRounded";
 import KeyRoundedIcon from "@mui/icons-material/KeyRounded";
 import {
   Box,
@@ -16,7 +15,6 @@ import {
   Typography,
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
-import type { Theme } from "@mui/material/styles";
 import {
   useCallback,
   type MouseEvent as ReactMouseEvent,
@@ -49,6 +47,7 @@ import {
 } from "./session-inspector.helpers";
 import {
   InspectorFlatTable,
+  SessionFolderIcon,
   getWorkbenchFontSize,
   renderHighlightedText,
   useVirtualWindow,
@@ -723,12 +722,6 @@ function collectMatcherExpansionPaths(
   return selfMatches;
 }
 
-function getJsonTypeTone(theme: Theme) {
-  return {
-    color: theme.palette.mode === "dark" ? theme.palette.text.secondary : "#111111",
-  };
-}
-
 function JsonTreeRowView({
   columnTemplate,
   matcher,
@@ -755,14 +748,6 @@ function JsonTreeRowView({
   const rowType = getJsonDisplayType(value, t);
   const displayName = name ?? t("inspector.json.root");
   const isSelected = selectedPath === path;
-  const selectedRowBackground = theme.palette.mode === "dark" ? "#0A64C9" : "#0069D9";
-  const selectedRowHoverBackground = theme.palette.mode === "dark" ? "#0B72E3" : "#0069D9";
-  const hoverBackground =
-    theme.palette.mode === "dark" ? alpha("#FFFFFF", 0.06) : alpha("#000000", 0.035);
-  const bodyTextColor = theme.palette.mode === "dark" ? theme.palette.text.primary : "#111111";
-  const selectedTextColor = "#FFFFFF";
-  const valueColor = isSelected ? selectedTextColor : bodyTextColor;
-  const typeTone = getJsonTypeTone(theme);
   const valueRef = useRef<HTMLSpanElement | null>(null);
   const [isValueOverflowing, setIsValueOverflowing] = useState(false);
 
@@ -796,15 +781,15 @@ function JsonTreeRowView({
   return (
     <Box
       sx={{
-        backgroundColor: isSelected ? selectedRowBackground : "transparent",
-        borderRadius: isSelected ? 0.75 : 0,
+        bgcolor: isSelected ? "action.selected" : "transparent",
+        borderRadius: 0.75,
         cursor: "pointer",
         display: "grid",
         gridTemplateColumns: columnTemplate,
         minHeight: JSON_TREE_ROW_HEIGHT,
         transition: "background-color 80ms ease",
         "&:hover": {
-          backgroundColor: isSelected ? selectedRowHoverBackground : hoverBackground,
+          bgcolor: isSelected ? "action.focus" : "action.hover",
         },
       }}
       onClick={() => onSelectPath(path)}
@@ -827,9 +812,7 @@ function JsonTreeRowView({
             }}
             size="small"
             sx={{
-              color: isSelected
-                ? selectedTextColor
-                : alpha(theme.palette.text.primary, theme.palette.mode === "dark" ? 0.78 : 0.45),
+              color: isSelected ? "primary.main" : "text.secondary",
               mr: 0.15,
               p: 0,
               width: 14,
@@ -851,32 +834,20 @@ function JsonTreeRowView({
         <Box
           sx={{
             alignItems: "center",
-            color: isSelected
-              ? selectedTextColor
-              : hasChildren
-                ? theme.palette.mode === "dark"
-                  ? "#6FD6F4"
-                  : "#5CC8E6"
-                : theme.palette.mode === "dark"
-                  ? "#AAB4C3"
-                  : "#C8D0DA",
+            color: isSelected ? "primary.main" : "text.secondary",
             display: "flex",
             flex: "0 0 auto",
-            mr: 0.55,
+            mr: 0.5,
           }}
         >
-          {hasChildren ? (
-            <FolderRoundedIcon sx={{ fontSize: 17 }} />
-          ) : (
-            <DescriptionOutlinedIcon sx={{ fontSize: 15.5 }} />
-          )}
+          {hasChildren ? <SessionFolderIcon /> : <DescriptionOutlinedIcon sx={{ fontSize: 16 }} />}
         </Box>
 
         <Typography
           sx={{
-            color: isSelected ? selectedTextColor : bodyTextColor,
+            color: isSelected ? "var(--aiproxy-selected-text)" : "text.primary",
             fontSize: getWorkbenchFontSize(theme, JSON_TREE_FONT_SIZE),
-            fontWeight: hasChildren ? 500 : 400,
+            fontWeight: isSelected ? 600 : hasChildren ? 500 : 400,
             lineHeight: `${JSON_TREE_ROW_HEIGHT}px`,
             minWidth: 0,
             overflow: "hidden",
@@ -898,7 +869,7 @@ function JsonTreeRowView({
       >
         <Typography
           sx={{
-            color: isSelected ? selectedTextColor : typeTone.color,
+            color: "text.secondary",
             fontSize: getWorkbenchFontSize(theme, JSON_TREE_FONT_SIZE),
             fontWeight: 400,
             lineHeight: `${JSON_TREE_ROW_HEIGHT}px`,
@@ -917,7 +888,6 @@ function JsonTreeRowView({
       <Box
         sx={{
           alignItems: "center",
-          color: valueColor,
           display: "flex",
           minWidth: 0,
           px: 0.75,
@@ -928,8 +898,9 @@ function JsonTreeRowView({
             <Typography
               ref={valueRef}
               sx={{
-                color: valueColor,
+                color: "text.primary",
                 fontSize: getWorkbenchFontSize(theme, JSON_TREE_FONT_SIZE),
+                fontVariantNumeric: "tabular-nums",
                 fontWeight: 400,
                 lineHeight: `${JSON_TREE_ROW_HEIGHT}px`,
                 minWidth: 0,

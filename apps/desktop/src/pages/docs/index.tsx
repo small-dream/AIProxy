@@ -113,11 +113,9 @@ export function DocsPage() {
           flexShrink: 0,
         }}
       >
-        <MenuBookRoundedIcon sx={{ color: "primary.main", fontSize: 28 }} />
+        <MenuBookRoundedIcon sx={{ color: "primary.main", fontSize: 24 }} />
         <Stack spacing={0.25}>
-          <Typography variant="h4" sx={{ fontSize: 30, lineHeight: 1.15 }}>
-            {t("docsPage.title")}
-          </Typography>
+          <Typography variant="h4">{t("docsPage.title")}</Typography>
           <Typography
             variant="body2"
             sx={{
@@ -165,31 +163,40 @@ export function DocsPage() {
             display: { xs: "none", md: "flex" },
             flexDirection: "column",
             minHeight: 0,
-            borderRadius: 2,
+            borderRadius: 1,
             overflow: "hidden",
           }}
         >
           <Typography
-            variant="overline"
-            sx={{ color: "text.secondary", px: 2, pt: 1.5, flexShrink: 0 }}
+            variant="subtitle2"
+            sx={{ borderBottom: 1, borderColor: "divider", px: 2, py: 1.5, flexShrink: 0 }}
           >
             {t("docsPage.tocTitle")}
           </Typography>
           <List dense disablePadding sx={{ minHeight: 0, overflowY: "auto" }}>
             {grouped.map((group) => (
               <Fragment key={group.group}>
-                <ListSubheader sx={{ lineHeight: 2, bgcolor: "background.paper" }}>
+                <ListSubheader
+                  sx={{
+                    typography: "caption",
+                    fontWeight: 600,
+                    pt: 1.5,
+                    pb: 0.75,
+                    bgcolor: "background.paper",
+                  }}
+                >
                   {t(docsGroupTitleKey[group.group])}
                 </ListSubheader>
                 {group.entries.map((entry) => (
                   <ListItemButton
                     key={entry.slug}
+                    sx={{ mx: 1, px: 1, py: 0.375, borderRadius: 0.75 }}
                     selected={entry.slug === activeSlug}
                     onClick={() => handleSelect(entry.slug)}
                   >
                     <ListItemText
                       primary={t(entry.titleKey)}
-                      slotProps={{ primary: { sx: { fontSize: 13 } } }}
+                      slotProps={{ primary: { variant: "body2" } }}
                     />
                   </ListItemButton>
                 ))}
@@ -202,9 +209,9 @@ export function DocsPage() {
         <Paper
           ref={viewportRef}
           variant="outlined"
-          sx={{ borderRadius: 2, overflowY: "auto", minHeight: 0 }}
+          sx={{ borderRadius: 1, overflowY: "auto", minHeight: 0 }}
         >
-          <Box sx={{ p: { xs: 2, md: 4 }, maxWidth: 820 }}>
+          <Box sx={{ p: { xs: 2, md: 3.5 }, maxWidth: 820, mx: "auto", overflowWrap: "anywhere" }}>
             {content ? (
               <MarkdownRenderer
                 key={`${activeSlug}:${locale}`}

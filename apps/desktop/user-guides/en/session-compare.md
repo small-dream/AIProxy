@@ -37,7 +37,7 @@ Selected requests are diffed item by item:
 | Response Body | Response-body differences |
 | Timing | DNS / connect / TLS / send / wait / read per-stage durations |
 
-Each dimension shows a count above (added / removed / changed / unchanged) and the left/right values of each difference below.
+Each dimension shows a count above (added / removed / changed / unchanged) and the left/right values of each difference below. Hover over a field path longer than three lines to see the full path.
 
 ### Body diff
 

@@ -41,6 +41,7 @@ import {
 } from "@aiproxy/shared-types";
 
 import { useI18n } from "@/i18n";
+import { fontFamilies } from "@/themes/fonts";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { copyText } from "@/lib/clipboard";
 import { getWsConnectionStatus, injectWsMessage, listWsMessages } from "@/services/commands/ws";
@@ -510,15 +511,29 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
   }
 
   return (
-    <Stack sx={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
+    <Stack sx={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
       {windowTrimmed && (
         <Typography variant="caption" sx={{ px: 1, color: "text.secondary" }}>
           {t("websocket.windowTrimmed")}
         </Typography>
       )}
       {/* Filter bar */}
-      <Stack direction="row" spacing={1} sx={{ px: 1, py: 0.5, alignItems: "center" }}>
-        <Tabs onChange={handleDirectionChange} sx={{ minHeight: 28 }} value={directionFilter}>
+      <Stack
+        direction="row"
+        spacing={1}
+        useFlexGap
+        sx={{
+          px: 1,
+          py: 0.5,
+          alignItems: "center",
+          flexWrap: "wrap",
+          flexShrink: 0,
+          rowGap: 0.5,
+          "& .MuiTabs-root": { minHeight: 28, flexShrink: 0, maxWidth: "100%" },
+          "& .MuiTab-root": { px: 1 },
+        }}
+      >
+        <Tabs onChange={handleDirectionChange} variant="scrollable" value={directionFilter}>
           <Tab label={t("websocket.directionAll")} sx={{ minHeight: 28, py: 0 }} value="all" />
           <Tab
             label={t("websocket.directionSent")}
@@ -531,7 +546,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
             value="serverToClient"
           />
         </Tabs>
-        <Tabs onChange={handleOpcodeChange} sx={{ minHeight: 28 }} value={opcodeFilter}>
+        <Tabs onChange={handleOpcodeChange} variant="scrollable" value={opcodeFilter}>
           <Tab label={t("websocket.opcodeAll")} sx={{ minHeight: 28, py: 0 }} value="all" />
           <Tab label={t("websocket.opcodeText")} sx={{ minHeight: 28, py: 0 }} value="text" />
           <Tab label={t("websocket.opcodeBinary")} sx={{ minHeight: 28, py: 0 }} value="binary" />
@@ -542,9 +557,12 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
           placeholder={t("websocket.searchPlaceholder")}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          sx={{ minWidth: 160, "& .MuiInputBase-input": { py: 0.5, fontSize: 13 } }}
+          sx={{
+            flex: "1 1 160px",
+            minWidth: 120,
+            "& .MuiInputBase-input": { py: 0.5, fontSize: 13 },
+          }}
         />
-        <Box sx={{ flex: 1 }} />
         {/* Connection status */}
         <Tooltip arrow title={t("websocket.connectionStatusTooltip", { status: statusLabel })}>
           <Stack
@@ -553,6 +571,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
             sx={{
               alignItems: "center",
               cursor: "default",
+              whiteSpace: "nowrap",
             }}
           >
             <FiberManualRecordRoundedIcon
@@ -608,12 +627,18 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
           </Button>
         </Stack>
       ) : (
-        <Box sx={{ display: "flex", flex: 1, minHeight: 0, overflow: "hidden" }}>
+        <Box sx={{ display: "flex", flex: 1, minHeight: MESSAGE_ROW_HEIGHT, overflow: "hidden" }}>
           <Box
             ref={listContainerRef}
             role="listbox"
             aria-label={t("websocket.messagesListLabel")}
-            sx={{ flex: 1, borderRight: 1, borderColor: "divider", overflow: "auto" }}
+            sx={{
+              flex: 1,
+              minWidth: "min(58%, 18em)",
+              borderRight: 1,
+              borderColor: "divider",
+              overflow: "auto",
+            }}
           >
             <Box sx={{ height: listVirtualizer.getTotalSize(), position: "relative" }}>
               {virtualItems.map((virtualItem) => {
@@ -678,7 +703,14 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
         </Box>
       )}
       {/* Compose panel */}
-      <Collapse in={composeOpen}>
+      <Collapse
+        in={composeOpen}
+        sx={{ flexShrink: 0 }}
+        onEntered={(panel) => {
+          const pane = panel.parentElement;
+          if (pane) pane.scrollTop = pane.scrollHeight;
+        }}
+      >
         <Stack
           spacing={1}
           sx={{
@@ -700,8 +732,10 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
           <Stack
             direction="row"
             spacing={1}
+            useFlexGap
             sx={{
               alignItems: "center",
+              flexWrap: "wrap",
             }}
           >
             <ToggleButtonGroup
@@ -763,7 +797,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
             placeholder={t("websocket.payloadPlaceholder")}
             value={composePayload}
             onChange={(e) => setComposePayload(e.target.value)}
-            sx={{ "& .MuiInputBase-input": { fontSize: 13, fontFamily: "monospace" } }}
+            sx={{ "& .MuiInputBase-input": { fontSize: 13, fontFamily: fontFamilies.mono } }}
           />
           <Stack
             direction="row"
@@ -882,9 +916,9 @@ function MessageRowImpl({
         boxSizing: "border-box",
         cursor: "pointer",
         display: "flex",
-        gap: 1,
+        gap: message.truncated ? 0.5 : 0.75,
         justifyContent: "flex-start",
-        px: 1.5,
+        px: 1,
         py: 0.75,
         mx: 0.5,
         my: 0.25,
@@ -919,6 +953,7 @@ function MessageRowImpl({
         sx={{
           color: "text.secondary",
           minWidth: 52,
+          flexShrink: 0,
           fontVariantNumeric: "tabular-nums",
         }}
       >
@@ -937,7 +972,7 @@ function MessageRowImpl({
             label={t("websocket.truncated")}
             color="warning"
             variant="outlined"
-            sx={{ height: 20, fontSize: 11 }}
+            sx={{ height: 20, fontSize: 11, "& .MuiChip-label": { px: 0.5 } }}
           />
         </Tooltip>
       )}
@@ -958,6 +993,7 @@ function MessageRowImpl({
         sx={{
           color: "text.secondary",
           fontVariantNumeric: "tabular-nums",
+          whiteSpace: "nowrap",
         }}
       >
         {formatBytes(message.payloadSize)}
@@ -1157,7 +1193,7 @@ function MessageDetail({
             <Typography
               variant="caption"
               sx={{
-                fontFamily: "monospace",
+                fontFamily: fontFamilies.mono,
                 fontVariantNumeric: "tabular-nums",
               }}
             >
@@ -1368,8 +1404,7 @@ export function HexCodeBlock({
   const monospaceSx = {
     bgcolor: "background.paper",
     color: "text.primary",
-    fontFamily:
-      "'SF Mono', Monaco, 'Cascadia Code', 'Roboto Mono', Consolas, 'Courier New', monospace",
+    fontFamily: fontFamilies.mono,
     fontSize: 12.5,
     lineHeight: 1.6,
     m: 0,

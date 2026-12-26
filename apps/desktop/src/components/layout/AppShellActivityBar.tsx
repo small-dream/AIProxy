@@ -9,15 +9,17 @@ import {
   Tooltip,
 } from "@mui/material";
 import { NavLink } from "react-router-dom";
+import { alpha } from "@mui/material/styles";
+import { colorTokens } from "@aiproxy/ui-tokens";
 
 import { navigationItems } from "@/features/navigation/navigation-items";
 import { useI18n } from "@/i18n";
 
 const ACTIVITY_BAR_WIDTH = 56;
-const ACTIVITY_BAR_BG = "#111827";
-const ACTIVITY_BAR_ICON = "rgba(226, 232, 240, 0.58)";
-const ACTIVITY_BAR_ICON_ACTIVE = "#f5f5f5";
-const ACTIVITY_BAR_DIVIDER = "rgba(148, 163, 184, 0.18)";
+const ACTIVITY_BAR_BG = "#111B2B";
+const ACTIVITY_BAR_ICON = colorTokens.dark.textSecondary;
+const ACTIVITY_BAR_ICON_ACTIVE = colorTokens.dark.textPrimary;
+const ACTIVITY_BAR_DIVIDER = alpha(ACTIVITY_BAR_ICON, 0.2);
 
 type AppShellActivityBarProps = {
   locationPathname: string;
@@ -46,26 +48,27 @@ export function AppShellActivityBar({
     return (
       <Tooltip arrow key={item.to} placement="right" title={t(item.labelKey)}>
         <ListItemButton
+          aria-label={t(item.labelKey)}
           component={NavLink}
           selected={selected}
           to={item.to}
           sx={{
             alignItems: "center",
-            borderRadius: 1.5,
+            borderRadius: 1,
             color: selected ? ACTIVITY_BAR_ICON_ACTIVE : ACTIVITY_BAR_ICON,
             justifyContent: "center",
-            minHeight: 44,
-            mx: 0.75,
-            my: 0.25,
+            minHeight: 40,
+            mx: 1,
+            my: 0.75,
             px: 0,
             position: "relative",
-            transition: "background-color 140ms ease, color 140ms ease, transform 140ms ease",
+            transition: "background-color 120ms ease, color 120ms ease",
             "&::before": {
-              bgcolor: selected ? "primary.main" : "transparent",
+              bgcolor: colorTokens.dark.primary,
               borderRadius: 999,
               content: '""',
               height: 22,
-              left: -5,
+              left: -8,
               opacity: selected ? 1 : 0,
               position: "absolute",
               top: "50%",
@@ -80,18 +83,20 @@ export function AppShellActivityBar({
               minWidth: 0,
             },
             "& .MuiSvgIcon-root": {
-              fontSize: 26,
+              fontSize: 23,
             },
             "&.Mui-selected": {
-              backgroundColor: "rgba(255, 255, 255, 0.10)",
+              backgroundColor: alpha(colorTokens.dark.primary, 0.2),
             },
             "&.Mui-selected:hover": {
-              backgroundColor: "rgba(255, 255, 255, 0.13)",
+              backgroundColor: alpha(colorTokens.dark.primary, 0.26),
+            },
+            "&.Mui-focusVisible": {
+              outlineColor: colorTokens.dark.primary,
             },
             "&:hover": {
               backgroundColor: "rgba(255, 255, 255, 0.08)",
               color: ACTIVITY_BAR_ICON_ACTIVE,
-              transform: "translateY(-1px)",
             },
           }}
         >
@@ -104,17 +109,17 @@ export function AppShellActivityBar({
                   bgcolor: "primary.main",
                   borderRadius: 999,
                   border: `2px solid ${ACTIVITY_BAR_BG}`,
-                  bottom: -3,
+                  bottom: -7,
                   color: "primary.contrastText",
                   display: "flex",
                   fontSize: 11,
-                  fontWeight: 700,
-                  height: 22,
+                  fontWeight: 600,
+                  height: 20,
                   justifyContent: "center",
-                  minWidth: 22,
+                  minWidth: 20,
                   position: "absolute",
                   px: 0.5,
-                  right: -16,
+                  right: -12,
                 }}
               >
                 {options.badgeContent > 9 ? "9+" : options.badgeContent}
@@ -141,7 +146,7 @@ export function AppShellActivityBar({
           mt: `${topLayoutHeight}px`,
           overflow: "hidden",
           px: 0,
-          py: 0.75,
+          py: 0.25,
           width: ACTIVITY_BAR_WIDTH,
         },
         flexShrink: 0,
@@ -149,7 +154,7 @@ export function AppShellActivityBar({
       }}
       variant="permanent"
     >
-      <Stack sx={{ flex: 1, minHeight: 0, width: "100%" }}>
+      <Stack sx={{ flex: 1, minHeight: 0, overflowY: "auto", width: "100%" }}>
         <List disablePadding sx={{ width: "100%" }}>
           {workspaceNavigationItems.map((item) =>
             renderNavigationIcon(
@@ -161,6 +166,7 @@ export function AppShellActivityBar({
           )}
         </List>
 
+        <Divider sx={{ borderColor: ACTIVITY_BAR_DIVIDER, mx: 1.5, my: 0.5 }} />
         <List disablePadding sx={{ width: "100%" }}>
           {topManageItems.map((item) => renderNavigationIcon(item))}
         </List>

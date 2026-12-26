@@ -704,7 +704,7 @@ export const enMessages = {
       grantPermissionDurationHint:
         "The grant is bound to this MCP instance, client, and action fingerprint. Any parameter change requires a new approval. Grants are cleared when AIProxy exits.",
       grantReasonLabel: "Reason",
-      grantRemainingRequests: "{{count}} pending requests",
+      grantRemainingRequests: "Pending requests: {{count}}",
       grantResourceEphemeral: "ephemeral",
       grantResourcePersistent: "persistent",
       grantResourcePolicy:
@@ -1679,7 +1679,7 @@ export const enMessages = {
         "Timed out while scanning Android devices via adb. Check that adb is responsive, then refresh devices.",
       adbDeviceSelectorLabel: "ADB Device",
       adbDeviceStateHint:
-        'The selected target is in {{state}} state. Only devices in "device" state can install the certificate.',
+        'The selected target is in {{state}} state. Select a target in the "device" state to continue.',
       adbInstallAction: "Install via ADB",
       adbInstallBody:
         "Connect one Android device over USB, enable USB debugging, then click the button. AIProxy will push the root certificate into Downloads and open Android Security settings. Continue the install from the system certificate management entry such as Security, Encryption & credentials, or Install a certificate.",

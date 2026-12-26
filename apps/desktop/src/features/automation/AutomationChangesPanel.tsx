@@ -30,6 +30,7 @@ import {
   usePromoteAutomationChange,
   useRollbackAutomationChange,
 } from "@/features/automation/use-automation-changes";
+import { fontFamilies } from "@/themes/fonts";
 import { useI18n, type TranslationKey } from "@/i18n";
 import { useNotificationStore } from "@/services/notification.store";
 
@@ -123,7 +124,7 @@ function VerificationRequest({
   return (
     <Box sx={{ border: 1, borderColor: "divider", borderRadius: 1, p: 1 }}>
       <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", flexWrap: "wrap" }}>
-        <Typography variant="caption" sx={{ fontFamily: "monospace", fontWeight: 700 }}>
+        <Typography variant="caption" sx={{ fontFamily: fontFamilies.mono, fontWeight: 600 }}>
           {request.ref}
         </Typography>
         <Chip
@@ -182,9 +183,9 @@ function VerificationRequest({
                     color={assertion.passed ? "success" : "error"}
                     label={assertion.passed ? "PASS" : "FAIL"}
                     size="small"
-                    sx={{ height: 18, fontSize: 10 }}
+                    sx={{ height: 20, fontSize: 11 }}
                   />
-                  <Typography variant="caption" sx={{ fontWeight: 650 }}>
+                  <Typography variant="caption" sx={{ fontWeight: 600 }}>
                     {definition.subject ?? assertion.id}
                     {definition.path ? ` · ${definition.path}` : ""}
                     {definition.operator ? ` · ${definition.operator}` : ""}
@@ -196,7 +197,7 @@ function VerificationRequest({
                 <Box
                   component="pre"
                   sx={{
-                    fontFamily: "monospace",
+                    fontFamily: fontFamilies.mono,
                     fontSize: 11,
                     m: 0,
                     mt: 0.5,
@@ -217,7 +218,7 @@ function VerificationRequest({
       </Stack>
       {request.conflict ? (
         <Alert severity="warning" sx={{ mt: 0.75, py: 0.25 }}>
-          <Typography variant="caption" sx={{ fontWeight: 700 }}>
+          <Typography variant="caption" sx={{ fontWeight: 600 }}>
             {t("rulesPage.agentExperiment.conflict")}
           </Typography>
           {request.conflict.winningRuleId ? (
@@ -266,7 +267,7 @@ function VerificationRecordView({ record }: { record: AutomationVerificationReco
             <VerificationRequest key={request.ref} record={record} request={request} />
           ))}
           <Box>
-            <Typography variant="caption" sx={{ color: "text.secondary", fontWeight: 700 }}>
+            <Typography variant="caption" sx={{ color: "text.secondary", fontWeight: 600 }}>
               {t("rulesPage.agentExperiment.limitations")}
             </Typography>
             {record.limitations.length === 0 ? (
@@ -283,7 +284,7 @@ function VerificationRecordView({ record }: { record: AutomationVerificationReco
           </Box>
           {record.evidenceSessionIds.length > 0 ? (
             <Box>
-              <Typography variant="caption" sx={{ color: "text.secondary", fontWeight: 700 }}>
+              <Typography variant="caption" sx={{ color: "text.secondary", fontWeight: 600 }}>
                 {t("rulesPage.agentExperiment.evidenceSessions")}
               </Typography>
               <Stack direction="row" spacing={0.5} sx={{ flexWrap: "wrap", mt: 0.25 }}>
@@ -321,9 +322,7 @@ function ChangeDetail({
   return (
     <Stack spacing={1.25} sx={{ minWidth: 0 }}>
       <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", flexWrap: "wrap" }}>
-        <Typography variant="subtitle1" sx={{ fontWeight: 750 }}>
-          {change.changeId}
-        </Typography>
+        <Typography variant="subtitle1">{change.changeId}</Typography>
         <Chip
           color={statusColor(change.status)}
           label={statusKey ? t(statusKey) : change.status}
@@ -386,9 +385,7 @@ function ChangeDetail({
 
       {change.experiment ? (
         <Box sx={{ border: 1, borderColor: "divider", borderRadius: 1, p: 1 }}>
-          <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
-            {t("rulesPage.agentExperiment.experiment")}
-          </Typography>
+          <Typography variant="subtitle2">{t("rulesPage.agentExperiment.experiment")}</Typography>
           <Typography variant="caption" sx={{ color: "text.secondary", display: "block" }}>
             {t("rulesPage.agentExperiment.objective")}: {change.experiment.objective}
           </Typography>
@@ -405,7 +402,7 @@ function ChangeDetail({
       ) : null}
 
       <Box>
-        <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
+        <Typography variant="subtitle2" sx={{ fontWeight: 600, mb: 0.5 }}>
           {t("rulesPage.agentExperiment.items")}
         </Typography>
         {change.items.length === 0 ? (
@@ -432,7 +429,7 @@ function ChangeDetail({
                       size="small"
                       variant="outlined"
                     />
-                    <Typography variant="body2" sx={{ fontWeight: 650 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
                       {resourceName(item)}
                     </Typography>
                     <Typography variant="caption" sx={{ color: "text.secondary" }}>
@@ -449,7 +446,7 @@ function ChangeDetail({
                   <Box
                     component="pre"
                     sx={{
-                      fontFamily: "monospace",
+                      fontFamily: fontFamilies.mono,
                       fontSize: 11,
                       m: 0,
                       mt: 0.75,
@@ -469,7 +466,7 @@ function ChangeDetail({
       </Box>
 
       <Box>
-        <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
+        <Typography variant="subtitle2" sx={{ fontWeight: 600, mb: 0.5 }}>
           {t("rulesPage.agentExperiment.assertions")}
         </Typography>
         {change.verifications.length === 0 ? (
@@ -480,7 +477,7 @@ function ChangeDetail({
           <Stack spacing={1}>
             {VERIFICATION_MODES.map((mode) => (
               <Box key={mode}>
-                <Typography variant="caption" sx={{ color: "text.secondary", fontWeight: 700 }}>
+                <Typography variant="caption" sx={{ color: "text.secondary", fontWeight: 600 }}>
                   {t(`rulesPage.agentExperiment.modes.${mode}`)} · {grouped[mode].length}
                 </Typography>
                 <Stack spacing={0.5} sx={{ mt: 0.5 }}>
@@ -617,9 +614,7 @@ export function AutomationChangesPanel() {
           textAlign: "center",
         }}
       >
-        <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-          {t("rulesPage.agentExperiment.emptyTitle")}
-        </Typography>
+        <Typography variant="subtitle1">{t("rulesPage.agentExperiment.emptyTitle")}</Typography>
         <Typography variant="body2" sx={{ color: "text.secondary", maxWidth: 560 }}>
           {t("rulesPage.agentExperiment.emptyDescription")}
         </Typography>
@@ -642,7 +637,7 @@ export function AutomationChangesPanel() {
             width: { xs: "100%", lg: 330 },
           }}
         >
-          <Typography variant="subtitle2" sx={{ fontWeight: 750, px: 0.75, py: 0.5 }}>
+          <Typography variant="subtitle2" sx={{ fontWeight: 600, px: 0.75, py: 0.5 }}>
             {t("rulesPage.agentExperiment.title")}
           </Typography>
           <Typography
@@ -667,14 +662,14 @@ export function AutomationChangesPanel() {
                   <ListItemText
                     primary={
                       <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
-                        <Typography variant="body2" sx={{ fontWeight: 700 }} noWrap>
+                        <Typography variant="body2" sx={{ fontWeight: 600 }} noWrap>
                           {change.changeId}
                         </Typography>
                         <Chip
                           color={statusColor(change.status)}
                           label={statusKey ? t(statusKey) : change.status}
                           size="small"
-                          sx={{ height: 18, fontSize: 10 }}
+                          sx={{ height: 20, fontSize: 11 }}
                         />
                       </Stack>
                     }

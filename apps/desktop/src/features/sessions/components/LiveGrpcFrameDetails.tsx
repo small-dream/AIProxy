@@ -10,6 +10,7 @@ import {
 } from "@/hooks/protobuf/protobuf-helpers";
 import { useLiveGrpcFrame, useProtobufDescriptorSets } from "@/hooks/protobuf/use-protobuf-queries";
 import { useI18n } from "@/i18n";
+import { fontFamilies } from "@/themes/fonts";
 import { ProtobufFrameCard } from "./ProtobufFrameCard";
 
 function previewHint(code: string) {
@@ -149,7 +150,7 @@ export function LiveGrpcFrameDetails({
             sx={{
               bgcolor: "action.hover",
               borderRadius: 1,
-              fontFamily: "monospace",
+              fontFamily: fontFamilies.mono,
               fontSize: 12,
               lineHeight: 1.5,
               m: 0,

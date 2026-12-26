@@ -21,6 +21,7 @@ import type { AgentAuditLog } from "@aiproxy/shared-types";
 
 import { SectionCard } from "@/components/shared/SectionCard";
 import { useI18n } from "@/i18n";
+import { fontFamilies } from "@/themes/fonts";
 
 type AgentAuditTableProps = {
   data?: AgentAuditLog | undefined;
@@ -103,10 +104,12 @@ export function AgentAuditTable({ data, loading, onRefresh }: AgentAuditTablePro
                 <TableBody>
                   {entries.map((entry, index) => (
                     <TableRow key={`${entry.timestamp ?? "entry"}-${index}`}>
-                      <TableCell sx={{ fontFamily: "monospace", whiteSpace: "nowrap" }}>
+                      <TableCell sx={{ fontFamily: fontFamilies.mono, whiteSpace: "nowrap" }}>
                         {entry.timestamp ?? "-"}
                       </TableCell>
-                      <TableCell sx={{ fontFamily: "monospace" }}>{entry.tool ?? "-"}</TableCell>
+                      <TableCell sx={{ fontFamily: fontFamilies.mono }}>
+                        {entry.tool ?? "-"}
+                      </TableCell>
                       <TableCell>
                         <Stack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
                           <span>{entry.actionSummary ?? "-"}</span>

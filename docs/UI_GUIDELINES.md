@@ -94,75 +94,53 @@ macOS 原生菜单（File/Edit/View/Proxy/Tools/Window/Help）已本地化，随
 
 ## 5.1 主色板
 
-- `Primary`: `#2962FF`
-- `Primary Container`: `#D6E4FF`
-- `Secondary`: `#00BFA5`
-- `Secondary Container`: `#B9F5EE`
-- `Error`: `#D32F2F`
-- `Warning`: `#ED6C02`
-- `Info`: `#0288D1`
-- `Success`: `#2E7D32`
+以 [ui-tokens](../packages/ui-tokens/src/index.ts) 为准，组件通过 [app-theme](../apps/desktop/src/themes/app-theme.ts) 使用对应语义色。
+
+| 用途 | 浅色 | 深色 |
+| --- | --- | --- |
+| 主色 | `#2563EB` | `#80B4FF` |
+| 主色容器 | `#DBEAFE` | `#1E3A5F` |
+| 次色 | `#0F766E` | `#5EEAD4` |
+| 成功 | `#107342` | `#65D8A1` |
+| 警告 | `#995006` | `#F5BA69` |
+| 错误 | `#B9363C` | `#FF8989` |
+| 信息 | `#0369A1` | `#65C5F3` |
 
 ## 5.2 中性色
 
-### Light
+| 用途 | 浅色 | 深色 |
+| --- | --- | --- |
+| 应用背景 | `#F5F7FA` | `#0F141B` |
+| 工作面板 | `#FFFFFF` | `#151B23` |
+| 次级区域 | `#EDF1F6` | `#202A37` |
+| 分隔线与边框 | `#DCE2EA` | `#354252` |
+| 正文 | `#192435` | `#E8EDF5` |
+| 辅助文字 | `#536278` | `#ADBBCE` |
 
-- `Background`: `#F7F9FC`
-- `Surface`: `#FFFFFF`
-- `Surface Variant`: `#EEF2F7`
-- `Outline`: `#C4CAD4`
-- `Text Primary`: `#17202A`
-- `Text Secondary`: `#556070`
-
-建议语义分工：
-
-- `Background`：应用壳层与页面大底
-- `Surface`：主要工作面板与卡片容器
-- `Surface Variant`：次级工具条、代码区、hover 背景
-- `Outline`：分隔线、面板边框、拖拽分栏线
-
-### Dark
-
-- `Background`: `#121212`
-- `Surface`: `#1B1F24`
-- `Surface Variant`: `#232A33`
-- `Outline`: `#4A5563`
-- `Text Primary`: `#F5F7FA`
-- `Text Secondary`: `#AAB4C0`
-
-当前实现约束：
-
-- 亮色与暗黑主题共享同一套 spacing、radius 与组件结构
-- 主题选择入口位于 `Settings Page > Appearance`
-- `system` 模式下使用系统外观解析结果作为最终主题
-- JSON / 代码类视图在亮暗主题下分别使用独立语法高亮配色，保证可读性
+- 两种主题共享间距、圆角与组件结构。在「设置 → 外观」选择跟随系统时，使用系统外观解析结果。
+- 选中行使用 `action.selected`，需要强调的文字使用 `--aiproxy-selected-text`。键盘焦点用 2px 主色轮廓，避免聚焦或悬停时改变控件尺寸。
+- JSON 和代码按主题使用独立语法配色，数值、耗时与流量优先使用等宽数字。
 
 ## 5.3 状态色映射
 
-- `2xx`: 绿色
-- `3xx`: 蓝色
-- `4xx`: 橙色
-- `5xx`: 红色
-- `Pending`: 紫色
-- `WebSocket`: 青色
+- `2xx` 用成功色，`3xx` 用信息色，`4xx` 用警告色，`5xx` 用错误色。
+- 保留状态码、协议名或文字标签，同时用颜色辅助区分。
 
 ## 6. 字体与排版
 
 ## 6.1 字体体系
 
-- 正文字体：`Inter`, `Segoe UI`, `SF Pro`, 系统无衬线回退
-- 等宽字体：`JetBrains Mono`, `Consolas`, `Menlo`
+- 界面字体遵循用户偏好，按语言选择本机字体与回退顺序。内容区可独立选择字体。
+- 固定等宽区复用 [fonts.ts](../apps/desktop/src/themes/fonts.ts) 的 `fontFamilies.mono`，优先使用系统等宽字体。
 
 ## 6.2 字号规范
 
-- 页面主标题：`24 / 32`
-- 区块标题：`18 / 26`
-- 卡片标题：`16 / 24`
-- 正文：`14 / 22`
-- 表格内容：`13 / 20`
-- 辅助信息：`12 / 18`
-- 代码区：`12` 或 `13`
-- Markdown 阅读区（`MarkdownRenderer` comfortable density）：H1 `26`、H2 `22`、H3 `18`、正文 `15`、代码 `13`；`compact` density 用于 AI 总结面板（正文 `13`、代码 `12`）
+界面字号默认 13px，设置范围 12–18px。下列数值为默认字号下的主题排版，随界面字号等比变化。
+
+- 页面主标题 24px，行高 32px
+- 区块与卡片标题 17px / 15px，小标题 13px
+- 正文 14px，紧凑正文与表格 13px，辅助信息 12px，行高 1.5
+- Markdown 阅读区以 `MarkdownRenderer` 的 `comfortable` 和 `compact` 两档分别适配帮助文档与 AI 总结。
 
 ## 6.3 字重规范
 
@@ -187,16 +165,13 @@ macOS 原生菜单（File/Edit/View/Proxy/Tools/Window/Help）已本地化，随
 
 ## 7.2 圆角规范
 
-- 输入框、按钮、Chip：`8`
-- 卡片：`12`
-- 对话框：`16`
-- 顶层大型容器：`16`
+- 控件与卡片 8px，紧凑菜单项与小号标签 6px
+- 对话框 12px，应用容器 10px
 
 ## 7.3 阴影规范
 
-- 默认卡片：低层级阴影
-- 弹出层：中层级阴影
-- 禁止大面积重阴影
+- 常驻面板与卡片用背景和细边框分层，避免嵌套阴影。
+- 菜单、弹窗等浮层按主题使用柔和阴影。
 
 ## 8. 布局规范
 

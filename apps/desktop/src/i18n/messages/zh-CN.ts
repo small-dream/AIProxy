@@ -1605,8 +1605,7 @@ export const zhCNMessages: Messages = {
       adbDeviceScanTimeout:
         "通过 adb 扫描 Android 设备超时。请确认 adb 响应正常，然后刷新设备列表。",
       adbDeviceSelectorLabel: "ADB 设备",
-      adbDeviceStateHint:
-        "当前选中的目标设备状态为 {{state}}。只有处于“device”状态的设备才能安装证书。",
+      adbDeviceStateHint: "当前设备状态为 {{state}}。请选择状态为“device”的设备后继续。",
       adbInstallAction: "通过 ADB 安装证书",
       adbInstallBody:
         "连接一台 Android 设备并开启 USB 调试后，点击按钮即可。AIProxy 会把根证书推送到设备的 Downloads 目录，并打开 Android 系统设置。你需要从“安全 / 加密与凭据 / 证书安装 / 凭据管理”等系统证书入口继续完成安装。",

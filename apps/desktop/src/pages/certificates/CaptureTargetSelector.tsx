@@ -67,7 +67,7 @@ function CaptureTargetCardContent({
           flexShrink: 0,
           width: 36,
           height: 36,
-          borderRadius: 1.25,
+          borderRadius: "6px",
           color: selected ? "primary.main" : "text.secondary",
           bgcolor: selected
             ? alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.2 : 0.12)
@@ -79,17 +79,13 @@ function CaptureTargetCardContent({
         {icon}
       </Box>
       <Box component="span" sx={{ flex: 1, minWidth: 0, textAlign: "left" }}>
-        <Typography
-          component="span"
-          variant="body2"
-          sx={{ display: "block", fontWeight: 600, lineHeight: 1.4 }}
-        >
+        <Typography component="span" variant="body2" sx={{ display: "block", fontWeight: 600 }}>
           {title}
         </Typography>
         <Typography
           component="span"
           variant="caption"
-          sx={{ display: "block", color: "text.secondary", lineHeight: 1.4 }}
+          sx={{ display: "block", color: "text.secondary" }}
         >
           {description}
         </Typography>
@@ -168,29 +164,28 @@ export function CaptureTargetSelector({ value, onChange, certificate }: Props) {
             p: 1.25,
             border: "1px solid",
             borderColor: "divider",
-            borderRadius: 1.5,
+            borderRadius: "8px",
             bgcolor: "transparent",
-            color: "text.primary",
             alignItems: "center",
             justifyContent: "flex-start",
             textAlign: "left",
             textTransform: "none",
             transition: "background-color 140ms ease, border-color 140ms ease",
-            "&:hover": {
+            "&:not(.Mui-selected)": {
+              color: "text.primary",
+            },
+            "&:hover:not(.Mui-selected)": {
               bgcolor: "action.hover",
-              borderColor: "text.disabled",
+              borderColor: "text.secondary",
             },
             "&.Mui-selected": {
-              color: "text.primary",
-              bgcolor: (theme) =>
-                alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.16 : 0.07),
+              bgcolor: "action.selected",
               borderColor: "primary.main",
-              boxShadow: (theme) => `inset 0 0 0 1px ${theme.palette.primary.main}`,
             },
             "&.Mui-focusVisible": {
               outline: "2px solid",
               outlineColor: "primary.main",
-              outlineOffset: 2,
+              outlineOffset: -3,
             },
           },
         }}

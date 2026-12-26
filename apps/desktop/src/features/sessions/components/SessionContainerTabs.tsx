@@ -270,7 +270,7 @@ function SessionContainerTabsImpl({
           alignItems: "center",
           justifyContent: "space-between",
           minHeight: 42,
-          px: 0.75,
+          px: 1,
           py: 0.5,
         }}
       >
@@ -322,44 +322,30 @@ function SessionContainerTabsImpl({
                     tabButtonRefs.current.delete(container.id);
                   }
                 }}
-                sx={(theme) => ({
+                sx={{
                   alignItems: "center",
-                  bgcolor: container.isActive
-                    ? alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.18 : 0.1)
-                    : "transparent",
-                  border: "1px solid",
-                  borderColor: container.isActive
-                    ? alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.38 : 0.22)
-                    : "transparent",
-                  borderRadius: 1.25,
-                  color: container.isActive ? "text.primary" : "text.secondary",
+                  bgcolor: container.isActive ? "action.selected" : "transparent",
+                  borderRadius: 0.75,
+                  color: container.isActive ? "var(--aiproxy-selected-text)" : "text.secondary",
                   cursor: "pointer",
                   display: "inline-flex",
                   flex: "0 0 auto",
                   height: 30,
                   justifyContent: "center",
                   minWidth: 0,
-                  px: 1.1,
-                  transition:
-                    "background-color 140ms ease, border-color 140ms ease, color 140ms ease",
+                  px: 1.25,
+                  transition: "background-color 140ms ease, color 140ms ease",
                   "&:hover": {
-                    bgcolor: container.isActive
-                      ? alpha(
-                          theme.palette.primary.main,
-                          theme.palette.mode === "dark" ? 0.22 : 0.13,
-                        )
-                      : alpha(
-                          theme.palette.text.primary,
-                          theme.palette.mode === "dark" ? 0.08 : 0.05,
-                        ),
-                    color: "text.primary",
+                    bgcolor: container.isActive ? "action.focus" : "action.hover",
+                    color: container.isActive ? "var(--aiproxy-selected-text)" : "text.primary",
                   },
-                })}
+                }}
               >
                 <Typography
                   noWrap
                   sx={(theme) => ({
                     fontSize: getWorkbenchFontSize(theme, 13),
+                    fontVariantNumeric: "tabular-nums",
                     fontWeight: container.isActive ? 600 : 500,
                     lineHeight: 1,
                   })}
@@ -417,12 +403,12 @@ function SessionContainerTabsImpl({
         </Box>
 
         <Box
-          sx={(theme) => ({
-            alignSelf: "stretch",
+          sx={{
+            height: 20,
             borderLeft: 1,
-            borderColor: alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.46 : 0.62),
+            borderColor: "divider",
             flex: "0 0 auto",
-          })}
+          }}
         />
 
         <Stack direction="row" spacing={0.25} sx={{ flex: "0 0 auto" }}>
@@ -444,16 +430,12 @@ function SessionContainerTabsImpl({
                   height: 28,
                   width: 28,
                   "&:hover": {
-                    bgcolor: (theme) =>
-                      alpha(
-                        theme.palette.text.primary,
-                        theme.palette.mode === "dark" ? 0.08 : 0.05,
-                      ),
-                    color: "text.primary",
+                    bgcolor: "action.hover",
+                    color: "error.main",
                   },
                 }}
               >
-                <CloseRoundedIcon fontSize="small" />
+                <CloseRoundedIcon sx={{ fontSize: 18 }} />
               </IconButton>
             </Tooltip>
           ) : null}
@@ -469,13 +451,12 @@ function SessionContainerTabsImpl({
                 height: 28,
                 width: 28,
                 "&:hover": {
-                  bgcolor: (theme) =>
-                    alpha(theme.palette.text.primary, theme.palette.mode === "dark" ? 0.08 : 0.05),
-                  color: "text.primary",
+                  bgcolor: "action.hover",
+                  color: "primary.main",
                 },
               }}
             >
-              <AddRoundedIcon fontSize="small" />
+              <AddRoundedIcon sx={{ fontSize: 18 }} />
             </IconButton>
           </Tooltip>
         </Stack>

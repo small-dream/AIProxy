@@ -7,6 +7,7 @@ import type { Theme } from "@mui/material/styles";
 import { useRef } from "react";
 
 import { useI18n } from "@/i18n";
+import { fontFamilies } from "@/themes/fonts";
 import type { SearchOptions } from "./session-inspector.helpers";
 import { getWorkbenchFontSize } from "./SessionInspectorShared";
 
@@ -172,7 +173,7 @@ export function SearchBar({
                 <Box
                   component="span"
                   sx={(theme) => ({
-                    fontFamily: "monospace",
+                    fontFamily: fontFamilies.mono,
                     fontSize: getWorkbenchFontSize(theme, 12),
                     fontWeight: 600,
                     letterSpacing: 0,

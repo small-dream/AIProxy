@@ -1,6 +1,8 @@
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import { Box, IconButton, Stack, Tooltip, Typography } from "@mui/material";
 
+import { fontFamilies } from "@/themes/fonts";
+
 type AgentPathValueProps = {
   copyLabel: string;
   label?: string;
@@ -22,7 +24,7 @@ export function AgentPathValue({ copyLabel, label, onCopy, value }: AgentPathVal
         slotProps={{ tooltip: { sx: { maxWidth: 520, overflowWrap: "anywhere" } } }}
       >
         <Box sx={{ minWidth: 0, flex: 1, overflow: "hidden" }}>
-          <Typography variant="body2" noWrap sx={{ fontFamily: "monospace", fontSize: 12.5 }}>
+          <Typography variant="body2" noWrap sx={{ fontFamily: fontFamilies.mono, fontSize: 12 }}>
             {value}
           </Typography>
         </Box>

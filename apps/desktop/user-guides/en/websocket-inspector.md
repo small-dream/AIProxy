@@ -107,7 +107,7 @@ Replayed messages are injected into the real connection through the proxy; the s
 Besides replaying, you can write a brand-new message and send it on a live connection:
 
 1. Click the **✉** (Compose) button at the top-right of the message panel
-2. The bottom compose panel expands
+2. The compose panel opens at the bottom. If space is tight, scroll within the message pane to reach all controls.
 3. Choose the direction:
    - **Send to Server**: simulate a client message to the server
    - **Send to Client**: simulate a server message to the client

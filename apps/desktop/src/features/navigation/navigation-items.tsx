@@ -1,11 +1,11 @@
 import BarChartRoundedIcon from "@mui/icons-material/BarChartRounded";
-import DatasetLinkedRoundedIcon from "@mui/icons-material/DatasetLinkedRounded";
-import DescriptionRoundedIcon from "@mui/icons-material/DescriptionRounded";
-import EditRoadRoundedIcon from "@mui/icons-material/EditRoadRounded";
+import HubOutlinedIcon from "@mui/icons-material/HubOutlined";
+import VerifiedUserOutlinedIcon from "@mui/icons-material/VerifiedUserOutlined";
+import EditNoteRoundedIcon from "@mui/icons-material/EditNoteRounded";
 import CompareArrowsRoundedIcon from "@mui/icons-material/CompareArrowsRounded";
-import FolderCopyRoundedIcon from "@mui/icons-material/FolderCopyRounded";
+import FolderCopyOutlinedIcon from "@mui/icons-material/FolderCopyOutlined";
 import RuleRoundedIcon from "@mui/icons-material/RuleRounded";
-import SettingsRoundedIcon from "@mui/icons-material/SettingsRounded";
+import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
 import type { ReactNode } from "react";
 
@@ -21,7 +21,7 @@ type NavigationItem = {
 export const navigationItems: NavigationItem[] = [
   {
     group: "workspace",
-    icon: <DatasetLinkedRoundedIcon />,
+    icon: <HubOutlinedIcon />,
     labelKey: "navigation.sessions",
     to: "/",
   },
@@ -33,13 +33,13 @@ export const navigationItems: NavigationItem[] = [
   },
   {
     group: "workspace",
-    icon: <EditRoadRoundedIcon />,
+    icon: <EditNoteRoundedIcon />,
     labelKey: "navigation.compose",
     to: "/compose",
   },
   {
     group: "workspace",
-    icon: <FolderCopyRoundedIcon />,
+    icon: <FolderCopyOutlinedIcon />,
     labelKey: "navigation.collections",
     to: "/collections",
   },
@@ -63,13 +63,13 @@ export const navigationItems: NavigationItem[] = [
   },
   {
     group: "manage",
-    icon: <DescriptionRoundedIcon />,
+    icon: <VerifiedUserOutlinedIcon />,
     labelKey: "navigation.certificates",
     to: "/certificates",
   },
   {
     group: "manage",
-    icon: <SettingsRoundedIcon />,
+    icon: <SettingsOutlinedIcon />,
     labelKey: "navigation.settings",
     to: "/settings",
   },

@@ -111,6 +111,7 @@ import {
 } from "@/features/throttling/use-agent-throttle-endpoints";
 import { useUnsavedChangesGuard } from "@/hooks/use-unsaved-changes-guard";
 import { useI18n, type TranslationKey } from "@/i18n";
+import { fontFamilies } from "@/themes/fonts";
 import { copyText as copyClipboardText } from "@/lib/clipboard";
 import {
   getAgentAccessSettings,
@@ -1273,7 +1274,7 @@ export function AgentAccessSection({
                   label={settings.sidecarVersion ?? t("settingsPage.agentAccess.versionUnknown")}
                   sx={{
                     height: 22,
-                    fontFamily: "monospace",
+                    fontFamily: fontFamilies.mono,
                     "& .MuiChip-label": { px: 0.75, fontSize: 11.5 },
                   }}
                 />
@@ -3342,7 +3343,7 @@ function ScopedOriginEditor({
             label={origin}
             onDelete={disabled ? undefined : () => onRemove(origin)}
             deleteIcon={<DeleteOutlineRoundedIcon />}
-            sx={{ fontFamily: "monospace" }}
+            sx={{ fontFamily: fontFamilies.mono }}
           />
         ))}
       </Stack>

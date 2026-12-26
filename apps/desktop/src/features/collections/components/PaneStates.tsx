@@ -1,7 +1,6 @@
 import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import ArticleRoundedIcon from "@mui/icons-material/ArticleRounded";
 import { Box, Button, CircularProgress, Stack, Typography } from "@mui/material";
-import { alpha } from "@mui/material/styles";
 import type { ReactNode } from "react";
 
 import type { TranslationKey } from "@/i18n";
@@ -33,7 +32,7 @@ export function EmptyPaneState({
 }) {
   return (
     <Stack
-      spacing={1.25}
+      spacing={1.5}
       sx={{
         alignItems: "center",
         justifyContent: "center",
@@ -43,24 +42,24 @@ export function EmptyPaneState({
       }}
     >
       <Box
-        sx={(theme) => ({
+        sx={{
           alignItems: "center",
-          bgcolor: alpha(theme.palette.text.primary, theme.palette.mode === "dark" ? 0.06 : 0.045),
+          bgcolor: "action.hover",
           borderRadius: 1,
           color: "text.secondary",
           display: "flex",
-          height: 42,
+          height: 40,
           justifyContent: "center",
-          width: 42,
-          "& svg": { fontSize: 22 },
-        })}
+          width: 40,
+          "& svg": { fontSize: 20 },
+        }}
       >
         {icon}
       </Box>
       <Typography
         sx={{
           color: "text.secondary",
-          fontSize: 12.5,
+          fontSize: 13,
           lineHeight: 1.45,
         }}
       >
@@ -86,7 +85,7 @@ export function EmptyWorkspace({
 }) {
   return (
     <Stack
-      spacing={1.5}
+      spacing={1}
       sx={{
         alignItems: "center",
         justifyContent: "center",
@@ -96,26 +95,21 @@ export function EmptyWorkspace({
       }}
     >
       <Box
-        sx={(theme) => ({
+        sx={{
           alignItems: "center",
-          bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.14 : 0.08),
-          border: 1,
-          borderColor: alpha(
-            theme.palette.primary.main,
-            theme.palette.mode === "dark" ? 0.24 : 0.16,
-          ),
+          bgcolor: "action.selected",
           borderRadius: 1.5,
           color: "primary.main",
           display: "flex",
-          height: 64,
+          height: 56,
           justifyContent: "center",
-          width: 64,
-          "& svg": { fontSize: 34 },
-        })}
+          width: 56,
+          "& svg": { fontSize: 28 },
+        }}
       >
         <ArticleRoundedIcon />
       </Box>
-      <Typography sx={{ fontSize: 18, fontWeight: 800 }}>
+      <Typography sx={{ fontSize: 16, fontWeight: 600 }}>
         {collectionSelected
           ? t("collectionsPage.readyToCreateRequest")
           : t("collectionsPage.noCollectionSelected")}

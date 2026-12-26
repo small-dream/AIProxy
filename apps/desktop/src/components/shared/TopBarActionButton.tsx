@@ -32,7 +32,7 @@ export function TopBarActionButton({
 }: TopBarActionButtonProps) {
   return (
     <Tooltip arrow title={label}>
-      <span>
+      <span style={{ display: "inline-flex" }}>
         <IconButton
           ref={buttonRef}
           aria-label={label}
@@ -43,139 +43,40 @@ export function TopBarActionButton({
           sx={(theme) => {
             const dimension = size === "medium" ? 40 : 32;
             const iconFontSize = size === "medium" ? 22 : 18;
-            const toneColor =
-              tone === "error"
-                ? theme.palette.error.main
-                : tone === "success"
-                  ? theme.palette.success.main
-                  : tone === "primary"
-                    ? theme.palette.primary.main
-                    : theme.palette.text.primary;
-            const filledStyles =
-              tone === "error"
-                ? {
-                    bgcolor: alpha(
-                      theme.palette.error.main,
-                      theme.palette.mode === "dark" ? 0.24 : 0.12,
-                    ),
-                    borderColor: alpha(
-                      theme.palette.error.main,
-                      theme.palette.mode === "dark" ? 0.34 : 0.2,
-                    ),
-                    color: theme.palette.error.main,
-                    "&:hover": {
-                      bgcolor: alpha(
-                        theme.palette.error.main,
-                        theme.palette.mode === "dark" ? 0.32 : 0.18,
-                      ),
-                      borderColor: alpha(
-                        theme.palette.error.main,
-                        theme.palette.mode === "dark" ? 0.48 : 0.32,
-                      ),
-                    },
-                  }
-                : tone === "success"
-                  ? {
-                      bgcolor: alpha(
-                        theme.palette.success.main,
-                        theme.palette.mode === "dark" ? 0.24 : 0.12,
-                      ),
-                      borderColor: alpha(
-                        theme.palette.success.main,
-                        theme.palette.mode === "dark" ? 0.34 : 0.2,
-                      ),
-                      color: theme.palette.success.main,
-                      "&:hover": {
-                        bgcolor: alpha(
-                          theme.palette.success.main,
-                          theme.palette.mode === "dark" ? 0.32 : 0.18,
-                        ),
-                        borderColor: alpha(
-                          theme.palette.success.main,
-                          theme.palette.mode === "dark" ? 0.48 : 0.32,
-                        ),
-                      },
-                    }
-                  : tone === "primary"
-                    ? {
-                        bgcolor: alpha(
-                          theme.palette.primary.main,
-                          theme.palette.mode === "dark" ? 0.24 : 0.12,
-                        ),
-                        borderColor: alpha(
-                          theme.palette.primary.main,
-                          theme.palette.mode === "dark" ? 0.34 : 0.2,
-                        ),
-                        color: theme.palette.primary.main,
-                        "&:hover": {
-                          bgcolor: alpha(
-                            theme.palette.primary.main,
-                            theme.palette.mode === "dark" ? 0.32 : 0.18,
-                          ),
-                          borderColor: alpha(
-                            theme.palette.primary.main,
-                            theme.palette.mode === "dark" ? 0.48 : 0.32,
-                          ),
-                        },
-                      }
-                    : {
-                        bgcolor: alpha(
-                          theme.palette.text.primary,
-                          theme.palette.mode === "dark" ? 0.16 : 0.08,
-                        ),
-                        borderColor: alpha(
-                          theme.palette.text.primary,
-                          theme.palette.mode === "dark" ? 0.22 : 0.12,
-                        ),
-                        color: theme.palette.text.primary,
-                        "&:hover": {
-                          bgcolor: alpha(
-                            theme.palette.text.primary,
-                            theme.palette.mode === "dark" ? 0.22 : 0.12,
-                          ),
-                          borderColor: alpha(
-                            theme.palette.text.primary,
-                            theme.palette.mode === "dark" ? 0.32 : 0.2,
-                          ),
-                        },
-                      };
+            const filled = variant === "filled";
+            const primaryAction = filled && size === "medium" && tone !== "default";
+            const accent =
+              tone === "default" ? theme.palette.text.primary : theme.palette[tone].main;
+            const dark = theme.palette.mode === "dark";
 
             return {
-              border: "1px solid",
-              borderColor:
-                variant === "outlined"
-                  ? "transparent"
-                  : alpha(toneColor, theme.palette.mode === "dark" ? 0.24 : 0.16),
-              borderRadius: 999,
-              color: variant === "outlined" ? theme.palette.text.secondary : undefined,
+              bgcolor: primaryAction
+                ? accent
+                : filled
+                  ? alpha(accent, dark ? 0.16 : 0.09)
+                  : undefined,
+              borderRadius: size === "medium" ? "50%" : 1,
+              color: primaryAction
+                ? theme.palette[tone].contrastText
+                : filled
+                  ? accent
+                  : theme.palette.text.secondary,
               height: dimension,
-              transition:
-                "background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease, color 140ms ease, transform 140ms ease",
               width: dimension,
-              "& .MuiSvgIcon-root": {
-                fontSize: iconFontSize,
-              },
+              "& .MuiSvgIcon-root": { fontSize: iconFontSize },
               "&:hover": {
-                bgcolor: alpha(
-                  theme.palette.text.primary,
-                  theme.palette.mode === "dark" ? 0.12 : 0.06,
-                ),
-                borderColor: alpha(
-                  theme.palette.text.primary,
-                  theme.palette.mode === "dark" ? 0.2 : 0.12,
-                ),
-                boxShadow:
-                  theme.palette.mode === "dark"
-                    ? "0 8px 18px rgba(0, 0, 0, 0.22)"
-                    : "0 7px 16px rgba(15, 23, 42, 0.08)",
-                color: theme.palette.text.primary,
-                transform: "translateY(-1px)",
+                bgcolor: primaryAction
+                  ? theme.palette[tone][dark ? "light" : "dark"]
+                  : alpha(accent, filled ? 0.2 : 0.08),
+                color: filled ? undefined : theme.palette.text.primary,
               },
+              "&.Mui-focusVisible": primaryAction
+                ? { outlineColor: theme.palette[tone].contrastText, outlineOffset: -4 }
+                : undefined,
               "&.Mui-disabled": {
-                borderColor: "transparent",
-                color: theme.palette.action.disabled,
+                bgcolor: filled ? "action.disabledBackground" : "transparent",
+                color: "action.disabled",
               },
-              ...(variant === "filled" ? filledStyles : null),
             };
           }}
         >

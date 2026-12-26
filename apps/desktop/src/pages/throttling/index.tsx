@@ -4,6 +4,7 @@ import RuleRoundedIcon from "@mui/icons-material/RuleRounded";
 import SignalCellularAltRoundedIcon from "@mui/icons-material/SignalCellularAltRounded";
 import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
 import TimerOutlinedIcon from "@mui/icons-material/TimerOutlined";
+import WifiRoundedIcon from "@mui/icons-material/WifiRounded";
 import WifiTetheringRoundedIcon from "@mui/icons-material/WifiTetheringRounded";
 import { DEFAULT_WORKSPACE_ID } from "@aiproxy/shared-types";
 import {
@@ -21,7 +22,6 @@ import {
   ToggleButton,
   ToggleButtonGroup,
   Typography,
-  alpha,
 } from "@mui/material";
 import { useState } from "react";
 
@@ -141,11 +141,13 @@ function ThrottlingPageContent({
                 <Stack
                   direction="row"
                   spacing={0.75}
+                  useFlexGap
                   sx={{
                     alignItems: "center",
+                    flexWrap: "wrap",
                   }}
                 >
-                  <Typography variant="subtitle2" sx={{ fontWeight: 750 }} noWrap>
+                  <Typography variant="subtitle2" noWrap>
                     {t("throttlingPage.title")}
                   </Typography>
                   <Chip
@@ -171,9 +173,9 @@ function ThrottlingPageContent({
                 </Stack>
                 <Typography
                   variant="caption"
-                  noWrap
                   sx={{
                     color: "text.secondary",
+                    overflowWrap: "anywhere",
                   }}
                 >
                   {ed.activeStatusLabel}{" "}
@@ -283,7 +285,7 @@ function ThrottlingPageContent({
               size="small"
               value={ed.mode}
               onChange={(_, value) => value && ed.setMode(value)}
-              sx={{ flex: 1, "& .MuiToggleButton-root": { flex: 1, py: 0.45 } }}
+              sx={{ flex: 1, "& .MuiToggleButton-root": { flex: 1, py: 0.5 } }}
             >
               <ToggleButton value="profiles">{t("throttlingPage.tabs.profiles")}</ToggleButton>
               <ToggleButton value="rules">{t("throttlingPage.tabs.rules")}</ToggleButton>
@@ -305,8 +307,7 @@ function ThrottlingPageContent({
                     sx={{
                       color: "text.secondary",
                       flex: 1,
-                      fontWeight: 700,
-                      textTransform: "uppercase",
+                      fontWeight: 600,
                     }}
                   >
                     {t("throttlingPage.presetsTitle")}
@@ -327,8 +328,7 @@ function ThrottlingPageContent({
                   variant="caption"
                   sx={{
                     color: "text.secondary",
-                    fontWeight: 700,
-                    textTransform: "uppercase",
+                    fontWeight: 600,
                   }}
                 >
                   {t("throttlingPage.customTitle")}
@@ -359,8 +359,7 @@ function ThrottlingPageContent({
                     sx={{
                       color: "text.secondary",
                       flex: 1,
-                      fontWeight: 700,
-                      textTransform: "uppercase",
+                      fontWeight: 600,
                     }}
                   >
                     {t("throttlingPage.rulesTitle")}
@@ -408,12 +407,12 @@ function ThrottlingPageContent({
                           />
                           <ListItemText
                             primary={
-                              <Typography variant="body2" sx={{ fontWeight: 700 }} noWrap>
+                              <Typography variant="body2" sx={{ fontWeight: 600 }} noWrap>
                                 {rule.name}
                               </Typography>
                             }
                             secondary={`${rule.urlPattern} • ${rule.methods.length ? rule.methods.join(", ") : t("throttlingPage.anyMethod")} • ${t(stageLabelKey(rule.stage))}`}
-                            slotProps={{ secondary: { noWrap: true, sx: { fontSize: 11.5 } } }}
+                            slotProps={{ secondary: { noWrap: true, sx: { fontSize: 12 } } }}
                           />
                           {/* Review §4.1: inline toggle persists immediately
                               (the saved rule, not the in-flight draft). */}
@@ -533,13 +532,11 @@ function StatusPill({
   return (
     <Stack
       direction="row"
-      spacing={0.65}
+      spacing={0.75}
       sx={{
         alignItems: "center",
         bgcolor: "action.hover",
-        border: 1,
-        borderColor: "divider",
-        borderRadius: "8px",
+        borderRadius: "6px",
         minHeight: 30,
         px: 1,
       }}
@@ -553,7 +550,7 @@ function StatusPill({
       >
         {label}
       </Typography>
-      <Typography sx={{ fontFamily: fontFamilies.mono, fontSize: 12.5, fontWeight: 700 }}>
+      <Typography sx={{ fontFamily: fontFamilies.mono, fontSize: 12, fontWeight: 600 }}>
         {value}
       </Typography>
     </Stack>
@@ -577,19 +574,13 @@ function ProfileList(props: {
           key={profile.id}
           selected={selectedProfileId === profile.id}
           onClick={() => props.onSelect(profile)}
-          sx={(theme) => ({
+          sx={{
             border: 1,
             borderColor: selectedProfileId === profile.id ? "primary.main" : "divider",
             borderRadius: "8px",
             px: 1.25,
-            py: 0.9,
-            "&.Mui-selected": {
-              bgcolor: alpha(
-                theme.palette.primary.main,
-                theme.palette.mode === "dark" ? 0.18 : 0.07,
-              ),
-            },
-          })}
+            py: 0.75,
+          }}
         >
           <Box
             sx={{
@@ -598,8 +589,8 @@ function ProfileList(props: {
               mr: 1,
             }}
           >
-            {profile.name.toLowerCase().includes("wifi") ? (
-              <WifiTetheringRoundedIcon sx={{ fontSize: 18 }} />
+            {/wi-?fi/i.test(profile.name) ? (
+              <WifiRoundedIcon sx={{ fontSize: 18 }} />
             ) : (
               <SignalCellularAltRoundedIcon sx={{ fontSize: 18 }} />
             )}
@@ -613,7 +604,7 @@ function ProfileList(props: {
                   alignItems: "center",
                 }}
               >
-                <Typography variant="body2" sx={{ fontWeight: 700 }} noWrap>
+                <Typography variant="body2" sx={{ fontWeight: 600 }} noWrap>
                   {profile.name}
                 </Typography>
                 {activeProfileId === profile.id ? (
@@ -621,7 +612,7 @@ function ProfileList(props: {
                     size="small"
                     color="success"
                     label={t("throttlingPage.activeChip")}
-                    sx={{ height: 18, fontSize: 10 }}
+                    sx={{ height: 20, fontSize: 11, flexShrink: 0 }}
                   />
                 ) : null}
               </Stack>
@@ -632,7 +623,7 @@ function ProfileList(props: {
               upload: profile.uploadKbps,
               loss: profile.packetLossRatio,
             })}
-            slotProps={{ secondary: { noWrap: true, sx: { fontSize: 11.5 } } }}
+            slotProps={{ secondary: { variant: "caption" } }}
           />
           <Button
             size="small"
@@ -641,7 +632,7 @@ function ProfileList(props: {
               event.stopPropagation();
               onApply(profile);
             }}
-            sx={{ minWidth: 58 }}
+            sx={{ minWidth: 58, ml: 1, flexShrink: 0 }}
           >
             {t("throttlingPage.applyPreset")}
           </Button>

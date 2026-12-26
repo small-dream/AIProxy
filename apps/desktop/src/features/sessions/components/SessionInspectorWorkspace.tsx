@@ -1,3 +1,4 @@
+import FindInPageOutlinedIcon from "@mui/icons-material/FindInPageOutlined";
 import { Alert, Box, Button, Divider, Typography } from "@mui/material";
 import { alpha } from "@mui/material/styles";
 import { useQueryClient } from "@tanstack/react-query";
@@ -21,7 +22,7 @@ import {
   type ResponsePaneHandle,
   SessionInspectorResponsePane,
 } from "./SessionInspectorResponsePane";
-import { InspectorSummaryBar } from "./SessionInspectorShared";
+import { InspectorSummaryBar, SessionEmptyState } from "./SessionInspectorShared";
 import {
   formatJsonText,
   getBodyText,
@@ -410,26 +411,12 @@ export const SessionInspectorWorkspace = forwardRef<
 
   if (!selectedSession) {
     return (
-      <Box
-        sx={{
-          bgcolor: "background.paper",
-          display: "flex",
-          flex: 1,
-          justifyContent: "center",
-          minHeight: 0,
-        }}
-      >
-        <Box sx={{ maxWidth: 460, p: 4 }}>
-          <Typography variant="h6">{t("inspector.workspace.emptyTitle")}</Typography>
-          <Typography
-            variant="body2"
-            sx={{
-              color: "text.secondary",
-            }}
-          >
-            {t("inspector.workspace.emptyDescription")}
-          </Typography>
-        </Box>
+      <Box sx={{ bgcolor: "background.paper", flex: 1, minHeight: 0, overflow: "auto" }}>
+        <SessionEmptyState
+          description={t("inspector.workspace.emptyDescription")}
+          icon={<FindInPageOutlinedIcon />}
+          title={t("inspector.workspace.emptyTitle")}
+        />
       </Box>
     );
   }

@@ -25,7 +25,7 @@ export function AiSummaryPanel({
   return (
     <Paper
       elevation={0}
-      sx={{ border: 1, borderColor: "divider", borderRadius: 2, overflow: "hidden" }}
+      sx={{ border: 1, borderColor: "divider", borderRadius: 1, overflow: "hidden" }}
     >
       <Stack sx={{ height: "100%", minHeight: 0 }}>
         <Stack
@@ -48,11 +48,11 @@ export function AiSummaryPanel({
             }}
           >
             <AutoFixHighRoundedIcon sx={{ color: "primary.main", fontSize: 20 }} />
-            <Typography variant="subtitle1" sx={{ fontWeight: 750 }}>
-              {t("comparePage.aiSummary")}
-            </Typography>
+            <Typography variant="subtitle1">{t("comparePage.aiSummary")}</Typography>
           </Stack>
-          {model ? <Chip size="small" label={model} variant="outlined" /> : null}
+          {model ? (
+            <Chip size="small" sx={{ maxWidth: "55%" }} label={model} variant="outlined" />
+          ) : null}
         </Stack>
         <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
           {!aiConfigured ? (

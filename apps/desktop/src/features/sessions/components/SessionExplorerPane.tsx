@@ -4,7 +4,6 @@ import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import FlagRoundedIcon from "@mui/icons-material/FlagRounded";
-import FolderRoundedIcon from "@mui/icons-material/FolderRounded";
 import ImageOutlinedIcon from "@mui/icons-material/ImageOutlined";
 import InsertDriveFileOutlinedIcon from "@mui/icons-material/InsertDriveFileOutlined";
 import LanguageRoundedIcon from "@mui/icons-material/LanguageRounded";
@@ -36,7 +35,11 @@ import { useI18n } from "@/i18n";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { useBreakpointStore } from "@/features/breakpoints/breakpoint.store";
 import { SessionFilterChips } from "./SessionFilterChips";
-import { getWorkbenchFontSize } from "./SessionInspectorShared";
+import {
+  getWorkbenchFontSize,
+  SessionEmptyState,
+  SessionFolderIcon,
+} from "./SessionInspectorShared";
 import { ENCRYPTED_GROUP_KEY, type EncryptedTunnelGroup } from "../encrypted-tunnels.helpers";
 import { SESSION_SORT_ORDERS, type SessionSortOrder } from "../session-containers.helpers";
 import { usePendingSessionTimeout } from "../use-pending-session-timeout";
@@ -152,12 +155,12 @@ type SessionExplorerVisibleRow =
   | { kind: "encrypted-tunnel"; group: EncryptedTunnelGroup }
   | { depth: number; groupKey: string; kind: "node"; node: SessionPathNode };
 
-function getSessionTreeTextSx(theme: Theme) {
+function getSessionTreeTextSx(theme: Theme, fontWeight = 400) {
   return {
     color: "text.primary",
     fontFamily: theme.typography.fontFamily,
     fontSize: getWorkbenchFontSize(theme, 13),
-    fontWeight: 400,
+    fontWeight,
     lineHeight: 1.35,
   } as const;
 }
@@ -643,66 +646,12 @@ export function SessionExplorerPane({
             <Alert severity="error">{errorMessage}</Alert>
           </Box>
         ) : groups.length === 0 && encryptedGroups.length === 0 ? (
-          <Stack
-            spacing={1.25}
-            sx={{
-              alignItems: "center",
-              px: 2.5,
-              py: 6,
-              textAlign: "center",
-            }}
-          >
-            <Box
-              sx={{
-                alignItems: "center",
-                bgcolor: "action.selected",
-                border: "1px solid",
-                borderColor: (theme) =>
-                  alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.28 : 0.14),
-                borderRadius: "50%",
-                color: "primary.main",
-                display: "flex",
-                height: 56,
-                justifyContent: "center",
-                width: 56,
-              }}
-            >
-              <LanguageRoundedIcon sx={{ fontSize: 28 }} />
-            </Box>
-            <Stack spacing={0.5}>
-              <Typography
-                sx={(theme) => ({
-                  fontFamily: theme.typography.fontFamily,
-                  fontSize: getWorkbenchFontSize(theme, 17),
-                  fontWeight: 700,
-                })}
-              >
-                {t("sessionExplorer.emptyTitle")}
-              </Typography>
-              <Typography
-                variant="body2"
-                sx={{
-                  color: "text.secondary",
-                  maxWidth: 320,
-                }}
-              >
-                {t("sessionExplorer.emptyDescription")}
-              </Typography>
-            </Stack>
-            <Typography
-              sx={[
-                {
-                  color: "text.secondary",
-                },
-                (theme) => ({
-                  fontFamily: theme.typography.fontFamily,
-                  fontSize: getWorkbenchFontSize(theme, 12.5),
-                }),
-              ]}
-            >
-              {t("sessionExplorer.emptyTip")}
-            </Typography>
-          </Stack>
+          <SessionEmptyState
+            description={t("sessionExplorer.emptyDescription")}
+            icon={<LanguageRoundedIcon />}
+            tip={t("sessionExplorer.emptyTip")}
+            title={t("sessionExplorer.emptyTitle")}
+          />
         ) : (
           <>
             {errorMessage ? (
@@ -869,22 +818,18 @@ export function SessionExplorerPane({
         )}
       </Box>
       <Box
-        sx={(theme) => ({
+        sx={{
           borderTop: "1px solid",
           borderColor: "divider",
-          bgcolor:
-            theme.palette.mode === "dark"
-              ? alpha(theme.palette.common.white, 0.025)
-              : alpha(theme.palette.common.white, 0.72),
-          boxShadow: `inset 0 1px 0 ${alpha(theme.palette.common.white, theme.palette.mode === "dark" ? 0.03 : 0.55)}`,
+          bgcolor: "background.paper",
           alignItems: "center",
           display: "flex",
-          gap: 0.75,
+          gap: 1,
           flex: "0 0 auto",
           minHeight: 42,
           px: 1,
           py: 0.75,
-        })}
+        }}
       >
         <InputBase
           aria-label={t("sessionExplorer.filterPlaceholder")}
@@ -897,26 +842,30 @@ export function SessionExplorerPane({
           value={localFilterValue}
           sx={(theme) => ({
             color: "text.primary",
-            bgcolor: (theme) =>
-              alpha(theme.palette.text.primary, theme.palette.mode === "dark" ? 0.08 : 0.05),
+            bgcolor: "background.default",
             border: "1px solid",
-            borderColor: (theme) =>
-              alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.5 : 0.7),
-            borderRadius: 1.25,
+            borderColor: "divider",
+            borderRadius: 1,
             fontFamily: theme.typography.fontFamily,
-            fontSize: getWorkbenchFontSize(theme, 13.5),
+            fontSize: getWorkbenchFontSize(theme, 13),
             fontWeight: 400,
             lineHeight: 1.25,
             minHeight: 30,
             minWidth: 0,
-            px: 1.5,
+            px: 1.25,
             py: 0.125,
             width: "100%",
+            "&:hover": { borderColor: "text.secondary" },
+            "&.Mui-focused": {
+              bgcolor: "background.paper",
+              borderColor: "primary.main",
+              outline: `1px solid ${theme.palette.primary.main}`,
+            },
             "& input": {
               padding: 0,
             },
             "& input::placeholder": {
-              color: theme.palette.text.disabled,
+              color: theme.palette.text.secondary,
               opacity: 1,
             },
           })}
@@ -1052,7 +1001,7 @@ function HostRowImpl({ expanded, group, onContextMenu, onToggle, rowId }: HostRo
           minWidth: 0,
         }}
       >
-        <Typography noWrap sx={(theme) => getSessionTreeTextSx(theme)} variant="body2">
+        <Typography noWrap sx={(theme) => getSessionTreeTextSx(theme, 600)} variant="body2">
           {group.label}
         </Typography>
       </Box>
@@ -1174,7 +1123,7 @@ function SessionTreeFlatNode({
       <Box
         sx={{
           alignItems: "center",
-          color: (theme) => getBranchIconColor(theme, node.branchType),
+          color: "text.secondary",
           display: "flex",
           flex: "0 0 auto",
           ml: 0.125,
@@ -1183,7 +1132,7 @@ function SessionTreeFlatNode({
       >
         {renderBranchIcon(node.branchType)}
       </Box>
-      <Typography noWrap sx={(theme) => getSessionTreeTextSx(theme)} variant="body2">
+      <Typography noWrap sx={(theme) => getSessionTreeTextSx(theme, 500)} variant="body2">
         {node.segmentLabel}
       </Typography>
     </ListItemButton>
@@ -1259,7 +1208,7 @@ function EncryptedGroupRowImpl({
       >
         <LockRoundedIcon sx={{ fontSize: 17 }} />
       </Box>
-      <Typography noWrap sx={(theme) => getSessionTreeTextSx(theme)} variant="body2">
+      <Typography noWrap sx={(theme) => getSessionTreeTextSx(theme, 600)} variant="body2">
         {t("sessionExplorer.encryptedGroup", { count })}
       </Typography>
     </ListItemButton>
@@ -1292,7 +1241,7 @@ function EncryptedTunnelRowImpl({
       role="treeitem"
       selected={selected}
       tabIndex={-1}
-      sx={(theme) => ({
+      sx={{
         borderRadius: 1,
         minHeight: 22,
         minWidth: "100%",
@@ -1305,10 +1254,6 @@ function EncryptedTunnelRowImpl({
         "&:hover": {
           bgcolor: "action.hover",
         },
-        "&.Mui-selected": {
-          bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.24 : 0.12),
-          color: "text.primary",
-        },
         "&.Mui-selected::before": {
           bgcolor: "primary.main",
           borderRadius: 999,
@@ -1320,10 +1265,7 @@ function EncryptedTunnelRowImpl({
           transform: "translateY(-50%)",
           width: 3,
         },
-        "&.Mui-selected:hover": {
-          bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.3 : 0.16),
-        },
-      })}
+      }}
     >
       <Tooltip
         arrow
@@ -1402,10 +1344,6 @@ function SessionLeafNodeImpl({
         "&:hover": {
           bgcolor: "action.hover",
         },
-        "&.Mui-selected": {
-          bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.24 : 0.12),
-          color: "text.primary",
-        },
         ...(isMultiSelected && !isSingleSelected
           ? {
               bgcolor: alpha(
@@ -1456,9 +1394,6 @@ function SessionLeafNodeImpl({
           top: "50%",
           transform: "translateY(-50%)",
           width: 3,
-        },
-        "&.Mui-selected:hover": {
-          bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.3 : 0.16),
         },
       })}
     >
@@ -1531,7 +1466,7 @@ function SessionLeafNodeImpl({
             <Typography
               sx={(theme) => ({
                 ...getSessionTreeTextSx(theme),
-                color: theme.palette.text.primary,
+                color: showLeafLabel ? "text.secondary" : "text.primary",
                 flex: "0 0 auto",
                 whiteSpace: "nowrap",
               })}
@@ -1595,15 +1530,7 @@ function renderBranchIcon(branchType: "host" | "path") {
     return <DomainHostIcon data-testid="aggregate-host-icon" sx={{ fontSize: 17 }} />;
   }
 
-  return <FolderRoundedIcon data-testid="session-folder-icon" sx={{ fontSize: 17 }} />;
-}
-
-function getBranchIconColor(theme: Theme, branchType: "host" | "path"): string {
-  if (branchType === "host") {
-    return theme.palette.text.secondary;
-  }
-
-  return theme.palette.mode === "dark" ? "#6FD6F4" : "#5CC8E6";
+  return <SessionFolderIcon data-testid="session-folder-icon" />;
 }
 
 function buildLeafTooltip(
@@ -1799,7 +1726,7 @@ function getResourceColor(theme: Theme, resourceKind: SessionExplorerResourceKin
   }
 
   if (resourceKind === "api") {
-    return theme.palette.mode === "dark" ? "#D7DA53" : "#A7AD18";
+    return theme.palette.mode === "dark" ? "#D0D979" : "#727A12";
   }
 
   if (resourceKind === "javascript") {

@@ -112,29 +112,29 @@ export function CollectionEditorPane({
     >
       <Stack sx={{ flex: 1, minHeight: 0 }}>
         <Box
-          sx={(theme) => ({
-            bgcolor: alpha(
-              theme.palette.background.paper,
-              theme.palette.mode === "dark" ? 0.74 : 0.86,
-            ),
+          sx={{
+            bgcolor: "background.paper",
             borderBottom: 1,
             borderColor: "divider",
             flexShrink: 0,
             p: 1,
-          })}
+          }}
         >
           <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", minWidth: 0 }}>
             <Select
               size="small"
               sx={{
-                flex: "0 0 112px",
+                flex: "0 0 108px",
                 fontFamily: appFontCssVars.content,
                 fontSize: 13,
-                fontWeight: 800,
+                fontWeight: 600,
+                height: 36,
                 "& .MuiSelect-select": {
                   alignItems: "center",
+                  boxSizing: "border-box",
                   display: "flex",
-                  py: 0.9,
+                  height: 34,
+                  py: 0,
                 },
               }}
               value={editor.method}
@@ -143,7 +143,7 @@ export function CollectionEditorPane({
               {HTTP_METHODS.map((method) => (
                 <MenuItem
                   key={method}
-                  sx={{ fontFamily: appFontCssVars.content, fontSize: 13, fontWeight: 700 }}
+                  sx={{ fontFamily: appFontCssVars.content, fontSize: 13 }}
                   value={method}
                 >
                   {method}
@@ -162,13 +162,14 @@ export function CollectionEditorPane({
               sx={(theme: Theme) => ({
                 bgcolor: alpha(
                   theme.palette.background.default,
-                  theme.palette.mode === "dark" ? 0.38 : 0.62,
+                  theme.palette.mode === "dark" ? 0.34 : 0.52,
                 ),
                 fontFamily: appFontCssVars.content,
                 fontSize: 13,
+                height: 36,
                 minWidth: 0,
                 "& .MuiOutlinedInput-input": {
-                  py: 1,
+                  py: 0.875,
                 },
               })}
               value={editor.url}
@@ -227,7 +228,7 @@ export function CollectionEditorPane({
                 minWidth: 180,
                 "& .MuiInputBase-input": {
                   fontSize: 13,
-                  fontWeight: 700,
+                  fontWeight: 600,
                   py: 0.75,
                 },
               }}
@@ -242,7 +243,7 @@ export function CollectionEditorPane({
                 minWidth: 0,
                 "& .MuiInputBase-input": {
                   color: "text.secondary",
-                  fontSize: 12.5,
+                  fontSize: 13,
                   py: 0.75,
                 },
               }}

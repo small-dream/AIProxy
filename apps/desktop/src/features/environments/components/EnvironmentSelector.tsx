@@ -52,12 +52,14 @@ export function EnvironmentSelector(props: {
             borderColor: "divider",
             borderRadius: 1,
             height: 36,
+            "&:focus-within": { borderColor: "primary.main" },
             minWidth: 0,
             overflow: "hidden",
           }}
         >
           <Select
             size="small"
+            inputProps={{ "aria-label": t("environment.selector") }}
             value={activeEnvironmentId ?? ""}
             onChange={(e) => onEnvironmentChange(e.target.value || null)}
             displayEmpty
@@ -83,9 +85,7 @@ export function EnvironmentSelector(props: {
               "& .MuiOutlinedInput-notchedOutline": { border: 0 },
             }}
           >
-            <MenuItem value="">
-              <em>{t("environment.noEnvironment")}</em>
-            </MenuItem>
+            <MenuItem value="">{t("environment.noEnvironment")}</MenuItem>
             {environments.map((env) => (
               <MenuItem key={env.id} value={env.id}>
                 {env.name}
@@ -119,10 +119,10 @@ export function EnvironmentSelector(props: {
   }
 
   return (
-    <Box>
+    <Box sx={{ containerType: "inline-size" }}>
       <Stack
         direction="row"
-        spacing={0.75}
+        spacing={0.5}
         sx={(theme) => ({
           alignItems: "center",
           bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.1 : 0.06),
@@ -136,23 +136,34 @@ export function EnvironmentSelector(props: {
         })}
       >
         <BoltRoundedIcon sx={{ color: "primary.main", flex: "0 0 auto", fontSize: 18 }} />
-        <Typography noWrap sx={{ flex: 1, fontSize: 12, fontWeight: 700, minWidth: 0 }}>
+        <Typography
+          noWrap
+          sx={{
+            flex: 1,
+            fontSize: 12,
+            fontWeight: 600,
+            minWidth: 0,
+            "@container (max-width: 285px)": { display: "none" },
+          }}
+        >
           {t("environment.selector")}
         </Typography>
         <Select
           size="small"
+          displayEmpty
+          inputProps={{ "aria-label": t("environment.selector") }}
           value={activeEnvironmentId ?? ""}
           onChange={(e) => onEnvironmentChange(e.target.value || null)}
           sx={{
             bgcolor: "background.paper",
-            flex: "0 0 132px",
+            flex: "0 0 136px",
+            minWidth: 0,
+            "@container (max-width: 285px)": { flex: 1 },
             fontSize: 12,
-            "& .MuiSelect-select": { py: 0.75 },
+            "& .MuiSelect-select": { pl: 1, py: 0.75 },
           }}
         >
-          <MenuItem value="">
-            <em>{t("environment.noEnvironment")}</em>
-          </MenuItem>
+          <MenuItem value="">{t("environment.noEnvironment")}</MenuItem>
           {environments.map((env) => (
             <MenuItem key={env.id} value={env.id}>
               {env.name}

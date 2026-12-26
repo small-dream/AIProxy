@@ -132,6 +132,23 @@ describe("ComparePage", () => {
     expect(screen.getByRole("button", { name: "Collapse body diff" })).toBeInTheDocument();
   });
 
+  it("keeps the full JSON path available when a long field label is clipped", async () => {
+    const key = "field".repeat(200);
+    const body = (value: number) => {
+      const inlineText = JSON.stringify({ [key]: value });
+      return { inlineText, mimeType: "application/json", sizeBytes: inlineText.length };
+    };
+    renderCompare(
+      detail({ responseBody: body(1) }),
+      detail({ summary: summary({ id: "right" }), responseBody: body(2) }),
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Compute body diff" }));
+
+    const path = `$.${key}`;
+    expect(await screen.findByText(path)).toHaveAttribute("title", path);
+  });
+
   it("explains binary body state instead of saying there is no body", async () => {
     renderCompare(
       detail({

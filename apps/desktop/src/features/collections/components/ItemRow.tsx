@@ -67,6 +67,7 @@ export function ItemRow({
       <Stack
         ref={(el: HTMLDivElement | null) => {
           draggable.setNodeRef(el);
+          draggable.setActivatorNodeRef(el);
         }}
         {...draggable.listeners}
         {...draggable.attributes}
@@ -76,18 +77,17 @@ export function ItemRow({
         onContextMenu={onContextMenu}
         sx={(theme) => ({
           alignItems: "center",
-          borderRadius: 1,
+          borderRadius: 0.75,
+          color: selected ? "var(--aiproxy-selected-text)" : "text.primary",
           cursor: "pointer",
           gap: 0.75,
           mx: 0.75,
           opacity: isDragging ? 0.4 : 1,
           pl: 1 + depth * 1.5,
           pr: 0.5,
-          py: 0.6,
+          py: 0.5,
           transition: "background-color 140ms ease",
-          bgcolor: selected
-            ? alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.16 : 0.09)
-            : "transparent",
+          bgcolor: selected ? "action.selected" : "transparent",
           "&:hover": {
             bgcolor: selected
               ? alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.2 : 0.12)
@@ -97,18 +97,17 @@ export function ItemRow({
       >
         <ArticleRoundedIcon
           sx={{
-            color: selected ? "primary.main" : "text.secondary",
+            color: selected ? "var(--aiproxy-selected-text)" : "text.secondary",
             flex: "0 0 auto",
-            fontSize: 15,
-            opacity: selected ? 1 : 0.72,
+            fontSize: 16,
           }}
         />
         <Typography
           noWrap
           sx={{
             flex: 1,
-            fontSize: 12.75,
-            fontWeight: selected ? 700 : 500,
+            fontSize: 13,
+            fontWeight: selected ? 600 : 400,
             minWidth: 0,
           }}
         >
@@ -121,7 +120,7 @@ export function ItemRow({
               e.stopPropagation();
               onDelete();
             }}
-            sx={{ opacity: 0, p: 0.5, ".collection-item-row:hover &": { opacity: 1 } }}
+            sx={{ "&:hover": { color: "error.main" } }}
           >
             <DeleteRoundedIcon sx={{ fontSize: 16 }} />
           </IconButton>

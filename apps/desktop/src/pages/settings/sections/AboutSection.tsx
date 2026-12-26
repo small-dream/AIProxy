@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 
 import { SectionCard } from "@/components/shared/SectionCard";
 import { useI18n } from "@/i18n";
+import { fontFamilies } from "@/themes/fonts";
 import { getAppBuildInfo } from "@/services/commands";
 import { SettingsGroup, SettingsRow } from "../SettingsLayoutParts";
 
@@ -14,7 +15,7 @@ function BuildInfoRow({ label, value }: { label: string; value: string }) {
         sx={{
           bgcolor: "action.hover",
           borderRadius: 1,
-          fontFamily: "monospace",
+          fontFamily: fontFamilies.mono,
           fontSize: 13,
           lineHeight: 1.6,
           maxWidth: "100%",

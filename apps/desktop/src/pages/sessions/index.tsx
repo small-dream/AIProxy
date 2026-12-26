@@ -1414,7 +1414,7 @@ export function SessionsPage() {
   }, [location.key, location.state, updateContainer]);
 
   return (
-    <Stack spacing={0.375} sx={{ height: "100%", minHeight: 0 }}>
+    <Stack spacing={1} sx={{ height: "100%", minHeight: 0 }}>
       <SetupChecklistCard />
       <SessionsWorkspacePanel
         activeContainerId={activeContainerId}

@@ -104,7 +104,7 @@ export function RuleEditor(props: {
           onChange={(matchType) => onChange({ matchType })}
         />
         <FormControl size="small">
-          <InputLabel>{t("throttlingPage.ruleFields.methods")}</InputLabel>
+          <InputLabel shrink>{t("throttlingPage.ruleFields.methods")}</InputLabel>
           <Select
             multiple
             displayEmpty

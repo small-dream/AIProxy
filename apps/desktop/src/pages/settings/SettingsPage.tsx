@@ -120,7 +120,7 @@ export function SettingsPage() {
   }
 
   return (
-    <Stack direction={{ md: "row", xs: "column" }} spacing={2.5} sx={{ width: "100%" }}>
+    <Stack direction={{ md: "row", xs: "column" }} spacing={2} sx={{ width: "100%" }}>
       <Stack
         spacing={1.5}
         sx={{
@@ -142,11 +142,17 @@ export function SettingsPage() {
           inputProps={{ "aria-label": t("settingsNavigation.searchLabel") }}
           sx={{
             bgcolor: "background.paper",
-            borderRadius: 1.5,
+            borderRadius: 1,
             border: "1px solid",
             borderColor: "divider",
+            fontSize: "body2.fontSize",
             minHeight: 38,
-            px: 1.25,
+            px: 1.5,
+            "&.Mui-focused": {
+              outline: "2px solid",
+              outlineColor: "primary.main",
+              outlineOffset: -2,
+            },
           }}
         />
 
@@ -162,7 +168,7 @@ export function SettingsPage() {
                   <ListItemButton
                     key={`${entry.sectionId}-${entry.id}`}
                     onClick={() => handleSearchResultClick(entry)}
-                    sx={{ borderRadius: 1.5, py: 0.75 }}
+                    sx={{ borderRadius: 1, py: 0.75 }}
                   >
                     <ListItemText
                       primary={entry.label}
@@ -193,7 +199,7 @@ export function SettingsPage() {
                 key={id}
                 selected={sectionId === id}
                 onClick={() => updateSection(id)}
-                sx={{ borderRadius: 1.5, minHeight: 38 }}
+                sx={{ borderRadius: 1, minHeight: 38, mb: 0.25, px: 1.5, py: 0.5 }}
               >
                 <ListItemText
                   primary={t(SECTION_TITLE_KEYS[id])}
@@ -207,9 +213,7 @@ export function SettingsPage() {
 
       <Stack spacing={2} sx={{ flex: 1, minWidth: 0 }}>
         <Stack spacing={0.25}>
-          <Typography variant="h4" sx={{ fontSize: 30, lineHeight: 1.15 }}>
-            {t("settingsPage.title")}
-          </Typography>
+          <Typography variant="h4">{t("settingsPage.title")}</Typography>
           <Typography variant="body2" sx={{ color: "text.secondary" }}>
             {t("settingsPage.description")}
           </Typography>

@@ -141,6 +141,7 @@ export function CollectionTreeNodeView(props: CollectionTreeNodeViewProps) {
         <Stack
           ref={(el: HTMLDivElement | null) => {
             draggable.setNodeRef(el);
+            draggable.setActivatorNodeRef(el);
           }}
           {...draggable.listeners}
           {...draggable.attributes}
@@ -160,20 +161,20 @@ export function CollectionTreeNodeView(props: CollectionTreeNodeViewProps) {
           }
           sx={(theme) => ({
             alignItems: "center",
-            borderRadius: 1,
-            color: selected ? "primary.main" : "text.primary",
+            borderRadius: 0.75,
+            color: selected ? "var(--aiproxy-selected-text)" : "text.primary",
             cursor: "pointer",
             gap: 0.75,
             mx: 0.75,
             opacity: isDragging ? 0.4 : 1,
             pl: 1 + depth * 1.5,
             pr: 0.5,
-            py: 0.7,
+            py: 0.75,
             transition: "background-color 140ms ease, color 140ms ease",
             bgcolor: dropInto
               ? alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.26 : 0.16)
               : selected
-                ? alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.16 : 0.09)
+                ? "action.selected"
                 : "transparent",
             "&:hover": {
               bgcolor: dropInto
@@ -209,8 +210,8 @@ export function CollectionTreeNodeView(props: CollectionTreeNodeViewProps) {
           <Typography
             sx={{
               flex: 1,
-              fontSize: 12.5,
-              fontWeight: selected || !node.parentId ? 700 : 500,
+              fontSize: 13,
+              fontWeight: selected || !node.parentId ? 600 : 500,
               minWidth: 0,
               overflow: "hidden",
               textOverflow: "ellipsis",
@@ -220,14 +221,14 @@ export function CollectionTreeNodeView(props: CollectionTreeNodeViewProps) {
             {node.name}
           </Typography>
           <IconButton
+            aria-label={t("common.actions.add")}
             size="small"
             onClick={(e) => {
               e.stopPropagation();
               setAddMenuAnchor(e.currentTarget);
             }}
-            sx={{ opacity: 0, p: 0.35, ".collection-row:hover &": { opacity: 1 } }}
           >
-            <AddRoundedIcon sx={{ fontSize: 15 }} />
+            <AddRoundedIcon sx={{ fontSize: 16 }} />
           </IconButton>
           <Menu
             anchorEl={addMenuAnchor}
@@ -272,9 +273,9 @@ export function CollectionTreeNodeView(props: CollectionTreeNodeViewProps) {
                 e.stopPropagation();
                 onDelete(node.id);
               }}
-              sx={{ opacity: 0, p: 0.35, ".collection-row:hover &": { opacity: 1 } }}
+              sx={{ "&:hover": { color: "error.main" } }}
             >
-              <DeleteRoundedIcon sx={{ fontSize: 15 }} />
+              <DeleteRoundedIcon sx={{ fontSize: 16 }} />
             </IconButton>
           </Tooltip>
         </Stack>

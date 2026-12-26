@@ -122,7 +122,7 @@ export function CollectionTreePane({
           </Tooltip>
         }
       />
-      <Box sx={{ px: 1.25, pb: 1 }}>
+      <Box sx={{ px: 1.5, pb: 1.5 }}>
         <SearchInput
           onChange={onCollectionFilterChange}
           placeholder={t("collectionsPage.searchCollections")}
@@ -131,7 +131,23 @@ export function CollectionTreePane({
       </Box>
       <Divider />
 
-      <Box sx={{ flex: "1 1 0", minHeight: 0, overflow: "auto", py: 0.625 }}>
+      <Box
+        sx={{
+          flex: "1 1 0",
+          minHeight: 0,
+          overflow: "auto",
+          py: 0.75,
+          "& :is(.collection-row, .collection-item-row)": {
+            "&:focus-visible": {
+              outline: "2px solid",
+              outlineColor: "primary.main",
+              outlineOffset: -2,
+            },
+            "& > .MuiIconButton-root": { p: 0.5, opacity: 0 },
+            "&:is(:hover, :focus-within) > .MuiIconButton-root": { opacity: 1 },
+          },
+        }}
+      >
         {isCollectionsLoading ? (
           <LoadingState />
         ) : filteredTree.length > 0 ? (
@@ -179,7 +195,7 @@ export function CollectionTreePane({
       </Box>
 
       <Divider />
-      <Box sx={{ p: 1 }}>
+      <Box sx={{ p: 1.5 }}>
         <EnvironmentSelector
           activeEnvironmentId={activeEnvironmentId}
           environments={environments}

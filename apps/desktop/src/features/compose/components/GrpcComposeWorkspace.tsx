@@ -30,6 +30,7 @@ import {
 } from "@/hooks/protobuf/use-protobuf-queries";
 import { useI18n } from "@/i18n";
 import { isTauriRuntime } from "@/services/commands/runtime";
+import { appFontCssVars } from "@/themes/fonts";
 
 import { EditableKeyValueTable } from "./EditableKeyValueTable";
 import {
@@ -73,7 +74,7 @@ const MetadataBlock = memo(function MetadataBlock({
         sx={{
           bgcolor: "action.hover",
           borderRadius: 1,
-          fontFamily: "monospace",
+          fontFamily: appFontCssVars.content,
           fontSize: 12,
           m: 0,
           mt: 0.5,
@@ -103,6 +104,7 @@ const EventCard = memo(function EventCard({ event }: { event: GrpcClientMessageE
       <Stack
         direction="row"
         spacing={0.75}
+        useFlexGap
         sx={{ alignItems: "center", flexWrap: "wrap", mb: 0.5, rowGap: 0.5 }}
       >
         <Chip
@@ -115,7 +117,11 @@ const EventCard = memo(function EventCard({ event }: { event: GrpcClientMessageE
           size="small"
           variant="outlined"
         />
-        <Typography color="text.secondary" variant="caption">
+        <Typography
+          color="text.secondary"
+          variant="caption"
+          sx={{ fontVariantNumeric: "tabular-nums" }}
+        >
           {t("composePage.grpc.messageMeta", {
             index: event.index,
             ms: event.elapsedMs,
@@ -133,7 +139,7 @@ const EventCard = memo(function EventCard({ event }: { event: GrpcClientMessageE
           sx={{
             bgcolor: "action.hover",
             borderRadius: 1,
-            fontFamily: "monospace",
+            fontFamily: appFontCssVars.content,
             fontSize: 12,
             lineHeight: 1.5,
             m: 0,
@@ -364,7 +370,7 @@ export function GrpcComposeWorkspace({
         sx={{ display: "flex", flexDirection: "column", minHeight: 0, overflow: "auto", p: 1.5 }}
         variant="outlined"
       >
-        <Stack spacing={1}>
+        <Stack spacing={1.5}>
           <Box>
             <Typography variant="subtitle2">{t("composePage.grpc.requestTitle")}</Typography>
             <Typography color="text.secondary" variant="caption">
@@ -379,7 +385,8 @@ export function GrpcComposeWorkspace({
           <Stack
             direction="row"
             spacing={0.75}
-            sx={{ alignItems: "center", flexWrap: "wrap", rowGap: 0.75 }}
+            useFlexGap
+            sx={{ alignItems: "center", flexWrap: "wrap" }}
           >
             {environmentSelector}
             <Button
@@ -449,6 +456,7 @@ export function GrpcComposeWorkspace({
               <Stack
                 direction="row"
                 spacing={1}
+                useFlexGap
                 sx={{ alignItems: "flex-start", flexWrap: "wrap" }}
               >
                 <Box sx={{ flex: "1 1 180px", minWidth: 0 }}>
@@ -503,6 +511,7 @@ export function GrpcComposeWorkspace({
                 <Stack
                   direction="row"
                   spacing={0.75}
+                  useFlexGap
                   sx={{ alignItems: "center", flexWrap: "wrap", rowGap: 0.5 }}
                 >
                   <Chip
@@ -511,7 +520,11 @@ export function GrpcComposeWorkspace({
                     size="small"
                     variant="outlined"
                   />
-                  <Typography color="text.secondary" variant="caption">
+                  <Typography
+                    color="text.secondary"
+                    variant="caption"
+                    sx={{ overflowWrap: "anywhere" }}
+                  >
                     {selectedMethod.inputType} → {selectedMethod.outputType}
                   </Typography>
                 </Stack>
@@ -563,7 +576,7 @@ export function GrpcComposeWorkspace({
             onChange={(event) => setMessageJson(event.target.value)}
             slotProps={{
               input: {
-                sx: { alignItems: "flex-start", fontFamily: "monospace", fontSize: 12.5 },
+                sx: { alignItems: "flex-start", fontFamily: appFontCssVars.content, fontSize: 13 },
               },
             }}
             spellCheck={false}
@@ -572,7 +585,7 @@ export function GrpcComposeWorkspace({
 
           {commandError ? <Alert severity="error">{commandError}</Alert> : null}
 
-          <Stack direction="row" spacing={0.75} sx={{ flexWrap: "wrap", rowGap: 0.75 }}>
+          <Stack direction="row" spacing={0.75} useFlexGap sx={{ flexWrap: "wrap" }}>
             <Button
               disabled={!canStart}
               onClick={() => void handleStart()}
@@ -629,13 +642,13 @@ export function GrpcComposeWorkspace({
         sx={{ display: "flex", flexDirection: "column", minHeight: 0, overflow: "auto", p: 1.5 }}
         variant="outlined"
       >
-        <Stack spacing={1}>
+        <Stack spacing={1.5}>
           <Stack
             direction="row"
             spacing={1}
             sx={{ alignItems: "center", justifyContent: "space-between" }}
           >
-            <Box>
+            <Box sx={{ minWidth: 0, overflowWrap: "anywhere" }}>
               <Typography variant="subtitle2">{t("composePage.grpc.responseTitle")}</Typography>
               <Typography color="text.secondary" variant="caption">
                 {call?.started.path ?? t("composePage.grpc.responseIdle")}

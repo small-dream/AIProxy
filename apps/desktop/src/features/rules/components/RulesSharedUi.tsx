@@ -99,18 +99,7 @@ export function useClearMutationErrorOnRuleChange(
 export function FieldGroup({ title, children }: { title: string; children: ReactNode }) {
   return (
     <Stack spacing={1.5}>
-      <Typography
-        variant="subtitle2"
-        sx={{
-          color: "text.primary",
-          fontSize: 13,
-          fontWeight: 700,
-          letterSpacing: 0.4,
-          textTransform: "uppercase",
-        }}
-      >
-        {title}
-      </Typography>
+      <Typography variant="subtitle2">{title}</Typography>
       {children}
     </Stack>
   );
@@ -255,7 +244,7 @@ export function RuleEditorIdentity(props: {
               value={name ?? ""}
               onChange={(event) => onNameChange(event.target.value)}
               {...nameFieldProps}
-              sx={{ flex: 1 }}
+              sx={{ flex: 1, minWidth: 0 }}
             />
           )}
           <Stack
@@ -266,7 +255,8 @@ export function RuleEditorIdentity(props: {
               border: 1,
               borderColor: "divider",
               borderRadius: "8px",
-              minHeight: 40,
+              flexShrink: 0,
+              minHeight: 36,
               px: 1,
             }}
           >
@@ -503,12 +493,10 @@ export function ManagedRulesWorkbench(props: {
           justifyContent: "center",
           minHeight: 0,
           "&::before": {
-            bgcolor: (theme) =>
-              alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.46 : 0.62),
-            borderRadius: 999,
+            bgcolor: "divider",
             content: '""',
             height: "100%",
-            width: 1,
+            width: "1px",
           },
         }}
       />
@@ -713,13 +701,8 @@ function ManagedRuleListRow({
         px: 1.25,
         py: 1,
         ...(onReorder ? { cursor: "default" } : {}),
-        "&.Mui-selected": {
-          bgcolor: (theme) =>
-            alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.18 : 0.08),
-        },
-        "&:hover": {
-          bgcolor: (theme) =>
-            alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.13 : 0.055),
+        "&:hover:not(.Mui-selected)": {
+          bgcolor: "action.hover",
           borderColor: (theme) => alpha(theme.palette.primary.main, 0.45),
         },
       }}
@@ -761,21 +744,25 @@ function ManagedRuleListRow({
         primary={
           <Stack
             direction="row"
-            spacing={1}
+            spacing={0.75}
+            useFlexGap
             sx={{
               justifyContent: "space-between",
               alignItems: "center",
+              flexWrap: "wrap",
             }}
           >
-            <Typography variant="body2" sx={{ fontWeight: 650, fontSize: 13 }} noWrap>
+            <Typography variant="body2" sx={{ flex: "1 1 100px", fontWeight: 600 }} noWrap>
               {item.name}
             </Typography>
             <Stack
               direction="row"
               spacing={0.5}
+              useFlexGap
               sx={{
                 alignItems: "center",
-                flexShrink: 0,
+                flexWrap: "wrap",
+                maxWidth: "100%",
               }}
             >
               {item.source === "agent" && (
@@ -873,7 +860,7 @@ function ManagedRuleListRow({
             component="p"
             sx={{
               color: "text.secondary",
-              mt: 0.35,
+              mt: 0.25,
             }}
           >
             {item.subtitle}

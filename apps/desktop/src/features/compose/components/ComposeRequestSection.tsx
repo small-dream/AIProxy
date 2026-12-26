@@ -16,7 +16,6 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
-import { alpha } from "@mui/material/styles";
 import type { HeaderEntry } from "@aiproxy/shared-types";
 import { Fragment, useEffect, useRef, useState } from "react";
 
@@ -124,16 +123,12 @@ export function ComposeRequestSection({
       }}
     >
       <Box
-        sx={(theme) => ({
+        sx={{
           alignItems: "center",
-          bgcolor: alpha(
-            theme.palette.background.paper,
-            theme.palette.mode === "dark" ? 0.72 : 0.9,
-          ),
           display: "flex",
           minHeight: 42,
           pr: 0.75,
-        })}
+        }}
       >
         <Tabs
           onChange={(_, value) => onActiveTabChange(value)}
@@ -160,7 +155,7 @@ export function ComposeRequestSection({
       </Box>
       <Divider />
       {requestCollapsed ? null : (
-        <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto", pl: 2, pr: 0.5, pb: 2, pt: 1.5 }}>
+        <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto", p: 1.5 }}>
           {activeTab === "headers" && (
             <EditableKeyValueTable
               items={headers}
@@ -175,41 +170,30 @@ export function ComposeRequestSection({
               <Stack
                 direction="row"
                 spacing={1}
-                sx={{ alignItems: "center", flexWrap: "wrap", rowGap: 1 }}
+                useFlexGap
+                sx={{ alignItems: "center", flexWrap: "wrap" }}
               >
                 <ToggleButtonGroup
                   disabled={bodyReadOnly}
                   exclusive
                   size="small"
-                  sx={(theme) => ({
-                    bgcolor: alpha(
-                      theme.palette.text.primary,
-                      theme.palette.mode === "dark" ? 0.05 : 0.035,
-                    ),
+                  sx={{
+                    bgcolor: "action.hover",
                     borderRadius: 1,
+                    flexWrap: "wrap",
                     gap: 0.25,
+                    maxWidth: "100%",
                     p: 0.25,
                     "& .MuiToggleButton-root": {
                       border: 0,
                       borderRadius: 0.75,
-                      color: "text.secondary",
-                      fontSize: 12,
-                      fontWeight: 600,
-                      letterSpacing: 0,
                       minHeight: 28,
+                      mx: 0,
                       px: 1.25,
-                      textTransform: "none",
+                      py: 0.5,
                       whiteSpace: "nowrap",
-                      "&.Mui-selected": {
-                        bgcolor: "background.paper",
-                        color: "primary.main",
-                        boxShadow:
-                          theme.palette.mode === "dark"
-                            ? "0 1px 8px rgba(0,0,0,0.24)"
-                            : "0 1px 8px rgba(15,23,42,0.08)",
-                      },
                     },
-                  })}
+                  }}
                   value={bodyType}
                   onChange={(_, value: BodyType | null) => {
                     if (value) {
@@ -249,7 +233,7 @@ export function ComposeRequestSection({
                     {RAW_LANGUAGES.map((lang) => (
                       <MenuItem
                         key={lang.value}
-                        sx={{ fontFamily: appFontCssVars.content, fontSize: 11 }}
+                        sx={{ fontFamily: appFontCssVars.content, fontSize: 12 }}
                         value={lang.value}
                       >
                         {t(lang.labelKey)}

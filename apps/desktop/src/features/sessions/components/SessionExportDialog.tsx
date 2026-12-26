@@ -311,18 +311,17 @@ function SelectableCard(props: {
         backgroundColor: active ? "action.selected" : "background.paper",
         border: 1,
         borderColor: active ? "primary.main" : "divider",
-        borderRadius: 2.5,
+        borderRadius: 1,
         cursor: disabled ? "not-allowed" : "pointer",
         height: "100%",
         minWidth: 0,
         opacity: disabled ? 0.55 : 1,
         p: 1.5,
-        transition: "border-color 140ms ease, background-color 140ms ease, transform 140ms ease",
+        transition: "border-color 140ms ease, background-color 140ms ease",
         "&:hover": disabled
           ? undefined
           : {
               borderColor: "primary.main",
-              transform: "translateY(-1px)",
             },
       }}
     >
