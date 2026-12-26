@@ -576,7 +576,11 @@ mod tests {
         let manager = Arc::new(ScriptManager::new());
         for (index, body) in hooks.iter().enumerate() {
             let on_request = stage == "request";
-            let hook = if on_request { "onRequest" } else { "onResponse" };
+            let hook = if on_request {
+                "onRequest"
+            } else {
+                "onResponse"
+            };
             let rule = compile_script_rule(ScriptRule {
                 id: index.to_string(),
                 name: format!("hook-{index}"),
@@ -676,7 +680,8 @@ mod tests {
             ],
         );
 
-        let traces = apply_response_script_rules(&scripts, "default", &request, &mut response).await;
+        let traces =
+            apply_response_script_rules(&scripts, "default", &request, &mut response).await;
 
         assert_eq!(traces[1].outcome, ScriptRunOutcome::InvalidResult);
         assert_eq!(response.status_code, StatusCode::CREATED);
@@ -695,7 +700,9 @@ mod tests {
             mime_type: None,
         });
 
-        assert!(result.unwrap_err().contains("invalid script response header"));
+        assert!(result
+            .unwrap_err()
+            .contains("invalid script response header"));
     }
 
     // H1: editing a (previously compressed) response body via a script must strip

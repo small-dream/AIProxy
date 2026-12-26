@@ -1546,8 +1546,8 @@ mod tests {
         assert_indeterminate(&paths, "RULE_INTERVENTION");
         let runs = rules::load_rewrite_runs_for_session(&conn, "session-1").unwrap();
         assert_eq!(runs[0].rule_id, "rewrite-1");
-        let entries = rules::load_rewrite_run_entries(&conn, std::slice::from_ref(&runs[0].id))
-            .unwrap();
+        let entries =
+            rules::load_rewrite_run_entries(&conn, std::slice::from_ref(&runs[0].id)).unwrap();
         assert_eq!(entries[0].after_value.as_deref(), Some("true"));
     }
 
@@ -1619,8 +1619,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = persist_session(&conn, &bodies, (Default::default(), terminal), "run-1")
-            .unwrap_err();
+        let error =
+            persist_session(&conn, &bodies, (Default::default(), terminal), "run-1").unwrap_err();
 
         assert!(error.to_string().contains("test map write failure"));
         assert_eq!(capture_runs::count_sessions(&conn, "run-1").unwrap(), 0);

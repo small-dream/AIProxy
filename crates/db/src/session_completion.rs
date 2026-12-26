@@ -159,7 +159,10 @@ pub fn completed_header_candidates(
         )
         .map_err(query_error)?;
     let rows = statement
-        .query_map(rusqlite::params![after.sequence, through.sequence, marker], |row| row.get(0))
+        .query_map(
+            rusqlite::params![after.sequence, through.sequence, marker],
+            |row| row.get(0),
+        )
         .map_err(query_error)?;
     rows.collect::<Result<_, _>>().map_err(query_error)
 }

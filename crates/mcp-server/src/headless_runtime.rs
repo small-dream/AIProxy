@@ -471,9 +471,8 @@ impl RulePublisher {
                 } else {
                     Err(ToolError::new(
                         "HEADLESS_RULE_REJECTED",
-                        ack.error.unwrap_or_else(|| {
-                            "The capture runtime rejected the rule set.".into()
-                        }),
+                        ack.error
+                            .unwrap_or_else(|| "The capture runtime rejected the rule set.".into()),
                     ))
                 };
             }

@@ -759,7 +759,10 @@ mod agent_rule_tests {
         }))
         .unwrap();
         let response = evaluate_offline(request, rewrite, map).unwrap();
-        assert_eq!(response.response_body_base64, STANDARD.encode(b"replacement"));
+        assert_eq!(
+            response.response_body_base64,
+            STANDARD.encode(b"replacement")
+        );
     }
 
     #[test]

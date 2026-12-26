@@ -32,7 +32,7 @@ mod verification_evidence;
 #[cfg(test)]
 mod verification_tests;
 
-use verification_assertions::{VerificationObservations, captured_body, offline_body};
+use verification_assertions::{captured_body, offline_body, VerificationObservations};
 
 const MAX_PLAN_ITEMS: usize = 100;
 const MAX_PLAN_BYTES: usize = 3 * 1024 * 1024;
@@ -3042,9 +3042,8 @@ impl AppState {
                 )
             };
             let observations = VerificationObservations::session(&detail, &matched);
-            let assertions = observations.evaluate(&params.assertions, &mut status, || {
-                captured_body(&detail)
-            });
+            let assertions =
+                observations.evaluate(&params.assertions, &mut status, || captured_body(&detail));
             let conflict = matches!(status.as_str(), "not_matched" | "shadowed" | "rule_failed")
                 .then(|| {
                     self.conflict_diagnostic(
@@ -5214,7 +5213,8 @@ fn classify_match_status(
     if rewrite_traces.iter().any(|trace| {
         trace.outcome == "error" || (targets.contains(&trace.rule_id) && trace.outcome != "success")
     }) || map_traces.iter().any(|trace| {
-        trace.outcome == "failed" || (targets.contains(&trace.rule_id) && trace.outcome != "success")
+        trace.outcome == "failed"
+            || (targets.contains(&trace.rule_id) && trace.outcome != "success")
     }) {
         return "rule_failed".to_string();
     }
@@ -5345,7 +5345,11 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) fn rewrite_resource(name: &str, host: &str, enabled: bool) -> AutomationRewriteResource {
+    pub(super) fn rewrite_resource(
+        name: &str,
+        host: &str,
+        enabled: bool,
+    ) -> AutomationRewriteResource {
         AutomationRewriteResource {
             enabled: Some(enabled),
             name: name.to_string(),

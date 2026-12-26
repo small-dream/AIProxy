@@ -151,14 +151,19 @@ pub fn upsert_run_session(
         return Err(DbError::Validation("Capture rule session mismatch.".into()));
     }
     if !evidence.rewrite_entries.is_empty() {
-        let run_ids: std::collections::HashSet<_> =
-            evidence.rewrites.iter().map(|row| row.id.as_str()).collect();
+        let run_ids: std::collections::HashSet<_> = evidence
+            .rewrites
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
         if evidence
             .rewrite_entries
             .iter()
             .any(|entry| !run_ids.contains(entry.run_id.as_str()))
         {
-            return Err(DbError::Validation("Capture rewrite entry mismatch.".into()));
+            return Err(DbError::Validation(
+                "Capture rewrite entry mismatch.".into(),
+            ));
         }
     }
     let intervention = if evidence.intervention_observed
@@ -392,7 +397,9 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(count_sessions(&conn, "run-b").unwrap(), 0);
-        let original = sessions::load_session_summary(&conn, "s1").unwrap().unwrap();
+        let original = sessions::load_session_summary(&conn, "s1")
+            .unwrap()
+            .unwrap();
         assert_eq!(original.status_code, 200);
         assert_eq!(rule_intervention_marker(&conn, "s1").unwrap(), Some(true));
     }
