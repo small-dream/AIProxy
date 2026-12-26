@@ -342,7 +342,7 @@ This means:
 
 - A script error does not fail the whole request
 - A script timeout continues along the original pipeline
-- An invalid return result has that modification discarded
+- On `invalidResult`, AIProxy discards all request or response changes from that hook and keeps changes from earlier successful rules. For example, if a hook changes the method and sets a URL without a host, later rules and the upstream service still see the method in effect before that hook ran
 - Errors are recorded in the **Automation** tab for review
 - If the same request also matched a Rewrite, the Automation tab shows the Rewrite before/after diff first, then the Script logs
 

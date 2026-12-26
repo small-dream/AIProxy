@@ -182,21 +182,24 @@ fn script_body_update(
         }),
         (None, None) => Ok(ScriptBodyUpdate {
             bytes: Vec::new(),
-            unchanged: false,
+            // A header-only hook can also echo an empty wire body.
+            unchanged: original.is_some_and(|echo| echo.text.is_none() && echo.base64.is_none()),
         }),
     }
 }
 
-fn header_map_from_script_headers(headers: &[ScriptHeader]) -> HeaderMap {
+fn header_map_from_script_headers(headers: &[ScriptHeader]) -> Result<HeaderMap, String> {
     let mut header_map = HeaderMap::new();
     for header in headers {
-        if let Ok(name) = HeaderName::from_bytes(header.name.as_bytes())
-            && let Ok(value) = HeaderValue::from_str(&header.value)
-        {
-            header_map.append(name, value);
-        }
+        let name = HeaderName::from_bytes(header.name.as_bytes())
+            .map_err(|error| format!("invalid script response header name: {error}"))?;
+        let value = HeaderValue::from_str(&header.value)
+            .map_err(|error| format!("invalid script response header value: {error}"))?;
+        header_map
+            .try_append(name, value)
+            .map_err(|error| format!("invalid script response headers: {error}"))?;
     }
-    header_map
+    Ok(header_map)
 }
 
 fn apply_script_request_to_runtime(
@@ -204,19 +207,19 @@ fn apply_script_request_to_runtime(
     script_request: ScriptRequest,
     original_body: Option<ScriptBodyEcho<'_>>,
 ) -> Result<(), String> {
-    request.method = Method::from_bytes(script_request.method.as_bytes()).map_err(|error| {
+    let method = Method::from_bytes(script_request.method.as_bytes()).map_err(|error| {
         format!(
             "invalid script request method '{}': {error}",
             script_request.method
         )
     })?;
-    request.url = Url::parse(&script_request.url).map_err(|error| {
+    let url = Url::parse(&script_request.url).map_err(|error| {
         format!(
             "invalid script request url '{}': {error}",
             script_request.url
         )
     })?;
-    request.request_headers = script_request
+    let mut request_headers: Vec<_> = script_request
         .headers
         .into_iter()
         .map(|header| ProxyHeaderEntry {
@@ -235,13 +238,43 @@ fn apply_script_request_to_runtime(
     // headers it echoed: they may still describe a compressed stream the bridge
     // could not decode (P2-2).
     if !body_update.unchanged {
-        request.body = body_update.bytes;
         // The bytes written back are the decoded/edited plain form, so strip
         // integrity/encoding headers that would otherwise mis-describe them.
         // Mirrors the rewrite path (`apply_body_field_rewrite`).
-        strip_plain_body_edit_header_entries(&mut request.request_headers);
+        strip_plain_body_edit_header_entries(&mut request_headers);
+        request_headers.retain(|entry| !entry.name.eq_ignore_ascii_case("content-length"));
     }
-    rebuild_request_runtime_state(request)
+
+    // The rebuild can reject a header or a hostless URL after changing derived
+    // fields. Stage the head separately and move the wire body only on success.
+    let mut candidate = ParsedProxyRequest {
+        body: Vec::new(),
+        body_size_bytes: request.body_size_bytes,
+        body_truncated: request.body_truncated,
+        client_address: request.client_address.clone(),
+        headers: HeaderMap::new(),
+        host: String::new(),
+        method,
+        path: String::new(),
+        protocol: request.protocol.clone(),
+        query_params: Vec::new(),
+        raw_request: String::new(),
+        request_headers,
+        request_id: request.request_id.clone(),
+        url,
+        tls_cipher_suite: request.tls_cipher_suite.clone(),
+        tls_protocol: request.tls_protocol.clone(),
+    };
+    rebuild_request_runtime_state(&mut candidate)?;
+    if body_update.unchanged {
+        candidate.body = std::mem::take(&mut request.body);
+    } else {
+        candidate.body = body_update.bytes;
+        candidate.body_size_bytes = candidate.body.len();
+        candidate.body_truncated = false;
+    }
+    *request = candidate;
+    Ok(())
 }
 
 fn apply_script_response_to_runtime(
@@ -249,18 +282,20 @@ fn apply_script_response_to_runtime(
     script_response: ScriptResponse,
     original_body: Option<ScriptBodyEcho<'_>>,
 ) -> Result<(), String> {
-    response.status_code = StatusCode::from_u16(script_response.status).map_err(|error| {
+    let status_code = StatusCode::from_u16(script_response.status).map_err(|error| {
         format!(
             "invalid script response status '{}': {error}",
             script_response.status
         )
     })?;
-    response.response_headers = header_map_from_script_headers(&script_response.headers);
+    let response_headers = header_map_from_script_headers(&script_response.headers)?;
     let body_update = script_body_update(
         script_response.body_text,
         script_response.body_base64,
         original_body,
     )?;
+    response.status_code = status_code;
+    response.response_headers = response_headers;
     // See `apply_script_request_to_runtime`: an untouched body keeps its wire
     // bytes and the encoding headers the script echoed (P2-2); only an edited
     // body is replaced with plain bytes and has those headers stripped.
@@ -293,7 +328,7 @@ fn upstream_response_from_override(
         response_body_size_bytes: response_body.len(),
         response_body,
         response_headers: {
-            let mut headers = header_map_from_script_headers(&override_response.headers);
+            let mut headers = header_map_from_script_headers(&override_response.headers)?;
             // A mock body is plain user-supplied bytes; strip any encoding /
             // integrity headers the script may have echoed so the synthesized
             // response is self-consistent.
@@ -518,6 +553,7 @@ pub(crate) async fn apply_response_script_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::build_test_request;
     use crate::types::{ParsedProxyRequest, UpstreamResponse};
 
     fn make_script_response(body: &str, headers: &[(&str, &str)]) -> ScriptResponse {
@@ -534,6 +570,132 @@ mod tests {
             mime_type: None,
             status: 200,
         }
+    }
+
+    fn script_chain(stage: &str, hooks: &[&str]) -> Option<Arc<ScriptManager>> {
+        let manager = Arc::new(ScriptManager::new());
+        for (index, body) in hooks.iter().enumerate() {
+            let on_request = stage == "request";
+            let hook = if on_request { "onRequest" } else { "onResponse" };
+            let rule = compile_script_rule(ScriptRule {
+                id: index.to_string(),
+                name: format!("hook-{index}"),
+                workspace_id: "default".to_string(),
+                enabled: true,
+                priority: (hooks.len() - index) as u32,
+                note: None,
+                r#match: ScriptRuleMatch {
+                    stage: stage.to_string(),
+                    methods: Vec::new(),
+                    url_pattern: "example.com".to_string(),
+                    match_type: None,
+                },
+                source_code: format!("export function {hook}(ctx) {{ {body} }}"),
+                source_path: None,
+                source_type: ScriptRuleSourceType::Inline,
+                language: ScriptRuleLanguage::JavaScript,
+                entrypoints: ScriptEntrypoints {
+                    on_request,
+                    on_response: !on_request,
+                },
+            })
+            .unwrap();
+            manager.save_rule(rule);
+        }
+        Some(manager)
+    }
+
+    #[tokio::test]
+    async fn invalid_script_url_preserves_method_and_previous_hook_edits() {
+        let mut request = build_test_request("https://example.com/original");
+        let scripts = script_chain(
+            "request",
+            &[
+                r#"ctx.request.setHeader("x-step", "first");
+                   ctx.request.setHeader("content-length", "0");"#,
+                r#"ctx.request.method = "POST";
+                   ctx.request.setHeader("x-step", "invalid");
+                   ctx.request.url = "/missing-origin";"#,
+                r#"ctx.request.setHeader("x-observed-method", ctx.request.method);"#,
+            ],
+        );
+
+        let result = apply_request_script_rules(&scripts, "default", &mut request).await;
+
+        assert_eq!(result.traces[1].outcome, ScriptRunOutcome::InvalidResult);
+        assert_eq!(request.method, Method::GET);
+        assert_eq!(request.url.as_str(), "https://example.com/original");
+        assert_eq!(request.headers["x-step"], "first");
+        assert_eq!(request.headers["x-observed-method"], "GET");
+        assert!(request.raw_request.contains("content-length: 0\r\n"));
+        assert!(request.raw_request.starts_with("GET /original HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn failed_script_request_rebuild_preserves_head_and_body() {
+        let mut request = build_test_request("https://example.com/original?foo=1");
+        let scripts = script_chain(
+            "request",
+            &[r#"ctx.request.url = "data:text/plain,missing-host";
+                ctx.request.setText("discard");
+                ctx.request.setHeader("x-step", "invalid");"#],
+        );
+        let before = request.clone();
+
+        let result = apply_request_script_rules(&scripts, "default", &mut request).await;
+
+        assert_eq!(result.traces[0].outcome, ScriptRunOutcome::InvalidResult);
+        assert_eq!(request.url, before.url);
+        assert_eq!(request.headers, before.headers);
+        assert_eq!(request.request_headers, before.request_headers);
+        assert_eq!(request.raw_request, before.raw_request);
+        assert_eq!(request.body, before.body);
+    }
+
+    #[tokio::test]
+    async fn invalid_script_response_body_preserves_previous_hook_edits() {
+        let request = build_test_request("https://example.com/original");
+        let mut response = upstream_response_from_override(ScriptResponseOverride {
+            status: 200,
+            body_text: Some("original".to_string()),
+            body_base64: None,
+            headers: Vec::new(),
+            mime_type: None,
+        })
+        .unwrap();
+        let scripts = script_chain(
+            "response",
+            &[
+                r#"ctx.response.status = 201;
+                   ctx.response.setHeader("x-step", "first");
+                   ctx.response.setText("kept", "text/plain");"#,
+                r#"ctx.response.status = 500;
+                   ctx.response.setHeader("x-step", "invalid");
+                   ctx.response.setBase64("!!!");"#,
+                r#"ctx.response.setHeader("x-observed-status", String(ctx.response.status));"#,
+            ],
+        );
+
+        let traces = apply_response_script_rules(&scripts, "default", &request, &mut response).await;
+
+        assert_eq!(traces[1].outcome, ScriptRunOutcome::InvalidResult);
+        assert_eq!(response.status_code, StatusCode::CREATED);
+        assert_eq!(response.response_headers["x-step"], "first");
+        assert_eq!(response.response_headers["x-observed-status"], "201");
+        assert_eq!(response.response_body, b"kept");
+    }
+
+    #[test]
+    fn invalid_script_response_header_rejects_the_whole_override() {
+        let result = upstream_response_from_override(ScriptResponseOverride {
+            status: 201,
+            body_text: Some("discard".to_string()),
+            body_base64: None,
+            headers: vec![script_header("bad name", "value")],
+            mime_type: None,
+        });
+
+        assert!(result.unwrap_err().contains("invalid script response header"));
     }
 
     // H1: editing a (previously compressed) response body via a script must strip
@@ -671,6 +833,7 @@ mod tests {
             request.request_headers
         );
         assert_eq!(request.body, br#"{"ok":true}"#);
+        assert_eq!(request.body_size_bytes, request.body.len());
     }
 
     // -----------------------------------------------------------------------

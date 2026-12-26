@@ -201,6 +201,14 @@ fn terminal_reserve_for_limit(limit_bytes: usize) -> usize {
     (limit_bytes / 8).clamp(MIN_TERMINAL_RESERVE_BYTES, MAX_TERMINAL_RESERVE_BYTES)
 }
 
+/// Metadata retained independently of the byte-budgeted detail payload.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CaptureSessionMetadata {
+    pub epoch: u64,
+    /// True even when terminal degradation had to discard Rewrite/Map traces.
+    pub rule_intervention: bool,
+}
+
 /// Queue-slot accounting for the session capture channel. `slots` starts with
 /// one permit per channel slot; every queued session message owns one permit
 /// (forgotten by the sender, returned by [`CaptureReceiver`] when it takes the
@@ -211,25 +219,28 @@ struct SessionQueueAccount {
     slots: Arc<Semaphore>,
     // One entry per queued or still-pending session, released at terminal
     // dequeue. A terminal inherits its pending epoch even across a clear.
-    epochs: Mutex<HashMap<String, u64>>,
+    sessions: Mutex<HashMap<String, CaptureSessionMetadata>>,
 }
 
 impl SessionQueueAccount {
-    fn epochs(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
-        self.epochs.lock().unwrap_or_else(|e| e.into_inner())
+    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, CaptureSessionMetadata>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn receive(&self, detail: &ProxySessionDetail) -> u64 {
-        let mut epochs = self.epochs();
+    fn receive(&self, detail: &ProxySessionDetail) -> CaptureSessionMetadata {
+        let mut sessions = self.sessions();
         let terminal = detail.summary.status_code != 0
             || detail.summary.failure.is_some()
             || detail.failure.is_some();
-        let epoch = if terminal {
-            epochs.remove(&detail.id)
+        let metadata = if terminal {
+            sessions.remove(&detail.id)
         } else {
-            epochs.get(&detail.id).copied()
+            sessions.get(&detail.id).copied()
         };
-        epoch.unwrap_or_else(|| CAPTURE_EPOCH.load(Ordering::Acquire))
+        metadata.unwrap_or_else(|| CaptureSessionMetadata {
+            epoch: CAPTURE_EPOCH.load(Ordering::Acquire),
+            rule_intervention: !detail.rewrite_traces.is_empty() || !detail.map_traces.is_empty(),
+        })
     }
 }
 
@@ -242,15 +253,28 @@ struct SessionAdmission<'a> {
 }
 
 impl<'a> SessionAdmission<'a> {
-    fn new(queue: &'a SessionQueueAccount, id: &str, live_epoch: Option<u64>) -> Self {
-        let mut epochs = queue.epochs();
-        if !epochs.contains_key(id) {
+    fn new(
+        queue: &'a SessionQueueAccount,
+        detail: &ProxySessionDetail,
+        live_epoch: Option<u64>,
+    ) -> Self {
+        let mut sessions = queue.sessions();
+        let rule_intervention = !detail.rewrite_traces.is_empty() || !detail.map_traces.is_empty();
+        if let Some(metadata) = sessions.get_mut(&detail.id) {
+            metadata.rule_intervention |= rule_intervention;
+        } else {
             let epoch = live_epoch.unwrap_or_else(|| CAPTURE_EPOCH.load(Ordering::Acquire));
-            epochs.insert(id.to_owned(), epoch);
+            sessions.insert(
+                detail.id.clone(),
+                CaptureSessionMetadata {
+                    epoch,
+                    rule_intervention,
+                },
+            );
         }
         Self {
             queue,
-            id: id.to_owned(),
+            id: detail.id.clone(),
             sent: false,
         }
     }
@@ -259,7 +283,7 @@ impl<'a> SessionAdmission<'a> {
 impl Drop for SessionAdmission<'_> {
     fn drop(&mut self) {
         if !self.sent {
-            self.queue.epochs().remove(&self.id);
+            self.queue.sessions().remove(&self.id);
         }
     }
 }
@@ -315,7 +339,7 @@ impl CaptureBudget {
             terminal_reserve_bytes: terminal_reserve_for_limit(limit_bytes),
             session_queue: session_channel_capacity.map(|capacity| SessionQueueAccount {
                 slots: Arc::new(Semaphore::new(capacity)),
-                epochs: Mutex::new(HashMap::new()),
+                sessions: Mutex::new(HashMap::new()),
             }),
             reservations: Mutex::new(HashMap::new()),
         }
@@ -420,7 +444,7 @@ pub struct CaptureReceiver<T> {
     cost: fn(&T) -> usize,
     /// Only the session receiver returns session queue slots; the WS receiver
     /// shares the byte budget but uses a separate, unaccounted channel.
-    session_epoch: Option<fn(&SessionQueueAccount, &T) -> u64>,
+    session_metadata: Option<fn(&SessionQueueAccount, &T) -> CaptureSessionMetadata>,
 }
 
 impl<T> std::fmt::Debug for CaptureReceiver<T> {
@@ -441,7 +465,7 @@ impl<T> CaptureReceiver<T> {
             receiver,
             budget,
             cost,
-            session_epoch: None,
+            session_metadata: None,
         }
     }
 }
@@ -471,35 +495,49 @@ impl CaptureReceiver<ProxySessionDetail> {
             receiver,
             budget,
             cost,
-            session_epoch: Some(SessionQueueAccount::receive),
+            session_metadata: Some(SessionQueueAccount::receive),
         }
     }
 
     pub async fn recv_with_epoch(&mut self) -> Option<(u64, ProxySessionDetail)> {
-        let message = self.receiver.recv().await?;
-        Some((self.release(&message), message))
+        let (metadata, message) = self.recv_with_metadata().await?;
+        Some((metadata.epoch, message))
     }
 
     pub fn try_recv_with_epoch(
         &mut self,
     ) -> Result<(u64, ProxySessionDetail), mpsc::error::TryRecvError> {
+        let (metadata, message) = self.try_recv_with_metadata()?;
+        Ok((metadata.epoch, message))
+    }
+
+    pub async fn recv_with_metadata(
+        &mut self,
+    ) -> Option<(CaptureSessionMetadata, ProxySessionDetail)> {
+        let message = self.receiver.recv().await?;
+        Some((self.release(&message), message))
+    }
+
+    pub fn try_recv_with_metadata(
+        &mut self,
+    ) -> Result<(CaptureSessionMetadata, ProxySessionDetail), mpsc::error::TryRecvError> {
         let message = self.receiver.try_recv()?;
         Ok((self.release(&message), message))
     }
 }
 
 impl<T> CaptureReceiver<T> {
-    fn release(&self, message: &T) -> u64 {
+    fn release(&self, message: &T) -> CaptureSessionMetadata {
         if let Some(budget) = &self.budget {
             budget.release((self.cost)(message));
-            if let Some(epoch) = self.session_epoch
+            if let Some(metadata) = self.session_metadata
                 && let Some(queue) = &budget.session_queue
             {
                 queue.slots.add_permits(1);
-                return epoch(queue, message);
+                return metadata(queue, message);
             }
         }
-        0
+        CaptureSessionMetadata::default()
     }
 
     pub async fn recv(&mut self) -> Option<T> {
@@ -688,7 +726,7 @@ pub(crate) async fn send_session_capture_with_epoch(
     let mut admission = budget
         .session_queue
         .as_ref()
-        .map(|queue| SessionAdmission::new(queue, &detail.id, live_epoch));
+        .map(|queue| SessionAdmission::new(queue, &detail, live_epoch));
     let result = match mode {
         CaptureSendMode::Pending => send_pending_session(sender, budget, detail),
         CaptureSendMode::Terminal => send_terminal_session(sender, budget, detail).await,
@@ -1548,7 +1586,7 @@ mod tests {
         assert!(pending < cutoff);
         assert!(fresh >= cutoff);
         assert_eq!(pending, late);
-        assert!(budget.session_queue.as_ref().unwrap().epochs().is_empty());
+        assert!(budget.session_queue.as_ref().unwrap().sessions().is_empty());
         assert_eq!(budget.session_slots_available(), Some(4));
     }
 
@@ -1599,7 +1637,7 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, CaptureSendFailure::QueueFull { .. }));
-        assert!(budget.session_queue.as_ref().unwrap().epochs().is_empty());
+        assert!(budget.session_queue.as_ref().unwrap().sessions().is_empty());
     }
 
     /// Normal path: with room in the budget, the terminal keeps its full
@@ -1645,7 +1683,7 @@ mod tests {
         assert_eq!(first.id, "sess-normal");
         assert_eq!(first.summary.status_code, 0);
         let second = rx.recv().await.unwrap();
-        assert!(budget.session_queue.as_ref().unwrap().epochs().is_empty());
+        assert!(budget.session_queue.as_ref().unwrap().sessions().is_empty());
         assert_eq!(second.id, "sess-normal");
         assert_eq!(second.summary.status_code, 200);
         assert_eq!(
@@ -1662,6 +1700,40 @@ mod tests {
         assert_eq!(budget.pending_reservation_count(), 0);
         assert_eq!(budget.session_slots_available(), Some(4));
         assert_eq!(budget.available_bytes(), limit);
+    }
+
+    #[tokio::test]
+    async fn degraded_terminal_keeps_intervention_when_the_trace_is_dropped() {
+        let budget = Arc::new(CaptureBudget::with_session_channel(64 * 1024, 2));
+        let (sender, receiver) = mpsc::channel(2);
+        let mut rx =
+            CaptureReceiver::new_session(receiver, Some(Arc::clone(&budget)), capture_cost_session);
+        let pending = test_detail("rewrite", 0, 0, 0);
+        send_session_capture(&sender, Some(&budget), pending, CaptureSendMode::Pending)
+            .await
+            .unwrap();
+        let (initial, _) = rx.recv_with_metadata().await.unwrap();
+        assert!(!initial.rule_intervention);
+        let mut terminal = test_detail("rewrite", 200, 0, 0);
+        terminal.rewrite_traces.push(crate::RewriteTrace {
+            duration_ms: 1,
+            entries: Vec::new(),
+            outcome: "success".into(),
+            rule_id: "rewrite-1".into(),
+            rule_name: "x".repeat(budget.terminal_reserve_bytes),
+            rewrite_type: "body".into(),
+            stage: "response".into(),
+        });
+        let _pressure = budget.hold_available_bytes_for_test().unwrap();
+
+        send_session_capture(&sender, Some(&budget), terminal, CaptureSendMode::Terminal)
+            .await
+            .unwrap();
+        let (metadata, captured) = rx.try_recv_with_metadata().unwrap();
+
+        assert!(captured.rewrite_traces.is_empty());
+        assert!(metadata.rule_intervention);
+        assert_eq!(metadata.epoch, initial.epoch);
     }
 
     /// Budget pressure: after the pending is admitted, other traffic (WS frames

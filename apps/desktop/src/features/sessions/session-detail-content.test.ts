@@ -2,7 +2,7 @@ import { QueryClient } from "@tanstack/react-query";
 import type { SessionDetail } from "@aiproxy/shared-types";
 import { describe, expect, it, vi } from "vitest";
 
-import { ensureSessionDetailContent } from "./session-detail-content";
+import { cachedDetailsForHar, ensureSessionDetailContent } from "./session-detail-content";
 import { SESSION_DETAIL_QUERY_KEY } from "./use-session-detail";
 import { getSessionDetailContent } from "@/services/commands";
 
@@ -16,7 +16,69 @@ vi.mock("@/services/commands", () => ({
     error.code === "SESSION_NOT_FOUND",
 }));
 
+describe("cachedDetailsForHar", () => {
+  it("reuses a fresh completed capture with the same summary", () => {
+    const queryClient = new QueryClient();
+    const detail = createSessionDetail();
+    queryClient.setQueryData([SESSION_DETAIL_QUERY_KEY, detail.id], detail);
+
+    expect(cachedDetailsForHar(queryClient, [detail.summary])).toEqual([detail]);
+  });
+
+  it("rejects a pending cached detail when the exported summary is terminal", () => {
+    const queryClient = new QueryClient();
+    const detail = createSessionDetail();
+    queryClient.setQueryData([SESSION_DETAIL_QUERY_KEY, detail.id], {
+      ...detail,
+      summary: { ...detail.summary, statusCode: 0 },
+    });
+
+    expect(cachedDetailsForHar(queryClient, [detail.summary])).toEqual([]);
+  });
+
+  it("reloads an in-flight capture even if the visible list is still pending", () => {
+    const queryClient = new QueryClient();
+    const detail = createSessionDetail();
+    const summary = { ...detail.summary, statusCode: 0 };
+    queryClient.setQueryData([SESSION_DETAIL_QUERY_KEY, detail.id], { ...detail, summary });
+
+    expect(cachedDetailsForHar(queryClient, [summary])).toEqual([]);
+  });
+
+  it("rejects a matching cached summary while a detail refresh is running", async () => {
+    const queryClient = new QueryClient();
+    const detail = createSessionDetail();
+    const key = [SESSION_DETAIL_QUERY_KEY, detail.id];
+    queryClient.setQueryData(key, detail);
+    const refresh = queryClient.fetchQuery({ queryKey: key, queryFn: async () => detail });
+
+    const seeds = cachedDetailsForHar(queryClient, [detail.summary]);
+
+    await refresh;
+    expect(seeds).toEqual([]);
+  });
+});
+
 describe("ensureSessionDetailContent", () => {
+  it("keeps the response invalidated when a deferred request patch resolves late", async () => {
+    const queryClient = new QueryClient();
+    const detail = createSessionDetail({ requestBody: { sizeBytes: 4, textDeferred: true } });
+    const key = [SESSION_DETAIL_QUERY_KEY, detail.id];
+    queryClient.setQueryData(key, detail);
+    vi.mocked(getSessionDetailContent).mockResolvedValueOnce({
+      sessionId: detail.id,
+      requestBody: { inlineText: "data", textDeferred: false },
+    });
+
+    const requestPatch = ensureSessionDetailContent(queryClient, detail.id, {
+      includeRequestBodyText: true,
+    });
+    await queryClient.invalidateQueries({ queryKey: key });
+    await requestPatch;
+
+    expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+  });
+
   it("keeps cached detail and clears deferred flags when the captured session is stale", async () => {
     const queryClient = new QueryClient();
     const detail = createSessionDetail({

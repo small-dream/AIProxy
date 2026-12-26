@@ -128,7 +128,7 @@ pub use breakpoints::{
     BreakpointReleaseReason, BreakpointReleased, BreakpointResolution, BreakpointRule,
     BreakpointStage, MockResponse,
 };
-pub use capture_budget::CaptureReceiver;
+pub use capture_budget::{CaptureReceiver, CaptureSessionMetadata};
 pub use context::{ProxyConfig, ProxyManagers};
 pub use encrypted_tunnel::{
     format_timestamp, EncryptedTunnelReason, EncryptedTunnelStatus, EncryptedTunnelSummary,

@@ -21,6 +21,10 @@ aiproxy-capture --data-dir DIR run --port 0
 
 如果希望 Agent 自己启动和停止隔离抓包，先执行 `aiproxy-capture --data-dir DIR agent-access enable --control`；不带 `--control` 的 enable 仍只读。重新加载 MCP 后，`get_app_status` 会显示 `controlAvailable=true`，工具清单增加 `headless_start` 和 `headless_stop`。前者只绑定回环地址，可传精确的 `interceptHosts`；缺少 CA 时只为该目录生成证书并返回 `certPath`，不会安装或信任。后者只停止本 MCP 进程拥有的运行并等待写入结束；终端已启动的运行不会被接管。MCP 退出时子进程收到管道关闭并正常排空。该授权不允许重发、系统代理或系统证书操作，也不会绕过终端启动的 `run`。要创建随本次运行消失的改写，再用 `--rules` 开放 `manageRules`；可用工具为 `headless_create_rule`、`headless_list_rules`、`headless_remove_rule`，仅支持设置/移除响应头、替换响应正文和映射到现有本地文件，TTL 为 1–3600 秒。期限由抓包子进程执行，规则不写桌面数据库；停止后不再保留。`verify` 遇到带有改写或映射痕迹的会话会以 `RULE_INTERVENTION` 判为证据不足，不能作为干净基线。
 
+Map Local 会匹配该 URL 上的所有方法。请省略 `methods` 或传空数组。指定方法会收到 `INVALID_ARGUMENT`，不会创建规则。遇到 `HEADLESS_RULE_SYNC_FAILED` 时，先重试列出规则，确认恢复后再继续。若一直无法确认，请停止本次独立抓包。
+
+旧运行若缺少规则执行证据，`verify` 会返回 `RULE_EVIDENCE_UNAVAILABLE`。它和 `RULE_INTERVENTION` 都会使验证以退出码 1 结束。请关闭改写与映射后重新抓包，再验证真实响应。
+
 ### <a id="headless-verify"></a>按运行检查 CI 证据（headless）
 
 每次 `run` 创建独立运行。就绪 JSON、心跳和状态工具会返回 `runId`；也可传 `--run-id` 指定 1–128 位字母、数字、`-` 或 `_` 组成的 ID，同一目录不能复用已有 ID。强制结束、崩溃或仍在运行的运行不是正常结束的运行。正常停止后，`verify` 只读检查该运行，不启动代理、不发请求，也不接受未被本次运行写入、或仅有草稿的断言作为成功。
@@ -383,7 +387,11 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 | `proxy` 受控代理 | 通过当前 AIProxy 监听端口发送受控请求，证明代理运行时命中规则并返回预期字段 | 不能替代真实 App 的页面渲染和交互验证 |
 | `external` 真实客户端 | 读取 change 激活后由真实客户端产生的已持久化会话，检查规则执行记录与断言 | 只证明该会话中的 HTTP 行为，不能证明页面视觉呈现；`agentReplay` 会话会被拒绝 |
 
-代理验证只允许 `GET` / `HEAD` / `OPTIONS`，每批最多 20 个请求，每分钟最多 10 个请求，响应体最多 256 KiB。目标必须来自 **代理验证站点来源白名单**；发送前会用同一套规则管线预检最终 URL 和重定向目标，发现跨主机变换就拒绝；请求之后还会检查实际执行记录，异常时标记为 `rule_failed`。HTTPS 还要求开启 SSL 拦截且根证书已受信任，否则返回 `PROXY_VERIFICATION_UNAVAILABLE`。跨主机映射使用独立白名单，不能与代理验证白名单混用。代理验证和外部验证都不是“App 一定渲染正确”的证明。断言结果会保留 `subject` 与 `path`，而 `actual`、`expected` 和消息会按字段来源脱敏。
+代理验证只允许 `GET` / `HEAD` / `OPTIONS`，每批最多 20 个请求，每分钟最多 20 个请求，响应体最多 256 KiB。目标必须来自 **代理验证站点来源白名单**；发送前会用同一套规则管线预检最终 URL 和重定向目标，发现跨主机变换就拒绝；请求之后还会检查实际执行记录，异常时标记为 `rule_failed`。HTTPS 还要求开启 SSL 拦截且根证书已受信任，否则返回 `PROXY_VERIFICATION_UNAVAILABLE`。跨主机映射使用独立白名单，不能与代理验证白名单混用。代理验证和外部验证都不是“App 一定渲染正确”的证明。断言结果会保留 `subject` 与 `path`，而 `actual`、`expected` 和消息会按字段来源脱敏。
+
+请等真实客户端的请求完成后再做 `external` 验证。`proxy` 只认本次请求的唯一标记，等待 5 秒仍未找到已完成的会话会显示 `insufficient_evidence`。目标规则执行失败或跳过时，即使响应为 200 也无法通过。
+
+Query 参数名区分大小写，例如 `orderId` 和 `orderid` 是两个参数。Header 名忽略大小写。只有完整、可解析的 JSON 中确实没有字段时，`notExists` 才通过。值为 `null` 仍算字段存在。遇到正文不可读、截断或 JSON 无效时，请重新抓取完整响应。
 
 #### 在规则页查看与清理
 

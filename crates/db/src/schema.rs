@@ -548,6 +548,14 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
     // everything else (disk full, missing table, permission denied). The
     // previous `.ok()` calls silently swallowed real failures and left the
     // schema half-applied (L3/L4).
+    // NULL preserves the distinction between legacy captures and a writer
+    // that observed a complete session with no Rewrite/Map intervention.
+    migrate_add_column(
+        conn,
+        "capture_run_sessions",
+        "rule_intervention",
+        "INTEGER CHECK (rule_intervention IN (0, 1))",
+    )?;
     migrate_add_column(
         conn,
         "rewrite_rules",
