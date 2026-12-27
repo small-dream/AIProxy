@@ -1,3 +1,4 @@
+import BarChartRoundedIcon from "@mui/icons-material/BarChartRounded";
 import FilterAltRoundedIcon from "@mui/icons-material/FilterAltRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import {
@@ -39,10 +40,14 @@ import {
   normalizeHostValue,
   summarizeUrl,
 } from "@/features/insights/compute-insights.helpers";
-import { getMethodColor } from "@/features/sessions/components/session-inspector.helpers";
+import {
+  getMethodColor,
+  getStatusColor,
+} from "@/features/sessions/components/session-inspector.helpers";
 import { HostContextMenu } from "@/features/insights/components/HostContextMenu";
 import { useInsightsData } from "@/features/insights/use-insights-data";
 import { useI18n } from "@/i18n";
+import { fontFamilies } from "@/themes/fonts";
 
 // ---------------------------------------------------------------------------
 // Sub-components
@@ -58,31 +63,29 @@ function OverviewCard({
   value: string;
 }) {
   return (
-    <Card
-      elevation={0}
-      variant="outlined"
-      sx={(theme) => ({
-        bgcolor: alpha(theme.palette.background.paper, theme.palette.mode === "dark" ? 0.94 : 0.98),
-        borderColor: alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.78 : 0.92),
-        borderLeftColor: theme.palette[tone].main,
-        borderLeftWidth: 3,
-        borderRadius: 1.25,
-        flex: "1 1 0",
-        minWidth: 120,
-      })}
-    >
-      <CardContent sx={{ px: 2, py: 1.35, "&:last-child": { pb: 1.35 } }}>
+    <Card elevation={0} variant="outlined" sx={{ flex: "1 1 0", minWidth: 120 }}>
+      <CardContent sx={{ px: 1.5, py: 1.25, "&:last-child": { pb: 1.25 } }}>
         <Typography
           sx={{
             color: "text.secondary",
             fontSize: 12,
-            fontWeight: 600,
-            mb: 0.25,
+            fontWeight: 500,
+            mb: 0.5,
           }}
         >
           {label}
         </Typography>
-        <Typography sx={{ fontSize: 18, fontWeight: 700, lineHeight: 1.3 }}>{value}</Typography>
+        <Typography
+          sx={{
+            color: tone === "primary" ? "text.primary" : `${tone}.main`,
+            fontSize: 18,
+            fontVariantNumeric: "tabular-nums",
+            fontWeight: 600,
+            lineHeight: 1.3,
+          }}
+        >
+          {value}
+        </Typography>
       </CardContent>
     </Card>
   );
@@ -122,28 +125,30 @@ function DistributionItem({
           fontWeight: 500,
           minWidth: 48,
           textAlign: "right",
-          fontFamily: "monospace",
+          fontFamily: fontFamilies.mono,
         }}
       >
         {label}
       </Typography>
       <Box
         sx={(theme) => ({
-          bgcolor: alpha(theme.palette.primary.main, 0.12),
-          borderRadius: 0.5,
+          bgcolor: alpha(theme.palette.primary.main, 0.09),
+          borderRadius: "4px",
           flex: 1,
-          height: 20,
+          height: 8,
           position: "relative",
           overflow: "hidden",
         })}
       >
         <Box
           sx={(theme) => ({
-            bgcolor: alpha(theme.palette.primary.main, 0.45),
-            borderRadius: 0.5,
+            bgcolor: alpha(theme.palette.primary.main, 0.72),
+            borderRadius: "inherit",
             height: "100%",
-            transition: "width 300ms ease",
-            width: `${barWidth}%`,
+            transform: `translateX(${barWidth - 100}%)`,
+            "@media (prefers-reduced-motion: no-preference)": {
+              transition: "transform 180ms ease-out",
+            },
           })}
         />
       </Box>
@@ -152,7 +157,7 @@ function DistributionItem({
           fontSize: 13,
           minWidth: 48,
           color: "text.secondary",
-          fontFamily: "monospace",
+          fontFamily: fontFamilies.mono,
         }}
       >
         {formatNumber(count)}
@@ -188,6 +193,7 @@ function RequestRankingRow({
   req: SlowRequest;
 }) {
   const urlSummary = summarizeUrl(req.url);
+  const statusColor = getStatusColor(req.statusCode);
   const durationIntensity = getIntensity(req.durationMs, maxDuration);
   const sizeIntensity = getIntensity(req.sizeBytes, maxSize);
 
@@ -218,7 +224,7 @@ function RequestRankingRow({
             component="span"
             noWrap
             sx={{
-              fontFamily: "monospace",
+              fontFamily: fontFamilies.mono,
               fontSize: 13,
               fontWeight: 600,
               lineHeight: 1.35,
@@ -234,7 +240,7 @@ function RequestRankingRow({
           noWrap
           sx={{
             color: "text.secondary",
-            fontFamily: "monospace",
+            fontFamily: fontFamilies.mono,
             fontSize: 12,
           }}
         >
@@ -243,11 +249,12 @@ function RequestRankingRow({
       </Box>
       <Box sx={{ alignItems: "center", display: "flex", justifyContent: "flex-end" }}>
         <Typography
-          sx={(theme) => ({
-            color: req.statusCode >= 400 ? theme.palette.error.main : theme.palette.success.main,
+          sx={{
+            color: statusColor === "default" ? "text.secondary" : `${statusColor}.main`,
             fontSize: 13,
-            fontWeight: 700,
-          })}
+            fontVariantNumeric: "tabular-nums",
+            fontWeight: 600,
+          }}
         >
           {req.statusCode}
         </Typography>
@@ -265,9 +272,9 @@ function RequestRankingRow({
               ? darken(theme.palette.info.main, theme.palette.mode === "dark" ? 0 : 0.25)
               : "text.primary",
           display: "flex",
-          fontFamily: "monospace",
+          fontFamily: fontFamilies.mono,
           fontSize: 13,
-          fontWeight: 700,
+          fontWeight: 600,
           justifyContent: "flex-end",
           pr: 0.75,
           whiteSpace: "nowrap",
@@ -287,9 +294,9 @@ function RequestRankingRow({
               ? darken(theme.palette.warning.main, theme.palette.mode === "dark" ? 0 : 0.25)
               : "text.primary",
           display: "flex",
-          fontFamily: "monospace",
+          fontFamily: fontFamilies.mono,
           fontSize: 13,
-          fontWeight: 700,
+          fontWeight: 600,
           justifyContent: "flex-end",
           pr: 0.75,
           whiteSpace: "nowrap",
@@ -353,21 +360,17 @@ export function InsightsPage() {
   if (ins.data.totalRequests === 0 && !ins.hasActiveFilters) {
     return (
       <Stack
+        spacing={1}
         sx={{
           alignItems: "center",
           justifyContent: "center",
           height: "100%",
           minHeight: 240,
+          color: "text.secondary",
         }}
       >
-        <Typography
-          sx={{
-            color: "text.secondary",
-            fontSize: 13,
-          }}
-        >
-          {t("insightsPage.states.noData")}
-        </Typography>
+        <BarChartRoundedIcon aria-hidden sx={{ fontSize: 32 }} />
+        <Typography variant="body2">{t("insightsPage.states.noData")}</Typography>
       </Stack>
     );
   }
@@ -388,25 +391,31 @@ export function InsightsPage() {
             <SearchRoundedIcon sx={{ color: "text.secondary", fontSize: 18, mr: 0.75 }} />
           }
           placeholder={t("insightsPage.filter.domainPlaceholder")}
+          inputProps={{ "aria-label": t("insightsPage.filter.domainPlaceholder") }}
           value={ins.domainFilter}
           onChange={(e) => ins.handleDomainChange(e.target.value)}
-          sx={(theme) => ({
-            bgcolor: alpha(
-              theme.palette.background.paper,
-              theme.palette.mode === "dark" ? 0.94 : 0.98,
-            ),
-            border: "1px solid",
-            borderColor: alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.78 : 0.92),
-            borderRadius: 1,
+          sx={{
+            bgcolor: "background.paper",
+            border: 1,
+            borderColor: "divider",
+            borderRadius: "6px",
             px: 1.25,
             py: 0.5,
             fontSize: 13,
             flex: 1,
+            minHeight: 32,
+            minWidth: 160,
             maxWidth: 320,
+            "&.Mui-focused": {
+              borderColor: "primary.main",
+              outline: "1px solid",
+              outlineColor: "primary.main",
+              outlineOffset: -2,
+            },
             [`& .${inputBaseClasses.input}`]: {
               p: 0,
             },
-          })}
+          }}
         />
         {ins.hasActiveFilters ? (
           <Stack
@@ -416,7 +425,8 @@ export function InsightsPage() {
               alignItems: "center",
               flex: "1 1 auto",
               minWidth: 0,
-              overflow: "hidden",
+              overflowX: "auto",
+              "& .MuiChip-root": { flexShrink: 0 },
             }}
           >
             {ins.debouncedDomain.trim() ? (
@@ -479,25 +489,14 @@ export function InsightsPage() {
       </Stack>
       <Paper
         elevation={0}
-        sx={(theme) => ({
-          bgcolor: alpha(
-            theme.palette.background.paper,
-            theme.palette.mode === "dark" ? 0.94 : 0.98,
-          ),
-          border: "1px solid",
-          borderColor: alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.78 : 0.92),
-          borderRadius: 1.25,
-          boxShadow:
-            theme.palette.mode === "dark"
-              ? "0 16px 44px rgba(0, 0, 0, 0.28)"
-              : "0 16px 40px rgba(15, 23, 42, 0.08)",
+        sx={{
           display: "flex",
           flexDirection: "column",
           flex: 1,
           minHeight: 0,
           overflow: "auto",
-          p: 1.75,
-        })}
+          p: 2,
+        }}
         variant="outlined"
       >
         {ins.filteredOutAllData ? (
@@ -520,7 +519,12 @@ export function InsightsPage() {
         ) : null}
 
         {!ins.filteredOutAllData && (
-          <Stack direction="row" spacing={1.1} sx={{ flexWrap: "wrap", flexShrink: 0, mb: 2.25 }}>
+          <Stack
+            direction="row"
+            spacing={1}
+            useFlexGap
+            sx={{ flexWrap: "wrap", flexShrink: 0, mb: 2 }}
+          >
             <OverviewCard
               label={t("insightsPage.overview.totalRequests")}
               tone="primary"
@@ -553,61 +557,30 @@ export function InsightsPage() {
           <Box
             sx={{
               display: "flex",
-              flex: ins.hasActiveFilters ? "0 0 auto" : "1 1 0",
+              flex: ins.hasActiveFilters ? "0 0 auto" : "0 1 auto",
               flexDirection: "column",
-              minHeight: 0,
-              mb: 2.25,
+              minHeight: ins.hasActiveFilters ? 0 : 120,
+              mb: 2,
             }}
           >
             <SectionTitle>{t("insightsPage.hosts.title")}</SectionTitle>
-            <Box sx={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+            <Box sx={{ minHeight: 0, overflow: "auto" }}>
               <Table size="small">
                 <TableHead
                   sx={{
-                    bgcolor: (theme) =>
-                      alpha(
-                        theme.palette.background.paper,
-                        theme.palette.mode === "dark" ? 0.98 : 1,
-                      ),
+                    bgcolor: "background.paper",
                     position: "sticky",
                     top: 0,
                     zIndex: 1,
                   }}
                 >
                   <TableRow>
-                    <TableCell sx={{ color: "text.secondary", fontWeight: 700, fontSize: 12 }}>
-                      {t("insightsPage.hosts.host")}
-                    </TableCell>
-                    <TableCell
-                      align="right"
-                      sx={{ color: "text.secondary", fontWeight: 700, fontSize: 12 }}
-                    >
-                      {t("insightsPage.hosts.requests")}
-                    </TableCell>
-                    <TableCell
-                      align="right"
-                      sx={{ color: "text.secondary", fontWeight: 700, fontSize: 12 }}
-                    >
-                      {t("insightsPage.hosts.errors")}
-                    </TableCell>
-                    <TableCell
-                      align="right"
-                      sx={{ color: "text.secondary", fontWeight: 700, fontSize: 12 }}
-                    >
-                      {t("insightsPage.hosts.avgDuration")}
-                    </TableCell>
-                    <TableCell
-                      align="right"
-                      sx={{ color: "text.secondary", fontWeight: 700, fontSize: 12 }}
-                    >
-                      {t("insightsPage.hosts.p95Duration")}
-                    </TableCell>
-                    <TableCell
-                      align="right"
-                      sx={{ color: "text.secondary", fontWeight: 700, fontSize: 12 }}
-                    >
-                      {t("insightsPage.hosts.traffic")}
-                    </TableCell>
+                    <TableCell>{t("insightsPage.hosts.host")}</TableCell>
+                    <TableCell align="right">{t("insightsPage.hosts.requests")}</TableCell>
+                    <TableCell align="right">{t("insightsPage.hosts.errors")}</TableCell>
+                    <TableCell align="right">{t("insightsPage.hosts.avgDuration")}</TableCell>
+                    <TableCell align="right">{t("insightsPage.hosts.p95Duration")}</TableCell>
+                    <TableCell align="right">{t("insightsPage.hosts.traffic")}</TableCell>
                   </TableRow>
                 </TableHead>
                 <TableBody>
@@ -628,7 +601,7 @@ export function InsightsPage() {
                         },
                       }}
                     >
-                      <TableCell sx={{ fontSize: 13, fontFamily: "monospace" }}>
+                      <TableCell sx={{ fontSize: 13, fontFamily: fontFamilies.mono }}>
                         <Stack
                           direction="row"
                           sx={{ alignItems: "center", gap: 0.75, minWidth: 0 }}
@@ -681,7 +654,12 @@ export function InsightsPage() {
 
         {!ins.filteredOutAllData &&
           (ins.data.byStatusCode.length > 1 || ins.data.byMethod.length > 1) && (
-            <Stack direction="row" spacing={3} sx={{ flexWrap: "wrap", flexShrink: 0, mb: 2.25 }}>
+            <Stack
+              direction="row"
+              spacing={3}
+              useFlexGap
+              sx={{ flexWrap: "wrap", flexShrink: 0, mb: 2 }}
+            >
               {ins.data.byStatusCode.length > 1 && (
                 <Box sx={{ flex: "1 1 280px", minWidth: 280 }}>
                   <SectionTitle>{t("insightsPage.statusCodes.title")}</SectionTitle>
@@ -742,9 +720,8 @@ export function InsightsPage() {
             <Box
               ref={requestsScrollRef}
               sx={{
-                border: "1px solid",
-                borderColor: (theme) =>
-                  alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.78 : 0.92),
+                border: 1,
+                borderColor: "divider",
                 borderRadius: 1,
                 flex: 1,
                 minHeight: 0,
@@ -754,8 +731,7 @@ export function InsightsPage() {
               <Box
                 sx={{
                   alignItems: "center",
-                  bgcolor: (theme) =>
-                    alpha(theme.palette.background.paper, theme.palette.mode === "dark" ? 0.98 : 1),
+                  bgcolor: "background.default",
                   borderBottom: "1px solid",
                   borderColor: "divider",
                   columnGap: 1.5,
@@ -766,41 +742,17 @@ export function InsightsPage() {
                   position: "sticky",
                   top: 0,
                   zIndex: 1,
+                  "& .MuiTypography-root": { color: "text.secondary", fontWeight: 600 },
                 }}
               >
-                <Typography sx={{ color: "text.secondary", fontSize: 12, fontWeight: 700 }}>
-                  {t("insightsPage.slowRequests.url")}
-                </Typography>
-                <Typography
-                  sx={{
-                    color: "text.secondary",
-                    fontSize: 12,
-                    fontWeight: 700,
-                    textAlign: "right",
-                  }}
-                >
+                <Typography variant="caption">{t("insightsPage.slowRequests.url")}</Typography>
+                <Typography variant="caption" align="right">
                   {t("insightsPage.slowRequests.status")}
                 </Typography>
-                <Typography
-                  sx={{
-                    color: "text.secondary",
-                    fontSize: 12,
-                    fontWeight: 700,
-                    pr: 0.75,
-                    textAlign: "right",
-                  }}
-                >
+                <Typography variant="caption" align="right" sx={{ pr: 0.75 }}>
                   {t("insightsPage.slowRequests.size")}
                 </Typography>
-                <Typography
-                  sx={{
-                    color: "text.secondary",
-                    fontSize: 12,
-                    fontWeight: 700,
-                    pr: 0.75,
-                    textAlign: "right",
-                  }}
-                >
+                <Typography variant="caption" align="right" sx={{ pr: 0.75 }}>
                   {t("insightsPage.slowRequests.duration")}
                 </Typography>
               </Box>

@@ -1,7 +1,8 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::DbError;
+use crate::rules::{self, MapRunRow, RewriteRunEntryRow, RewriteRunRow};
+use crate::{sessions, DbError, SessionDetailRow, SessionSummaryRow};
 
 pub const RUN_STATUS_STARTING: &str = "starting";
 pub const RUN_STATUS_RUNNING: &str = "running";
@@ -125,10 +126,102 @@ pub fn mark_stopping(conn: &Connection, run_id: &str) -> Result<(), DbError> {
     }
 }
 
+#[derive(Default)]
+pub struct CaptureRuleEvidence {
+    pub rewrites: Vec<RewriteRunRow>,
+    pub rewrite_entries: Vec<RewriteRunEntryRow>,
+    pub maps: Vec<MapRunRow>,
+    /// Set before the capture queue can discard detailed traces to fit its budget.
+    pub intervention_observed: bool,
+}
+
+/// A completion must never be visible without its run and rule evidence.
+/// An empty terminal trace list cannot erase a pending record's evidence.
+pub fn upsert_run_session(
+    conn: &Connection,
+    run_id: &str,
+    summary: &SessionSummaryRow,
+    detail: &SessionDetailRow,
+    evidence: &CaptureRuleEvidence,
+) -> Result<(), DbError> {
+    let id = summary.id.as_str();
+    if evidence.rewrites.iter().any(|row| row.session_id != id)
+        || evidence.maps.iter().any(|row| row.session_id != id)
+    {
+        return Err(DbError::Validation("Capture rule session mismatch.".into()));
+    }
+    if !evidence.rewrite_entries.is_empty() {
+        let run_ids: std::collections::HashSet<_> = evidence
+            .rewrites
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        if evidence
+            .rewrite_entries
+            .iter()
+            .any(|entry| !run_ids.contains(entry.run_id.as_str()))
+        {
+            return Err(DbError::Validation(
+                "Capture rewrite entry mismatch.".into(),
+            ));
+        }
+    }
+    let intervention = if evidence.intervention_observed
+        || !evidence.rewrites.is_empty()
+        || !evidence.maps.is_empty()
+    {
+        Some(true)
+    } else if summary.status_code != 0 || summary.failure_kind.is_some() {
+        Some(false)
+    } else {
+        None
+    };
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|error| DbError::query("begin capture session", error))?;
+    sessions::upsert_session_in_tx(&tx, summary, detail)?;
+    associate_session_with_evidence(&tx, run_id, id, intervention)?;
+    if !evidence.rewrites.is_empty() {
+        rules::replace_rewrite_runs_in_tx(&tx, id, &evidence.rewrites, &evidence.rewrite_entries)?;
+    }
+    if !evidence.maps.is_empty() {
+        rules::replace_map_runs_in_tx(&tx, id, &evidence.maps)?;
+    }
+    tx.commit()
+        .map_err(|error| DbError::query("commit capture session", error))
+}
+
+/// Read-only verification may encounter a database that has never been
+/// opened by a writer with rule evidence support.
+pub fn rule_intervention_marker(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<bool>, DbError> {
+    if !crate::connection::table_has_columns(conn, "capture_run_sessions", &["rule_intervention"])?
+    {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT rule_intervention FROM capture_run_sessions WHERE session_id = ?1",
+        [session_id],
+        |row| row.get(0),
+    )
+    .map_err(|error| DbError::query("read capture rule evidence", error))
+}
+
 /// Attach a session to the run that created it. The association is immutable:
 /// a duplicate write by the same run is harmless, while claiming a session for
 /// a different run is rejected.
 pub fn associate_session(conn: &Connection, run_id: &str, session_id: &str) -> Result<(), DbError> {
+    associate_session_with_evidence(conn, run_id, session_id, None)
+}
+
+fn associate_session_with_evidence(
+    conn: &Connection,
+    run_id: &str,
+    session_id: &str,
+    intervention: Option<bool>,
+) -> Result<(), DbError> {
     let run = get_run(conn, run_id)?
         .ok_or_else(|| DbError::Validation(format!("Capture run '{run_id}' does not exist.")))?;
     if !matches!(
@@ -139,20 +232,20 @@ pub fn associate_session(conn: &Connection, run_id: &str, session_id: &str) -> R
             "Capture run '{run_id}' is already closed."
         )));
     }
-    conn.execute(
-        "INSERT OR IGNORE INTO capture_run_sessions (session_id, run_id) VALUES (?1, ?2)",
-        params![session_id, run_id],
-    )
-    .map_err(|error| DbError::query("associate capture session", error))?;
-    let owner: Option<String> = conn
-        .query_row(
-            "SELECT run_id FROM capture_run_sessions WHERE session_id = ?1",
-            [session_id],
-            |row| row.get(0),
+    let changed = conn
+        .execute(
+            "INSERT INTO capture_run_sessions (session_id, run_id, rule_intervention)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET
+               rule_intervention = CASE
+                 WHEN rule_intervention = 1 THEN 1
+                 ELSE COALESCE(excluded.rule_intervention, rule_intervention)
+               END
+             WHERE run_id = excluded.run_id",
+            params![session_id, run_id, intervention],
         )
-        .optional()
-        .map_err(|error| DbError::query("read capture session run", error))?;
-    if owner.as_deref() == Some(run_id) {
+        .map_err(|error| DbError::query("associate capture session", error))?;
+    if changed == 1 {
         Ok(())
     } else {
         Err(DbError::Validation(format!(
@@ -216,7 +309,7 @@ pub fn count_sessions(conn: &Connection, run_id: &str) -> Result<u64, DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::{upsert_session, SessionDetailRow, SessionSummaryRow};
+    use crate::sessions::upsert_session;
 
     fn db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -284,6 +377,31 @@ mod tests {
         assert_eq!(old.status, RUN_STATUS_INTERRUPTED);
         assert_eq!(old.stop_reason.as_deref(), Some("capture_owner_lost"));
         assert!(start_run(&conn, "new", "2026-12-24T00:00:03Z").is_err());
+    }
+
+    #[test]
+    fn run_conflict_rolls_back_session_and_intervention_changes() {
+        let conn = db();
+        start_run(&conn, "run-a", "2026-12-24T00:00:00Z").unwrap();
+        let observed = CaptureRuleEvidence {
+            intervention_observed: true,
+            ..Default::default()
+        };
+        upsert_run_session(&conn, "run-a", &summary("s1"), &detail("s1"), &observed).unwrap();
+        start_run(&conn, "run-b", "2026-12-24T00:00:01Z").unwrap();
+        let mut changed = summary("s1");
+        changed.status_code = 500;
+
+        let clean = CaptureRuleEvidence::default();
+        let result = upsert_run_session(&conn, "run-b", &changed, &detail("s1"), &clean);
+
+        assert!(result.is_err());
+        assert_eq!(count_sessions(&conn, "run-b").unwrap(), 0);
+        let original = sessions::load_session_summary(&conn, "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.status_code, 200);
+        assert_eq!(rule_intervention_marker(&conn, "s1").unwrap(), Some(true));
     }
 
     #[test]

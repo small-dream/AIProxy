@@ -2,6 +2,7 @@ import type {
   SessionDetail,
   SessionDetailContentPatch,
   SessionDetailContentRequest,
+  SessionSummary,
 } from "@aiproxy/shared-types";
 import { mergeSessionDetailContent } from "@aiproxy/shared-types";
 import type { QueryClient } from "@tanstack/react-query";
@@ -11,7 +12,55 @@ import {
   getSessionDetailContent,
   isCapturedSessionNotFoundError,
 } from "@/services/commands";
+import { getImportedSessionDetail } from "./imported-sessions.store";
+import { isPendingSession, isTemporarySessionId } from "./session-cache.helpers";
 import { SESSION_DETAIL_QUERY_KEY } from "./use-session-detail";
+
+/** Only reuse captured details that already match the export snapshot. */
+export function cachedDetailsForHar(
+  queryClient: QueryClient,
+  sessions: readonly SessionSummary[],
+  selectedDetail?: SessionDetail,
+): SessionDetail[] {
+  const details: SessionDetail[] = [];
+  for (const session of sessions) {
+    // Imported and optimistic Compose/Repeat rows have no backend fallback.
+    const imported = getImportedSessionDetail(session.id);
+    if (imported) {
+      details.push(imported);
+      continue;
+    }
+    const state = queryClient.getQueryState<SessionDetail>([SESSION_DETAIL_QUERY_KEY, session.id]);
+    if (isTemporarySessionId(session.id)) {
+      const local = state?.data ?? selectedDetail;
+      if (local?.id === session.id) details.push(local);
+      continue;
+    }
+
+    // Completion events merge the terminal summary before fetching the
+    // response. The matching status alone cannot prove the body is current.
+    if (
+      isPendingSession(session) ||
+      state?.status !== "success" ||
+      state.isInvalidated ||
+      state.fetchStatus !== "idle"
+    ) {
+      continue;
+    }
+    const detail = state.data;
+    if (
+      detail?.id === session.id &&
+      detail.summary?.id === session.id &&
+      detail.summary.statusCode === session.statusCode &&
+      detail.summary.failure?.kind === session.failure?.kind &&
+      detail.summary.finishedAt === session.finishedAt &&
+      detail.summary.sizeBytes === session.sizeBytes
+    ) {
+      details.push(detail);
+    }
+  }
+  return details;
+}
 
 export async function ensureSessionDetailContent(
   queryClient: QueryClient,
@@ -45,7 +94,12 @@ export async function ensureSessionDetailContent(
 
   const nextDetail = mergeSessionDetailContent(detail, patch);
 
-  queryClient.setQueryData([SESSION_DETAIL_QUERY_KEY, sessionId], nextDetail);
+  // A deferred request-body patch cannot make an invalidated response fresh.
+  const key = [SESSION_DETAIL_QUERY_KEY, sessionId];
+  const current = queryClient.getQueryState<SessionDetail>(key);
+  if (current && current.data === detail && !current.isInvalidated) {
+    queryClient.setQueryData(key, nextDetail);
+  }
 
   return nextDetail;
 }

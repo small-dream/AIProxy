@@ -427,7 +427,8 @@ TLS 证书缓存机制：
 - `AppState::automation_mutation_lock` 串行化所有 workspace 的自动化写入；Rules 页 Rewrite / Map 保存与删除、legacy 临时规则发布、TTL 清理、回滚、提升和 clear 都获取同一把锁。`AgentRuleRegistry::mutation_lock` 保护 legacy 临时规则注册表
 - `crates/proxy-core` 的 `RuntimeRuleSnapshot` 将 Rewrite 与 Map 作为同一发布单元；每次成功发布递增共享 `RewriteManager::runtime_generation()`，代理请求固定使用入口 generation。只有 DB 已提交且运行时发布成功后，change set 才进入 `active`
 - 自动化计划写入覆盖 Rewrite 与 Map Local。弱网通过独立的 `manageThrottling` 和专用工具控制。常驻自动化资源写入 SQLite，临时自动化资源保留审计元数据并受 60–3600 秒 TTL 约束
-- 验证服务区分 `offline`、`proxy`、`external`：离线模式调用共享规则评估门面但不联网；代理模式只向本地 AIProxy 监听端口发送白名单 origin 上的 `GET` / `HEAD` / `OPTIONS`，每批最多 20 个、每分钟最多 10 个、响应读取上限 256 KiB；外部模式只读取 change 激活后的真实客户端会话，并拒绝 `timingSource=agentReplay`
+- 验证服务区分 `offline`、`proxy`、`external`：离线模式调用共享规则评估门面但不联网；代理模式只向本地 AIProxy 监听端口发送白名单 origin 上的 `GET` / `HEAD` / `OPTIONS`，每批最多 20 个、每分钟最多 20 个、响应读取上限 256 KiB；外部模式只读取 change 激活后的真实客户端会话，并拒绝 `timingSource=agentReplay`
+- 桌面验证通过 `automation/verification_evidence.rs` 按工作区读取已完成会话、Rewrite 明细与 Map 记录，绕开检查器的懒加载缓存。代理验证只在发送前水位之后的完成记录中查找本次内部标记。三种模式共用 `automation/verification_assertions.rs`，按需读取正文并区分字段缺失与证据不可用。
 - 回滚按 change items 的目标版本和依赖做资源级检查，没有变化才重建删除项或恢复更新前快照；无关资源变化不影响回滚。常驻 change 可提升为用户规则，提升后状态为 `promoted` 且不可回滚；`clear_agent_automation` 只处理当前安装实例中的 Agent 自有资源
 - 应用启动执行自动化恢复：丢弃重启前仍有效的 ephemeral change，对未完成常驻 change 比较目标版本处于变更前或变更后；混合状态返回 `RECOVERY_CONFLICT`，staging 资产由恢复与定期清理任务删除
 - `create_agent_rule` / `list_agent_rules` / `remove_agent_rules` 继续只使用 `manageRules` 与内存 `AgentRuleRegistry`；发布时在注册表锁内合并 legacy 规则与自动化 Rewrite + Map 快照。它们不得获得持久化、Script、DNS、Throttle 或跨 host 能力
@@ -1089,7 +1090,9 @@ erDiagram
 
 - `aiproxy-capture` 不依赖 Tauri。显式数据目录的 `.aiproxy-headless` 标记隔离桌面启动时的会话清理，两个入口共用 `DataDirOwner` 文件锁。只有抓包进程执行建库和迁移；MCP 仍以只读方式打开 SQLite。桌面安装包通过 Tauri `externalBin` 附带同版本 CLI 并在设置诊断中显示其路径；`AIPROXY_MCP_PATH` 只覆盖 MCP sidecar，不改变 CLI 路径。CLI 仍只由用户在终端运行，桌面进程不启动它。
 - 独立运行与证据归因由 `aiproxy-db::capture_runs` 集中处理：抓包进程取得目录所有权后创建运行，ready 前转为 `running`，收到正常停止信号后先转为 `stopping`，监听关闭、写入任务排空并写完终态才由 CLI 标为 `completed`；失败标为 `failed`。异常退出留下活动状态，下一次取得所有权的进程将其标为 `interrupted`。会话在写入时通过 `capture_run_sessions` 固定归属，不能用开始/结束时间重算；删除会话级联清理归属。`aiproxy-capture verify` 只以只读连接读取 `completed` 运行，复用共享 JSONPath 解析，直接读取正文引用并验证完整、已解码的响应；它不发请求、不启动代理或执行规则。报告默认不复制响应字符串，不等于 MCP 的脱敏投影；它不回写数据库。
-- `aiproxy-capture-store` 在桌面和 CLI 间共享会话行、Body 外置与 WebSocket 转换。CLI 使用代理核心的回环监听入口，启用上游证书验证，不注册桌面规则、断点、IPC 或系统代理。写入任务依次保存握手与帧；停止时先关闭监听，再限时排空队列。
+- CLI 在同一事务写入会话、运行归属和 Rewrite / Map 记录。队列精简详情前先保留规则干预标记。`capture_run_sessions.rule_intervention` 取 1 表示见过干预，0 表示终态未见干预，NULL 表示未知。旧记录保留 NULL，验证不能由空记录推断未干预。
+- MCP 向自己的抓包子进程发布按 `runId` 隔离的规则快照。每次尝试使用单调递增的 `generation`，确认写入失败由子进程重试。发布超时后以新序号恢复最近一次已确认的快照，恢复未确认时暂停返回规则列表及变更结果，保留停止能力。
+- `aiproxy-capture-store` 在桌面和 CLI 间共享会话行、Rewrite / Map 记录、Body 外置与 WebSocket 转换。CLI 使用代理核心的回环监听入口，启用上游证书验证，不注册桌面规则、断点、IPC 或系统代理。写入任务依次保存握手与帧；停止时先关闭监听，再限时排空队列。
 - 桌面 ADB 快捷动作和 headless 的固定 ADB 子命令共用 `aiproxy-adb`：它集中解析设备与反向映射列表、调用 adb、识别 Android 权限拒绝，并只生成 AIProxy 需要的命令。`run --usb` 在代理绑定后创建 `adb reverse` 并写入设备代理，就绪事件仅在两步成功后发布；退出时先清除仍等于本次写入值的设备代理，排空代理，再对映射做尽力清理。删除前连续确认两次，观察到映射已变化就保留并告警；但 adb 只能按设备端口删除，没有原子 compare-and-remove，最终确认与删除之间的并发替换仍可能被删除，因此每次实际删除都会报告这一限制，删除后新出现的映射会保留并告警。领域层返回每项清理失败与告警，不把 list-then-remove 当作强所有权保证。
 - 独立模式由终端管理权限，MCP 查询本地历史和 `agent-status.json` 心跳；目录配置明确允许 `controlCapture` 时，它还可通过同目录的 `aiproxy-capture` 子进程启动/停止自己拥有的回环运行，控制只走标准输入输出，不开放 MCP 网络端口，也不接管终端的运行。子进程在 stdin 收到 `stop` 或 EOF 后走正常排空。独立心跳以 `runtimeKind: "headless"` 标识来源，`appRunning: false` 仅表示桌面未运行，`capturing` 表示代理是否抓包。读取旧心跳时通过独立目录标记区分桌面进程。工具清单和时效见 `API_SPEC.md`。
 

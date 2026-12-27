@@ -5,7 +5,6 @@ import PauseCircleRoundedIcon from "@mui/icons-material/PauseCircleRounded";
 import SettingsEthernetRoundedIcon from "@mui/icons-material/SettingsEthernetRounded";
 import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
 import { Box, ButtonBase, Divider, Stack, Tooltip, Typography } from "@mui/material";
-import { alpha } from "@mui/material/styles";
 import type { CertificateStatus, ProxyStatus } from "@aiproxy/shared-types";
 import type { ReactNode } from "react";
 
@@ -71,10 +70,10 @@ function StatusItem({
       sx={{
         alignItems: "center",
         color: active ? "text.primary" : "text.secondary",
-        borderRadius: 999,
+        borderRadius: 0.75,
         minHeight: 24,
         minWidth: 0,
-        px: 0.875,
+        px: 1,
         py: 0.25,
         whiteSpace: "nowrap",
       }}
@@ -87,7 +86,7 @@ function StatusItem({
             display: "flex",
             flexShrink: 0,
             "& > svg": {
-              fontSize: 14,
+              fontSize: 15,
             },
           }}
         >
@@ -98,6 +97,7 @@ function StatusItem({
         sx={(theme) => ({
           fontFamily: monospaced ? fontFamilies.mono : "inherit",
           fontSize: getStatusFontSize(theme.typography.fontSize),
+          fontVariantNumeric: "tabular-nums",
           fontWeight: 500,
           minWidth: 0,
           overflow: "hidden",
@@ -117,7 +117,7 @@ function StatusItem({
     <ButtonBase
       onClick={onClick}
       sx={{
-        borderRadius: 999,
+        borderRadius: 0.75,
         display: "block",
         flexShrink: 0,
         textAlign: "left",
@@ -195,27 +195,21 @@ export function AppShellStatusBar({
       <Stack
         direction="row"
         spacing={0.5}
-        sx={[
-          {
-            alignItems: "center",
-          },
-          (theme) => ({
-            bgcolor:
-              theme.palette.mode === "dark"
-                ? alpha(theme.palette.background.paper, 0.82)
-                : alpha(theme.palette.background.paper, 0.92),
-            minHeight: 32,
-            overflowX: "auto",
-            px: 1.25,
-            py: 0.375,
-            scrollbarWidth: "thin",
-            whiteSpace: "nowrap",
-          }),
-        ]}
+        sx={{
+          alignItems: "center",
+          bgcolor: "background.paper",
+          flexShrink: 0,
+          minHeight: 32,
+          overflowX: "auto",
+          px: 1,
+          py: 0.375,
+          whiteSpace: "nowrap",
+        }}
       >
         <StatusItem
           active={proxyStatus?.running ?? false}
           icon={<FiberManualRecordRoundedIcon />}
+          iconColor={proxyStatus?.running ? "error.main" : undefined}
           label={proxyStatus?.running ? t("common.states.recording") : t("common.states.idle")}
         />
 
@@ -234,7 +228,13 @@ export function AppShellStatusBar({
         <StatusItem
           active={proxyStatus?.systemProxyEnabled ?? false}
           icon={<LanguageRoundedIcon />}
-          iconColor={systemProxyRoutingGap ? "warning.main" : undefined}
+          iconColor={
+            systemProxyRoutingGap
+              ? "warning.main"
+              : proxyStatus?.systemProxyEnabled
+                ? "success.main"
+                : undefined
+          }
           label={
             proxyStatus?.systemProxyEnabled
               ? t("appShell.systemProxyOn")
@@ -257,7 +257,13 @@ export function AppShellStatusBar({
         <StatusItem
           active={captureReady}
           icon={<LockRoundedIcon />}
-          iconColor={setupProgress.trustCheckFailed ? "warning.main" : undefined}
+          iconColor={
+            setupProgress.trustCheckFailed
+              ? "warning.main"
+              : captureReady
+                ? "success.main"
+                : undefined
+          }
           label={certStageLabel}
           onClick={onCertificatesClick}
           title={

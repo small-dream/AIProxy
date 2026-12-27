@@ -95,7 +95,14 @@ export function MarkdownRenderer({
       <Typography
         component="h1"
         id={headingId(label)}
-        sx={{ fontSize: scale.h1, fontWeight: 750, mt: 2.5, mb: 1, lineHeight: 1.3 }}
+        sx={{
+          fontSize: scale.h1,
+          fontWeight: 600,
+          mt: 2.5,
+          mb: 1.5,
+          lineHeight: 1.3,
+          "&:first-child": { mt: 0 },
+        }}
       >
         {label}
       </Typography>
@@ -104,7 +111,7 @@ export function MarkdownRenderer({
       <Typography
         component="h2"
         id={headingId(label)}
-        sx={{ fontSize: scale.h2, fontWeight: 750, mt: 2.5, mb: 1, lineHeight: 1.35 }}
+        sx={{ fontSize: scale.h2, fontWeight: 600, mt: 3, mb: 1, lineHeight: 1.35 }}
       >
         {label}
       </Typography>
@@ -113,7 +120,7 @@ export function MarkdownRenderer({
       <Typography
         component="h3"
         id={headingId(label)}
-        sx={{ fontSize: scale.h3, fontWeight: 700, mt: 2, mb: 0.75, lineHeight: 1.4 }}
+        sx={{ fontSize: scale.h3, fontWeight: 600, mt: 2, mb: 0.75, lineHeight: 1.4 }}
       >
         {label}
       </Typography>
@@ -124,7 +131,7 @@ export function MarkdownRenderer({
       </Typography>
     ),
     strong: ({ children: label }) => (
-      <Box component="strong" sx={{ fontWeight: 700 }}>
+      <Box component="strong" sx={{ fontWeight: 600 }}>
         {label}
       </Box>
     ),
@@ -156,7 +163,9 @@ export function MarkdownRenderer({
           fontSize: scale.code,
           bgcolor: "action.hover",
           borderRadius: 1,
-          p: 1.25,
+          p: 1.5,
+          lineHeight: 1.6,
+          "& > code": { bgcolor: "transparent", p: 0 },
           overflowX: "auto",
           mb: 1.25,
         }}
@@ -272,6 +281,7 @@ export function MarkdownRenderer({
           borderLeft: 3,
           borderColor: "divider",
           pl: 1.5,
+          mx: 0,
           my: 1.5,
           color: "text.secondary",
           fontSize: scale.body,
@@ -291,7 +301,7 @@ export function MarkdownRenderer({
     tbody: ({ children: label }) => <TableBody>{label}</TableBody>,
     tr: ({ children: label }) => <TableRow>{label}</TableRow>,
     th: ({ children: label }) => (
-      <TableCell sx={{ fontWeight: 700, fontSize: scale.code }}>{label}</TableCell>
+      <TableCell sx={{ fontWeight: 600, fontSize: scale.code }}>{label}</TableCell>
     ),
     td: ({ children: label }) => <TableCell sx={{ fontSize: scale.body }}>{label}</TableCell>,
   };

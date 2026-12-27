@@ -56,20 +56,20 @@ export function SettingsRow({
         flexDirection: { xs: "column", sm: stacked ? "column" : "row" },
         alignItems: { xs: "stretch", sm: stacked ? "stretch" : "flex-start" },
         justifyContent: "space-between",
-        gap: { xs: 1, sm: 3 },
+        gap: { xs: 1, sm: stacked ? 1.5 : 3 },
         scrollMarginTop: 24,
         py: 1.5,
         transition: (theme) => theme.transitions.create("background-color"),
       }}
     >
       <Box sx={{ minWidth: 0, flex: 1, pt: { sm: stacked ? 0 : 0.25 } }}>
-        <Typography variant="body2" sx={{ fontWeight: 500, lineHeight: 1.45 }}>
+        <Typography variant="body2" sx={{ fontWeight: 600, lineHeight: 1.5 }}>
           {label}
         </Typography>
         {description ? (
           <Typography
             variant="caption"
-            sx={{ display: "block", color: "text.secondary", lineHeight: 1.5, mt: 0.25 }}
+            sx={{ display: "block", color: "text.secondary", lineHeight: 1.5, mt: 0.5 }}
           >
             {description}
           </Typography>
@@ -102,7 +102,12 @@ export function SettingsFooter({ hint, children }: { hint?: ReactNode; children:
       }}
     >
       <Box sx={{ minWidth: 0, flex: 1 }}>{hint}</Box>
-      <Stack direction="row" spacing={1} sx={{ justifyContent: "flex-end" }}>
+      <Stack
+        direction="row"
+        spacing={1}
+        useFlexGap
+        sx={{ flexWrap: "wrap", justifyContent: "flex-end" }}
+      >
         {children}
       </Stack>
     </Box>

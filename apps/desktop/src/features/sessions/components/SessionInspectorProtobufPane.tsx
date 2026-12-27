@@ -13,6 +13,7 @@ import { coerceAppError } from "@aiproxy/shared-types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n, type TranslationKey } from "@/i18n";
+import { fontFamilies } from "@/themes/fonts";
 import { ensureSessionDetailContent } from "@/features/sessions/session-detail-content";
 import { logDevError } from "@/services/logger/dev-logger";
 
@@ -200,7 +201,7 @@ function SelectionDetails({
             </Typography>
             <Typography
               sx={{
-                fontFamily: row.mono ? "monospace" : undefined,
+                fontFamily: row.mono ? fontFamilies.mono : undefined,
                 fontSize: row.mono ? 11.5 : undefined,
                 wordBreak: "break-word",
               }}
@@ -743,7 +744,7 @@ export function SessionInspectorProtobufPane({
                               component="pre"
                               data-testid="protobuf-body-hex"
                               sx={{
-                                fontFamily: "monospace",
+                                fontFamily: fontFamilies.mono,
                                 fontSize: 11.5,
                                 lineHeight: 1.5,
                                 m: 0,

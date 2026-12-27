@@ -248,6 +248,73 @@ describe("HAR import derived cache consistency", () => {
 });
 
 describe("HAR export from the sessions page hook", () => {
+  it("exports the completed response for an inactive host row after switching selection", async () => {
+    const queryClient = new QueryClient();
+    const summary = { ...buildCapturedSummary("slow"), host: "api.example.com", sizeBytes: 5 };
+    const other = buildCapturedSummary("other");
+    const store = useSessionContainerStore.getState();
+    store.upsertSummaries([summary, other]);
+    store.updateActiveContainer((container) => ({ ...container, selectedSessionId: other.id }));
+    // Completion merged the status into the pending detail, but the inspector
+    // is now observing another row so the invalidation did not fetch a body.
+    const key = ["session-detail", summary.id];
+    queryClient.setQueryData(key, { ...buildDetail(0), id: summary.id, summary });
+    await queryClient.invalidateQueries({ queryKey: key });
+    const responseHeaders = [{ name: "x-result", value: "completed" }];
+    exportCommandMocks.getSessionDetail.mockResolvedValueOnce({
+      ...buildDetail(0),
+      id: summary.id,
+      summary,
+      responseHeaders,
+      responseBody: { textDeferred: true, mimeType: "text/plain", sizeBytes: 5 },
+    });
+    exportCommandMocks.getSessionDetailContent.mockResolvedValueOnce({
+      sessionId: summary.id,
+      responseBody: { inlineText: "ready", textDeferred: false },
+    });
+    const apiRef = renderHarness(queryClient);
+
+    act(() => apiRef.current!.handleExportHost(summary.host));
+
+    await waitFor(() => expect(downloadMocks.downloadTextFile).toHaveBeenCalledOnce());
+    const archive = JSON.parse(downloadMocks.downloadTextFile.mock.calls[0]?.[1] as string);
+    expect(archive.log.entries).toHaveLength(1);
+    expect(archive.log.entries[0].response).toMatchObject({
+      status: 200,
+      headers: responseHeaders,
+      content: { text: "ready" },
+    });
+    expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+  });
+
+  it("does not save an incomplete HAR if refreshing an invalidated detail fails", async () => {
+    const queryClient = new QueryClient();
+    const summary = buildCapturedSummary("unavailable");
+    const key = ["session-detail", summary.id];
+    queryClient.setQueryData(key, { ...buildDetail(0), id: summary.id, summary });
+    await queryClient.invalidateQueries({ queryKey: key });
+    exportCommandMocks.getSessionDetail.mockRejectedValueOnce(new Error("Detail unavailable"));
+    const apiRef = renderHarness(queryClient);
+
+    act(() => apiRef.current!.handleExportSession(summary));
+
+    await waitFor(() => expect(apiRef.current!.importSnackbarMessage).toBe("Detail unavailable"));
+    expect(downloadMocks.downloadTextFile).not.toHaveBeenCalled();
+  });
+
+  it("reuses imported details even if their query cache is invalidated", async () => {
+    const queryClient = new QueryClient();
+    const imported = buildDetail(1);
+    const apiRef = renderHarness(queryClient);
+    act(() => apiRef.current!.handleImportSessions([imported]));
+    await queryClient.invalidateQueries({ queryKey: ["session-detail", imported.id] });
+
+    act(() => apiRef.current!.handleExportSession(imported.summary));
+
+    await waitFor(() => expect(downloadMocks.downloadTextFile).toHaveBeenCalledOnce());
+    expect(exportCommandMocks.getSessionDetail).not.toHaveBeenCalled();
+  });
+
   it("exports without retaining hydrated detail bodies in QueryClient", async () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     // A pre-existing cached detail must be left exactly as it was.

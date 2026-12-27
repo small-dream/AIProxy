@@ -15,10 +15,12 @@ import {
   Typography,
 } from "@mui/material";
 import type { ExportScope, SessionDetail, SessionSummary } from "@aiproxy/shared-types";
+import { useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "@/i18n";
 import { decodeSessionProtobuf } from "@/services/commands";
+import { cachedDetailsForHar } from "../session-detail-content";
 import { exportHarSessions } from "../session-export.helpers";
 
 export type SessionExportDialogScope = ExportScope | "host";
@@ -49,6 +51,7 @@ export function SessionExportDialog({
   selectedSessionDetail,
 }: Props) {
   const { t } = useI18n();
+  const queryClient = useQueryClient();
   const [scope, setScope] = useState<SessionExportDialogScope>(
     initialScope ?? (selectedSession ? "selected" : "filtered"),
   );
@@ -141,14 +144,7 @@ export function SessionExportDialog({
         signal: controller.signal,
         onSaving: () => setIsSaving(true),
         fileName: `aiproxy-sessions-${Date.now()}.har`,
-        // The selected preview may already hold the full detail (or be a
-        // pending composed frame with no backend row yet). Seed it locally
-        // one-shot so the export neither refetches nor loses those bytes.
-        ...(scope === "selected" &&
-        selectedSession &&
-        selectedSessionDetail?.id === selectedSession.id
-          ? { initialDetails: [selectedSessionDetail] }
-          : {}),
+        initialDetails: cachedDetailsForHar(queryClient, sessions, selectedSessionDetail),
         includeProtobufDecoded,
         ...(includeProtobufDecoded ? { decodeProtobuf: decodeSessionProtobuf } : {}),
       });
@@ -311,18 +307,17 @@ function SelectableCard(props: {
         backgroundColor: active ? "action.selected" : "background.paper",
         border: 1,
         borderColor: active ? "primary.main" : "divider",
-        borderRadius: 2.5,
+        borderRadius: 1,
         cursor: disabled ? "not-allowed" : "pointer",
         height: "100%",
         minWidth: 0,
         opacity: disabled ? 0.55 : 1,
         p: 1.5,
-        transition: "border-color 140ms ease, background-color 140ms ease, transform 140ms ease",
+        transition: "border-color 140ms ease, background-color 140ms ease",
         "&:hover": disabled
           ? undefined
           : {
               borderColor: "primary.main",
-              transform: "translateY(-1px)",
             },
       }}
     >

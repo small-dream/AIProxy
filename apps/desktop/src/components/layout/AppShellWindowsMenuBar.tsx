@@ -48,12 +48,9 @@ export function AppShellWindowsMenuBar({
     <Box
       sx={{
         alignItems: "center",
-        backdropFilter: "blur(14px)",
-        bgcolor: (theme) =>
-          alpha(theme.palette.background.paper, theme.palette.mode === "dark" ? 0.9 : 0.96),
+        bgcolor: "background.paper",
         borderBottom: "1px solid",
-        borderColor: (theme) =>
-          alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.62 : 0.78),
+        borderColor: "divider",
         display: "flex",
         height: WINDOWS_TOP_CONTROLS_HEIGHT,
         left: 0,
@@ -87,16 +84,18 @@ export function AppShellWindowsMenuBar({
         {WINDOWS_MENU_DEFINITIONS.map((menu) => (
           <Button
             key={menu.id}
+            aria-expanded={openMenuId === menu.id}
             aria-haspopup="menu"
             onClick={(event) => openMenu(menu.id, event)}
             size="small"
             sx={{
-              borderRadius: 1,
+              bgcolor: openMenuId === menu.id ? "action.selected" : undefined,
+              borderRadius: 0.75,
               color: "text.primary",
               fontSize: 13,
               fontWeight: 400,
               minWidth: 0,
-              px: 0.9,
+              px: 1,
               py: 0.5,
               textTransform: "none",
             }}

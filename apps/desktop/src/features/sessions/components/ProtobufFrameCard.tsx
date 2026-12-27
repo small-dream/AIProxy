@@ -3,6 +3,7 @@ import type { BodyReference, ProtobufFrame, ProtobufFramingInfo } from "@aiproxy
 import { useMemo } from "react";
 
 import { useI18n } from "@/i18n";
+import { fontFamilies } from "@/themes/fonts";
 
 import { buildFrameHexPreview, formatHexPreviewRows } from "@/hooks/protobuf/protobuf-helpers";
 import { SessionInspectorJsonTree } from "./SessionInspectorJsonTree";
@@ -155,7 +156,7 @@ export function ProtobufFrameCard({
                     component="pre"
                     data-testid="protobuf-frame-hex-content"
                     sx={{
-                      fontFamily: "monospace",
+                      fontFamily: fontFamilies.mono,
                       fontSize: 11.5,
                       lineHeight: 1.5,
                       m: 0,

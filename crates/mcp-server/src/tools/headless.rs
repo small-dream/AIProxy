@@ -3,6 +3,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::context::AppContext;
+use crate::headless_runtime::HeadlessRuleEntry;
 use crate::protocol::{ToolError, ToolMeta};
 use crate::tools::control::ToolResult;
 
@@ -47,6 +48,7 @@ pub struct CreateHeadlessRuleRequest {
     pub id: Option<String>,
     pub name: Option<String>,
     pub url_pattern: String,
+    /// Uppercase HTTP methods for response rewrites. Omit or leave empty for mapLocal.
     #[serde(default)]
     pub methods: Vec<String>,
     pub ttl_seconds: Option<u64>,
@@ -154,12 +156,21 @@ pub async fn stop(state: &AppContext) -> ToolResult {
 
 pub async fn list_rules(state: &AppContext) -> ToolResult {
     ensure_rules(state)?;
-    let rules = state.headless_control.list_rules().await;
+    let rules = state.headless_control.list_rules().await?;
     Ok((json!({ "rules": rules }), ToolMeta::new(false, false, None)))
 }
 
 pub async fn create_rule(state: &AppContext, request: CreateHeadlessRuleRequest) -> ToolResult {
     ensure_rules(state)?;
+    let entry = build_rule(request)?;
+    let (rule, count) = state.headless_control.create_rule(entry).await?;
+    Ok((
+        json!({"rule": rule, "ruleCount": count}),
+        ToolMeta::new(false, false, None),
+    ))
+}
+
+fn build_rule(request: CreateHeadlessRuleRequest) -> Result<HeadlessRuleEntry, ToolError> {
     let id = request
         .id
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -185,7 +196,12 @@ pub async fn create_rule(state: &AppContext, request: CreateHeadlessRuleRequest)
             "urlPattern must contain an exact host and no credentials.",
         ));
     }
-    let host = parsed.host_str().unwrap_or_default().to_string();
+    if !request.methods.is_empty() && matches!(&request.action, HeadlessRuleAction::MapLocal { .. })
+    {
+        return Err(ToolError::invalid(
+            "mapLocal does not support method filtering. Omit methods or use an empty array.",
+        ));
+    }
     for method in &request.methods {
         if !matches!(
             method.as_str(),
@@ -202,15 +218,12 @@ pub async fn create_rule(state: &AppContext, request: CreateHeadlessRuleRequest)
     }
     let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl as i64)).to_rfc3339();
     let name = request.name.unwrap_or_else(|| id.clone());
-    let mut entry = crate::headless_runtime::HeadlessRuleEntry {
+    let mut entry = HeadlessRuleEntry {
         id: id.clone(),
         kind: "rewrite".into(),
         // The pattern is pinned to this exact host; runtime host checks include
         // ports, while URL patterns retain the user-selected port.
-        host_lock: {
-            let _ = host;
-            None
-        },
+        host_lock: None,
         expires_at,
         rule: serde_json::Value::Null,
     };
@@ -249,7 +262,7 @@ pub async fn create_rule(state: &AppContext, request: CreateHeadlessRuleRequest)
                 "preserveQuery": false, "priority": 100, "sourcePattern": request.url_pattern,
                 "targetValue": path, "matchType": "wildcard", "workspaceId": "default"
             });
-            return finish_create(state, entry).await;
+            return Ok(entry);
         }
     };
     let rewrite_type = payload
@@ -263,18 +276,7 @@ pub async fn create_rule(state: &AppContext, request: CreateHeadlessRuleRequest)
         "payload": null, "actions": [payload],
         "match": {"methods": request.methods, "stage": "response", "urlPattern": request.url_pattern, "matchType": "wildcard"}
     });
-    finish_create(state, entry).await
-}
-
-async fn finish_create(
-    state: &AppContext,
-    entry: crate::headless_runtime::HeadlessRuleEntry,
-) -> ToolResult {
-    let (rule, count) = state.headless_control.create_rule(entry).await?;
-    Ok((
-        json!({"rule": rule, "ruleCount": count}),
-        ToolMeta::new(false, false, None),
-    ))
+    Ok(entry)
 }
 
 pub async fn remove_rules(state: &AppContext, request: RemoveHeadlessRulesRequest) -> ToolResult {
@@ -331,7 +333,56 @@ fn valid_host(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_host;
+    use super::{build_rule, valid_host};
+    use serde_json::json;
+
+    #[test]
+    fn map_local_rejects_methods_before_resolving_the_file() {
+        let request = serde_json::from_value(json!({
+            "urlPattern": "https://example.test/data",
+            "methods": ["GET"],
+            "action": {"type": "mapLocal", "path": ""}
+        }))
+        .unwrap();
+
+        let error = build_rule(request).unwrap_err();
+
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        assert!(error
+            .message
+            .contains("mapLocal does not support method filtering"));
+    }
+
+    #[test]
+    fn map_local_accepts_omitted_or_empty_methods() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let omitted = json!({
+            "urlPattern": "https://example.test/data",
+            "action": {"type": "mapLocal", "path": file.path()}
+        });
+        let mut empty = omitted.clone();
+        empty["methods"] = json!([]);
+        for request in [omitted, empty] {
+            let entry = build_rule(serde_json::from_value(request).unwrap()).unwrap();
+
+            assert_eq!(entry.kind, "map");
+            assert_eq!(entry.rule["mode"], "local");
+        }
+    }
+
+    #[test]
+    fn response_rewrites_keep_their_method_filter() {
+        let request = serde_json::from_value(json!({
+            "urlPattern": "https://example.test/data",
+            "methods": ["GET", "HEAD"],
+            "action": {"type": "removeResponseHeader", "name": "X-Test"}
+        }))
+        .unwrap();
+
+        let entry = build_rule(request).unwrap();
+
+        assert_eq!(entry.rule["match"]["methods"], json!(["GET", "HEAD"]));
+    }
 
     #[test]
     fn hosts_are_exact_names_or_ip_addresses() {

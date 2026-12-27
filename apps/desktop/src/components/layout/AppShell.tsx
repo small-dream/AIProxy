@@ -201,17 +201,13 @@ export function AppShell() {
 
   return (
     <Box
-      sx={(theme) => ({
+      sx={{
         bgcolor: "background.default",
         display: "flex",
         height: "100vh",
         overflow: "hidden",
         position: "relative",
-        backgroundImage:
-          theme.palette.mode === "dark"
-            ? "linear-gradient(180deg, rgba(96, 165, 250, 0.06), rgba(13, 17, 23, 0) 220px)"
-            : "linear-gradient(180deg, rgba(37, 99, 235, 0.045), rgba(244, 247, 251, 0) 220px)",
-      })}
+      }}
     >
       <AppShellTopControls
         headerActions={headerActions}

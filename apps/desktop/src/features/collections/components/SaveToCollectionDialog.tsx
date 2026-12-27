@@ -75,6 +75,8 @@ export function SaveToCollectionDialog({
           variant="caption"
           sx={{
             color: "text.secondary",
+            display: "block",
+            fontWeight: 600,
             mb: 1,
           }}
         >
@@ -88,6 +90,7 @@ export function SaveToCollectionDialog({
             border: 1,
             borderColor: "divider",
             borderRadius: 1,
+            p: 0.5,
           }}
         >
           {allCollections.map((c) => (
@@ -95,19 +98,30 @@ export function SaveToCollectionDialog({
               key={c.id}
               selected={c.id === selectedId}
               onClick={() => setSelectedId(c.id)}
+              sx={{ borderRadius: 0.75, px: 1 }}
             >
               <ListItemText
                 primary={c.name}
-                slotProps={{ primary: { sx: { fontSize: 13, pl: c.depth * 2 } } }}
+                slotProps={{
+                  primary: {
+                    variant: "body2",
+                    sx: {
+                      fontWeight: c.id === selectedId ? 600 : 400,
+                      overflowWrap: "anywhere",
+                      pl: c.depth * 2,
+                    },
+                  },
+                }}
               />
             </ListItemButton>
           ))}
           {allCollections.length === 0 && (
             <Typography
-              variant="caption"
+              variant="body2"
               sx={{
                 color: "text.secondary",
-                p: 2,
+                p: 1.5,
+                textAlign: "center",
               }}
             >
               {t("collectionsPage.emptyCollections")}

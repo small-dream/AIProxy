@@ -590,7 +590,7 @@ export function ProtobufDescriptorManagerDialog({
             </Typography>
 
             <FormControl fullWidth size="small">
-              <InputLabel id="protobuf-manager-descriptor-label">
+              <InputLabel shrink id="protobuf-manager-descriptor-label">
                 {t("inspector.protobuf.manager.descriptorLabel")}
               </InputLabel>
               <Select
@@ -624,7 +624,7 @@ export function ProtobufDescriptorManagerDialog({
               fullWidth
               size="small"
             >
-              <InputLabel id="protobuf-manager-message-type-label">
+              <InputLabel shrink id="protobuf-manager-message-type-label">
                 {t("inspector.protobuf.manager.messageTypeLabel")}
               </InputLabel>
               <Select

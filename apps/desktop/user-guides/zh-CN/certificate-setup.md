@@ -125,6 +125,8 @@ Windows 上，AIProxy 在生成或加载 CA 时会显式将私钥与证书目录
 - **iOS 模拟器**（仅 macOS）抓包必须 **启用系统代理**。如果 AIProxy 底部状态栏显示「系统代理已关闭」，点击该状态即可启用。建议先启用系统代理，再启动模拟器。如果模拟器已启动且仍无流量，请重启模拟器。抓取 HTTPS 时，选择「iOS」平台，在「电脑端快捷操作」中安装根证书（通过 `xcrun simctl keychain`），并在模拟器「设置 → 通用 → 关于本机 → 证书信任设置」中开启完全信任。
 - **iOS 真机**:不支持自动安装。用第 2 步的「证书下载二维码」在手机 Safari 打开下载,按系统引导安装描述文件并在「证书信任设置」启用;代理在手机 Wi-Fi 设置里手动配置指向电脑 IP:端口。同一 Wi-Fi 网络是前提。
 
+如果 ADB 设备选择窗口提示目标设备离线或未授权，请检查 USB 连接和手机上的调试授权。选择状态为 `device` 的目标后再继续。
+
 ### <a id="adb-proxy-permission-denied"></a>通过 ADB 设置或清除代理被系统拒绝
 
 - **症状**：点击「通过 ADB 设置代理」或「清除代理」时失败，报 `SecurityException: Permission denial`，并提示缺少 `android.permission.WRITE_SECURE_SETTINGS`。

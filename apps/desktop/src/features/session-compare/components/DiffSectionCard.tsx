@@ -103,7 +103,7 @@ export function DiffSectionCard({
   return (
     <Paper
       elevation={0}
-      sx={{ border: 1, borderColor: "divider", borderRadius: 1.5, overflow: "hidden" }}
+      sx={{ border: 1, borderColor: "divider", borderRadius: 1, overflow: "hidden" }}
     >
       <Stack
         direction={{ sm: "row", xs: "column" }}
@@ -125,7 +125,7 @@ export function DiffSectionCard({
           }),
         ]}
       >
-        <Typography variant="body2" sx={{ fontWeight: 750 }}>
+        <Typography variant="body2" sx={{ fontWeight: 600 }}>
           {SECTION_TITLE_KEYS[section.key] ? t(SECTION_TITLE_KEYS[section.key]!) : section.title}
         </Typography>
         <Stack
@@ -136,9 +136,24 @@ export function DiffSectionCard({
             flexWrap: "wrap",
           }}
         >
-          <Chip size="small" color="success" label={`+${section.added}`} variant="outlined" />
-          <Chip size="small" color="error" label={`-${section.removed}`} variant="outlined" />
-          <Chip size="small" color="warning" label={`~${section.changed}`} variant="outlined" />
+          <Chip
+            size="small"
+            color={section.added ? "success" : "default"}
+            label={`+${section.added}`}
+            variant="outlined"
+          />
+          <Chip
+            size="small"
+            color={section.removed ? "error" : "default"}
+            label={`-${section.removed}`}
+            variant="outlined"
+          />
+          <Chip
+            size="small"
+            color={section.changed ? "warning" : "default"}
+            label={`~${section.changed}`}
+            variant="outlined"
+          />
           <Chip size="small" label={`=${section.unchanged}`} variant="outlined" />
         </Stack>
       </Stack>
@@ -215,8 +230,20 @@ export function DiffSectionCard({
                   minWidth: 0,
                 }}
               >
-                <Chip size="small" label={t(KIND_KEYS[entry.kind])} />
-                <Typography variant="body2" sx={{ fontFamily: fontFamilies.mono }} noWrap>
+                <Chip size="small" sx={{ flexShrink: 0 }} label={t(KIND_KEYS[entry.kind])} />
+                <Typography
+                  title={fieldLabel(entry.path)}
+                  variant="body2"
+                  sx={{
+                    display: "-webkit-box",
+                    fontFamily: fontFamilies.mono,
+                    minWidth: 0,
+                    overflow: "hidden",
+                    overflowWrap: "anywhere",
+                    WebkitBoxOrient: "vertical",
+                    WebkitLineClamp: 3,
+                  }}
+                >
                   {fieldLabel(entry.path)}
                 </Typography>
               </Stack>

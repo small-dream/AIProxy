@@ -100,24 +100,13 @@ export function RulesPage() {
       )}
       <Paper
         elevation={0}
-        sx={(theme) => ({
-          bgcolor: alpha(
-            theme.palette.background.paper,
-            theme.palette.mode === "dark" ? 0.94 : 0.98,
-          ),
-          border: "1px solid",
-          borderColor: alpha(theme.palette.divider, theme.palette.mode === "dark" ? 0.78 : 0.92),
-          borderRadius: 1.25,
-          boxShadow:
-            theme.palette.mode === "dark"
-              ? "0 16px 44px rgba(0, 0, 0, 0.28)"
-              : "0 16px 40px rgba(15, 23, 42, 0.08)",
+        sx={{
           display: "flex",
           flex: 1,
           flexDirection: "column",
           minHeight: 0,
           overflow: "hidden",
-        })}
+        }}
         variant="outlined"
       >
         <Stack
@@ -129,7 +118,7 @@ export function RulesPage() {
                 : alpha(theme.palette.background.default, 0.62),
             borderBottom: 1,
             borderColor: "divider",
-            alignItems: "flex-start",
+            alignItems: "center",
             minWidth: 0,
           }}
         >
@@ -140,41 +129,30 @@ export function RulesPage() {
             scrollButtons="auto"
             sx={{
               minHeight: 42,
+              minWidth: 0,
               px: 0.75,
-              py: 0.5,
-              "& .MuiTabs-flexContainer": {
+              py: 0.75,
+              "& [role='tablist']": {
                 gap: 0.5,
               },
               "& .MuiTabs-indicator": {
                 display: "none",
               },
               "& .MuiTab-root": {
-                border: "1px solid transparent",
-                borderRadius: 1.25,
-                color: "text.secondary",
-                fontSize: 13,
-                fontWeight: 500,
-                height: 30,
+                borderRadius: "6px",
                 minHeight: 30,
-                minWidth: 0,
-                px: 1.1,
                 py: 0,
-                textTransform: "none",
-                transition:
-                  "background-color 140ms ease, border-color 140ms ease, color 140ms ease",
-                "&:hover": {
-                  bgcolor: (theme) =>
-                    alpha(theme.palette.text.primary, theme.palette.mode === "dark" ? 0.08 : 0.05),
+                transition: "background-color 140ms ease, color 140ms ease",
+                "&:not(.Mui-selected)": {
+                  color: "text.secondary",
+                },
+                "&:hover:not(.Mui-selected)": {
+                  bgcolor: "action.hover",
                   color: "text.primary",
                 },
-              },
-              "& .Mui-selected": {
-                bgcolor: (theme) =>
-                  alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.18 : 0.1),
-                borderColor: (theme) =>
-                  alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.38 : 0.22),
-                color: "text.primary",
-                fontWeight: 600,
+                "&.Mui-selected": {
+                  bgcolor: "action.selected",
+                },
               },
             }}
           >

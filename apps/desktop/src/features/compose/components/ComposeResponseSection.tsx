@@ -87,7 +87,7 @@ export function ComposeResponseSection({
           </Typography>
         </Stack>
       ) : isError ? (
-        <Box sx={{ p: 2 }}>
+        <Box sx={{ overflow: "auto", overflowWrap: "anywhere", p: 2 }}>
           <Alert severity="error" variant="outlined">
             <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
               {t("composePage.requestFailed")}
@@ -115,13 +115,11 @@ export function ComposeResponseSection({
             alignItems: "center",
             justifyContent: "center",
             flex: 1,
-            pl: 2,
-            pr: 0.5,
-            py: 2,
+            p: 2,
             textAlign: "center",
           }}
         >
-          <Typography sx={{ fontWeight: 600 }} variant="body2">
+          <Typography sx={{ fontSize: 16, fontWeight: 600 }} variant="body2">
             {t("composePage.responsePreviewTitle")}
           </Typography>
           <Typography

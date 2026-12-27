@@ -237,8 +237,8 @@ export function EnvironmentManagerDialog({
             {/* Environment list */}
             <Box
               sx={{
-                width: 200,
-                minWidth: 200,
+                flex: "0 0 232px",
+                pr: 1.5,
                 borderRight: 1,
                 borderColor: "divider",
                 display: "flex",
@@ -261,6 +261,7 @@ export function EnvironmentManagerDialog({
                     direction="row"
                     onClick={() => setSelectedEnvId(env.id)}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
                         setSelectedEnvId(env.id);
@@ -274,6 +275,8 @@ export function EnvironmentManagerDialog({
                       cursor: "pointer",
                       borderRadius: 1,
                       bgcolor: selectedEnvId === env.id ? "action.selected" : "transparent",
+                      color:
+                        selectedEnvId === env.id ? "var(--aiproxy-selected-text)" : "text.primary",
                       "&:hover": { bgcolor: "action.hover" },
                       alignItems: "center",
                       gap: 0.5,
@@ -324,7 +327,7 @@ export function EnvironmentManagerDialog({
               </Box>
               <Box sx={{ pt: 1, borderTop: 1, borderColor: "divider" }}>
                 {isAddingEnv ? (
-                  <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
+                  <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
                     <TextField
                       autoFocus
                       size="small"
@@ -338,13 +341,14 @@ export function EnvironmentManagerDialog({
                           setNewEnvName("");
                         }
                       }}
-                      sx={{ flex: 1, "& input": { fontSize: 13 } }}
+                      sx={{ flex: 1, minWidth: 0, "& input": { fontSize: 13, px: 1.25 } }}
                     />
                     <Button
                       size="small"
                       variant="contained"
                       disabled={!newEnvName.trim() || upsertEnv.isPending}
                       onClick={handleCreateEnvironment}
+                      sx={{ minWidth: 52 }}
                     >
                       {t("common.actions.add")}
                     </Button>

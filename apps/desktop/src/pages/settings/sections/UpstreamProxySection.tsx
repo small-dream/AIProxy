@@ -285,7 +285,7 @@ export function UpstreamProxySection() {
           spacing={1.5}
           sx={{ alignItems: { sm: "flex-start", xs: "stretch" } }}
         >
-          <FormControl size="small" sx={{ ...compactFieldSx, width: { sm: 160, xs: "100%" } }}>
+          <FormControl size="small" sx={{ ...compactFieldSx, width: { sm: "13em", xs: "100%" } }}>
             <InputLabel id="upstream-proxy-protocol-label">
               {t("upstreamProxy.protocol")}
             </InputLabel>
@@ -332,7 +332,7 @@ export function UpstreamProxySection() {
             error={portError}
             helperText={portError ? t("upstreamProxy.portValidation") : undefined}
             slotProps={{ htmlInput: { inputMode: "numeric", min: 1, max: 65535 } }}
-            sx={{ ...compactFieldSx, width: { sm: 140, xs: "100%" } }}
+            sx={{ ...compactFieldSx, width: { sm: 112, xs: "100%" } }}
           />
         </Stack>
 

@@ -1,14 +1,24 @@
 import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import { Box, Button, IconButton, OutlinedInput, Stack, Tooltip, Typography } from "@mui/material";
-import { alpha } from "@mui/material/styles";
 import type { HeaderEntry } from "@aiproxy/shared-types";
 import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "@/i18n";
 import { appFontCssVars } from "@/themes/fonts";
 
-const EDITOR_GRID_TEMPLATE = "minmax(160px, 0.78fr) minmax(0, 1.72fr) 36px";
+const editorGridSx = {
+  display: "grid",
+  gap: 0.5,
+  gridTemplateColumns: "minmax(160px, 0.78fr) minmax(0, 1.72fr) 36px",
+};
+const editorColumnPadding = 1.5;
+const editorInputSx = {
+  fontFamily: appFontCssVars.content,
+  fontSize: 13,
+  minWidth: 0,
+  "& .MuiOutlinedInput-input": { px: editorColumnPadding, py: 0.75 },
+};
 
 // Each editable row carries a LOCAL-only id used purely as the React key.
 // Rows previously used `key={index}`, so deleting a middle row re-indexed the
@@ -107,16 +117,12 @@ export function EditableKeyValueTable({
       ) : (
         <Stack spacing={0.5}>
           <Box
-            sx={(theme) => ({
-              bgcolor: alpha(
-                theme.palette.text.primary,
-                theme.palette.mode === "dark" ? 0.05 : 0.035,
-              ),
-              borderRadius: 1,
-              display: "grid",
-              gridTemplateColumns: EDITOR_GRID_TEMPLATE,
-              minHeight: 22,
-            })}
+            sx={{
+              ...editorGridSx,
+              bgcolor: "action.hover",
+              borderRadius: 0.75,
+              minHeight: 26,
+            }}
           >
             {[namePlaceholder, valuePlaceholder, ""].map((label, index) => (
               <Typography
@@ -126,11 +132,11 @@ export function EditableKeyValueTable({
                   color: "text.secondary",
                   alignItems: "center",
                   display: "flex",
-                  fontSize: 11.5,
+                  fontSize: 12,
                   fontWeight: 600,
                   letterSpacing: 0,
                   minWidth: 0,
-                  px: 1,
+                  px: editorColumnPadding,
                 }}
               >
                 {label}
@@ -141,10 +147,8 @@ export function EditableKeyValueTable({
             <Box
               key={row.id}
               sx={{
+                ...editorGridSx,
                 alignItems: "center",
-                display: "grid",
-                gap: 0.5,
-                gridTemplateColumns: EDITOR_GRID_TEMPLATE,
                 minHeight: 34,
               }}
             >
@@ -152,35 +156,25 @@ export function EditableKeyValueTable({
                 onChange={(event) => handleUpdate(index, "name", event.target.value)}
                 placeholder={namePlaceholder}
                 size="small"
-                sx={{
-                  fontFamily: appFontCssVars.content,
-                  fontSize: 12.75,
-                  minWidth: 0,
-                  "& .MuiOutlinedInput-input": {
-                    py: 0.75,
-                  },
-                }}
+                sx={editorInputSx}
                 value={row.name}
               />
               <OutlinedInput
                 onChange={(event) => handleUpdate(index, "value", event.target.value)}
                 placeholder={valuePlaceholder}
                 size="small"
-                sx={{
-                  fontFamily: appFontCssVars.content,
-                  fontSize: 12.75,
-                  minWidth: 0,
-                  "& .MuiOutlinedInput-input": {
-                    py: 0.75,
-                  },
-                }}
+                sx={editorInputSx}
                 value={row.value}
               />
               <Tooltip title={t("common.actions.remove")}>
                 <IconButton
                   onClick={() => handleRemove(index)}
                   size="small"
-                  sx={{ color: "text.secondary", flex: "0 0 auto", p: 0.65 }}
+                  sx={{
+                    color: "text.secondary",
+                    justifySelf: "center",
+                    "&:hover": { color: "error.main" },
+                  }}
                 >
                   <DeleteOutlineRoundedIcon sx={{ fontSize: 18 }} />
                 </IconButton>

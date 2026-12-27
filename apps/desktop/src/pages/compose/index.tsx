@@ -70,6 +70,7 @@ const composeToolbarActionSx = {
   flex: "0 0 auto",
   height: 34,
   width: 34,
+  "& .MuiSvgIcon-root": { fontSize: 18 },
   "&:hover": { color: "primary.main" },
   "&.Mui-disabled": { color: "action.disabled" },
 } as const;
@@ -350,7 +351,7 @@ export function ComposePage() {
   }
 
   return (
-    <Stack spacing={0.375} sx={{ height: "100%", minHeight: 0 }}>
+    <Stack spacing={1} sx={{ height: "100%", minHeight: 0 }}>
       <ToggleButtonGroup
         exclusive
         aria-label={t("composePage.protocolLabel")}
@@ -371,17 +372,14 @@ export function ComposePage() {
       {protocol === "http" ? (
         <>
           <Box
-            sx={(theme) => ({
-              bgcolor: alpha(
-                theme.palette.background.paper,
-                theme.palette.mode === "dark" ? 0.78 : 0.92,
-              ),
+            sx={{
+              bgcolor: "background.paper",
               border: 1,
               borderColor: "divider",
               borderRadius: 1,
               flexShrink: 0,
               p: 0.75,
-            })}
+            }}
           >
             <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", minWidth: 0 }}>
               <Select
@@ -390,7 +388,7 @@ export function ComposePage() {
                   flex: "0 0 108px",
                   fontFamily: appFontCssVars.content,
                   fontSize: 13,
-                  fontWeight: 700,
+                  fontWeight: 600,
                   height: 36,
                   "& .MuiSelect-select": {
                     alignItems: "center",
@@ -463,6 +461,7 @@ export function ComposePage() {
                 <Tooltip title={t("composePage.importCurl")}>
                   <span style={{ display: "flex" }}>
                     <IconButton
+                      aria-label={t("composePage.importCurl")}
                       onClick={() => setCurlImportOpen(true)}
                       size="small"
                       sx={composeToolbarActionSx}
@@ -475,6 +474,7 @@ export function ComposePage() {
                 <Tooltip title={t("collectionsPage.saveToCollection")}>
                   <span style={{ display: "flex" }}>
                     <IconButton
+                      aria-label={t("collectionsPage.saveToCollection")}
                       disabled={!url.trim() || bodyReadOnly}
                       onClick={() => setSaveDialogOpen(true)}
                       size="small"

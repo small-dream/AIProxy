@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -14,8 +15,10 @@ use crate::protocol::ToolError;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
-const RULES_FILE: &str = "headless-agent-rules.json";
-const RULES_APPLIED_FILE: &str = "headless-agent-rules-applied.json";
+const RULE_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+const RULE_ACK_POLL: Duration = Duration::from_millis(30);
+pub const RULES_FILE: &str = "headless-agent-rules.json";
+pub const RULES_APPLIED_FILE: &str = "headless-agent-rules-applied.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +28,37 @@ pub struct HeadlessRuleEntry {
     pub host_lock: Option<String>,
     pub expires_at: String,
     pub rule: Value,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadlessRuleSnapshot {
+    pub run_id: String,
+    pub generation: u64,
+    pub rules: Vec<HeadlessRuleEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadlessRuleAck {
+    pub run_id: String,
+    pub generation: u64,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+impl HeadlessRuleAck {
+    pub fn write_to(&self, data_dir: &Path) -> io::Result<()> {
+        write_rules_json(data_dir, RULES_APPLIED_FILE, self)
+    }
+}
+
+fn write_rules_json(data_dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(data_dir)?;
+    serde_json::to_writer(&mut temporary, value)?;
+    temporary.write_all(b"\n")?;
+    temporary.persist(data_dir.join(name))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,9 +75,24 @@ struct ManagedRun {
     child: Child,
     stdin: Option<ChildStdin>,
     info: HeadlessRunInfo,
+    rules: RulePublisher,
+}
+
+struct RulePublisher {
     data_dir: PathBuf,
-    rules: Vec<HeadlessRuleEntry>,
+    run_id: String,
+    confirmed: Vec<HeadlessRuleEntry>,
+    // This counter tracks attempts, including failed publications and repairs.
     generation: u64,
+    sync: RuleSync,
+    ack_timeout: Duration,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RuleSync {
+    Confirmed,
+    NeedsRestore,
+    Restoring,
 }
 
 #[derive(Default)]
@@ -174,9 +223,7 @@ impl HeadlessController {
             child,
             stdin,
             info: info.clone(),
-            data_dir: data_dir.to_path_buf(),
-            rules: Vec::new(),
-            generation: 0,
+            rules: RulePublisher::new(data_dir, &info.run_id),
         });
         Ok(info)
     }
@@ -192,20 +239,7 @@ impl HeadlessController {
                 "Start a headless capture with headless_start before adding a rule.",
             ));
         };
-        if run.rules.iter().any(|rule| rule.id == entry.id) {
-            return Err(ToolError::invalid("A rule with this id already exists."));
-        }
-        let mut next = run.rules.clone();
-        next.push(entry.clone());
-        let previous_rules = std::mem::replace(&mut run.rules, next);
-        let previous_generation = run.generation;
-        run.generation = run.generation.wrapping_add(1).max(1);
-        if let Err(error) = publish_rules(run).await {
-            run.rules = previous_rules;
-            run.generation = previous_generation;
-            return Err(error);
-        }
-        Ok((entry, run.rules.len()))
+        run.rules.create(entry).await
     }
 
     pub async fn remove_rules(&self, ids: &[String]) -> Result<(Vec<String>, usize), ToolError> {
@@ -213,49 +247,15 @@ impl HeadlessController {
         let Some(run) = guard.as_mut() else {
             return Ok((Vec::new(), 0));
         };
-        let mut removed = Vec::new();
-        let next: Vec<_> = run
-            .rules
-            .iter()
-            .filter(|rule| {
-                if ids.contains(&rule.id) {
-                    removed.push(rule.id.clone());
-                    false
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
-        if !removed.is_empty() {
-            let previous_rules = std::mem::replace(&mut run.rules, next);
-            let previous_generation = run.generation;
-            run.generation = run.generation.wrapping_add(1).max(1);
-            if let Err(error) = publish_rules(run).await {
-                run.rules = previous_rules;
-                run.generation = previous_generation;
-                return Err(error);
-            }
-        }
-        Ok((removed, run.rules.len()))
+        run.rules.remove(ids).await
     }
 
-    pub async fn list_rules(&self) -> Vec<HeadlessRuleEntry> {
-        let guard = self.run.lock().await;
-        let now = chrono::Utc::now();
-        guard
-            .as_ref()
-            .map(|run| {
-                run.rules
-                    .iter()
-                    .filter(|rule| {
-                        chrono::DateTime::parse_from_rfc3339(&rule.expires_at)
-                            .is_ok_and(|expires| expires.with_timezone(&chrono::Utc) > now)
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+    pub async fn list_rules(&self) -> Result<Vec<HeadlessRuleEntry>, ToolError> {
+        let mut guard = self.run.lock().await;
+        let Some(run) = guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        run.rules.list()
     }
 
     pub async fn stop(&self) -> Result<Option<HeadlessRunInfo>, ToolError> {
@@ -276,8 +276,8 @@ impl HeadlessController {
         let status = timeout(STOP_TIMEOUT, run.child.wait()).await;
         match status {
             Ok(Ok(status)) => {
-                let _ = fs::remove_file(run.data_dir.join(RULES_FILE));
-                let _ = fs::remove_file(run.data_dir.join(RULES_APPLIED_FILE));
+                let _ = fs::remove_file(run.rules.data_dir.join(RULES_FILE));
+                let _ = fs::remove_file(run.rules.data_dir.join(RULES_APPLIED_FILE));
                 if let Some(error) = write_failed {
                     return Err(ToolError::new(
                         "HEADLESS_STOP_FAILED",
@@ -313,61 +313,177 @@ impl HeadlessController {
     }
 }
 
-async fn publish_rules(run: &ManagedRun) -> Result<(), ToolError> {
-    let payload = serde_json::json!({
-        "generation": run.generation,
-        "rules": run.rules,
-    });
-    let target = run.data_dir.join(RULES_FILE);
-    let mut temporary = tempfile::NamedTempFile::new_in(&run.data_dir).map_err(|error| {
-        ToolError::new(
-            "HEADLESS_RULE_FAILED",
-            format!("Could not stage headless rules: {error}"),
-        )
-    })?;
-    serde_json::to_writer(&mut temporary, &payload).map_err(|error| {
-        ToolError::new(
-            "HEADLESS_RULE_FAILED",
-            format!("Could not serialize headless rules: {error}"),
-        )
-    })?;
-    use std::io::Write;
-    temporary.write_all(b"\n").map_err(|error| {
-        ToolError::new(
-            "HEADLESS_RULE_FAILED",
-            format!("Could not stage headless rules: {error}"),
-        )
-    })?;
-    temporary.persist(&target).map_err(|error| {
-        ToolError::new(
-            "HEADLESS_RULE_FAILED",
-            format!("Could not publish headless rules: {}", error.error),
-        )
-    })?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Ok(contents) = fs::read_to_string(run.data_dir.join(RULES_APPLIED_FILE))
-            && let Ok(value) = serde_json::from_str::<Value>(&contents)
-            && value.get("generation").and_then(Value::as_u64) == Some(run.generation)
-        {
-            if value.get("ok").and_then(Value::as_bool) == Some(true) {
-                return Ok(());
-            }
-            return Err(ToolError::new(
-                "HEADLESS_RULE_REJECTED",
-                value
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("The capture runtime rejected the rule set."),
-            ));
+impl RulePublisher {
+    fn new(data_dir: &Path, run_id: &str) -> Self {
+        Self {
+            data_dir: data_dir.to_owned(),
+            run_id: run_id.to_owned(),
+            confirmed: Vec::new(),
+            generation: 0,
+            sync: RuleSync::Confirmed,
+            ack_timeout: RULE_ACK_TIMEOUT,
         }
-        if tokio::time::Instant::now() >= deadline {
+    }
+
+    async fn create(
+        &mut self,
+        entry: HeadlessRuleEntry,
+    ) -> Result<(HeadlessRuleEntry, usize), ToolError> {
+        self.reconcile().await?;
+        if self.confirmed.iter().any(|rule| rule.id == entry.id) {
+            return Err(ToolError::invalid("A rule with this id already exists."));
+        }
+        let mut next = self.confirmed.clone();
+        next.push(entry.clone());
+        self.publish(next).await?;
+        if !self.confirmed.iter().any(|rule| rule.id == entry.id) {
             return Err(ToolError::new(
                 "HEADLESS_RULE_TIMEOUT",
-                "Timed out waiting for the capture runtime to apply the rules.",
+                "The rule expired before the capture runtime confirmed it.",
             ));
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        Ok((entry, self.confirmed.len()))
+    }
+
+    async fn remove(&mut self, ids: &[String]) -> Result<(Vec<String>, usize), ToolError> {
+        self.reconcile().await?;
+        let removed: Vec<_> = self
+            .confirmed
+            .iter()
+            .filter(|rule| ids.contains(&rule.id))
+            .map(|rule| rule.id.clone())
+            .collect();
+        if !removed.is_empty() {
+            let next = self
+                .confirmed
+                .iter()
+                .filter(|rule| !ids.contains(&rule.id))
+                .cloned()
+                .collect();
+            self.publish(next).await?;
+        }
+        Ok((removed, self.confirmed.len()))
+    }
+
+    fn list(&mut self) -> Result<Vec<HeadlessRuleEntry>, ToolError> {
+        // The list tool is read-only. It may observe a late repair ack, but
+        // only a mutation may write another snapshot.
+        if self.refresh() {
+            Ok(self.confirmed.clone())
+        } else {
+            Err(self.sync_error("RESTORE_UNCONFIRMED"))
+        }
+    }
+
+    fn refresh(&mut self) -> bool {
+        self.prune_expired();
+        if self.sync == RuleSync::Restoring && self.current_ack().is_some_and(|ack| ack.ok) {
+            self.sync = RuleSync::Confirmed;
+        }
+        self.sync == RuleSync::Confirmed
+    }
+
+    fn sync_error(&self, cause: &str) -> ToolError {
+        ToolError::new(
+            "HEADLESS_RULE_SYNC_FAILED",
+            "Restoration of the previous rules is unconfirmed. Retry or stop the capture.",
+        )
+        .retryable(true)
+        .with_details(serde_json::json!({
+            "runId": self.run_id,
+            "generation": self.generation,
+            "cause": cause,
+        }))
+    }
+
+    fn prune_expired(&mut self) {
+        let now = chrono::Utc::now();
+        self.confirmed.retain(|rule| {
+            chrono::DateTime::parse_from_rfc3339(&rule.expires_at)
+                .is_ok_and(|expires| expires.with_timezone(&chrono::Utc) > now)
+        });
+    }
+
+    async fn publish(&mut self, rules: Vec<HeadlessRuleEntry>) -> Result<(), ToolError> {
+        let candidate = self.stage(rules)?;
+        // From this point even cancellation requires reconciliation on the next call.
+        self.sync = RuleSync::NeedsRestore;
+        if let Err(error) = self.wait_for_ack().await {
+            self.reconcile().await?;
+            return Err(error);
+        }
+        self.confirmed = candidate.rules;
+        self.sync = RuleSync::Confirmed;
+        self.prune_expired();
+        Ok(())
+    }
+
+    // The child may have applied an unacknowledged change. Reassert the last
+    // confirmed rules with a fresh generation before attempting a new mutation.
+    async fn reconcile(&mut self) -> Result<(), ToolError> {
+        if self.refresh() {
+            return Ok(());
+        }
+        self.sync = RuleSync::NeedsRestore;
+        let result = match self.stage(self.confirmed.clone()) {
+            Ok(_) => {
+                self.sync = RuleSync::Restoring;
+                self.wait_for_ack().await
+            }
+            Err(error) => Err(error),
+        };
+        result.map_err(|error| self.sync_error(&error.code))?;
+        self.sync = RuleSync::Confirmed;
+        self.prune_expired();
+        Ok(())
+    }
+
+    fn stage(&mut self, rules: Vec<HeadlessRuleEntry>) -> Result<HeadlessRuleSnapshot, ToolError> {
+        self.generation = self.generation.checked_add(1).ok_or_else(|| {
+            ToolError::new("HEADLESS_RULE_FAILED", "Rule generation limit reached.")
+        })?;
+        let snapshot = HeadlessRuleSnapshot {
+            run_id: self.run_id.clone(),
+            generation: self.generation,
+            rules,
+        };
+        write_rules_json(&self.data_dir, RULES_FILE, &snapshot).map_err(|error| {
+            ToolError::new(
+                "HEADLESS_RULE_FAILED",
+                format!("Could not publish headless rules: {error}"),
+            )
+        })?;
+        Ok(snapshot)
+    }
+
+    fn current_ack(&self) -> Option<HeadlessRuleAck> {
+        let bytes = fs::read(self.data_dir.join(RULES_APPLIED_FILE)).ok()?;
+        let ack = serde_json::from_slice::<HeadlessRuleAck>(&bytes).ok()?;
+        (ack.run_id == self.run_id && ack.generation == self.generation).then_some(ack)
+    }
+
+    async fn wait_for_ack(&self) -> Result<(), ToolError> {
+        let deadline = tokio::time::Instant::now() + self.ack_timeout;
+        loop {
+            if let Some(ack) = self.current_ack() {
+                return if ack.ok {
+                    Ok(())
+                } else {
+                    Err(ToolError::new(
+                        "HEADLESS_RULE_REJECTED",
+                        ack.error
+                            .unwrap_or_else(|| "The capture runtime rejected the rule set.".into()),
+                    ))
+                };
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ToolError::new(
+                    "HEADLESS_RULE_TIMEOUT",
+                    "Timed out waiting for the capture runtime to apply the rules.",
+                ));
+            }
+            tokio::time::sleep(RULE_ACK_POLL).await;
+        }
     }
 }
 
@@ -442,4 +558,160 @@ async fn initialize_ca(binary: &Path, data_dir: &Path) -> Result<String, ToolErr
                 "The headless CA initializer did not return a certificate path.",
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str) -> HeadlessRuleEntry {
+        HeadlessRuleEntry {
+            id: id.into(),
+            kind: "map".into(),
+            host_lock: None,
+            expires_at: (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339(),
+            rule: serde_json::json!({ "id": id }),
+        }
+    }
+
+    fn snapshot(dir: &Path) -> HeadlessRuleSnapshot {
+        serde_json::from_slice(&fs::read(dir.join(RULES_FILE)).unwrap()).unwrap()
+    }
+
+    fn acknowledge(dir: &Path, run_id: &str, generation: u64) {
+        HeadlessRuleAck {
+            run_id: run_id.into(),
+            generation,
+            ok: true,
+            error: None,
+        }
+        .write_to(dir)
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_create_ack_cannot_confirm_a_same_size_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = RulePublisher::new(dir.path(), "run");
+        rules.ack_timeout = Duration::ZERO;
+        let failed = rules.create(entry("A")).await.unwrap_err();
+        assert_eq!(failed.code, "HEADLESS_RULE_SYNC_FAILED");
+        let repair = snapshot(dir.path());
+        assert_eq!(repair.generation, 2);
+        assert!(repair.rules.is_empty());
+        acknowledge(dir.path(), "run", repair.generation);
+        assert!(rules.list().unwrap().is_empty());
+
+        acknowledge(dir.path(), "run", 1);
+        rules.ack_timeout = RULE_ACK_TIMEOUT;
+        {
+            let mut pending = std::pin::pin!(rules.create(entry("B")));
+            tokio::select! {
+                biased;
+                result = &mut pending => panic!("stale acknowledgement completed B: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            let next = snapshot(dir.path());
+            assert_eq!(next.generation, 3);
+            assert_eq!(next.rules[0].id, "B");
+            acknowledge(dir.path(), "run", next.generation);
+            pending.await.unwrap();
+        }
+
+        let listed = rules.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "B");
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_removal_restores_the_last_confirmed_rules_and_blocks_stale_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = RulePublisher::new(dir.path(), "run");
+        rules.confirmed.push(entry("A"));
+        rules.ack_timeout = Duration::ZERO;
+
+        let failed = rules.remove(&["A".into()]).await.unwrap_err();
+
+        assert_eq!(failed.code, "HEADLESS_RULE_SYNC_FAILED");
+        let repair = snapshot(dir.path());
+        assert_eq!(repair.generation, 2);
+        assert_eq!(repair.rules[0].id, "A");
+        acknowledge(dir.path(), "run", 1);
+        assert_eq!(rules.list().unwrap_err().code, "HEADLESS_RULE_SYNC_FAILED");
+        assert_eq!(snapshot(dir.path()).generation, 2);
+        let blocked = rules.create(entry("B")).await.unwrap_err();
+        assert_eq!(blocked.code, "HEADLESS_RULE_SYNC_FAILED");
+        let retry = snapshot(dir.path());
+        assert_eq!(retry.generation, 3);
+        assert_eq!(retry.rules[0].id, "A");
+        acknowledge(dir.path(), "run", retry.generation);
+        assert_eq!(rules.list().unwrap()[0].id, "A");
+    }
+
+    #[tokio::test]
+    async fn another_run_cannot_acknowledge_the_same_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = RulePublisher::new(dir.path(), "run");
+        rules.ack_timeout = Duration::ZERO;
+        acknowledge(dir.path(), "old-run", 1);
+
+        let failed = rules.create(entry("A")).await.unwrap_err();
+
+        assert_eq!(failed.code, "HEADLESS_RULE_SYNC_FAILED");
+        assert!(snapshot(dir.path()).rules.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_candidate_returns_its_error_after_confirmed_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = RulePublisher::new(dir.path(), "run");
+        HeadlessRuleAck {
+            run_id: "run".into(),
+            generation: 1,
+            ok: false,
+            error: Some("invalid map rule".into()),
+        }
+        .write_to(dir.path())
+        .unwrap();
+
+        let (result, ()) = tokio::join!(
+            biased;
+            rules.create(entry("A")),
+            async {
+                let repair = snapshot(dir.path());
+                assert_eq!(repair.generation, 2);
+                assert!(repair.rules.is_empty());
+                acknowledge(dir.path(), "run", repair.generation);
+            }
+        );
+
+        assert_eq!(result.unwrap_err().code, "HEADLESS_RULE_REJECTED");
+        assert!(rules.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_rule_cannot_be_reported_as_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = RulePublisher::new(dir.path(), "run");
+        let mut expired = entry("A");
+        expired.expires_at = "2000-01-01T00:00:00Z".into();
+        acknowledge(dir.path(), "run", 1);
+
+        let failed = rules.create(expired).await.unwrap_err();
+
+        assert_eq!(failed.code, "HEADLESS_RULE_TIMEOUT");
+        assert!(rules.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn exhausted_generation_never_wraps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = RulePublisher::new(dir.path(), "run");
+        rules.generation = u64::MAX;
+
+        let failed = rules.create(entry("A")).await.unwrap_err();
+
+        assert_eq!(failed.code, "HEADLESS_RULE_FAILED");
+        assert!(!dir.path().join(RULES_FILE).exists());
+    }
 }

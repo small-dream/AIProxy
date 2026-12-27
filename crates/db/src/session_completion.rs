@@ -137,6 +137,36 @@ pub fn read_completion_watermark(
     .map_err(|error| DbError::query("read session completion watermark", error))
 }
 
+/// Prefilter by a unique marker in the newly completed range. Callers must
+/// still verify the exact header name and value on the captured request.
+pub fn completed_header_candidates(
+    conn: &Connection,
+    after: &CompletionWatermark,
+    through: &CompletionWatermark,
+    marker: &str,
+) -> Result<Vec<String>, DbError> {
+    after.validate_against(through)?;
+    if after.sequence == through.sequence {
+        return Ok(Vec::new());
+    }
+    let query_error = |error| DbError::query("find completed header candidates", error);
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT c.session_id FROM session_completions c
+             JOIN session_details d ON d.session_summary_id = c.session_id
+             WHERE c.sequence > ?1 AND c.sequence <= ?2 AND instr(d.request_headers, ?3) > 0
+             ORDER BY c.sequence",
+        )
+        .map_err(query_error)?;
+    let rows = statement
+        .query_map(
+            rusqlite::params![after.sequence, through.sequence, marker],
+            |row| row.get(0),
+        )
+        .map_err(query_error)?;
+    rows.collect::<Result<_, _>>().map_err(query_error)
+}
+
 pub(crate) fn migrate_session_completions(conn: &Connection) -> Result<(), DbError> {
     let migrate_error =
         |error| DbError::MigrationFailed(format!("migrate session completions: {error}"));

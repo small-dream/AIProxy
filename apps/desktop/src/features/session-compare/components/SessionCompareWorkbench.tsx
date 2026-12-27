@@ -207,7 +207,7 @@ function EndpointList({ endpoints, title }: { endpoints: string[]; title: string
 
   return (
     <Stack spacing={0.5}>
-      <Typography variant="body2" sx={{ fontWeight: 700 }}>
+      <Typography variant="body2" sx={{ fontWeight: 600 }}>
         {title}
       </Typography>
       <Stack spacing={0.5}>
@@ -229,7 +229,7 @@ function BehaviorSection({ children, title }: { children: ReactNode; title: stri
   return (
     <Paper
       elevation={0}
-      sx={{ border: 1, borderColor: "divider", borderRadius: 1.5, overflow: "hidden" }}
+      sx={{ border: 1, borderColor: "divider", borderRadius: 1, overflow: "hidden" }}
     >
       <Typography
         variant="body2"
@@ -237,7 +237,7 @@ function BehaviorSection({ children, title }: { children: ReactNode; title: stri
           bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.12 : 0.045),
           borderBottom: 1,
           borderColor: "divider",
-          fontWeight: 750,
+          fontWeight: 600,
           px: 1.25,
           py: 1,
         })}
@@ -290,7 +290,7 @@ function MetricGrid({
       </Typography>
       {rows.map(([label, left, right]) => (
         <Box key={label} sx={{ display: "contents" }}>
-          <Typography variant="body2" sx={{ fontWeight: 650 }}>
+          <Typography variant="body2" sx={{ fontWeight: 600 }}>
             {label}
           </Typography>
           <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
@@ -338,7 +338,7 @@ function CompareRows({ columns, rows }: { columns: string[]; rows: string[][] })
             variant="caption"
             sx={{
               color: "text.secondary",
-              fontWeight: 700,
+              fontWeight: 600,
             }}
           >
             {column}

@@ -1000,7 +1000,7 @@ impl AiProxyMcpServer {
         title = "Create a temporary headless rule",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false),
         output_schema = crate::protocol::envelope_output_schema(),
-        description = "Create one memory-only rule for the MCP-owned headless run. Requires manageRules and an active MCP-owned run. urlPattern must contain an exact host. Supports set/remove response header, replace response body and Map Local to an existing file. ttlSeconds is 1-3600. Rules expire automatically and are never written as desktop rules."
+        description = "Create one temporary rule for the MCP-owned headless run. Requires manageRules and an active MCP-owned run. urlPattern must contain an exact host. Supports set/remove response header, replace response body and Map Local to an existing file. Only response rewrites support method filters. For Map Local, omit methods or pass an empty array. ttlSeconds is 1-3600. Rules expire automatically and are never written as desktop rules."
     )]
     async fn headless_create_rule_tool(
         &self,

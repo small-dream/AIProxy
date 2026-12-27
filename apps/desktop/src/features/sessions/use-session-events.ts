@@ -187,6 +187,9 @@ export function useSessionEvents() {
           continue;
         }
         const completedNow = isPendingSession(existingDetail.summary) && !isPendingSession(summary);
+        // setQueryData clears isInvalidated. A trailing summary cannot hydrate
+        // an inactive detail, so leave it stale until a full read succeeds.
+        if (!completedNow && detailQuery?.isInvalidated) continue;
         queryClient.setQueryData<SessionDetail>(key, {
           ...existingDetail,
           summary,

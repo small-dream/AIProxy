@@ -160,6 +160,8 @@ AIProxy supports the **HAR** format:
 - **Export**: choose a scope — All Sessions / Filtered Sessions / Selected Domain / Selected Session — and export a `.har` file. The export dialog also has an **off-by-default** "Include decoded Protobuf results" option: when explicitly enabled, completed sessions with confirmed bindings get an additional `_aiproxy.protobuf` decode extension in their HAR entries while the original bodies stay unchanged. Enabling it adds sensitive content; see the [Protobuf / gRPC decoding guide](./protobuf-grpc.md)
 - **Import**: load a HAR file into the current workspace to keep viewing, filtering, and re-exporting
 
+To save a response, wait for the request to finish before exporting. If you switched sessions while waiting, you can export the domain directly without reopening the request. AIProxy reads the completed response headers and body during export.
+
 The desktop app streams the HAR to a temporary file in Downloads. Select **Cancel** or dismiss the dialog while loading, decoding or writing to discard the temporary file. Cancellation ends when **Saving…** appears. Wait until saving finishes before opening the `.har` file. On some drives AIProxy copies it into place during this step. A number is added if the name is taken.
 
 Each body has a **20 MiB** export limit. Text is clipped at UTF-8 character boundaries. Binary data is clipped by byte count and exported as valid Base64. AIProxy marks clipped bodies and bodies deleted during export as incomplete. After import you can still inspect the available content. **Repeat** blocks incomplete requests, including older HAR entries that declare a nonzero request body size but contain no body.

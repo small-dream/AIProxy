@@ -12,6 +12,7 @@ import {
   upsertSessionSummary,
 } from "@/features/sessions/session-cache.helpers";
 import { useSessionContainerStore } from "@/features/sessions/session-container.store";
+import { cachedDetailsForHar } from "@/features/sessions/session-detail-content";
 import {
   buildHarExportFilename,
   exportHarSessions,
@@ -21,7 +22,6 @@ import {
   type SessionExportDialogScope,
   type SessionExportHostScope,
 } from "@/features/sessions/components/SessionExportDialog";
-import { SESSION_DETAIL_QUERY_KEY } from "@/features/sessions/use-session-detail";
 
 export interface SessionImportExportState {
   exportDialogOpen: boolean;
@@ -69,7 +69,7 @@ export function useSessionImportExport({
       // Query cache) instead of retaining the whole archive in QueryClient.
       void exportHarSessions([session], {
         fileName: buildHarExportFilename("request", session.host),
-        ...withCachedInitialDetails(queryClient, [session]),
+        initialDetails: cachedDetailsForHar(queryClient, [session]),
       }).catch((error) => {
         setImportSnackbarMessage(
           error instanceof Error ? error.message : t("common.errors.unexpected"),
@@ -83,7 +83,7 @@ export function useSessionImportExport({
     (sessions: SessionSummary[]) => {
       void exportHarSessions(sessions, {
         fileName: buildHarExportFilename("sessions"),
-        ...withCachedInitialDetails(queryClient, sessions),
+        initialDetails: cachedDetailsForHar(queryClient, sessions),
       }).catch((error) => {
         setImportSnackbarMessage(
           error instanceof Error ? error.message : t("common.errors.unexpected"),
@@ -104,7 +104,7 @@ export function useSessionImportExport({
       const hostSessions = visibleSessions.filter((s) => s.host === host);
       void exportHarSessions(hostSessions, {
         fileName: buildHarExportFilename("host", host),
-        ...withCachedInitialDetails(queryClient, hostSessions),
+        initialDetails: cachedDetailsForHar(queryClient, hostSessions),
       }).catch((error) => {
         setImportSnackbarMessage(
           error instanceof Error ? error.message : t("common.errors.unexpected"),
@@ -228,22 +228,4 @@ export function useSessionImportExport({
     setExportDialogHostScope,
     setImportSnackbarMessage,
   };
-}
-
-/**
- * Details already held in the query cache (for example the selected frame or
- * a pending composed frame with no backend row) are passed to the exporter as
- * one-shot seeds. The exporter reads them without writing hydrated bodies
- * back, so suspended/partial cached entries keep working instead of failing
- * with SESSION_NOT_FOUND.
- */
-function withCachedInitialDetails(
-  queryClient: QueryClient,
-  sessions: SessionSummary[],
-): { initialDetails?: SessionDetail[] } {
-  const initialDetails = sessions.flatMap((session) => {
-    const detail = queryClient.getQueryData<SessionDetail>([SESSION_DETAIL_QUERY_KEY, session.id]);
-    return detail && detail.id === session.id && detail.summary ? [detail] : [];
-  });
-  return initialDetails.length > 0 ? { initialDetails } : {};
 }

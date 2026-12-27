@@ -27,6 +27,12 @@ use tauri::Emitter;
 use crate::bootstrap::AppState;
 
 mod session_json_rewrite;
+mod verification_assertions;
+mod verification_evidence;
+#[cfg(test)]
+mod verification_tests;
+
+use verification_assertions::{captured_body, offline_body, VerificationObservations};
 
 const MAX_PLAN_ITEMS: usize = 100;
 const MAX_PLAN_BYTES: usize = 3 * 1024 * 1024;
@@ -2896,22 +2902,10 @@ impl AppState {
                 &result.rewrite_traces,
                 &result.map_traces,
             );
-            let trace_failed = result
-                .rewrite_traces
-                .iter()
-                .any(|trace| trace.outcome == "error")
-                || result
-                    .map_traces
-                    .iter()
-                    .any(|trace| trace.outcome == "failed");
-            if trace_failed {
-                request_status = "rule_failed".to_string();
-            }
-            let observations = build_offline_observations(&result, &matched_rule_ids);
-            let assertions = evaluate_assertions(&params.assertions, &observations);
-            if request_status == "passed" && assertions.iter().any(|assertion| !assertion.passed) {
-                request_status = "assertion_failed".to_string();
-            }
+            let observations = VerificationObservations::offline(&result, &matched_rule_ids);
+            let assertions = observations.evaluate(&params.assertions, &mut request_status, || {
+                offline_body(&result, baseline.as_ref())
+            });
             if response_unevaluated
                 && matches!(
                     request_status.as_str(),
@@ -2988,16 +2982,8 @@ impl AppState {
         let target_ids = self.change_target_ids(&change.id)?;
         let mut request_results = Vec::new();
         let mut evidence = Vec::new();
-        let mut overall_passed = true;
         for session_id in &params.external_session_ids {
-            let detail = self
-                .read_session_detail(session_id)
-                .map_err(|error| {
-                    AutomationError::internal(format!("read evidence session: {error}"))
-                })?
-                .ok_or_else(|| {
-                    AutomationError::new("NOT_FOUND", format!("session {session_id} not found"))
-                })?;
+            let detail = self.verification_detail(session_id, change.workspace_id.as_deref())?;
             let agent_generated = matches!(
                 detail.timing_source.as_deref(),
                 Some("compose" | "agentReplay")
@@ -3055,11 +3041,9 @@ impl AppState {
                     &detail.map_traces,
                 )
             };
-            let observations = build_session_observations(&detail, &matched);
-            let assertions = evaluate_assertions(&params.assertions, &observations);
-            if status == "passed" && assertions.iter().any(|assertion| !assertion.passed) {
-                status = "assertion_failed".to_string();
-            }
+            let observations = VerificationObservations::session(&detail, &matched);
+            let assertions =
+                observations.evaluate(&params.assertions, &mut status, || captured_body(&detail));
             let conflict = matches!(status.as_str(), "not_matched" | "shadowed" | "rule_failed")
                 .then(|| {
                     self.conflict_diagnostic(
@@ -3069,9 +3053,6 @@ impl AppState {
                     )
                 })
                 .flatten();
-            if status != "passed" {
-                overall_passed = false;
-            }
             evidence.push(session_id.clone());
             request_results.push(AutomationVerificationRequestResult {
                 r#ref: session_id.clone(),
@@ -3089,7 +3070,6 @@ impl AppState {
             "External evidence reflects the real client request and proxy pipeline.".to_string(),
             "It cannot prove visual rendering beyond the captured HTTP response.".to_string(),
         ];
-        let _ = overall_passed;
         let _guard = self.automation_mutation_lock().lock().await;
         self.ensure_change_still_active(change)?;
         self.ensure_verification_targets_current(change)?;
@@ -3236,11 +3216,8 @@ impl AppState {
                 .to_string(),
         ];
         for (request, method, url, headers, body) in prepared {
-            let before = self
-                .read_sessions()
-                .into_iter()
-                .map(|summary| summary.id)
-                .collect::<HashSet<_>>();
+            let before = self.verification_watermark()?;
+            let marker = uuid::Uuid::new_v4().to_string();
             let mut builder = client.request(
                 reqwest::Method::from_bytes(method.as_bytes()).map_err(|error| {
                     AutomationError::new(
@@ -3250,7 +3227,7 @@ impl AppState {
                 })?,
                 &url,
             );
-            builder = builder.header(aiproxy_proxy_core::AUTOMATION_VERIFICATION_HEADER, "1");
+            builder = builder.header(aiproxy_proxy_core::AUTOMATION_VERIFICATION_HEADER, &marker);
             for header in &headers {
                 if is_proxy_verification_header(&header.name) {
                     continue;
@@ -3285,8 +3262,8 @@ impl AppState {
             let response_body = read_bounded_reqwest_body(response).await?;
             let duration_ms = started.elapsed().as_millis() as u64;
             let detail = self
-                .find_verification_session(&before, &method, &url, &final_url)
-                .await;
+                .find_verification_session(before, &marker, change.workspace_id.as_deref())
+                .await?;
             let cross_host_transformation = detail.as_ref().and_then(|detail| {
                 ensure_proxy_transformation_stays_on_origin(
                     &url,
@@ -3337,19 +3314,18 @@ impl AppState {
                     request.r#ref
                 ));
             }
-            let observations = build_proxy_observations(
+            let observed_url = session_url(&url, &final_url);
+            let observations = VerificationObservations::proxy(
                 response_status,
-                &session_url(&url, &final_url),
+                &observed_url,
                 &response_headers,
-                &response_body,
                 duration_ms,
                 detail.as_ref(),
                 &matched,
             );
-            let assertions = evaluate_assertions(&params.assertions, &observations);
-            if request_status == "passed" && assertions.iter().any(|assertion| !assertion.passed) {
-                request_status = "assertion_failed".to_string();
-            }
+            let assertions = observations.evaluate(&params.assertions, &mut request_status, || {
+                String::from_utf8(response_body).map_err(|_| "Response body is not UTF-8.")
+            });
             let conflict = matches!(
                 request_status.as_str(),
                 "not_matched" | "shadowed" | "rule_failed"
@@ -3438,33 +3414,6 @@ impl AppState {
         builder.build().map_err(|error| {
             AutomationError::internal(format!("build proxy verification client: {error}"))
         })
-    }
-
-    async fn find_verification_session(
-        &self,
-        before: &HashSet<String>,
-        method: &str,
-        url: &str,
-        final_url: &str,
-    ) -> Option<aiproxy_proxy_core::ProxySessionDetail> {
-        let started = Instant::now();
-        loop {
-            for summary in self.read_sessions() {
-                if before.contains(&summary.id) || !summary.method.eq_ignore_ascii_case(method) {
-                    continue;
-                }
-                if summary.url != url && summary.url != final_url {
-                    continue;
-                }
-                if let Ok(Some(detail)) = self.read_session_detail(&summary.id) {
-                    return Some(detail);
-                }
-            }
-            if started.elapsed() >= PROXY_SESSION_WAIT {
-                return None;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
     }
 
     fn change_target_ids(&self, change_id: &str) -> Result<HashSet<String>, AutomationError> {
@@ -4019,67 +3968,6 @@ fn session_url(request_url: &str, response_url: &str) -> String {
     }
 }
 
-fn build_proxy_observations(
-    status: u16,
-    final_url: &str,
-    response_headers: &[aiproxy_proxy_core::OfflineHeader],
-    response_body: &[u8],
-    duration_ms: u64,
-    detail: Option<&aiproxy_proxy_core::ProxySessionDetail>,
-    matched: &[String],
-) -> HashMap<(String, String), Observation> {
-    let mut observations = HashMap::new();
-    observations.insert(
-        ("status".to_string(), String::new()),
-        Observation::Value(json!(status)),
-    );
-    if let Some(detail) = detail {
-        for header in &detail.request_headers {
-            observations.insert(
-                (
-                    "requestHeader".to_string(),
-                    header.name.to_ascii_lowercase(),
-                ),
-                Observation::Value(json!(header.value)),
-            );
-        }
-    }
-    for header in response_headers {
-        observations.insert(
-            (
-                "responseHeader".to_string(),
-                header.name.to_ascii_lowercase(),
-            ),
-            Observation::Value(json!(header.value)),
-        );
-    }
-    if let Ok(url) = url::Url::parse(final_url) {
-        for (name, value) in url.query_pairs() {
-            observations.insert(
-                ("queryParam".to_string(), name.to_string()),
-                Observation::Value(json!(value.to_string())),
-            );
-        }
-    }
-    observations.insert(
-        ("responseBody".to_string(), String::new()),
-        Observation::Value(json!(String::from_utf8_lossy(response_body))),
-    );
-    observations.insert(
-        ("ruleTrace".to_string(), String::new()),
-        Observation::Value(json!({
-            "rewrite": detail.map(|detail| detail.rewrite_traces.as_slice()).unwrap_or(&[]),
-            "map": detail.map(|detail| detail.map_traces.as_slice()).unwrap_or(&[]),
-            "matchedRuleIds": matched,
-        })),
-    );
-    observations.insert(
-        ("durationMs".to_string(), String::new()),
-        Observation::Value(json!(duration_ms)),
-    );
-    observations
-}
-
 fn validate_plan_shape(plan: &AutomationPlan) -> Result<(), AutomationError> {
     if plan.scope != "workspace" && plan.scope != "global" {
         return Err(AutomationError::new(
@@ -4311,6 +4199,13 @@ fn validate_assertion(assertion: &AutomationAssertion) -> Result<(), AutomationE
             "INVALID_ARGUMENT",
             format!("assertion {} requires expected", assertion.id),
         ));
+    }
+    if matches!(assertion.subject.as_str(), "responseBody" | "ruleTrace")
+        && let Some(path) = assertion.path.as_deref()
+        && path.trim() != "$"
+    {
+        aiproxy_proxy_core::validate_json_field_path(path)
+            .map_err(|error| AutomationError::new("INVALID_ARGUMENT", error))?;
     }
     Ok(())
 }
@@ -5315,6 +5210,14 @@ fn classify_match_status(
     if targets.is_empty() {
         return "insufficient_evidence".to_string();
     }
+    if rewrite_traces.iter().any(|trace| {
+        trace.outcome == "error" || (targets.contains(&trace.rule_id) && trace.outcome != "success")
+    }) || map_traces.iter().any(|trace| {
+        trace.outcome == "failed"
+            || (targets.contains(&trace.rule_id) && trace.outcome != "success")
+    }) {
+        return "rule_failed".to_string();
+    }
     if !matched.is_empty() {
         return "passed".to_string();
     }
@@ -5323,293 +5226,6 @@ fn classify_match_status(
     } else {
         "not_matched".to_string()
     }
-}
-
-#[derive(Debug, Clone)]
-enum Observation {
-    Missing,
-    Value(Value),
-}
-
-fn build_offline_observations(
-    result: &aiproxy_proxy_core::OfflineEvaluationResult,
-    matched: &[String],
-) -> HashMap<(String, String), Observation> {
-    let mut observations = HashMap::new();
-    observations.insert(
-        ("status".to_string(), String::new()),
-        result
-            .response_status
-            .map(|value| Observation::Value(json!(value)))
-            .unwrap_or(Observation::Missing),
-    );
-    for header in &result.request_headers {
-        observations.insert(
-            (
-                "requestHeader".to_string(),
-                header.name.to_ascii_lowercase(),
-            ),
-            Observation::Value(json!(header.value)),
-        );
-    }
-    for header in &result.response_headers {
-        observations.insert(
-            (
-                "responseHeader".to_string(),
-                header.name.to_ascii_lowercase(),
-            ),
-            Observation::Value(json!(header.value)),
-        );
-    }
-    if let Ok(url) = url::Url::parse(&result.final_url) {
-        for (name, value) in url.query_pairs() {
-            observations.insert(
-                ("queryParam".to_string(), name.to_string()),
-                Observation::Value(json!(value.to_string())),
-            );
-        }
-    }
-    let body = BASE64_STANDARD
-        .decode(&result.response_body_base64)
-        .unwrap_or_default();
-    observations.insert(
-        ("responseBody".to_string(), String::new()),
-        Observation::Value(json!(String::from_utf8_lossy(&body))),
-    );
-    observations.insert(
-        ("ruleTrace".to_string(), String::new()),
-        Observation::Value(json!({
-            "rewrite": result.rewrite_traces,
-            "map": result.map_traces,
-            "matchedRuleIds": matched,
-        })),
-    );
-    observations.insert(
-        ("durationMs".to_string(), String::new()),
-        Observation::Value(json!(0)),
-    );
-    observations
-}
-
-fn build_session_observations(
-    detail: &aiproxy_proxy_core::ProxySessionDetail,
-    matched: &[String],
-) -> HashMap<(String, String), Observation> {
-    let mut observations = HashMap::new();
-    observations.insert(
-        ("status".to_string(), String::new()),
-        Observation::Value(json!(detail.summary.status_code)),
-    );
-    for header in &detail.request_headers {
-        observations.insert(
-            (
-                "requestHeader".to_string(),
-                header.name.to_ascii_lowercase(),
-            ),
-            Observation::Value(json!(header.value)),
-        );
-    }
-    for header in &detail.response_headers {
-        observations.insert(
-            (
-                "responseHeader".to_string(),
-                header.name.to_ascii_lowercase(),
-            ),
-            Observation::Value(json!(header.value)),
-        );
-    }
-    if let Ok(url) = url::Url::parse(&detail.summary.url) {
-        for (name, value) in url.query_pairs() {
-            observations.insert(
-                ("queryParam".to_string(), name.to_string()),
-                Observation::Value(json!(value.to_string())),
-            );
-        }
-    }
-    let body = detail
-        .response_body
-        .as_ref()
-        .map(|body| body.read_bytes())
-        .transpose()
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    observations.insert(
-        ("responseBody".to_string(), String::new()),
-        Observation::Value(json!(String::from_utf8_lossy(&body))),
-    );
-    observations.insert(
-        ("ruleTrace".to_string(), String::new()),
-        Observation::Value(json!({
-            "rewrite": detail.rewrite_traces,
-            "map": detail.map_traces,
-            "matchedRuleIds": matched,
-        })),
-    );
-    observations.insert(
-        ("durationMs".to_string(), String::new()),
-        Observation::Value(json!(detail.summary.duration_ms as u64)),
-    );
-    observations
-}
-
-fn evaluate_assertions(
-    assertions: &[AutomationAssertion],
-    observations: &HashMap<(String, String), Observation>,
-) -> Vec<AutomationAssertionResult> {
-    assertions
-        .iter()
-        .map(|assertion| {
-            let key = (
-                assertion.subject.clone(),
-                assertion
-                    .path
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase(),
-            );
-            let observation = observations.get(&key).cloned().unwrap_or_else(|| {
-                observations
-                    .get(&(assertion.subject.clone(), String::new()))
-                    .cloned()
-                    .unwrap_or(Observation::Missing)
-            });
-            let observation = match (assertion.subject.as_str(), assertion.path.as_deref()) {
-                ("responseBody", Some(path)) | ("ruleTrace", Some(path)) => match observation {
-                    Observation::Value(Value::String(body)) => serde_json::from_str::<Value>(&body)
-                        .ok()
-                        .and_then(|value| json_path_get(&value, path))
-                        .map(Observation::Value)
-                        .unwrap_or(Observation::Missing),
-                    Observation::Value(value) => json_path_get(&value, path)
-                        .map(Observation::Value)
-                        .unwrap_or(Observation::Missing),
-                    Observation::Missing => Observation::Missing,
-                },
-                _ => observation,
-            };
-            evaluate_assertion(assertion, observation)
-        })
-        .collect()
-}
-
-fn evaluate_assertion(
-    assertion: &AutomationAssertion,
-    observation: Observation,
-) -> AutomationAssertionResult {
-    let actual = match &observation {
-        Observation::Missing => None,
-        Observation::Value(value) => Some(value.clone()),
-    };
-    if assertion.operator == "notExists" {
-        let passed = matches!(observation, Observation::Missing);
-        return AutomationAssertionResult {
-            id: assertion.id.clone(),
-            subject: assertion.subject.clone(),
-            path: assertion.path.clone(),
-            passed,
-            message: if passed {
-                "value does not exist".to_string()
-            } else {
-                "value exists but was expected to be absent".to_string()
-            },
-            actual,
-        };
-    }
-    if assertion.operator == "exists" {
-        let passed = matches!(observation, Observation::Value(_));
-        return AutomationAssertionResult {
-            id: assertion.id.clone(),
-            subject: assertion.subject.clone(),
-            path: assertion.path.clone(),
-            passed,
-            message: if passed {
-                "value exists".to_string()
-            } else {
-                "value does not exist".to_string()
-            },
-            actual,
-        };
-    }
-    let Some(actual_value) = actual.clone() else {
-        return AutomationAssertionResult {
-            id: assertion.id.clone(),
-            subject: assertion.subject.clone(),
-            path: assertion.path.clone(),
-            passed: false,
-            message: "value does not exist".to_string(),
-            actual,
-        };
-    };
-    let expected = assertion.expected.clone().unwrap_or(Value::Null);
-    let passed = match assertion.operator.as_str() {
-        "equals" => values_equal(&actual_value, &expected),
-        "contains" => value_contains(&actual_value, &expected),
-        "gte" => numeric_compare(&actual_value, &expected).is_some_and(|value| value >= 0),
-        "lte" => numeric_compare(&actual_value, &expected).is_some_and(|value| value <= 0),
-        _ => false,
-    };
-    AutomationAssertionResult {
-        id: assertion.id.clone(),
-        subject: assertion.subject.clone(),
-        path: assertion.path.clone(),
-        passed,
-        message: if passed {
-            "assertion passed".to_string()
-        } else {
-            format!(
-                "expected {} {}, actual {}",
-                assertion.operator, expected, actual_value
-            )
-        },
-        actual,
-    }
-}
-
-fn values_equal(actual: &Value, expected: &Value) -> bool {
-    if actual == expected {
-        return true;
-    }
-    if let (Some(actual), Some(expected)) = (actual.as_str(), expected.as_str()) {
-        return actual == expected;
-    }
-    let actual_number = actual
-        .as_f64()
-        .or_else(|| actual.as_str().and_then(|value| value.parse::<f64>().ok()));
-    let expected_number = expected.as_f64().or_else(|| {
-        expected
-            .as_str()
-            .and_then(|value| value.parse::<f64>().ok())
-    });
-    matches!((actual_number, expected_number), (Some(actual), Some(expected)) if actual == expected)
-}
-
-fn value_contains(actual: &Value, expected: &Value) -> bool {
-    match (actual, expected) {
-        (Value::String(actual), Value::String(expected)) => actual.contains(expected),
-        (Value::Array(actual), expected) => {
-            actual.iter().any(|value| values_equal(value, expected))
-        }
-        (actual, expected) => actual.to_string().contains(&expected.to_string()),
-    }
-}
-
-fn numeric_compare(actual: &Value, expected: &Value) -> Option<i32> {
-    let actual = actual
-        .as_f64()
-        .or_else(|| actual.as_str().and_then(|value| value.parse::<f64>().ok()))?;
-    let expected = expected.as_f64().or_else(|| {
-        expected
-            .as_str()
-            .and_then(|value| value.parse::<f64>().ok())
-    })?;
-    Some(if actual > expected {
-        1
-    } else if actual < expected {
-        -1
-    } else {
-        0
-    })
 }
 
 fn set_json_path(root: &mut Value, path: &str, value: Value) -> Result<(), AutomationError> {
@@ -5646,32 +5262,6 @@ fn set_json_path(root: &mut Value, path: &str, value: Value) -> Result<(), Autom
             })?;
     }
     Ok(())
-}
-
-fn json_path_get(root: &Value, path: &str) -> Option<Value> {
-    let mut normalized = path.trim().trim_start_matches('$').trim();
-    if normalized.is_empty() {
-        return Some(root.clone());
-    }
-    let mut current = root;
-    while !normalized.is_empty() {
-        normalized = normalized.trim_start_matches('.');
-        if normalized.is_empty() {
-            break;
-        }
-        if let Some(rest) = normalized.strip_prefix('[') {
-            let end = rest.find(']')?;
-            let index = rest[..end].parse::<usize>().ok()?;
-            current = current.get(index)?;
-            normalized = &rest[end + 1..];
-            continue;
-        }
-        let end = normalized.find(['.', '[']).unwrap_or(normalized.len());
-        let key = &normalized[..end];
-        current = current.get(key)?;
-        normalized = &normalized[end..];
-    }
-    Some(current.clone())
 }
 
 fn remove_staged_assets(root: &Path, change_id: &str) -> std::io::Result<()> {
@@ -5755,7 +5345,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn rewrite_resource(name: &str, host: &str, enabled: bool) -> AutomationRewriteResource {
+    pub(super) fn rewrite_resource(
+        name: &str,
+        host: &str,
+        enabled: bool,
+    ) -> AutomationRewriteResource {
         AutomationRewriteResource {
             enabled: Some(enabled),
             name: name.to_string(),
@@ -5781,7 +5375,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn rewrite_plan(
+    pub(super) fn rewrite_plan(
         key: &str,
         lifecycle: &str,
         resource: AutomationRewriteResource,
@@ -5819,7 +5413,7 @@ pub(crate) mod tests {
         ))
     }
 
-    fn apply_validated(
+    pub(super) fn apply_validated(
         harness: &TestHarness,
         plan: &AutomationPlan,
         permissions: &AutomationPermissions,
@@ -6834,9 +6428,7 @@ pub(crate) mod tests {
         rollback(&harness, &target.change_id, Some(permissions)).unwrap();
     }
 
-    #[test]
-    fn managed_assets_are_removed_after_persistent_rollback() {
-        let harness = test_harness();
+    pub(super) fn managed_map_plan() -> AutomationPlan {
         let mut plan = rewrite_plan(
             "managed-asset-map-0001",
             "persistent",
@@ -6868,6 +6460,13 @@ pub(crate) mod tests {
                 match_type: Some("exact".to_string()),
             },
         }];
+        plan
+    }
+
+    #[test]
+    fn managed_assets_are_removed_after_persistent_rollback() {
+        let harness = test_harness();
+        let plan = managed_map_plan();
         let result = apply_validated(&harness, &plan, &automation_permissions()).unwrap();
         let asset_dir = harness
             .state

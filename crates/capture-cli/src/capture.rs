@@ -4,17 +4,22 @@ use std::time::Duration;
 
 use aiproxy_adb::{prepare_usb_capture, Adb, ReverseCleanupReport, UsbProxySession};
 use aiproxy_capture_store::{
-    proxy_detail_to_row, proxy_summary_to_row, spill_session_bodies_to_disk, ws_message_to_row,
+    map_traces_to_rows, proxy_detail_to_row, proxy_summary_to_row, rewrite_traces_to_rows,
+    spill_session_bodies_to_disk, ws_message_to_row,
 };
 use aiproxy_db::{
     body_store::BodyStore, capture_runs, connection::open_database_in, rusqlite::Connection,
     sessions,
 };
-use aiproxy_mcp::{status::write_headless_status_for_run, AppPaths};
+use aiproxy_mcp::{
+    headless_runtime::{HeadlessRuleAck, HeadlessRuleSnapshot, RULES_FILE},
+    status::write_headless_status_for_run,
+    AppPaths,
+};
 use aiproxy_proxy_core::{
-    paired_rule_managers, start_loopback_proxy_server, ws::WsMessageData, MapManager, MapRule,
-    ProxyConfig, ProxyManagers, ProxyRuntimeConfig, ProxySessionDetail, RewriteManager,
-    RewriteRule, SslProxyingConfig, StartedProxyServer, TlsManager,
+    paired_rule_managers, start_loopback_proxy_server, ws::WsMessageData, CaptureSessionMetadata,
+    MapManager, MapRule, ProxyConfig, ProxyManagers, ProxyRuntimeConfig, ProxySessionDetail,
+    RewriteManager, RewriteRule, SslProxyingConfig, StartedProxyServer, TlsManager,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -23,24 +28,8 @@ use crate::{cert_storage, load_ca, print_json, Result};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
-const AGENT_RULES_FILE: &str = "headless-agent-rules.json";
-const AGENT_RULES_APPLIED_FILE: &str = "headless-agent-rules-applied.json";
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AgentRuleFile {
-    generation: u64,
-    rules: Vec<AgentRuleEntry>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AgentRuleEntry {
-    kind: String,
-    host_lock: Option<String>,
-    expires_at: Option<String>,
-    rule: serde_json::Value,
-}
+const HEADLESS_WORKSPACE_ID: &str = "default";
+const AGENT_RULE_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub struct UsbCaptureOptions {
@@ -166,7 +155,7 @@ async fn run_inner(
         dns: None,
     };
     if let Some((rewrite, map)) = agent_managers {
-        spawn_agent_rule_watcher(paths.data_dir.clone(), rewrite, map);
+        spawn_agent_rule_watcher(paths.data_dir.clone(), run_id.to_owned(), rewrite, map);
     }
     let mut shutdown_signal = std::pin::pin!(shutdown_signal(agent_controlled));
     // Poll handlers once so they are installed before a CI client sees readiness.
@@ -244,7 +233,7 @@ async fn run_inner(
                     encrypted_tunnel_receiver.close();
                     continue;
                 }
-                item = session_receiver.recv(), if sessions_open => match item {
+                item = session_receiver.recv_with_metadata(), if sessions_open => match item {
                     Some(session) => Captured::Session(Box::new(session)),
                     None => { sessions_open = false; continue; }
                 },
@@ -263,7 +252,7 @@ async fn run_inner(
                 // A 101 can be queued between select polling the session and frame
                 // receivers. It is visible by the time we dequeue its frame.
                 for _ in 0..session_receiver.len() {
-                    if let Ok(session) = session_receiver.try_recv() {
+                    if let Ok(session) = session_receiver.try_recv_with_metadata() {
                         earlier_sessions.push(session);
                     }
                 }
@@ -451,124 +440,185 @@ async fn remove_usb_reverse(session: &Arc<Mutex<UsbProxySession>>) -> Result<Rev
 }
 
 enum Captured {
-    Session(Box<ProxySessionDetail>),
+    Session(Box<(CaptureSessionMetadata, ProxySessionDetail)>),
     Frame(WsMessageData),
 }
 
-fn persist_session(
+pub(crate) fn persist_session(
     db: &Connection,
     bodies: &BodyStore,
-    mut session: ProxySessionDetail,
+    (metadata, mut session): (CaptureSessionMetadata, ProxySessionDetail),
     run_id: &str,
 ) -> Result<()> {
     spill_session_bodies_to_disk(&mut session, bodies)
         .map_err(|error| format!("store captured body: {error}"))?;
     let summary = proxy_summary_to_row(&session.summary);
     let detail = proxy_detail_to_row(&session, bodies);
-    sessions::upsert_session(db, &summary, &detail)?;
-    capture_runs::associate_session(db, run_id, &summary.id)?;
+    let (rewrites, rewrite_entries) = rewrite_traces_to_rows(
+        &summary.id,
+        HEADLESS_WORKSPACE_ID,
+        &summary.finished_at,
+        &session.rewrite_traces,
+    );
+    let maps = map_traces_to_rows(
+        &summary.id,
+        HEADLESS_WORKSPACE_ID,
+        &summary.finished_at,
+        &session.map_traces,
+    );
+    let evidence = capture_runs::CaptureRuleEvidence {
+        rewrites,
+        rewrite_entries,
+        maps,
+        intervention_observed: metadata.rule_intervention,
+    };
+    capture_runs::upsert_run_session(db, run_id, &summary, &detail, &evidence)?;
     Ok(())
 }
 
 fn spawn_agent_rule_watcher(
     data_dir: std::path::PathBuf,
+    run_id: String,
     rewrite: Arc<RewriteManager>,
-    _map: Arc<MapManager>,
+    map: Arc<MapManager>,
 ) {
     tokio::spawn(async move {
-        let mut applied: Option<(u64, usize)> = None;
+        let mut watcher = AgentRuleWatcher::default();
         loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let Ok(contents) = fs::read_to_string(data_dir.join(AGENT_RULES_FILE)) else {
-                continue;
-            };
-            let file: AgentRuleFile = match serde_json::from_str(&contents) {
-                Ok(file) => file,
-                Err(error) => {
-                    let _ = write_agent_rules_ack(&data_dir, None, Some(&error.to_string()));
-                    continue;
-                }
-            };
-            let now = chrono::Utc::now();
-            let mut rewrite_rules = Vec::new();
-            let mut map_rules = Vec::new();
-            let mut expiry = std::collections::HashMap::new();
-            let mut failed = None;
-            for entry in file.rules {
-                if let Some(expires_at) = entry.expires_at.as_deref() {
-                    let expires_at = match chrono::DateTime::parse_from_rfc3339(expires_at) {
-                        Ok(value) => value.with_timezone(&chrono::Utc),
-                        Err(error) => {
-                            failed = Some(format!("invalid rule expiry: {error}"));
-                            break;
-                        }
-                    };
-                    if expires_at <= now {
-                        continue;
-                    }
-                    expiry.insert(
-                        entry
-                            .rule
-                            .get("id")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        expires_at,
-                    );
-                }
-                match entry.kind.as_str() {
-                    "rewrite" => match serde_json::from_value::<RewriteRule>(entry.rule) {
-                        Ok(rule) => {
-                            rewrite_rules.push((rule, entry.host_lock));
-                        }
-                        Err(error) => {
-                            failed = Some(format!("invalid rewrite rule: {error}"));
-                            break;
-                        }
-                    },
-                    "map" => match serde_json::from_value::<MapRule>(entry.rule) {
-                        Ok(rule) => map_rules.push((rule, entry.host_lock)),
-                        Err(error) => {
-                            failed = Some(format!("invalid map rule: {error}"));
-                            break;
-                        }
-                    },
-                    _ => {
-                        failed = Some("unknown agent rule kind".to_string());
-                        break;
-                    }
-                }
-            }
-            if let Some(error) = failed {
-                let _ = write_agent_rules_ack(&data_dir, Some(file.generation), Some(&error));
-                continue;
-            }
-            let count = rewrite_rules.len() + map_rules.len();
-            if applied == Some((file.generation, count)) {
-                continue;
-            }
-            rewrite.publish_rules_atomic_with_rewrite_expiry(
-                rewrite_rules,
-                map_rules,
-                file.generation,
-                &expiry,
-            );
-            applied = Some((file.generation, count));
-            let _ = write_agent_rules_ack(&data_dir, Some(file.generation), None);
+            tokio::time::sleep(AGENT_RULE_POLL).await;
+            watcher.poll(&data_dir, &run_id, &rewrite, &map, chrono::Utc::now());
         }
     });
 }
 
-fn write_agent_rules_ack(
-    data_dir: &std::path::Path,
-    generation: Option<u64>,
-    error: Option<&str>,
-) -> std::io::Result<()> {
-    let contents = serde_json::to_vec(
-        &json!({ "generation": generation, "ok": error.is_none(), "error": error }),
-    )?;
-    fs::write(data_dir.join(AGENT_RULES_APPLIED_FILE), contents)?;
-    Ok(())
+#[derive(Default)]
+struct AgentRuleWatcher {
+    last_seen: u64,
+    expiry: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+    pending_ack: Option<HeadlessRuleAck>,
+    read_failed: bool,
+}
+
+impl AgentRuleWatcher {
+    fn poll(
+        &mut self,
+        data_dir: &std::path::Path,
+        run_id: &str,
+        rewrite: &RewriteManager,
+        map: &MapManager,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let snapshot = fs::read(data_dir.join(RULES_FILE)).and_then(|bytes| {
+            serde_json::from_slice::<HeadlessRuleSnapshot>(&bytes).map_err(Into::into)
+        });
+        let mut new_ack = false;
+        match snapshot {
+            Ok(file) => {
+                self.read_failed = false;
+                if file.run_id == run_id && file.generation > self.last_seen {
+                    self.last_seen = file.generation;
+                    let error = self.apply(file, now, rewrite).err();
+                    self.pending_ack = Some(HeadlessRuleAck {
+                        run_id: run_id.to_owned(),
+                        generation: self.last_seen,
+                        ok: error.is_none(),
+                        error,
+                    });
+                    new_ack = true;
+                }
+            }
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound && !self.read_failed {
+                    self.read_failed = true;
+                    tracing::warn!(component = "capture", event = "agent_rules_read_failed", %error);
+                }
+            }
+        }
+
+        // Expire the actual active snapshot even if the latest file is missing
+        // or rejected. A failed acknowledgement must not disable expiry either.
+        self.expire(now, rewrite, map);
+        if let Some(ack) = self.pending_ack.take()
+            && let Err(error) = ack.write_to(data_dir)
+        {
+            if new_ack {
+                tracing::warn!(
+                    component = "capture",
+                    event = "agent_rules_ack_retry",
+                    generation = ack.generation,
+                    %error,
+                );
+            }
+            self.pending_ack = Some(ack);
+        }
+    }
+
+    fn apply(
+        &mut self,
+        file: HeadlessRuleSnapshot,
+        now: chrono::DateTime<chrono::Utc>,
+        rewrite: &RewriteManager,
+    ) -> std::result::Result<(), String> {
+        let mut rewrite_rules = Vec::new();
+        let mut map_rules = Vec::new();
+        let mut expiry = std::collections::HashMap::new();
+        for entry in file.rules {
+            let expires_at = chrono::DateTime::parse_from_rfc3339(&entry.expires_at)
+                .map_err(|error| format!("invalid rule expiry: {error}"))?
+                .with_timezone(&chrono::Utc);
+            if expires_at <= now {
+                continue;
+            }
+            if entry.rule.get("id").and_then(|id| id.as_str()) != Some(entry.id.as_str()) {
+                return Err("agent rule id mismatch".into());
+            }
+            expiry.insert(entry.id, expires_at);
+            match entry.kind.as_str() {
+                "rewrite" => {
+                    let rule = serde_json::from_value::<RewriteRule>(entry.rule)
+                        .map_err(|error| format!("invalid rewrite rule: {error}"))?;
+                    rewrite_rules.push((rule, entry.host_lock));
+                }
+                "map" => {
+                    let rule = serde_json::from_value::<MapRule>(entry.rule)
+                        .map_err(|error| format!("invalid map rule: {error}"))?;
+                    map_rules.push((rule, entry.host_lock));
+                }
+                _ => return Err("unknown agent rule kind".into()),
+            }
+        }
+        rewrite.publish_rules_atomic_with_rewrite_expiry(
+            rewrite_rules,
+            map_rules,
+            file.generation,
+            &expiry,
+        );
+        self.expiry = expiry;
+        Ok(())
+    }
+
+    fn expire(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+        rewrite: &RewriteManager,
+        map: &MapManager,
+    ) {
+        let count = self.expiry.len();
+        self.expiry.retain(|_, expires_at| *expires_at > now);
+        if self.expiry.len() == count {
+            return;
+        }
+        let mut rewrite_rules = rewrite.list_rules_with_host_locks();
+        let mut map_rules = map.list_rules_with_host_locks();
+        rewrite_rules.retain(|(rule, _)| self.expiry.contains_key(&rule.id));
+        map_rules.retain(|(rule, _)| self.expiry.contains_key(&rule.id));
+        rewrite.publish_rules_atomic_with_rewrite_expiry(
+            rewrite_rules,
+            map_rules,
+            rewrite.runtime_generation(),
+            &self.expiry,
+        );
+    }
 }
 
 async fn shutdown_signal(agent_controlled: bool) -> std::io::Result<()> {
@@ -612,5 +662,150 @@ async fn shutdown_signal(agent_controlled: bool) -> std::io::Result<()> {
     tokio::select! {
         result = supervisor => result,
         _ = receiver => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod agent_rule_tests {
+    use std::path::Path;
+
+    use aiproxy_mcp::headless_runtime::{HeadlessRuleEntry, RULES_APPLIED_FILE};
+    use aiproxy_proxy_core::evaluate_offline;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use chrono::{DateTime, Utc};
+
+    use super::*;
+
+    fn map_rule(id: &str, expires_at: DateTime<Utc>) -> HeadlessRuleEntry {
+        HeadlessRuleEntry {
+            id: id.to_owned(),
+            kind: "map".into(),
+            host_lock: None,
+            expires_at: expires_at.to_rfc3339(),
+            rule: json!({
+                "id": id, "enabled": true, "mode": "local", "name": id,
+                "preservePath": false, "preserveQuery": false, "priority": 100,
+                "sourcePattern": "https://example.test/data", "targetValue": id,
+                "matchType": "wildcard", "workspaceId": "default"
+            }),
+        }
+    }
+
+    fn stage(dir: &Path, run_id: &str, generation: u64, entry: HeadlessRuleEntry) {
+        let file = HeadlessRuleSnapshot {
+            run_id: run_id.into(),
+            generation,
+            rules: vec![entry],
+        };
+        fs::write(dir.join(RULES_FILE), serde_json::to_vec(&file).unwrap()).unwrap();
+    }
+
+    fn acknowledgement(dir: &Path) -> HeadlessRuleAck {
+        serde_json::from_slice(&fs::read(dir.join(RULES_APPLIED_FILE)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn failed_ack_write_is_retried_for_the_same_applied_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rewrite, map) = paired_rule_managers();
+        let mut watcher = AgentRuleWatcher::default();
+        let now = Utc::now();
+        let target = dir.path().join(RULES_APPLIED_FILE);
+        fs::create_dir(&target).unwrap();
+        let expires = now + chrono::Duration::minutes(1);
+        stage(dir.path(), "run", 1, map_rule("A", expires));
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+        assert_eq!(map.list_rules()[0].id, "A");
+        assert!(watcher.pending_ack.is_some());
+
+        fs::rename(&target, dir.path().join("unblocked")).unwrap();
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+
+        let ack = acknowledgement(dir.path());
+        assert!(ack.ok);
+        assert_eq!(ack.run_id, "run");
+        assert_eq!(ack.generation, map.runtime_generation());
+        assert!(watcher.pending_ack.is_none());
+    }
+
+    #[test]
+    fn same_count_replacement_supersedes_an_unacknowledged_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rewrite, map) = paired_rule_managers();
+        let mut watcher = AgentRuleWatcher::default();
+        let now = Utc::now();
+        let expires = now + chrono::Duration::minutes(1);
+        let target = dir.path().join(RULES_APPLIED_FILE);
+        fs::create_dir(&target).unwrap();
+        stage(dir.path(), "run", 1, map_rule("A", expires));
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+        fs::rename(&target, dir.path().join("unblocked")).unwrap();
+        let file = dir.path().join("B.txt");
+        fs::write(&file, b"replacement").unwrap();
+        let mut replacement = map_rule("B", expires);
+        replacement.rule["targetValue"] = json!(file);
+
+        stage(dir.path(), "run", 3, replacement);
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+
+        let ack = acknowledgement(dir.path());
+        assert!(ack.ok);
+        assert_eq!(ack.generation, 3);
+        assert_eq!(map.runtime_generation(), 3);
+        assert_eq!(map.list_rules()[0].id, "B");
+        let request = serde_json::from_value(json!({
+            "workspaceId": "default",
+            "request": {"method": "GET", "url": "https://example.test/data"}
+        }))
+        .unwrap();
+        let response = evaluate_offline(request, rewrite, map).unwrap();
+        assert_eq!(
+            response.response_body_base64,
+            STANDARD.encode(b"replacement")
+        );
+    }
+
+    #[test]
+    fn stale_or_foreign_snapshots_cannot_replace_current_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rewrite, map) = paired_rule_managers();
+        let mut watcher = AgentRuleWatcher::default();
+        let now = Utc::now();
+        let expires = now + chrono::Duration::minutes(1);
+        stage(dir.path(), "run", 2, map_rule("current", expires));
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+
+        for (run_id, generation) in [("run", 1), ("run", 2), ("other", 3)] {
+            stage(dir.path(), run_id, generation, map_rule("stale", expires));
+            watcher.poll(dir.path(), "run", &rewrite, &map, now);
+
+            assert_eq!(map.list_rules()[0].id, "current");
+            assert_eq!(acknowledgement(dir.path()).generation, 2);
+        }
+    }
+
+    #[test]
+    fn rejected_snapshot_does_not_prevent_expiry_of_the_active_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rewrite, map) = paired_rule_managers();
+        let mut watcher = AgentRuleWatcher::default();
+        let now = Utc::now();
+        let expires = now + chrono::Duration::seconds(1);
+        stage(dir.path(), "run", 1, map_rule("A", expires));
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+        let mut malformed = map_rule("B", expires);
+        malformed.kind = "unknown".into();
+        stage(dir.path(), "run", 2, malformed);
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+        let ack = acknowledgement(dir.path());
+        assert!(!ack.ok);
+        assert_eq!(ack.generation, 2);
+        assert_eq!(map.list_rules()[0].id, "A");
+
+        watcher.poll(dir.path(), "run", &rewrite, &map, expires);
+
+        assert!(map.list_rules().is_empty());
+        assert_eq!(map.runtime_generation(), 1);
+        assert!(!acknowledgement(dir.path()).ok);
     }
 }

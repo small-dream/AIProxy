@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { SessionDetail, SessionSummary } from "@aiproxy/shared-types";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AppProviders } from "@/app/providers/AppProviders";
@@ -229,6 +230,39 @@ describe("SessionExportDialog", () => {
       expect(request).not.toHaveProperty("includeResponseBodyBase64");
     }
     await waitFor(() => expect(onClose).toHaveBeenCalled());
+  });
+
+  it("refreshes an invalidated selected preview before exporting its response", async () => {
+    const queryClient = new QueryClient();
+    const preview = createSessionDetail();
+    const key = ["session-detail", preview.id];
+    queryClient.setQueryData(key, preview);
+    await queryClient.invalidateQueries({ queryKey: key });
+    commandMocks.getSessionDetail.mockResolvedValueOnce({
+      ...preview,
+      responseBody: { inlineText: "ready", mimeType: "text/plain", sizeBytes: 5 },
+    });
+    render(
+      <AppProviders>
+        <QueryClientProvider client={queryClient}>
+          <SessionExportDialog
+            allSessions={[preview.summary]}
+            filteredSessions={[preview.summary]}
+            initialScope="selected"
+            onClose={vi.fn()}
+            open
+            selectedSession={preview.summary}
+            selectedSessionDetail={preview}
+          />
+        </QueryClientProvider>
+      </AppProviders>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Export HAR" }));
+
+    await waitFor(() => expect(downloadMocks.downloadTextFile).toHaveBeenCalledOnce());
+    const archive = JSON.parse(downloadMocks.downloadTextFile.mock.calls[0]?.[1] as string);
+    expect(archive.log.entries[0].response.content.text).toBe("ready");
   });
 
   it("seeds the selected scope from the already-held detail (pending frame)", async () => {

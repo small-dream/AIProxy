@@ -125,6 +125,8 @@ After install + proxy are configured, use the step 4 **Verify traffic capture** 
 - **iOS Simulator** capture (macOS only) requires the **system proxy**. If the AIProxy status bar shows **System Proxy Off**, click it to enable the proxy. Enable it before launching the simulator. If the simulator was already running and no traffic appears, restart it. For HTTPS capture, choose the **iOS** platform and install the root certificate under **Desktop quick actions** (`xcrun simctl keychain`), then enable full trust in the simulator's **Settings → General → About → Certificate Trust Settings**.
 - **iOS device**: automatic install is not supported. Use the step 2 **Certificate download QR code**, open it in Safari on the phone to download, follow the system prompt to install the profile and enable it in **Certificate Trust Settings**; configure the proxy manually in the phone's Wi-Fi settings to point at your computer's IP:port. Same Wi-Fi network is a prerequisite.
 
+If the ADB device picker reports an offline or unauthorized device, check the USB connection and the debugging authorization prompt on the phone. Select a target in the `device` state to continue.
+
 ### <a id="adb-proxy-permission-denied"></a>ADB proxy set or clear is rejected by the device
 
 - **Symptom**: clicking **Set Proxy via ADB** or **Clear Proxy via ADB** fails with `SecurityException: Permission denial` and reports that `android.permission.WRITE_SECURE_SETTINGS` is missing.

@@ -300,7 +300,16 @@ pub fn replace_map_runs_for_session(
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| DbError::query("begin replace map runs transaction", e))?;
+    replace_map_runs_in_tx(&tx, session_id, runs)?;
+    tx.commit()
+        .map_err(|e| DbError::query("commit replace map runs transaction", e))
+}
 
+pub(crate) fn replace_map_runs_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    runs: &[MapRunRow],
+) -> Result<(), DbError> {
     tx.execute(
         "DELETE FROM map_runs WHERE session_id = ?1",
         params![session_id],
@@ -335,8 +344,6 @@ pub fn replace_map_runs_for_session(
         .map_err(|e| DbError::query("insert map run", e))?;
     }
 
-    tx.commit()
-        .map_err(|e| DbError::query("commit replace map runs transaction", e))?;
     Ok(())
 }
 
@@ -1349,7 +1356,17 @@ pub fn replace_rewrite_runs_for_session(
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| DbError::query("begin replace rewrite runs transaction", e))?;
+    replace_rewrite_runs_in_tx(&tx, session_id, runs, entries)?;
+    tx.commit()
+        .map_err(|e| DbError::query("commit replace rewrite runs transaction", e))
+}
 
+pub(crate) fn replace_rewrite_runs_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    runs: &[RewriteRunRow],
+    entries: &[RewriteRunEntryRow],
+) -> Result<(), DbError> {
     tx.execute(
         "DELETE FROM rewrite_run_entries WHERE run_id IN (SELECT id FROM rewrite_runs WHERE session_id = ?1)",
         params![session_id],
@@ -1401,9 +1418,6 @@ pub fn replace_rewrite_runs_for_session(
         )
         .map_err(|e| DbError::query("insert rewrite run entry", e))?;
     }
-
-    tx.commit()
-        .map_err(|e| DbError::query("commit replace rewrite runs transaction", e))?;
 
     Ok(())
 }

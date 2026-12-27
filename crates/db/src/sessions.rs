@@ -82,6 +82,19 @@ pub fn upsert_session(
     summary: &SessionSummaryRow,
     detail: &SessionDetailRow,
 ) -> Result<(), DbError> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| DbError::query("begin upsert session transaction", e))?;
+    upsert_session_in_tx(&tx, summary, detail)?;
+    tx.commit()
+        .map_err(|e| DbError::query("commit upsert session transaction", e))
+}
+
+pub(crate) fn upsert_session_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    summary: &SessionSummaryRow,
+    detail: &SessionDetailRow,
+) -> Result<(), DbError> {
     // H6: the detail row's FK (session_summary_id) must point at the summary
     // being upserted in the same call. A mismatch would silently cross-link a
     // detail (body/headers/timing) to the wrong session. The detail's own PK
@@ -92,10 +105,6 @@ pub fn upsert_session(
             detail.session_summary_id, summary.id
         )));
     }
-
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| DbError::query("begin upsert session transaction", e))?;
 
     // Use UPDATE-or-INSERT instead of INSERT OR REPLACE: a REPLACE on
     // session_summaries triggers ON DELETE CASCADE on ws_messages,
@@ -175,7 +184,7 @@ pub fn upsert_session(
     // this fallback only keeps unmigrated/legacy callers working instead of
     // failing their upsert; the state is then simply not recorded.
     let body_states_available = crate::connection::table_has_columns(
-        conn,
+        tx,
         "session_details",
         &["request_body_state", "response_body_state"],
     )?;
@@ -285,9 +294,6 @@ pub fn upsert_session(
         )
         .map_err(|e| DbError::query("upsert session detail", e))?;
     }
-
-    tx.commit()
-        .map_err(|e| DbError::query("commit upsert session transaction", e))?;
 
     Ok(())
 }

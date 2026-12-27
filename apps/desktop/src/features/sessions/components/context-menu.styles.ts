@@ -2,47 +2,10 @@ import { alpha, type Theme } from "@mui/material/styles";
 
 export function buildContextMenuSlotProps(minWidth: number) {
   return {
-    list: {
-      dense: true,
-      sx: {
-        p: "4px",
-      },
-    },
+    list: { dense: true },
     paper: {
       elevation: 0,
-      sx: (theme: Theme) => ({
-        backdropFilter: "blur(24px) saturate(1.4)",
-        WebkitBackdropFilter: "blur(24px) saturate(1.4)",
-        backgroundClip: "padding-box",
-        backgroundImage: "none",
-        backgroundColor:
-          theme.palette.mode === "dark"
-            ? alpha(theme.palette.background.paper, 0.82)
-            : alpha(theme.palette.background.paper, 0.9),
-        border: "1px solid",
-        borderColor:
-          theme.palette.mode === "dark"
-            ? alpha(theme.palette.common.white, 0.1)
-            : alpha(theme.palette.common.black, 0.09),
-        borderRadius: "10px",
-        boxShadow:
-          theme.palette.mode === "dark"
-            ? [
-                `0 1px 2px ${alpha(theme.palette.common.black, 0.5)}`,
-                `0 12px 32px ${alpha(theme.palette.common.black, 0.42)}`,
-                `0 24px 64px ${alpha(theme.palette.common.black, 0.36)}`,
-                `inset 0 1px 0 ${alpha(theme.palette.common.white, 0.07)}`,
-              ].join(", ")
-            : [
-                `0 1px 2px ${alpha(theme.palette.common.black, 0.05)}`,
-                `0 8px 24px ${alpha(theme.palette.common.black, 0.1)}`,
-                `0 20px 48px ${alpha(theme.palette.common.black, 0.08)}`,
-                `inset 0 1px 0 ${alpha(theme.palette.common.white, 0.75)}`,
-              ].join(", "),
-        minWidth,
-        mt: 0.5,
-        overflow: "hidden",
-      }),
+      sx: { minWidth, mt: 0.5, overflow: "hidden" },
     },
   } as const;
 }

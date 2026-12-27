@@ -529,15 +529,24 @@ fn evaluate_step(
             return step_without_evidence(step, request, outcome, reason, message);
         }
     };
-    match has_rule_intervention(conn, &candidate.session_id) {
-        Ok(false) => {}
-        Ok(true) => {
+    match rule_intervention(conn, &candidate.session_id) {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) => {
             return step_without_evidence(
                 step,
                 request,
                 Outcome::Indeterminate,
                 "RULE_INTERVENTION",
-                "This session has rewrite or map rule traces and cannot be used as a clean baseline.".into(),
+                "This session ran a rewrite or map rule and cannot be a clean baseline.".into(),
+            );
+        }
+        Ok(None) => {
+            return step_without_evidence(
+                step,
+                request,
+                Outcome::Indeterminate,
+                "RULE_EVIDENCE_UNAVAILABLE",
+                "Rule evidence is unavailable. Start a new run to verify a clean baseline.".into(),
             );
         }
         Err(error) => {
@@ -847,7 +856,12 @@ fn load_candidates(
         .map_err(|error| aiproxy_db::DbError::query("collect run evidence", error))
 }
 
-fn has_rule_intervention(conn: &Connection, session_id: &str) -> Result<bool, aiproxy_db::DbError> {
+fn rule_intervention(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<bool>, aiproxy_db::DbError> {
+    // Older runs have no marker. A recorded trace still proves intervention,
+    // but an empty trace table cannot establish a clean baseline.
     for table in ["rewrite_runs", "map_runs"] {
         let exists: bool = conn
             .query_row(
@@ -865,11 +879,11 @@ fn has_rule_intervention(conn: &Connection, session_id: &str) -> Result<bool, ai
                 )
                 .map_err(|error| aiproxy_db::DbError::query("check rule intervention", error))?;
             if touched {
-                return Ok(true);
+                return Ok(Some(true));
             }
         }
     }
-    Ok(false)
+    capture_runs::rule_intervention_marker(conn, session_id)
 }
 
 fn choose_candidate(
@@ -1196,7 +1210,12 @@ fn publish(report: VerificationReport, report_dir: &Path) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aiproxy_db::sessions::{upsert_session, SessionDetailRow, SessionSummaryRow};
+    use crate::capture::persist_session;
+    use aiproxy_db::rules;
+    use aiproxy_proxy_core::{
+        BodyLayerSource, CaptureSessionMetadata, MapTrace, ProxyBodyReference, ProxySessionDetail,
+        ProxySessionSummary, RewriteTrace, RewriteTraceEntry,
+    };
 
     fn assertion(id: &str, kind: &str) -> Assertion {
         serde_json::from_value(serde_json::json!({
@@ -1339,10 +1358,9 @@ mod tests {
         assert!(validate_check(&check).is_err());
     }
 
-    fn completed_fixture() -> (tempfile::TempDir, Connection, AppPaths, CaptureRunRow) {
+    fn running_fixture() -> (tempfile::TempDir, Connection, AppPaths) {
         let dir = tempfile::tempdir().unwrap();
-        let conn = Connection::open_in_memory().unwrap();
-        aiproxy_db::schema::run_migrations(&conn).unwrap();
+        let conn = aiproxy_db::connection::open_database_in(dir.path()).unwrap();
         capture_runs::start_run(&conn, "run-1", "2026-12-24T00:00:00Z").unwrap();
         capture_runs::mark_running(
             &conn,
@@ -1351,19 +1369,21 @@ mod tests {
             "2026-12-24T00:00:01Z",
         )
         .unwrap();
+        let paths = AppPaths {
+            data_dir: dir.path().to_path_buf(),
+            db_path: dir.path().join("aiproxy.db"),
+            body_dir: dir.path().join("bodies"),
+            config_path: dir.path().join("agent-access.json"),
+            audit_path: dir.path().join("agent-audit.jsonl"),
+        };
+        (dir, conn, paths)
+    }
+
+    fn orders_session() -> ProxySessionDetail {
         let body = r#"{"offer":true,"token":"s3cr3t"}"#;
-        let reference = serde_json::json!({
-            "size_bytes": body.len(),
-            "truncated": false,
-            "inline_text": body,
-            "mime_type": "application/json",
-            "body_layer_source": "identity"
-        })
-        .to_string();
         let id = "session-1";
-        upsert_session(
-            &conn,
-            &SessionSummaryRow {
+        ProxySessionDetail {
+            summary: ProxySessionSummary {
                 id: id.into(),
                 method: "GET".into(),
                 host: "api.example.test".into(),
@@ -1380,36 +1400,52 @@ mod tests {
                 status_code: 200,
                 url: "https://api.example.test/orders".into(),
                 response_mime_type: Some("application/json".into()),
-                failure_origin: None,
-                failure_kind: None,
-                failure_message: None,
+                failure: None,
             },
-            &SessionDetailRow {
-                id: format!("{id}-detail"),
-                session_summary_id: id.into(),
-                query_params: "[]".into(),
-                cookies: "[]".into(),
-                request_headers: "[]".into(),
-                response_headers: "[]".into(),
-                raw_request: None,
-                raw_response: None,
-                client_address: None,
-                server_ip: None,
-                tls_cipher_suite: None,
-                tls_protocol: None,
-                request_body_ref: None,
-                response_body_ref: Some(reference),
-                timing: None,
-                trailers: None,
-                h2_stream_id: None,
-                via_upstream_proxy: None,
-                failure_message: None,
-                request_body_state: None,
-                response_body_state: Some("present".into()),
-            },
-        )
-        .unwrap();
-        capture_runs::associate_session(&conn, "run-1", id).unwrap();
+            id: id.into(),
+            query_params: vec![],
+            cookies: vec![],
+            request_headers: vec![],
+            response_headers: vec![],
+            raw_request_head: None,
+            raw_response_head: None,
+            client_address: None,
+            server_ip: None,
+            tls_cipher_suite: None,
+            tls_protocol: None,
+            request_body: None,
+            response_body: Some(ProxyBodyReference::from_decoded_bytes(
+                body.as_bytes().to_vec(),
+                Some("application/json".into()),
+                body.len(),
+                false,
+                true,
+                Some(BodyLayerSource::Identity),
+            )),
+            request_body_state: None,
+            response_body_state: None,
+            timing: None,
+            timing_source: None,
+            trailers: None,
+            h2_stream_id: None,
+            via_upstream_proxy: None,
+            failure: None,
+            rewrite_traces: vec![],
+            map_traces: vec![],
+            script_traces: vec![],
+            throttle_traces: vec![],
+        }
+    }
+
+    fn captured_fixture(
+        sessions: impl IntoIterator<Item = (CaptureSessionMetadata, ProxySessionDetail)>,
+    ) -> (tempfile::TempDir, Connection, AppPaths, CaptureRunRow) {
+        let (dir, conn, paths) = running_fixture();
+        let bodies = BodyStore::new(paths.body_dir.clone());
+        for session in sessions {
+            persist_session(&conn, &bodies, session, "run-1").unwrap();
+        }
+        capture_runs::mark_stopping(&conn, "run-1").unwrap();
         capture_runs::finish_run(
             &conn,
             "run-1",
@@ -1419,14 +1455,181 @@ mod tests {
         )
         .unwrap();
         let run = capture_runs::get_run(&conn, "run-1").unwrap().unwrap();
-        let paths = AppPaths {
-            data_dir: dir.path().to_path_buf(),
-            db_path: dir.path().join("aiproxy.db"),
-            body_dir: dir.path().join("bodies"),
-            config_path: dir.path().join("agent-access.json"),
-            audit_path: dir.path().join("agent-audit.jsonl"),
-        };
         (dir, conn, paths, run)
+    }
+
+    fn completed_fixture() -> (tempfile::TempDir, Connection, AppPaths, CaptureRunRow) {
+        captured_fixture([(CaptureSessionMetadata::default(), orders_session())])
+    }
+
+    fn body_rewrite() -> RewriteTrace {
+        RewriteTrace {
+            duration_ms: 1,
+            entries: vec![RewriteTraceEntry {
+                after: Some("true".into()),
+                before: Some("false".into()),
+                kind: "body".into(),
+                key: Some("offer".into()),
+                message: None,
+                sequence: 0,
+            }],
+            outcome: "success".into(),
+            rule_id: "rewrite-1".into(),
+            rule_name: "Replace order response".into(),
+            rewrite_type: "body".into(),
+            stage: "response".into(),
+        }
+    }
+
+    fn map_local() -> MapTrace {
+        MapTrace {
+            duration_ms: 1,
+            failure_reason: None,
+            local_path: Some("orders.json".into()),
+            mapped_url: None,
+            mode: "local".into(),
+            original_url: "https://api.example.test/orders".into(),
+            outcome: "success".into(),
+            rule_id: "map-1".into(),
+            rule_name: "Local orders".into(),
+            source_pattern: "https://api.example.test/orders".into(),
+            target_value: "orders.json".into(),
+        }
+    }
+
+    fn verify_status(paths: &AppPaths) -> (i32, Value) {
+        let check = serde_json::json!({
+            "schemaVersion": 1,
+            "cases": [{
+                "id": "orders",
+                "status": "confirmed",
+                "steps": [{
+                    "id": "fetch",
+                    "request": {"method": "GET", "host": "api.example.test", "path": "/orders"},
+                    "assertions": [{"id": "status", "type": "status", "equals": 200}]
+                }]
+            }]
+        });
+        let file = paths.data_dir.join("check.json");
+        let reports = paths.data_dir.join("reports");
+        fs::write(&file, check.to_string()).unwrap();
+        let code = run(paths, "run-1", &file, &reports);
+        let json = fs::read(reports.join("report.json")).unwrap();
+        (code, serde_json::from_slice(&json).unwrap())
+    }
+
+    fn assert_indeterminate(paths: &AppPaths, reason: &str) {
+        let (code, report) = verify_status(paths);
+        assert_eq!(code, 1);
+        assert_eq!(report["outcome"], "indeterminate");
+        let assertion = &report["cases"][0]["steps"][0]["assertions"][0];
+        assert_eq!(assertion["reasonCode"], reason);
+    }
+
+    #[test]
+    fn clean_terminal_is_eligible_for_status_verification() {
+        let (_dir, _conn, paths, _) = completed_fixture();
+
+        let (code, report) = verify_status(&paths);
+
+        assert_eq!(code, 0);
+        assert_eq!(report["outcome"], "passed");
+    }
+
+    #[test]
+    fn rewritten_response_cannot_pass_a_matching_status_check() {
+        let mut session = orders_session();
+        session.rewrite_traces.push(body_rewrite());
+
+        let (_dir, conn, paths, _) = captured_fixture([(Default::default(), session)]);
+
+        assert_indeterminate(&paths, "RULE_INTERVENTION");
+        let runs = rules::load_rewrite_runs_for_session(&conn, "session-1").unwrap();
+        assert_eq!(runs[0].rule_id, "rewrite-1");
+        let entries =
+            rules::load_rewrite_run_entries(&conn, std::slice::from_ref(&runs[0].id)).unwrap();
+        assert_eq!(entries[0].after_value.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn map_local_cannot_pass_a_matching_status_check() {
+        let mut session = orders_session();
+        session.map_traces.push(map_local());
+
+        let (_dir, conn, paths, _) = captured_fixture([(Default::default(), session)]);
+
+        assert_indeterminate(&paths, "RULE_INTERVENTION");
+        let maps = rules::load_map_runs_for_session(&conn, "session-1").unwrap();
+        assert_eq!(maps[0].rule_id, "map-1");
+    }
+
+    #[test]
+    fn pending_map_evidence_survives_a_terminal_without_traces() {
+        let mut pending = orders_session();
+        pending.summary.status_code = 0;
+        pending.response_body = None;
+        pending.map_traces.push(map_local());
+
+        let (_dir, conn, paths, _) = captured_fixture([
+            (Default::default(), pending),
+            (Default::default(), orders_session()),
+        ]);
+
+        assert_indeterminate(&paths, "RULE_INTERVENTION");
+        let marker = capture_runs::rule_intervention_marker(&conn, "session-1").unwrap();
+        assert_eq!(marker, Some(true));
+        let maps = rules::load_map_runs_for_session(&conn, "session-1").unwrap();
+        assert_eq!(maps.len(), 1);
+    }
+
+    #[test]
+    fn budget_degradation_cannot_hide_a_rule_intervention() {
+        let metadata = CaptureSessionMetadata {
+            rule_intervention: true,
+            ..Default::default()
+        };
+
+        let (_dir, _conn, paths, _) = captured_fixture([(metadata, orders_session())]);
+
+        assert_indeterminate(&paths, "RULE_INTERVENTION");
+    }
+
+    #[test]
+    fn legacy_run_without_rule_evidence_stays_indeterminate_after_migration() {
+        let (_dir, conn, paths, _) = completed_fixture();
+        conn.execute_batch("ALTER TABLE capture_run_sessions DROP COLUMN rule_intervention;")
+            .unwrap();
+        assert_indeterminate(&paths, "RULE_EVIDENCE_UNAVAILABLE");
+
+        aiproxy_db::schema::run_migrations(&conn).unwrap();
+
+        assert_indeterminate(&paths, "RULE_EVIDENCE_UNAVAILABLE");
+    }
+
+    #[test]
+    fn trace_write_failure_rolls_back_session_completion_and_run_association() {
+        let (_dir, conn, paths) = running_fixture();
+        let bodies = BodyStore::new(paths.body_dir);
+        let mut terminal = orders_session();
+        terminal.rewrite_traces.push(body_rewrite());
+        terminal.map_traces.push(map_local());
+        conn.execute_batch(
+            "CREATE TRIGGER reject_map BEFORE INSERT ON map_runs
+             BEGIN SELECT RAISE(ABORT, 'test map write failure'); END;",
+        )
+        .unwrap();
+
+        let error =
+            persist_session(&conn, &bodies, (Default::default(), terminal), "run-1").unwrap_err();
+
+        assert!(error.to_string().contains("test map write failure"));
+        assert_eq!(capture_runs::count_sessions(&conn, "run-1").unwrap(), 0);
+        let completed = aiproxy_db::session_completion::is_session_completed(&conn, "session-1");
+        assert!(!completed.unwrap());
+        let summary = aiproxy_db::sessions::load_session_summary(&conn, "session-1").unwrap();
+        assert!(summary.is_none());
+        let runs = rules::load_rewrite_runs_for_session(&conn, "session-1").unwrap();
+        assert!(runs.is_empty());
     }
 
     fn parsed_check(value: Value) -> CheckFile {

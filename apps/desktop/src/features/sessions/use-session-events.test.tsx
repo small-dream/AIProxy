@@ -303,6 +303,11 @@ describe("useSessionEvents", () => {
 
     // Trailing upserts for the already-completed session must not re-invalidate.
     await emitUpsert(buildSummary("s-complete", { durationMs: 150 }));
+    await waitFor(() => {
+      const latest = useSessionContainerStore.getState().sessionSummaryById["s-complete"];
+      expect(latest?.durationMs).toBe(150);
+    });
+    expect(queryClient.getQueryState(detailKey)?.isInvalidated).toBe(true);
     expect(invalidateSpy).toHaveBeenCalledTimes(1);
   });
 

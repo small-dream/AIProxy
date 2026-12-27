@@ -3342,7 +3342,9 @@ type AgentAuditLog = {
 
 `headless_start` 接受可选 `interceptHosts`（最多 64 个精确主机）与 `port`（省略或 0 由系统分配）。它只在自己的 MCP 进程尚未拥有活动运行且数据目录由本进程取得所有权时启动 CLI 子进程；需要解密主机但尚无 CA 时只在该目录生成 CA 并返回 `certPath`，不安装或信任。返回 `runId`、`proxyUrl`、`interceptHosts`。与终端已拥有的运行冲突时返回 `HEADLESS_RUNTIME_BUSY`，不接管。`headless_stop` 只向本进程拥有的子进程发送正常停止请求并等待排空，返回 `{stopped,run}`；没有自有运行时 `stopped=false`，不触碰终端运行。运行由 MCP 进程持有，子进程通过标准输入收到 `stop` 或 EOF 后正常停止；MCP 退出会关闭该管道。
 
-`manageRules` 再开放 `headless_list_rules`、`headless_create_rule` 和 `headless_remove_rule`。规则只属于这次 MCP 拥有的运行：`urlPattern` 必须含精确主机，方法可为空或大写 HTTP 方法，TTL 1–3600 秒（默认 600），动作白名单为设置/移除响应头、替换响应正文、映射现有本地文件。规则通过数据目录内的版本化文件交给子进程，子进程确认应用后工具才成功；过期规则由子进程移除，`headless_stop`、MCP 退出或运行失败后文件及内存规则都消失。没有自有运行不能创建规则；`headless_remove_rule` 接受 1–20 个 ID。规则不能写桌面数据库，也不含脚本、断点、跨主机映射或请求重发。规则执行留在会话的规则痕迹中；`verify` 遇到带有改写或映射痕迹的会话会以 `RULE_INTERVENTION` 判为证据不足，不能作为干净基线通过。
+`manageRules` 再开放 `headless_list_rules`、`headless_create_rule` 和 `headless_remove_rule`。规则只属于这次 MCP 拥有的运行：`urlPattern` 必须含精确主机，Rewrite 的 `methods` 可为空或列出大写 HTTP 方法，`mapLocal` 仅接受省略或空数组，非空时返回 `INVALID_ARGUMENT` 且不发布规则。TTL 1–3600 秒（默认 600），动作白名单为设置/移除响应头、替换响应正文、映射现有本地文件。规则通过数据目录内的版本化文件交给子进程。只有子进程确认同一 `runId` 和 `generation` 后工具才报告成功。过期规则由子进程移除，`headless_stop`、MCP 退出或运行失败后文件及内存规则都消失。没有自有运行不能创建规则；`headless_remove_rule` 接受 1–20 个 ID。规则不能写桌面数据库，也不含脚本、断点、跨主机映射或请求重发。
+
+发布超时或被拒绝后，MCP 使用新序号恢复最近已确认的规则。恢复成功后返回原错误 `HEADLESS_RULE_TIMEOUT` 或 `HEADLESS_RULE_REJECTED`。无法确认恢复时返回 `HEADLESS_RULE_SYNC_FAILED`。列表只检查恢复确认，创建和删除操作会先重试恢复，期间仍可用 `headless_stop` 停止运行。
 
 **Android ADB 与 USB**：所有命令仍要求已初始化的独立 `--data-dir`。ADB 只暴露上表固定动作，不支持任意参数透传或通用端口映射。未指定 `--serial` 时只有恰好一个状态为 `device` 的设备才能自动选中；设备缺失、未授权、离线或有多个就绪设备时报错。`adb` 发现顺序与桌面一致：PATH、`ANDROID_HOME`/`ANDROID_SDK_ROOT`、平台常见安装目录。
 
@@ -3355,6 +3357,8 @@ type AgentAuditLog = {
 - `{"id":"...","type":"status","equals":200}`：HTTP 状态码精确匹配，`equals` 范围 100–599。
 - `{"id":"...","type":"durationMs","atLeast":0,"atMost":800}`：至少给一个界限，单位毫秒。
 - `{"id":"...","type":"jsonPath","path":"$.offer","equals":true}` 或 `"exists":true|false`：只读取完整、可解析且不超过 20 MiB 的捕获响应正文，沿用 MCP 的 JSONPath 子集；路径命中多个值时不能判定。捕获截断、正文未解码、引用丢失、数据库不可读等均不得按通过处理。
+
+`verify` 对有 Rewrite 或 Map 执行记录或干预标记的会话返回 `RULE_INTERVENTION`。旧记录未保存干预标记且没有执行记录时返回 `RULE_EVIDENCE_UNAVAILABLE`。两者都记为无法判定，退出码为 1。需要真实基线时，请关闭相关规则并重新抓包。
 
 案例必须显式为 `confirmed` 才计入结论；`draft`、没有任何断言、只有草稿、证据缺失、选择器命中多个会话、值不符及证据不完整均非成功。`verify` 不写数据库、不改变运行证据，报告只写入显式指定的 `--report-dir`。退出码：0 为全部已确认必需断言通过；1 为失败或无法判定（存在断言失败或证据不足）；2 为参数或检查文件错误；3 为运行未找到、未正常结束、数据库不可用或报告无法写入。报告为稳定 `schemaVersion=1` JSON 与 JUnit XML，按案例、步骤、断言和会话引用定位；默认输出不包含响应中的任意字符串或对象值，JUnit 将无法判定记为带稳定原因码的 error。
 
@@ -3812,6 +3816,8 @@ type ApplyAutomationPlanRequest = { planId: string }; // 只有这一个字段
 - `offline`：用与代理链路相同的规则匹配与变换实现处理基线请求/内联请求，不发网络请求；只能证明“会匹配并如何变换”，不能证明代理运行时、真实应用或客户端渲染。
 - `proxy`：通过当前 AIProxy 监听端口向精确 origin 白名单中的地址发送受控请求，只允许 `GET` / `HEAD` / `OPTIONS`，单批最多 20 个、每分钟最多 20 个请求；响应体上限 256 KiB。发送前会用同一套离线规则管线预检最终 URL 与 Redirect trace；发现跨 host 变换时拒绝验证。实际请求后还会检查捕获到的 Rewrite / Map trace，异常时把请求标记为 `rule_failed` 并写入 `limitations`，不得把它当作通过证据。需要代理正在运行；HTTPS 需要 SSL interception 与受信任根证书，否则返回 `PROXY_VERIFICATION_UNAVAILABLE`。目标不在 `proxiedVerificationOrigins` 中返回 `ORIGIN_NOT_ALLOWED`。
 - `external`：读取真实客户端在 change 激活后产生的已持久化会话并检查规则 trace 与断言；`agentReplay` 会话被明确拒绝并返回 `INSUFFICIENT_EVIDENCE`。真实客户端证据也不能证明页面视觉渲染。
+- `proxy` 按每次请求的唯一内部标记查找发送后提交的终态会话。该标记不转发到上游，5 秒内未找到匹配记录时返回 `insufficient_evidence`。`external` 拒绝尚未完成的会话。两者都按会话和工作区读取持久化的 Rewrite 与 Map 执行记录。命中的目标规则失败或跳过时，HTTP 断言即使成立也不能让验证通过。
+- 三种模式均按原始大小写查找 `queryParam`，Header 名忽略大小写。JSON 字段的 `notExists` 仅在完整正文可读、JSON 解析成功且字段确实不存在时成立。值为 `null` 的字段仍然存在。无法读取或解析时断言不通过，缺少证据的请求标记为 `insufficient_evidence`。不合法的字段路径返回 `INVALID_ARGUMENT`。
 - 每个断言使用 `subject`（`status`、`requestHeader`、`responseHeader`、`responseBody`、`queryParam`、`ruleTrace`、`durationMs`）、可选 `path`、`operator`（`equals`、`contains`、`exists`、`notExists`、`gte`、`lte`）与可选 `expected`；单次验证 1-100 条断言、`offline` / `proxy` 模式 1-20 个请求。
 - 每条断言结果必须返回原始 `subject` 与 `path`，用于说明 `actual` 来自哪个 Header、Query、JSON 字段或 trace。自动化输出按资源结构脱敏：同时识别 `{name,value}`、`{headerName,value}`、`{paramName,value}`，并按 JSON 属性名处理敏感字段；断言先根据 `subject/path` 判断敏感来源，再脱敏 `actual`、`expected` 与消息，避免抽取成裸字符串后丢失字段上下文。
 - 验证开始前要求 change 仍为 `active` 且目标资源版本等于 `versionAfter`。目标已被后续修改时返回 `RESOURCE_VERSION_MISMATCH`；过期返回 `expired`，不得把旧结果套用到新资源。返回的 `runtimeGeneration` 用于说明证据对应的运行时版本。

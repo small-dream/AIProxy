@@ -9,9 +9,7 @@ use aiproxy_db::protobuf::{
     list_all_session_bindings, list_descriptor_sets, list_session_bindings, upsert_session_binding,
     DescriptorSetRow, SessionBindingRow,
 };
-use aiproxy_db::rules::{
-    MapRunRow, RewriteRunEntryRow, RewriteRunRow, ScriptRunEntryRow, ScriptRunRow, ThrottleRunRow,
-};
+use aiproxy_db::rules::{ScriptRunEntryRow, ScriptRunRow, ThrottleRunRow};
 use aiproxy_proxy_core::{
     MapTrace, ProxySessionSummary, RewriteTrace, ScriptLogLevel, ScriptRunEntryKind,
     ScriptRunOutcome, ScriptTrace, ScriptTraceStage, ThrottleTrace,
@@ -810,45 +808,12 @@ fn persist_rewrite_traces_impl(
     summary: &ProxySessionSummary,
     traces: &[RewriteTrace],
 ) -> Result<(), String> {
-    let created_at = summary.finished_at.clone();
-    let runs: Vec<RewriteRunRow> = traces
-        .iter()
-        .enumerate()
-        .map(|(index, trace)| RewriteRunRow {
-            id: format!("{session_id}-rewrite-run-{index}"),
-            session_id: session_id.to_string(),
-            rule_id: trace.rule_id.clone(),
-            rule_name: trace.rule_name.clone(),
-            workspace_id: workspace_id.to_string(),
-            rewrite_type: trace.rewrite_type.clone(),
-            stage: trace.stage.clone(),
-            outcome: trace.outcome.clone(),
-            duration_ms: trace.duration_ms,
-            created_at: created_at.clone(),
-        })
-        .collect();
-
-    let entries: Vec<RewriteRunEntryRow> = traces
-        .iter()
-        .enumerate()
-        .flat_map(|(run_index, trace)| {
-            trace
-                .entries
-                .iter()
-                .enumerate()
-                .map(move |(entry_index, entry)| RewriteRunEntryRow {
-                    id: format!("{session_id}-rewrite-run-{run_index}-entry-{entry_index}"),
-                    run_id: format!("{session_id}-rewrite-run-{run_index}"),
-                    kind: entry.kind.clone(),
-                    key: entry.key.clone(),
-                    before_value: entry.before.clone(),
-                    after_value: entry.after.clone(),
-                    message: entry.message.clone(),
-                    seq: entry.sequence,
-                })
-        })
-        .collect();
-
+    let (runs, entries) = aiproxy_capture_store::rewrite_traces_to_rows(
+        session_id,
+        workspace_id,
+        &summary.finished_at,
+        traces,
+    );
     aiproxy_db::rules::replace_rewrite_runs_for_session(conn, session_id, &runs, &entries)
         .map_err(|e| e.to_string())
 }
@@ -860,29 +825,12 @@ fn persist_map_traces_impl(
     summary: &ProxySessionSummary,
     traces: &[MapTrace],
 ) -> Result<(), String> {
-    let created_at = summary.finished_at.clone();
-    let runs: Vec<MapRunRow> = traces
-        .iter()
-        .enumerate()
-        .map(|(index, trace)| MapRunRow {
-            id: format!("{session_id}-map-run-{index}"),
-            session_id: session_id.to_string(),
-            workspace_id: workspace_id.to_string(),
-            rule_id: trace.rule_id.clone(),
-            rule_name: trace.rule_name.clone(),
-            mode: trace.mode.clone(),
-            outcome: trace.outcome.clone(),
-            source_pattern: trace.source_pattern.clone(),
-            target_value: trace.target_value.clone(),
-            original_url: trace.original_url.clone(),
-            mapped_url: trace.mapped_url.clone(),
-            local_path: trace.local_path.clone(),
-            duration_ms: trace.duration_ms,
-            sequence: index as u32,
-            created_at: created_at.clone(),
-        })
-        .collect();
-
+    let runs = aiproxy_capture_store::map_traces_to_rows(
+        session_id,
+        workspace_id,
+        &summary.finished_at,
+        traces,
+    );
     aiproxy_db::rules::replace_map_runs_for_session(conn, session_id, &runs)
         .map_err(|e| e.to_string())
 }

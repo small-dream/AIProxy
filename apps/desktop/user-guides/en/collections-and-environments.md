@@ -33,8 +33,8 @@ The Collections page uses a two-pane layout:
 
 ### Create a subfolder or request
 
-1. Hover over a collection / folder row
-2. Click the **+** icon that appears on the right — it opens a small menu
+1. Hover over a collection or folder row, or press Tab to focus the **+** button on the right
+2. Click **+** or press Enter on the button to open the menu
 3. Choose **New Folder** or **New Request**
 4. For a folder, enter the name and confirm
 
@@ -137,7 +137,7 @@ Authorization: Bearer {{token}}
 2. Pick the environment to use
 3. When sending a request, that environment's variable values are used
 
-Choosing **No Environment** means no environment variables are used (global variables still apply).
+When you haven't selected an environment, the selector shows **No Environment**. Only global variables apply.
 
 ### Global variables
 

@@ -63,5 +63,6 @@ describe("AndroidAdbDevicePickerDialog", () => {
     const confirm = screen.getByRole("button", { name: "Confirm" });
     expect(confirm).toBeDisabled();
     expect(screen.getByText(/The selected target is in offline state/)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent('Select a target in the "device" state');
   });
 });

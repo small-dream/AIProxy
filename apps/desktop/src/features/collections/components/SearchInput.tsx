@@ -21,7 +21,7 @@ export function SearchInput({
       size="small"
       startAdornment={
         <InputAdornment position="start">
-          <SearchRoundedIcon sx={{ color: "text.secondary", fontSize: 17 }} />
+          <SearchRoundedIcon sx={{ color: "text.secondary", fontSize: 18 }} />
         </InputAdornment>
       }
       sx={(theme) => ({
@@ -29,7 +29,7 @@ export function SearchInput({
           theme.palette.background.default,
           theme.palette.mode === "dark" ? 0.28 : 0.52,
         ),
-        fontSize: 12.25,
+        fontSize: 13,
         "& .MuiOutlinedInput-input": {
           py: 0.75,
         },
