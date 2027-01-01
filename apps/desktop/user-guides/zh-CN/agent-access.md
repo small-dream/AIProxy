@@ -23,6 +23,8 @@ aiproxy-capture --data-dir DIR run --port 0
 
 Map Local 会匹配该 URL 上的所有方法。请省略 `methods` 或传空数组。指定方法会收到 `INVALID_ARGUMENT`，不会创建规则。遇到 `HEADLESS_RULE_SYNC_FAILED` 时，先重试列出规则，确认恢复后再继续。若一直无法确认，请停止本次独立抓包。
 
+规则快照最多 1024 条、单条规则 JSON 不超过 2 MiB、文件不超过 16 MiB；仅支持上述四类动作。抓包子进程会整体校验发布的快照：活动规则 ID 不得重复，`hostLock` 若提供必须与规则主机一致，超出动作/阶段限制或格式不兼容会使整个快照被拒绝，不会部分生效。合法但已自然过期的条目会被忽略；规则过期后可以用同一 ID 重新创建。抓包进程对未变化的规则文件不重复解析，但仍会处理到期移除和确认写入重试，因此不会延迟规则到期或确认。
+
 旧运行若缺少规则执行证据，`verify` 会返回 `RULE_EVIDENCE_UNAVAILABLE`。它和 `RULE_INTERVENTION` 都会使验证以退出码 1 结束。请关闭改写与映射后重新抓包，再验证真实响应。
 
 ### <a id="headless-verify"></a>按运行检查 CI 证据（headless）

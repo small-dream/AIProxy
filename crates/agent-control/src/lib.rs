@@ -7,11 +7,13 @@ use serde_json::Value;
 
 mod automation;
 mod grant;
+pub mod headless_rules;
 mod test_timelines;
 mod throttling;
 
 pub use automation::*;
 pub use grant::*;
+pub use headless_rules::*;
 pub use test_timelines::*;
 pub use throttling::*;
 

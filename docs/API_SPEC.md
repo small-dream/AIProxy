@@ -3350,9 +3350,11 @@ type AgentAuditLog = {
 
 `headless_start` 接受可选 `interceptHosts`（最多 64 个精确主机）与 `port`（省略或 0 由系统分配）。它只在自己的 MCP 进程尚未拥有活动运行且数据目录由本进程取得所有权时启动 CLI 子进程；需要解密主机但尚无 CA 时只在该目录生成 CA 并返回 `certPath`，不安装或信任。返回 `runId`、`proxyUrl`、`interceptHosts`。与终端已拥有的运行冲突时返回 `HEADLESS_RUNTIME_BUSY`，不接管。`headless_stop` 只向本进程拥有的子进程发送正常停止请求并等待排空，返回 `{stopped,run}`；没有自有运行时 `stopped=false`，不触碰终端运行。运行由 MCP 进程持有，子进程通过标准输入收到 `stop` 或 EOF 后正常停止；MCP 退出会关闭该管道。
 
-`manageRules` 再开放 `headless_list_rules`、`headless_create_rule` 和 `headless_remove_rule`。规则只属于这次 MCP 拥有的运行：`urlPattern` 必须含精确主机，Rewrite 的 `methods` 可为空或列出大写 HTTP 方法，`mapLocal` 仅接受省略或空数组，非空时返回 `INVALID_ARGUMENT` 且不发布规则。TTL 1–3600 秒（默认 600），动作白名单为设置/移除响应头、替换响应正文、映射现有本地文件。规则通过数据目录内的版本化文件交给子进程。只有子进程确认同一 `runId` 和 `generation` 后工具才报告成功。过期规则由子进程移除，`headless_stop`、MCP 退出或运行失败后文件及内存规则都消失。没有自有运行不能创建规则；`headless_remove_rule` 接受 1–20 个 ID。规则不能写桌面数据库，也不含脚本、断点、跨主机映射或请求重发。
+`manageRules` 再开放 `headless_list_rules`、`headless_create_rule` 和 `headless_remove_rule`。规则只属于这次 MCP 拥有的运行：`urlPattern` 必须含精确主机，Rewrite 的 `methods` 可为空或列出大写 HTTP 方法，`mapLocal` 仅接受省略或空数组，非空时返回 `INVALID_ARGUMENT` 且不发布规则。TTL 1–3600 秒（默认 600），动作白名单为设置/移除响应头、替换响应正文、映射现有本地文件。规则通过数据目录内的版本化文件交给子进程；同一快照最多 1024 条规则、单条规则 JSON 不超过 2 MiB、快照文件不超过 16 MiB（MCP 发布前同样检查，超限返回 `HEADLESS_RULE_FAILED`）。CLI 按快照边界整体校验：仅接受 response 阶段的响应头设置/移除与正文替换以及 Map Local，活动规则 ID 不得重复，`hostLock` 若提供必须与规则 URL 的精确主机一致；合法但自然过期的条目被忽略且不算错误，其他结构/类型不兼容或未知 kind 会使整个快照被拒绝并写入失败 ACK，不部分发布。只有子进程确认同一 `runId` 和 `generation` 后工具才报告成功。过期规则由子进程移除，`headless_stop`、MCP 退出或运行失败后文件及内存规则都消失。没有自有运行不能创建规则；`headless_remove_rule` 接受 1–20 个 ID。规则不能写桌面数据库，也不含脚本、断点、跨主机映射或请求重发。
 
 发布超时或被拒绝后，MCP 使用新序号恢复最近已确认的规则。恢复成功后返回原错误 `HEADLESS_RULE_TIMEOUT` 或 `HEADLESS_RULE_REJECTED`。无法确认恢复时返回 `HEADLESS_RULE_SYNC_FAILED`。列表只检查恢复确认，创建和删除操作会先重试恢复，期间仍可用 `headless_stop` 停止运行。
+
+过期规则在 MCP 创建/列表前会先被清理；规则过期后可用同一 ID 完整重建，新的快照 generation 会替换旧规则并重新等待确认。CLI watcher 对内容未变化的规则快照跳过重复全文解析，但仍每轮处理到期移除与 ACK 写入重试；快照内容变化（包括新的 generation）会重新解析并应用。非法 JSON 文件只有在内容变化时才会重新尝试解析，且不写 ACK（无法取得可信的 `generation`）。
 
 **Android ADB 与 USB**：所有命令仍要求已初始化的独立 `--data-dir`。ADB 只暴露上表固定动作，不支持任意参数透传或通用端口映射。未指定 `--serial` 时只有恰好一个状态为 `device` 的设备才能自动选中；设备缺失、未授权、离线或有多个就绪设备时报错。`adb` 发现顺序与桌面一致：PATH、`ANDROID_HOME`/`ANDROID_SDK_ROOT`、平台常见安装目录。
 

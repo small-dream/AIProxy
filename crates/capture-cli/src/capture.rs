@@ -3,6 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aiproxy_adb::{prepare_usb_capture, Adb, ReverseCleanupReport, UsbProxySession};
+use aiproxy_agent_control::{
+    validate_headless_snapshot_limits, validate_published_rule_entry, HeadlessRuleAck,
+    HeadlessRuleSnapshot, HEADLESS_MAX_SNAPSHOT_BYTES, RULES_FILE,
+};
 use aiproxy_capture_store::{
     map_traces_to_rows, proxy_detail_to_row, proxy_summary_to_row, rewrite_traces_to_rows,
     spill_session_bodies_to_disk, ws_message_to_row,
@@ -11,17 +15,14 @@ use aiproxy_db::{
     body_store::BodyStore, capture_runs, connection::open_database_in, rusqlite::Connection,
     sessions,
 };
-use aiproxy_mcp::{
-    headless_runtime::{HeadlessRuleAck, HeadlessRuleSnapshot, RULES_FILE},
-    status::write_headless_status_for_run,
-    AppPaths,
-};
+use aiproxy_mcp::{status::write_headless_status_for_run, AppPaths};
 use aiproxy_proxy_core::{
     paired_rule_managers, start_loopback_proxy_server, ws::WsMessageData, CaptureSessionMetadata,
     MapManager, MapRule, ProxyConfig, ProxyManagers, ProxyRuntimeConfig, ProxySessionDetail,
     RewriteManager, RewriteRule, SslProxyingConfig, StartedProxyServer, TlsManager,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use crate::{cert_storage, load_ca, print_json, Result};
@@ -497,6 +498,9 @@ struct AgentRuleWatcher {
     expiry: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
     pending_ack: Option<HeadlessRuleAck>,
     read_failed: bool,
+    last_fingerprint: Option<[u8; 32]>,
+    last_parse_failed: bool,
+    parse_attempts: u64,
 }
 
 impl AgentRuleWatcher {
@@ -508,23 +512,56 @@ impl AgentRuleWatcher {
         map: &MapManager,
         now: chrono::DateTime<chrono::Utc>,
     ) {
-        let snapshot = fs::read(data_dir.join(RULES_FILE)).and_then(|bytes| {
-            serde_json::from_slice::<HeadlessRuleSnapshot>(&bytes).map_err(Into::into)
-        });
+        let path = data_dir.join(RULES_FILE);
+        let read_result = fs::metadata(&path)
+            .and_then(|metadata| {
+                if metadata.len() > HEADLESS_MAX_SNAPSHOT_BYTES as u64 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "headless rule snapshot exceeds size limit",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|_| fs::read(&path));
         let mut new_ack = false;
-        match snapshot {
-            Ok(file) => {
-                self.read_failed = false;
-                if file.run_id == run_id && file.generation > self.last_seen {
-                    self.last_seen = file.generation;
-                    let error = self.apply(file, now, rewrite).err();
-                    self.pending_ack = Some(HeadlessRuleAck {
-                        run_id: run_id.to_owned(),
-                        generation: self.last_seen,
-                        ok: error.is_none(),
-                        error,
-                    });
-                    new_ack = true;
+        match read_result {
+            Ok(bytes) => {
+                let fingerprint: [u8; 32] = Sha256::digest(&bytes).into();
+                if self.last_fingerprint != Some(fingerprint) {
+                    self.last_fingerprint = Some(fingerprint);
+                    self.read_failed = false;
+                    self.parse_attempts += 1;
+                    match serde_json::from_slice::<HeadlessRuleSnapshot>(&bytes) {
+                        Ok(file) => {
+                            self.last_parse_failed = false;
+                            if file.run_id == run_id && file.generation > self.last_seen {
+                                self.last_seen = file.generation;
+                                let error = self.apply(file, now, rewrite).err();
+                                self.pending_ack = Some(HeadlessRuleAck {
+                                    run_id: run_id.to_owned(),
+                                    generation: self.last_seen,
+                                    ok: error.is_none(),
+                                    error,
+                                });
+                                new_ack = true;
+                            }
+                        }
+                        Err(error) => {
+                            self.last_parse_failed = true;
+                            if !self.read_failed {
+                                self.read_failed = true;
+                                tracing::warn!(
+                                    component = "capture",
+                                    event = "agent_rules_read_failed",
+                                    %error,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    self.read_failed = self.last_parse_failed;
                 }
             }
             Err(error) => {
@@ -559,29 +596,28 @@ impl AgentRuleWatcher {
         now: chrono::DateTime<chrono::Utc>,
         rewrite: &RewriteManager,
     ) -> std::result::Result<(), String> {
+        validate_headless_snapshot_limits(&file)?;
         let mut rewrite_rules = Vec::new();
         let mut map_rules = Vec::new();
         let mut expiry = std::collections::HashMap::new();
         for entry in file.rules {
-            let expires_at = chrono::DateTime::parse_from_rfc3339(&entry.expires_at)
-                .map_err(|error| format!("invalid rule expiry: {error}"))?
-                .with_timezone(&chrono::Utc);
-            if expires_at <= now {
+            let Some(expires_at) = validate_published_rule_entry(&entry, now)? else {
                 continue;
+            };
+            if expiry.contains_key(&entry.id) {
+                return Err(format!("duplicate agent rule id '{}'", entry.id));
             }
-            if entry.rule.get("id").and_then(|id| id.as_str()) != Some(entry.id.as_str()) {
-                return Err("agent rule id mismatch".into());
-            }
-            expiry.insert(entry.id, expires_at);
             match entry.kind.as_str() {
                 "rewrite" => {
                     let rule = serde_json::from_value::<RewriteRule>(entry.rule)
                         .map_err(|error| format!("invalid rewrite rule: {error}"))?;
+                    expiry.insert(entry.id.clone(), expires_at);
                     rewrite_rules.push((rule, entry.host_lock));
                 }
                 "map" => {
                     let rule = serde_json::from_value::<MapRule>(entry.rule)
                         .map_err(|error| format!("invalid map rule: {error}"))?;
+                    expiry.insert(entry.id.clone(), expires_at);
                     map_rules.push((rule, entry.host_lock));
                 }
                 _ => return Err("unknown agent rule kind".into()),
@@ -669,7 +705,7 @@ async fn shutdown_signal(agent_controlled: bool) -> std::io::Result<()> {
 mod agent_rule_tests {
     use std::path::Path;
 
-    use aiproxy_mcp::headless_runtime::{HeadlessRuleEntry, RULES_APPLIED_FILE};
+    use aiproxy_agent_control::{HeadlessRuleEntry, RULES_APPLIED_FILE};
     use aiproxy_proxy_core::evaluate_offline;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use chrono::{DateTime, Utc};
@@ -692,12 +728,40 @@ mod agent_rule_tests {
     }
 
     fn stage(dir: &Path, run_id: &str, generation: u64, entry: HeadlessRuleEntry) {
+        stage_rules(dir, run_id, generation, vec![entry]);
+    }
+
+    fn stage_rules(dir: &Path, run_id: &str, generation: u64, rules: Vec<HeadlessRuleEntry>) {
         let file = HeadlessRuleSnapshot {
             run_id: run_id.into(),
             generation,
-            rules: vec![entry],
+            rules,
         };
         fs::write(dir.join(RULES_FILE), serde_json::to_vec(&file).unwrap()).unwrap();
+    }
+
+    fn rewrite_rule(id: &str, expires_at: DateTime<Utc>) -> HeadlessRuleEntry {
+        HeadlessRuleEntry {
+            id: id.to_owned(),
+            kind: "rewrite".into(),
+            host_lock: None,
+            expires_at: expires_at.to_rfc3339(),
+            rule: json!({
+                "id": id, "enabled": true, "name": id, "note": null, "priority": 100,
+                "workspaceId": "default", "rewriteType": "header", "payload": null,
+                "actions": [{
+                    "rewriteType": "header",
+                    "payload": {
+                        "headerName": "X-Headless", "operation": "set",
+                        "target": "response", "value": "ok"
+                    }
+                }],
+                "match": {
+                    "methods": ["GET"], "stage": "response",
+                    "urlPattern": "https://example.test/data", "matchType": "wildcard"
+                }
+            }),
+        }
     }
 
     fn acknowledgement(dir: &Path) -> HeadlessRuleAck {
@@ -726,6 +790,10 @@ mod agent_rule_tests {
         assert_eq!(ack.run_id, "run");
         assert_eq!(ack.generation, map.runtime_generation());
         assert!(watcher.pending_ack.is_none());
+        assert_eq!(
+            watcher.parse_attempts, 1,
+            "ACK retry on an unchanged file must not re-parse it"
+        );
     }
 
     #[test]
@@ -807,5 +875,273 @@ mod agent_rule_tests {
         assert!(map.list_rules().is_empty());
         assert_eq!(map.runtime_generation(), 1);
         assert!(!acknowledgement(dir.path()).ok);
+    }
+
+    #[test]
+    fn unchanged_snapshot_skips_reparse_but_still_expires_and_handles_new_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rewrite, map) = paired_rule_managers();
+        let mut watcher = AgentRuleWatcher::default();
+        let now = Utc::now();
+        let expires = now + chrono::Duration::seconds(1);
+        stage(dir.path(), "run", 1, map_rule("A", expires));
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+        assert_eq!(watcher.parse_attempts, 1);
+        assert_eq!(map.list_rules()[0].id, "A");
+
+        watcher.poll(
+            dir.path(),
+            "run",
+            &rewrite,
+            &map,
+            now + chrono::Duration::milliseconds(500),
+        );
+        assert_eq!(watcher.parse_attempts, 1);
+        assert_eq!(map.list_rules()[0].id, "A");
+
+        watcher.poll(dir.path(), "run", &rewrite, &map, expires);
+        assert_eq!(watcher.parse_attempts, 1);
+        assert!(map.list_rules().is_empty());
+        assert_eq!(map.runtime_generation(), 1);
+
+        stage(
+            dir.path(),
+            "run",
+            2,
+            map_rule("B", now + chrono::Duration::minutes(1)),
+        );
+        watcher.poll(dir.path(), "run", &rewrite, &map, expires);
+        assert_eq!(watcher.parse_attempts, 2);
+        assert_eq!(map.list_rules()[0].id, "B");
+        assert_eq!(acknowledgement(dir.path()).generation, 2);
+    }
+
+    #[test]
+    fn unchanged_malformed_snapshot_is_parsed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rewrite, map) = paired_rule_managers();
+        let mut watcher = AgentRuleWatcher::default();
+        let now = Utc::now();
+        fs::write(dir.path().join(RULES_FILE), b"not json").unwrap();
+
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+
+        assert_eq!(watcher.parse_attempts, 1);
+        assert!(watcher.read_failed);
+        assert!(map.list_rules().is_empty());
+    }
+
+    #[test]
+    fn invalid_snapshot_entries_are_rejected_as_a_whole() {
+        let now = Utc::now();
+        let expires = now + chrono::Duration::minutes(1);
+        let cases: Vec<(&str, HeadlessRuleEntry, &str)> = vec![
+            (
+                "invalid expiry",
+                HeadlessRuleEntry {
+                    expires_at: "not-a-timestamp".into(),
+                    ..map_rule("A", expires)
+                },
+                "invalid rule expiry",
+            ),
+            (
+                "id mismatch",
+                HeadlessRuleEntry {
+                    rule: json!({
+                        "id": "other", "enabled": true, "mode": "local", "name": "A",
+                        "preservePath": false, "preserveQuery": false, "priority": 100,
+                        "sourcePattern": "https://example.test/data", "targetValue": "A",
+                        "matchType": "wildcard", "workspaceId": "default"
+                    }),
+                    ..map_rule("A", expires)
+                },
+                "agent rule id mismatch",
+            ),
+            (
+                "map remote capability",
+                HeadlessRuleEntry {
+                    rule: {
+                        let mut rule = map_rule("A", expires).rule;
+                        rule["mode"] = json!("remote");
+                        rule
+                    },
+                    ..map_rule("A", expires)
+                },
+                "headless map rules must use local mode",
+            ),
+            (
+                "host lock mismatch",
+                HeadlessRuleEntry {
+                    host_lock: Some("other.test".into()),
+                    ..map_rule("A", expires)
+                },
+                "hostLock does not match",
+            ),
+            (
+                "invalid map rule",
+                HeadlessRuleEntry {
+                    rule: {
+                        let mut rule = map_rule("A", expires).rule;
+                        rule.as_object_mut().unwrap().remove("enabled");
+                        rule
+                    },
+                    ..map_rule("A", expires)
+                },
+                "invalid map rule",
+            ),
+            (
+                "unsupported rewrite stage",
+                HeadlessRuleEntry {
+                    rule: {
+                        let mut rule = rewrite_rule("A", expires).rule;
+                        rule["match"]["stage"] = json!("request");
+                        rule
+                    },
+                    ..rewrite_rule("A", expires)
+                },
+                "response stage",
+            ),
+        ];
+
+        for (label, entry, expected_error) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (rewrite, map) = paired_rule_managers();
+            let mut watcher = AgentRuleWatcher::default();
+            stage(dir.path(), "run", 1, entry);
+
+            watcher.poll(dir.path(), "run", &rewrite, &map, now);
+
+            let ack = acknowledgement(dir.path());
+            assert!(!ack.ok, "{label}: snapshot must be rejected");
+            assert!(
+                ack.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(expected_error)),
+                "{label}: unexpected error {:?}",
+                ack.error
+            );
+            assert!(map.list_rules().is_empty(), "{label}: no partial publish");
+            assert!(
+                rewrite.list_rules().is_empty(),
+                "{label}: no partial publish"
+            );
+        }
+    }
+
+    #[test]
+    fn natural_expiry_is_ignored_while_valid_entries_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rewrite, map) = paired_rule_managers();
+        let mut watcher = AgentRuleWatcher::default();
+        let now = Utc::now();
+        let valid = now + chrono::Duration::minutes(1);
+        stage_rules(
+            dir.path(),
+            "run",
+            1,
+            vec![
+                map_rule("expired", now - chrono::Duration::seconds(1)),
+                map_rule("active", valid),
+            ],
+        );
+
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+
+        let ack = acknowledgement(dir.path());
+        assert!(ack.ok);
+        assert_eq!(map.list_rules().len(), 1);
+        assert_eq!(map.list_rules()[0].id, "active");
+        assert_eq!(watcher.parse_attempts, 1);
+    }
+
+    #[test]
+    fn valid_response_rewrite_snapshot_with_matching_host_lock_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rewrite, map) = paired_rule_managers();
+        let mut watcher = AgentRuleWatcher::default();
+        let now = Utc::now();
+        let mut entry = rewrite_rule("R", now + chrono::Duration::minutes(1));
+        entry.host_lock = Some("example.test".into());
+        stage(dir.path(), "run", 1, entry);
+
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+
+        let ack = acknowledgement(dir.path());
+        assert!(ack.ok, "unexpected rejection: {:?}", ack.error);
+        assert_eq!(rewrite.list_rules().len(), 1);
+        assert_eq!(rewrite.list_rules()[0].id, "R");
+    }
+
+    #[test]
+    fn duplicate_active_rule_ids_and_excess_received_rules_are_rejected() {
+        let now = Utc::now();
+        let expires = now + chrono::Duration::minutes(1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (rewrite, map) = paired_rule_managers();
+        let mut watcher = AgentRuleWatcher::default();
+        stage_rules(
+            dir.path(),
+            "run",
+            1,
+            vec![map_rule("A", expires), map_rule("A", expires)],
+        );
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+        let ack = acknowledgement(dir.path());
+        assert!(!ack.ok);
+        assert!(ack.error.unwrap().contains("duplicate agent rule id"));
+        assert!(map.list_rules().is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let (rewrite, map) = paired_rule_managers();
+        let mut watcher = AgentRuleWatcher::default();
+        let too_many = (0..=aiproxy_agent_control::HEADLESS_MAX_RULES)
+            .map(|index| map_rule(&format!("R{index}"), expires))
+            .collect();
+        stage_rules(dir.path(), "run", 1, too_many);
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+        let ack = acknowledgement(dir.path());
+        assert!(!ack.ok);
+        assert!(ack.error.unwrap().contains("maximum rule count"));
+        assert!(map.list_rules().is_empty());
+    }
+
+    #[test]
+    fn expired_same_id_rule_is_fully_rebuilt_by_a_new_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rewrite, map) = paired_rule_managers();
+        let mut watcher = AgentRuleWatcher::default();
+        let now = Utc::now();
+        let expires = now + chrono::Duration::seconds(1);
+        let old_file = dir.path().join("old.txt");
+        fs::write(&old_file, b"old body").unwrap();
+        let mut old = map_rule("A", expires);
+        old.rule["targetValue"] = json!(old_file);
+        stage(dir.path(), "run", 1, old);
+        watcher.poll(dir.path(), "run", &rewrite, &map, now);
+
+        watcher.poll(dir.path(), "run", &rewrite, &map, expires);
+        assert!(map.list_rules().is_empty());
+
+        let new_file = dir.path().join("new.txt");
+        fs::write(&new_file, b"new body").unwrap();
+        let mut rebuilt = map_rule("A", now + chrono::Duration::minutes(1));
+        rebuilt.rule["targetValue"] = json!(new_file);
+        stage(dir.path(), "run", 2, rebuilt);
+        watcher.poll(dir.path(), "run", &rewrite, &map, expires);
+
+        assert_eq!(map.list_rules().len(), 1);
+        assert_eq!(map.list_rules()[0].id, "A");
+        let ack = acknowledgement(dir.path());
+        assert!(ack.ok);
+        assert_eq!(ack.generation, 2);
+        let request = serde_json::from_value(json!({
+            "workspaceId": "default",
+            "request": {"method": "GET", "url": "https://example.test/data"}
+        }))
+        .unwrap();
+        let response = evaluate_offline(request, rewrite, map).unwrap();
+        assert_eq!(response.response_body_base64, STANDARD.encode(b"new body"));
     }
 }

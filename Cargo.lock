@@ -45,11 +45,13 @@ dependencies = [
 name = "aiproxy-agent-control"
 version = "0.21.2"
 dependencies = [
+ "chrono",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "url",
 ]
 
 [[package]]
@@ -57,6 +59,7 @@ name = "aiproxy-capture"
 version = "0.21.2"
 dependencies = [
  "aiproxy-adb",
+ "aiproxy-agent-control",
  "aiproxy-capture-store",
  "aiproxy-db",
  "aiproxy-mcp",
@@ -69,6 +72,7 @@ dependencies = [
  "dunce",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",

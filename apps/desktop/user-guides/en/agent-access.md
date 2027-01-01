@@ -23,6 +23,8 @@ To let the Agent start and stop an isolated capture, run `aiproxy-capture --data
 
 Map Local applies to all methods at the matched URL. Omit `methods` or pass an empty array. A nonempty list returns `INVALID_ARGUMENT` without creating a rule. If you see `HEADLESS_RULE_SYNC_FAILED`, list the rules again to confirm recovery before continuing. Stop the headless run if synchronization keeps failing.
 
+A rule snapshot may contain at most 1024 rules, each rule JSON at most 2 MiB and the snapshot file at most 16 MiB; only the four actions above are supported. The capture child validates the whole snapshot: active rule IDs must be unique, an optional `hostLock` must match the exact rule host, and unsupported actions/stages or incompatible shapes reject the entire snapshot without partial application. Naturally expired entries are ignored; a rule may be recreated with the same ID after it expires. The capture process skips re-parsing an unchanged rule file, but still processes expiry removal and ACK write retries so expiry and acknowledgement are not delayed.
+
 Older runs that lack rule evidence return `RULE_EVIDENCE_UNAVAILABLE` during `verify`. Both this result and `RULE_INTERVENTION` produce exit code 1. Disable rewrites and mappings and capture a fresh run to verify the real response.
 
 ### <a id="headless-verify"></a>Check the evidence of one run in CI (headless)

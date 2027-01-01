@@ -1,15 +1,20 @@
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
+
+use aiproxy_agent_control::validate_headless_snapshot_limits;
+pub use aiproxy_agent_control::{
+    write_rules_json, HeadlessRuleAck, HeadlessRuleEntry, HeadlessRuleSnapshot, RULES_APPLIED_FILE,
+    RULES_FILE,
+};
 
 use crate::protocol::ToolError;
 
@@ -17,49 +22,6 @@ const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const RULE_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const RULE_ACK_POLL: Duration = Duration::from_millis(30);
-pub const RULES_FILE: &str = "headless-agent-rules.json";
-pub const RULES_APPLIED_FILE: &str = "headless-agent-rules-applied.json";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HeadlessRuleEntry {
-    pub id: String,
-    pub kind: String,
-    pub host_lock: Option<String>,
-    pub expires_at: String,
-    pub rule: Value,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HeadlessRuleSnapshot {
-    pub run_id: String,
-    pub generation: u64,
-    pub rules: Vec<HeadlessRuleEntry>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HeadlessRuleAck {
-    pub run_id: String,
-    pub generation: u64,
-    pub ok: bool,
-    pub error: Option<String>,
-}
-
-impl HeadlessRuleAck {
-    pub fn write_to(&self, data_dir: &Path) -> io::Result<()> {
-        write_rules_json(data_dir, RULES_APPLIED_FILE, self)
-    }
-}
-
-fn write_rules_json(data_dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
-    let mut temporary = tempfile::NamedTempFile::new_in(data_dir)?;
-    serde_json::to_writer(&mut temporary, value)?;
-    temporary.write_all(b"\n")?;
-    temporary.persist(data_dir.join(name))?;
-    Ok(())
-}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -447,6 +409,12 @@ impl RulePublisher {
             generation: self.generation,
             rules,
         };
+        validate_headless_snapshot_limits(&snapshot).map_err(|error| {
+            ToolError::new(
+                "HEADLESS_RULE_FAILED",
+                format!("Could not publish headless rules: {error}"),
+            )
+        })?;
         write_rules_json(&self.data_dir, RULES_FILE, &snapshot).map_err(|error| {
             ToolError::new(
                 "HEADLESS_RULE_FAILED",
@@ -713,5 +681,51 @@ mod tests {
 
         assert_eq!(failed.code, "HEADLESS_RULE_FAILED");
         assert!(!dir.path().join(RULES_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn expired_rule_id_can_be_recreated_after_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = RulePublisher::new(dir.path(), "run");
+        let mut expired = entry("A");
+        expired.expires_at = "2000-01-01T00:00:00Z".into();
+        expired.rule = serde_json::json!({ "id": "A", "marker": "expired" });
+        let old_expires_at = expired.expires_at.clone();
+        rules.confirmed.push(expired);
+
+        let replacement = entry("A");
+        {
+            let mut pending = std::pin::pin!(rules.create(replacement.clone()));
+            tokio::select! {
+                biased;
+                result = &mut pending => panic!("create completed before acknowledgement: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            let staged = snapshot(dir.path());
+            assert_eq!(staged.generation, 1);
+            assert_eq!(staged.rules.len(), 1);
+            assert_eq!(staged.rules[0].id, "A");
+            assert_ne!(staged.rules[0].expires_at, old_expires_at);
+            acknowledge(dir.path(), "run", staged.generation);
+            pending.await.unwrap();
+        }
+
+        let listed = rules.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "A");
+        assert_eq!(listed[0].expires_at, replacement.expires_at);
+    }
+
+    #[tokio::test]
+    async fn active_rule_id_cannot_be_duplicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = RulePublisher::new(dir.path(), "run");
+        rules.confirmed.push(entry("A"));
+
+        let error = rules.create(entry("A")).await.unwrap_err();
+
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        assert!(error.message.contains("already exists"));
+        assert_eq!(rules.confirmed.len(), 1);
     }
 }

@@ -2,6 +2,14 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
+use aiproxy_agent_control::{
+    resolve_map_local_path, resolve_rule_ttl_seconds, validate_response_body_fields,
+    validate_response_header, validate_rule_id, validate_rule_methods, validate_rule_url_pattern,
+};
+pub use aiproxy_agent_control::{
+    CreateHeadlessRuleRequest, HeadlessRuleAction, RemoveHeadlessRulesRequest,
+};
+
 use crate::context::AppContext;
 use crate::headless_runtime::HeadlessRuleEntry;
 use crate::protocol::{ToolError, ToolMeta};
@@ -28,38 +36,6 @@ pub struct HeadlessStartRequest {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HeadlessStopRequest {}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum HeadlessRuleAction {
-    SetResponseHeader { name: String, value: String },
-    RemoveResponseHeader { name: String },
-    ReplaceResponseBody { content_type: String, body: String },
-    MapLocal { path: String },
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct CreateHeadlessRuleRequest {
-    pub id: Option<String>,
-    pub name: Option<String>,
-    pub url_pattern: String,
-    /// Uppercase HTTP methods for response rewrites. Omit or leave empty for mapLocal.
-    #[serde(default)]
-    pub methods: Vec<String>,
-    pub ttl_seconds: Option<u64>,
-    pub action: HeadlessRuleAction,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct RemoveHeadlessRulesRequest {
-    pub ids: Vec<String>,
-}
 
 pub fn control_allowed(state: &AppContext) -> bool {
     state.is_headless()
@@ -174,48 +150,14 @@ fn build_rule(request: CreateHeadlessRuleRequest) -> Result<HeadlessRuleEntry, T
     let id = request
         .id
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    if id.is_empty()
-        || id.len() > 128
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(ToolError::invalid(
-            "id must use 1-128 ASCII letters, digits, '-' or '_'.",
-        ));
-    }
-    let parsed = url::Url::parse(&request.url_pattern)
-        .map_err(|_| ToolError::invalid("urlPattern must be an absolute http(s) URL pattern."))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
-        || parsed.host_str().is_some_and(|host| host.contains('*'))
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(ToolError::invalid(
-            "urlPattern must contain an exact host and no credentials.",
-        ));
-    }
-    if !request.methods.is_empty() && matches!(&request.action, HeadlessRuleAction::MapLocal { .. })
-    {
-        return Err(ToolError::invalid(
-            "mapLocal does not support method filtering. Omit methods or use an empty array.",
-        ));
-    }
-    for method in &request.methods {
-        if !matches!(
-            method.as_str(),
-            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
-        ) {
-            return Err(ToolError::invalid(
-                "methods must use uppercase HTTP method names.",
-            ));
-        }
-    }
-    let ttl = request.ttl_seconds.unwrap_or(600);
-    if !(1..=3600).contains(&ttl) {
-        return Err(ToolError::invalid("ttlSeconds must be between 1 and 3600."));
-    }
+    validate_rule_id(&id).map_err(ToolError::invalid)?;
+    validate_rule_url_pattern(&request.url_pattern).map_err(ToolError::invalid)?;
+    validate_rule_methods(
+        &request.methods,
+        matches!(&request.action, HeadlessRuleAction::MapLocal { .. }),
+    )
+    .map_err(ToolError::invalid)?;
+    let ttl = resolve_rule_ttl_seconds(request.ttl_seconds).map_err(ToolError::invalid)?;
     let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl as i64)).to_rfc3339();
     let name = request.name.unwrap_or_else(|| id.clone());
     let mut entry = HeadlessRuleEntry {
@@ -229,32 +171,19 @@ fn build_rule(request: CreateHeadlessRuleRequest) -> Result<HeadlessRuleEntry, T
     };
     let payload = match request.action {
         HeadlessRuleAction::SetResponseHeader { name, value } => {
-            validate_header(&name, Some(&value))?;
+            validate_response_header(&name, Some(&value)).map_err(ToolError::invalid)?;
             json!({"rewriteType":"header","payload":{"headerName":name,"operation":"set","target":"response","value":value}})
         }
         HeadlessRuleAction::RemoveResponseHeader { name } => {
-            validate_header(&name, None)?;
+            validate_response_header(&name, None).map_err(ToolError::invalid)?;
             json!({"rewriteType":"header","payload":{"headerName":name,"operation":"remove","target":"response"}})
         }
         HeadlessRuleAction::ReplaceResponseBody { content_type, body } => {
-            if content_type.is_empty()
-                || content_type.len() > 256
-                || content_type.contains('\r')
-                || content_type.contains('\n')
-            {
-                return Err(ToolError::invalid("contentType is invalid."));
-            }
-            if body.len() > 256 * 1024 {
-                return Err(ToolError::invalid("body exceeds 256 KiB."));
-            }
+            validate_response_body_fields(&content_type, &body).map_err(ToolError::invalid)?;
             json!({"rewriteType":"body","payload":{"contentType":content_type,"mode":"replace","target":"response","text":body}})
         }
         HeadlessRuleAction::MapLocal { path } => {
-            let path = std::fs::canonicalize(path)
-                .map_err(|_| ToolError::invalid("mapLocal path must identify an existing file."))?;
-            if !path.is_file() {
-                return Err(ToolError::invalid("mapLocal path must identify a file."));
-            }
+            let path = resolve_map_local_path(&path).map_err(ToolError::invalid)?;
             entry.kind = "map".into();
             entry.rule = json!({
                 "id": id, "enabled": true, "mode": "local", "name": name,
@@ -291,24 +220,6 @@ pub async fn remove_rules(state: &AppContext, request: RemoveHeadlessRulesReques
     ))
 }
 
-fn validate_header(name: &str, value: Option<&str>) -> Result<(), ToolError> {
-    if name.is_empty()
-        || name.len() > 128
-        || name.eq_ignore_ascii_case("host")
-        || name.starts_with(':')
-        || name
-            .bytes()
-            .any(|byte| byte <= b' ' || byte >= 0x7f || byte == b':')
-    {
-        return Err(ToolError::invalid("Header name is invalid or reserved."));
-    }
-    if value.is_some_and(|value| value.len() > 8192 || value.contains('\r') || value.contains('\n'))
-    {
-        return Err(ToolError::invalid("Header value is invalid."));
-    }
-    Ok(())
-}
-
 fn valid_host(value: &str) -> bool {
     let literal = value
         .strip_prefix('[')
@@ -333,8 +244,14 @@ fn valid_host(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_rule, valid_host};
+    use super::{build_rule, valid_host, CreateHeadlessRuleRequest};
     use serde_json::json;
+
+    fn build_from(
+        request: serde_json::Value,
+    ) -> Result<super::HeadlessRuleEntry, crate::protocol::ToolError> {
+        build_rule(serde_json::from_value::<CreateHeadlessRuleRequest>(request).unwrap())
+    }
 
     #[test]
     fn map_local_rejects_methods_before_resolving_the_file() {
@@ -395,5 +312,193 @@ mod tests {
         assert!(!valid_host("api.example.test:443"));
         assert!(!valid_host("api.example.test/path"));
         assert!(!valid_host(""));
+    }
+
+    #[test]
+    fn ttl_boundaries_are_enforced() {
+        for ttl in [0, 3601] {
+            let error = build_from(json!({
+                "urlPattern": "https://example.test/data",
+                "ttlSeconds": ttl,
+                "action": {"type": "removeResponseHeader", "name": "X-Test"}
+            }))
+            .unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT");
+            assert!(error
+                .message
+                .contains("ttlSeconds must be between 1 and 3600"));
+        }
+        for ttl in [1, 3600] {
+            let entry = build_from(json!({
+                "urlPattern": "https://example.test/data",
+                "ttlSeconds": ttl,
+                "action": {"type": "removeResponseHeader", "name": "X-Test"}
+            }))
+            .unwrap();
+            chrono::DateTime::parse_from_rfc3339(&entry.expires_at).unwrap();
+        }
+    }
+
+    #[test]
+    fn rule_id_and_url_pattern_validation_rejects_unsafe_inputs() {
+        for id in ["", "has space", "slash/id", &"a".repeat(129)] {
+            let error = build_from(json!({
+                "id": id,
+                "urlPattern": "https://example.test/data",
+                "action": {"type": "removeResponseHeader", "name": "X-Test"}
+            }))
+            .unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT");
+            assert!(error.message.contains("id must use 1-128"));
+        }
+        let accepted = build_from(json!({
+            "id": format!("id_{}", "a".repeat(125)),
+            "urlPattern": "https://example.test/data",
+            "action": {"type": "removeResponseHeader", "name": "X-Test"}
+        }))
+        .unwrap();
+        assert_eq!(accepted.id.len(), 128);
+
+        for pattern in [
+            "/relative",
+            "ftp://example.test/data",
+            "https://*.example.test/data",
+            "https://user:pass@example.test/data",
+        ] {
+            let error = build_from(json!({
+                "urlPattern": pattern,
+                "action": {"type": "removeResponseHeader", "name": "X-Test"}
+            }))
+            .unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT", "{pattern}");
+        }
+        let accepted = build_from(json!({
+            "urlPattern": "http://127.0.0.1:8080/data",
+            "action": {"type": "removeResponseHeader", "name": "X-Test"}
+        }))
+        .unwrap();
+        assert_eq!(accepted.kind, "rewrite");
+    }
+
+    #[test]
+    fn methods_must_be_uppercase_allowlisted_names() {
+        for method in ["get", "TRACE", "CONNECT"] {
+            let error = build_from(json!({
+                "urlPattern": "https://example.test/data",
+                "methods": [method],
+                "action": {"type": "removeResponseHeader", "name": "X-Test"}
+            }))
+            .unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT");
+            assert!(error.message.contains("uppercase HTTP method names"));
+        }
+        let accepted = build_from(json!({
+            "urlPattern": "https://example.test/data",
+            "methods": ["GET", "POST", "PATCH", "DELETE"],
+            "action": {"type": "removeResponseHeader", "name": "X-Test"}
+        }))
+        .unwrap();
+        assert_eq!(
+            accepted.rule["match"]["methods"].as_array().unwrap().len(),
+            4
+        );
+    }
+
+    #[test]
+    fn response_header_name_and_value_limits_reject_injection() {
+        let invalid_names = [
+            "Host".to_string(),
+            ":pseudo".to_string(),
+            "bad name".to_string(),
+            "bad:name".to_string(),
+            "x".repeat(129),
+        ];
+        for name in invalid_names {
+            let error = build_from(json!({
+                "urlPattern": "https://example.test/data",
+                "action": {"type": "setResponseHeader", "name": name, "value": "ok"}
+            }))
+            .unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT");
+            assert!(error.message.contains("Header name is invalid or reserved"));
+        }
+        for value in ["line\r\nInjected: 1".to_string(), "v".repeat(8193)] {
+            let error = build_from(json!({
+                "urlPattern": "https://example.test/data",
+                "action": {"type": "setResponseHeader", "name": "X-Test", "value": value}
+            }))
+            .unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT");
+            assert!(error.message.contains("Header value is invalid"));
+        }
+        let accepted = build_from(json!({
+            "urlPattern": "https://example.test/data",
+            "action": {"type": "setResponseHeader", "name": "X-Order", "value": "v".repeat(8192)}
+        }))
+        .unwrap();
+        assert_eq!(accepted.kind, "rewrite");
+    }
+
+    #[test]
+    fn response_body_limits_and_content_type_are_enforced() {
+        for content_type in ["", "text/plain\r\nX: 1", &"t".repeat(257)] {
+            let error = build_from(json!({
+                "urlPattern": "https://example.test/data",
+                "action": {
+                    "type": "replaceResponseBody",
+                    "contentType": content_type,
+                    "body": "ok"
+                }
+            }))
+            .unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT");
+            assert!(error.message.contains("contentType is invalid"));
+        }
+        let allowed = "a".repeat(256 * 1024);
+        build_from(json!({
+            "urlPattern": "https://example.test/data",
+            "action": {
+                "type": "replaceResponseBody",
+                "contentType": "text/plain",
+                "body": allowed
+            }
+        }))
+        .unwrap();
+        let error = build_from(json!({
+            "urlPattern": "https://example.test/data",
+            "action": {
+                "type": "replaceResponseBody",
+                "contentType": "text/plain",
+                "body": "a".repeat(256 * 1024 + 1)
+            }
+        }))
+        .unwrap_err();
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        assert!(error.message.contains("body exceeds 256 KiB"));
+    }
+
+    #[test]
+    fn map_local_requires_an_existing_file() {
+        let directory = tempfile::tempdir().unwrap();
+        for path in [
+            directory.path().join("missing.bin"),
+            directory.path().to_path_buf(),
+        ] {
+            let error = build_from(json!({
+                "urlPattern": "https://example.test/data",
+                "action": {"type": "mapLocal", "path": path}
+            }))
+            .unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT");
+            assert!(error.message.contains("mapLocal path must identify"));
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let entry = build_from(json!({
+            "urlPattern": "https://example.test/data",
+            "action": {"type": "mapLocal", "path": file.path()}
+        }))
+        .unwrap();
+        assert_eq!(entry.kind, "map");
+        assert_eq!(entry.rule["mode"], "local");
     }
 }
