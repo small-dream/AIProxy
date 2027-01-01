@@ -354,7 +354,7 @@ TLS 证书缓存机制：
 
 批量持久化机制：
 
-- 会话持久化支持批量模式：collector task 每次批量写入最多 50 条会话到同一个 SQLite 事务，减少 DB 锁竞争，提升突发流量场景下的写入吞吐
+- 会话持久化支持批量处理：collector task 每次最多收集 50 条会话。当前桌面实现复用一次数据库锁，但逐条写入会话摘要/详情与规则 trace 并各自提交，不等同于单一 SQLite 事务（批量事务与证据一致性的收敛见 [技术债计划 WP-05B](TECH_DEBT_PLAN.md)）。独立抓包的运行归属、会话与规则证据在同一事务写入，见 `capture_runs`
 - Tauri async 路径通过 `spawn_blocking` 执行 SQLite 写入，避免阻塞 async runtime
 - 新增持久化能力必须落在 `Repository`，`AppState` 只做编排与 API 委托
 - 列表查询必须传播 prepare/query/row decode 错误，真实空数据才返回 `Ok(vec![])`

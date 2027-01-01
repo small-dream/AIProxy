@@ -13,7 +13,7 @@ Headless 不以功能数量追平桌面代理，而是完成两个闭环：
 
 | 产品 | Headless 形态 | 自动化和调试能力 | 证据判定 | 参考 |
 | --- | --- | --- | --- | --- |
-| AIProxy | 原生 CLI，三端可用，含 ADB | 默认只读 MCP；运行过滤已落地，控制待做 | 运行身份、只读 `verify`、JSON/JUnit 已落地 | [API 契约](./API_SPEC.md#独立抓包-cli-与-mcp-只读契约) |
+| AIProxy | 原生 CLI，三端可用，含 ADB | 默认只读 MCP；运行过滤与受控调试（启动/停止、受限规则）已落地，其余控制见下方 P1 | 运行身份、只读 `verify`、JSON/JUnit 已落地 | [API 契约](./API_SPEC.md#独立抓包-cli-与-mcp-只读契约) |
 | Charles | `-headless`，保留代理进程 | Web Interface 可启停录制、限速、开关工具、清空/导出会话；文档通过 HTML 调用，无 Agent 契约 | 导出会话，判定靠外围脚本 | [命令行](https://www.charlesproxy.com/documentation/using-charles/command-line-options/)、[Web Interface](https://www.charlesproxy.com/documentation/using-charles/web-interface/) |
 | Reqable | 文档未给出独立无界面运行方式，MCP 依赖已运行的应用 | 上百个 MCP 工具覆盖抓包、规则、脚本、断点、重放、接口测试和集合 | 桌面工作台，不把 CI 判定作为主线 | [MCP 文档](https://reqable.com/zh-CN/docs/mcp) |
 | Proxyman | `--headless`，MCP 可自启动 | 全功能 MCP，包括证书、SSL、规则和断点 | 可导出 HAR/会话；无界面访问控制需自行收紧 | [无界面模式](https://proxyman.com/docs/zh-cn/mcp/headless) |
