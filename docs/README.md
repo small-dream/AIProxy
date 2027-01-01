@@ -28,6 +28,7 @@
 | 优先服务哪些用户、解决哪些问题、如何验证产品价值 | [产品分析与发展方向](PRODUCT_STRATEGY.md) |
 | 2026 年 12 月至 2027 年 5 月每阶段交付什么、如何验收和取舍 | [半年路线图](NEXT_6_MONTH_ROADMAP.md) |
 | 技术债的优先级、工作包、详细设计与验收 | [技术债治理计划与详细方案](TECH_DEBT_PLAN.md) |
+| 数据库与正文引用一致提交、终态失败可见性、不可变版本文件与证据内容版本设计 | [WP-05B 数据库与正文引用的一致提交设计（草案）](WP-05B_CONSISTENT_COMMIT_DESIGN.md) |
 | 无界面抓包对 Proxyman、Charles、Reqable、mitmproxy、Whistle 的取舍、已交付运行检查与受控调试 | [Headless 增强规划与状态](HEADLESS_ENHANCEMENT_PLAN.md) |
 | HTTP/2 改写、trailers 透传与 SSE 流式规则的实现范围与验收 | [HTTP/2 改写、Trailers 与 SSE 流式规则实现计划](HTTP2_STREAMING_TRAILERS_PLAN.md) |
 | Protobuf / gRPC 解码的实现范围、全链路接入与验收 | [Protobuf / gRPC 解码实现计划](PROTOBUF_GRPC_DECODE_PLAN.md) |
