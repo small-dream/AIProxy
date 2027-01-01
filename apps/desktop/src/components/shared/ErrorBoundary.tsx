@@ -2,6 +2,7 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Alert, AlertTitle, Button, Box, Stack } from "@mui/material";
 
 import { useI18n, type TranslationKey } from "@/i18n";
+import { logDevError } from "@/services/logger/dev-logger";
 
 interface Props {
   children: ReactNode;
@@ -30,8 +31,11 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    // TODO: integrate with dev_logger or structured logging
-    console.error("[ErrorBoundary] caught:", error, errorInfo);
+    logDevError("ui.error_boundary", "render_error", {
+      componentStack: (errorInfo.componentStack ?? "").slice(0, 4000),
+      errorMessage: error.message.slice(0, 2000),
+      errorName: error.name,
+    });
   }
 
   handleRetry = () => {
