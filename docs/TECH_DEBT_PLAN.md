@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | **治理基线 v1.3（第三轮复审收口；WP-04B、WP-04A 已完成，其余按条件推进）** |
+| 状态 | **治理基线 v1.3（第三轮复审收口；WP-04B、WP-04A、WP-04D 已完成，其余按条件推进）** |
 | 修订日期 | 2027-01-01 |
 | 版本历史 | v1.0 初稿 → v1.1 第一轮修订 → v1.2 第二轮收口 → v1.3 第三轮小范围收口 |
 | 代码基线 | v0.21.2，提交 `70f79ee4` |
@@ -113,7 +113,7 @@ v1.1 已按第一轮审查移除 WP-05D“跨启动会话保留策略”、重�
 | R12 | 实际缺陷：桌面满批事务数与完成记录/规则记录分离；已提交终态再次更新失败时还会出现可见详情与旧证据分叉 | WP-05B | **P0，设计与故障测试为 3 月条件目标；实现按第 4 节容量版** |
 | R13 | 实际缺陷：压缩正文按传输大小决定落盘 | WP-05C | P1，低容量版下一周期/可延期 |
 | R14 | 仍存在：Map Local 在请求任务里同步读完整文件 | MB-01（持续维护） | 本周期不承诺；触碰 `map.rs` 或大文件性能问题时评估 |
-| R15 | 仍存在：加密隧道批量事件逐条重建 | WP-04D | P1，本周期低容量版不承诺 |
+| R15 | 仍存在：加密隧道批量事件逐条重建 | WP-04D | P1 已完成（WP-04D，提交 `7db2eefa`） |
 | R16 | **仅剩**：CLI 每 100 ms 重读并解析完整规则文件；MCP 创建前已清理过期 ID（当前源码 328/378/423 行链路），不再列为缺陷；需补“过期后同 ID 完整重建”回归 | WP-01B | P1，随 Headless 规则治理（下一周期或容量允许） |
 | R17 | 仍存在：规则列表在共享数据库锁内逐条查询 | MB-02（持续维护） | 本周期不承诺；规则页性能或下次触碰时评估 |
 | R18 | 仍存在：Map 正则在请求路径重复编译 | MB-03（持续维护） | 本周期不承诺；随流式/规则管线变更评估 |
@@ -140,7 +140,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | WP-05A | 版本化迁移与数据库打开失败时的代理恢复（复用既有快照路径） | P0 | 4–7 | 待指定 | 2027-02 必保（在 R09 收尾之后） | 首个新增 schema 前必须完成 | 中：0→1 基线初始化、恢复路径与系统代理所有权 | 未开始 | 2027-02-28 |
 | WP-01A | 共享断言求值机制与兼容性矩阵 | P0 | 6–10 | 待指定 | 2027-03 核心求值（先冻结矩阵；容量允许） | 2027-02 条件目标：冻结 3.2 节矩阵 | 中高：语义差异多，误统一会造成假通过 | 未开始 | 2027-02-28 |
 | WP-05B（实现） | 数据库批量事务 + 不可变版本正文文件（第一阶段不做运行时 GC） | P0 | 6–11 | 待指定 | 2027-04 数据库事务部分；04–05 文件生命周期（条件） | WP-05B 设计评审；WP-05A 完成 | 高：不可变文件保留与磁盘增长、跨进程读者 | 未开始 | 2027-04-30 |
-| WP-04D | R15：批量隧道更新 | P1 | 2–4 | 待指定 | 本周期可延期（低容量版不承诺） | 无 | 低 | 未开始 | 2027-02-28 |
+| WP-04D | R15：批量隧道更新 | P1 | 2–4 | 本轮已实施（AI 代理） | 本周期可延期（已提前完成） | 无 | 已批量更新并保持派生引用 | 已完成（`7db2eefa`） | 2027-01-31 |
 | WP-06（契约部分） | 命令调用、MCP 清单、能力与 DTO 夹具 | P1 | 5–7 | 待指定 | 下一周期（低容量版不承诺） | WP-06 文档部分；Rust/TS 同步 | 中：AST/清单边界、反向文档检查豁免 | 未开始 | 2027-03-31 |
 | WP-07 | 发布复用 verify、三端桌面编译、桌面冒烟 | P1 | 4–8 | 待指定 | 下一周期；仅 verify 复用小步可作为 2027-05 条件目标 | verify 可否复用的 workflow 试验 | 中：原生 E2E 工具链未验证 | 未开始 | 2027-04-30 |
 | WP-05C | R13：按实际驻留字节决定落盘 | P1 | 2–4 | 待指定 | 2027-Q2 或下一周期（WP-05B 之后） | WP-05B 的引用与落盘改动 | 中：边界与二进制样本 | 未开始 | 2027-04-30 |
@@ -453,6 +453,12 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 - 现状：[use-session-events.ts:208–217](../apps/desktop/src/features/sessions/use-session-events.ts#L208-L217) 逐条调用 store；会话已有批量入口 [session-container.store.ts:152–156](../apps/desktop/src/features/sessions/session-container.store.ts#L152-L156)，隧道没有。
 - 设计：新增 `upsertEncryptedTunnels(batch)`（及必要的批量移除），每批只复制一次映射/索引，保留现有终态与字节数单调规则；更新派生缓存时不得使未变化的 `activeSessionSummaries` 引用失效。测试覆盖重复进度、终态、迟到更新、批内去重与清空竞争。
 
+**实施记录（2027-01-01，提交 `7db2eefa`）**
+
+- 改动：[session-containers.helpers.ts](../apps/desktop/src/features/sessions/session-containers.helpers.ts) 新增 `upsertEncryptedTunnelSummaries` 批量合并（复制一次映射、保留终态与字节单调、跳过已移除条目）；[session-container.store.ts](../apps/desktop/src/features/sessions/session-container.store.ts) 新增批量 action，并将 `deriveActiveData` 的会话缓存与隧道缓存拆开，隧道单独变化不再让 `activeSessionSummaries` 失效；[use-session-events.ts](../apps/desktop/src/features/sessions/use-session-events.ts) 的 flush 改为一次批量 store 更新。
+- 测试：[session-container.encrypted.test.ts](../apps/desktop/src/features/sessions/session-container.encrypted.test.ts) 覆盖重复进度/终态/迟到更新、单次 store 更新与会话派生引用稳定；[use-session-events.test.tsx](../apps/desktop/src/features/sessions/use-session-events.test.tsx) 覆盖同一 100ms flush 内多事件合并为一次 store 更新。
+- 验证：`pnpm --filter @aiproxy/desktop test src/features/sessions/session-container.encrypted.test.ts src/features/sessions/use-session-events.test.tsx src/features/sessions/session-container.store.test.ts` → 3 个文件、69 个用例通过；`pnpm --filter @aiproxy/desktop typecheck` → 退出码 0；改动文件 Prettier 与 ESLint 通过。实际投入未单独计量。
+
 #### 关于跨视图事件序号（从本工作包移出）
 
 当前 [list_sessions](../apps/desktop/src-tauri/src/commands/sessions.rs#L192-L213) 与 [list_encrypted_tunnels](../apps/desktop/src-tauri/src/commands/sessions.rs#L214) 返回数组，[session-upsert](../apps/desktop/src-tauri/src/bootstrap/events.rs#L12-L14) 与 [encrypted-tunnel-upsert](../apps/desktop/src-tauri/src/bootstrap/events.rs#L107-L112) 直接发送摘要，没有统一 epoch 或事件序号；完成序号只适用于已持久化完成记录。v1.0 的 `useLiveBatches` 无法单靠前端实现严格的全序保证。严格事件序号需要 Rust、共享类型与前端一起改，作为**独立候选工作包（MB-06）**评估，不在本周期实现；本周期只允许不承诺后端全序的前端本地批次整理。
@@ -661,7 +667,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | WP-05B → WP-05C | R13 依赖正文引用与新版本路径 | 低容量版中 WP-05C 排下一周期 |
 | WP-04A ↔ WP-05B（失败可见性） | R10 的可见统计口径必须与终态写入失败行为一致 | WP-04A 已完成：页面以可见摘要为唯一权威并通过失败写入/HAR 测试；WP-05B 仍负责证据版本与状态矩阵 |
 | WP-04B → WP-04C | 先限次止血，再分类与手动重试 | 前端不能独自准确分类后端错误 |
-| WP-04D / WP-01B / WP-07 | 无强依赖，按容量延期 | 低容量版不占 1–2 月必保目标；仅 verify 可作 5 月条件小步 |
+| WP-01B / WP-07 | 无强依赖，按容量延期 | 低容量版不占 1–2 月必保目标；仅 verify 可作 5 月条件小步 |
 | WP-03 / WP-08 | 触发式/下一周期 | 不打断 M1–M5 关键路径 |
 
 若一段时间只能做一项，按：**R11 限次/R10/文档 → R09 收尾 + WP-05A → 矩阵冻结 → WP-01A 核心求值 → WP-05B 数据库事务 → WP-05B 正文文件（条件）**。WP-05A 成本小且保护后续 schema；R11 限次改动最小但直接消除无限重试；WP-01A 与 WP-05B 需要额外容量承诺。
@@ -676,6 +682,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | R09 纯 Map Remote 大上传 | 实际缺陷仍存在；候选映射失败分支未定义 | 按第 4 节容量版完成；场景矩阵全部通过（含请求 Header Rewrite 仍 413、映射后目标脚本/断点/弱网、多 Map 唯一胜出、小请求不重复映射、候选失败大上传 413、gRPC 双向流不等待 EOF） | proxy-core 合成上游测试 |
 | R10 Insights 同 ID 终态 | 实际缺陷；失败写入/HAR 混合与可见摘要可能不一致 | 已完成（WP-04A，提交 `9cb2718f`）：可见摘要前端唯一权威；同一 ID 终态、失败写入过 5 秒、startedAt、纯 HAR/混合/HAR 淘汰、15,000 条上限回归通过 | 52 个相关测试通过（2027-01-01） |
 | R11 无限重试 | 实际缺陷仍存在 | 限次已完成（WP-04B，提交 `21d93da4`）：持续错误最多 3 次请求；分类与整条手动重试为 P1 下一周期/可延期 | 3 个 hook 测试通过、typecheck 通过（2027-01-01）；后续错误码测试待做 |
+| R15 加密隧道批量合并 | 每个事件逐条写 store；隧道更新使会话派生引用失效 | 已完成（WP-04D，提交 `7db2eefa`）：同一 flush 只触发一次 store 更新；重复/终态/迟到更新保持单调；`activeSessionSummaries` 引用稳定 | 3 个测试文件、69 个用例通过（2027-01-01） |
 | 断言兼容性矩阵 | 桌面与 CLI 语义不同，未冻结 | 三个策略、数字字符串顺序、路径基数与 `$` 前缀差异的夹具通过；旧测试期望稳定；CLI 脱敏通过 | `aiproxy-verification` 与两侧测试 |
 | R16 / Headless 快照 | 仅 CLI 每 100 ms 重读解析；MCP 创建前清理已存在 | CLI 未变时跳过全文解析但保留到期/ACK 重试；自然过期被忽略不是错误；过期后同 ID 重建回归通过 | WP-01B 测试（若排期） |
 | M4 严格语义 | 尚未定义 | 规则在 M4 格式中定义后，夹具按 `StrictTyped` 通过 | M4 设计与共享策略测试 |
