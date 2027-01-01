@@ -1,21 +1,42 @@
 use super::*;
 
-fn apply_remote_map_rule(
+pub(crate) fn apply_remote_map_rule(
     request: &mut ParsedProxyRequest,
     rule: &MapRule,
+) -> Result<String, String> {
+    apply_remote_map_rule_with_logging(request, rule, true)
+}
+
+/// Preview variant used by the request-body gate: it still builds the real
+/// candidate URL and request state, but leaves failure logging to the actual
+/// pipeline execution so a buffered request does not log the same failure
+/// twice.
+pub(super) fn preview_remote_map_rule(
+    request: &mut ParsedProxyRequest,
+    rule: &MapRule,
+) -> Result<String, String> {
+    apply_remote_map_rule_with_logging(request, rule, false)
+}
+
+fn apply_remote_map_rule_with_logging(
+    request: &mut ParsedProxyRequest,
+    rule: &MapRule,
+    log_failure: bool,
 ) -> Result<String, String> {
     let original_url = request.url.to_string();
     let original_path = request.url.path().to_string();
     let original_query = request.url.query().map(str::to_string);
     let mut mapped_url = Url::parse(&rule.target_value).map_err(|error| {
-        tracing::error!(
-            event = "map_remote_target_parse_failed",
-            rule_id = %rule.id,
-            original_url = %original_url,
-            target_url = %rule.target_value,
-            error = %error,
-            "map_remote_target_parse_failed"
-        );
+        if log_failure {
+            tracing::error!(
+                event = "map_remote_target_parse_failed",
+                rule_id = %rule.id,
+                original_url = %original_url,
+                target_url = %rule.target_value,
+                error = %error,
+                "map_remote_target_parse_failed"
+            );
+        }
         format!(
             "map remote rule '{}' points to an invalid target URL '{}': {error}",
             rule.id, rule.target_value
@@ -44,14 +65,16 @@ fn apply_remote_map_rule(
     let mapped_url_text = mapped_url.to_string();
     request.url = mapped_url;
     if let Err(error) = rebuild_request_runtime_state(request) {
-        tracing::error!(
-            event = "map_remote_runtime_state_rebuild_failed",
-            rule_id = %rule.id,
-            original_url = %original_url,
-            target_url = %mapped_url_text,
-            error = %error,
-            "map_remote_runtime_state_rebuild_failed"
-        );
+        if log_failure {
+            tracing::error!(
+                event = "map_remote_runtime_state_rebuild_failed",
+                rule_id = %rule.id,
+                original_url = %original_url,
+                target_url = %mapped_url_text,
+                error = %error,
+                "map_remote_runtime_state_rebuild_failed"
+            );
+        }
         return Err(format!(
             "map remote rule '{}' could not rebuild request state for '{}': {error}",
             rule.id, mapped_url_text
@@ -280,20 +303,15 @@ pub(crate) fn apply_map_rules(
     apply_map_rules_with_snapshot(&manager.runtime_snapshot(), workspace_id, request)
 }
 
-pub(crate) fn apply_map_rules_with_snapshot(
-    snapshot: &RuntimeRuleSnapshot,
-    workspace_id: &str,
+fn apply_map_rule_with_trace(
+    rule: &MapRule,
     request: &mut ParsedProxyRequest,
-) -> Result<(Option<UpstreamResponse>, Vec<MapTrace>), String> {
-    let Some(rule) = active_map_rule_for_snapshot(snapshot, workspace_id, request) else {
-        return Ok((None, Vec::new()));
-    };
-
+) -> (Option<UpstreamResponse>, MapTrace) {
     let started_at = Instant::now();
     let original_url = request.url.to_string();
 
     let result = match rule.mode.as_str() {
-        "local" => apply_local_map_rule(request, &rule)
+        "local" => apply_local_map_rule(request, rule)
             .map(|(response, local_path)| (Some(response), Some(local_path), None)),
         "remote" => {
             // Snapshot the pre-map URL so a failed remote rule leaves the
@@ -301,7 +319,7 @@ pub(crate) fn apply_map_rules_with_snapshot(
             // (the target URL is swapped in before the runtime-state rebuild
             // that can still fail) must not leak into the forwarded request.
             let pre_map_url = request.url.clone();
-            match apply_remote_map_rule(request, &rule) {
+            match apply_remote_map_rule(request, rule) {
                 Ok(mapped_url) => Ok((None, None, Some(mapped_url))),
                 Err(error) => {
                     request.url = pre_map_url;
@@ -318,7 +336,7 @@ pub(crate) fn apply_map_rules_with_snapshot(
                 }
             }
         }
-        _ => return Ok((None, Vec::new())),
+        _ => unreachable!("apply_map_rule_with_trace only supports local and remote rules"),
     };
 
     // R6-3: a failing map rule (missing/unreadable local target, invalid
@@ -349,15 +367,47 @@ pub(crate) fn apply_map_rules_with_snapshot(
         failure_reason,
         local_path,
         mapped_url,
-        mode: rule.mode,
+        mode: rule.mode.clone(),
         original_url,
         outcome: outcome.to_string(),
-        rule_id: rule.id,
-        rule_name: rule.name,
-        source_pattern: rule.source_pattern,
-        target_value: rule.target_value,
+        rule_id: rule.id.clone(),
+        rule_name: rule.name.clone(),
+        source_pattern: rule.source_pattern.clone(),
+        target_value: rule.target_value.clone(),
     };
+    (response, trace)
+}
+
+pub(crate) fn apply_map_rules_with_snapshot(
+    snapshot: &RuntimeRuleSnapshot,
+    workspace_id: &str,
+    request: &mut ParsedProxyRequest,
+) -> Result<(Option<UpstreamResponse>, Vec<MapTrace>), String> {
+    let Some(rule) = active_map_rule_for_snapshot(snapshot, workspace_id, request) else {
+        return Ok((None, Vec::new()));
+    };
+
+    // Unknown modes are skipped without a trace, preserving the historical
+    // `apply_map_rules_with_snapshot` outcome.
+    if !matches!(rule.mode.as_str(), "local" | "remote") {
+        return Ok((None, Vec::new()));
+    }
+    let (response, trace) = apply_map_rule_with_trace(&rule, request);
     Ok((response, vec![trace]))
+}
+
+/// Apply the single Map Remote rule already selected by the request-body gate.
+///
+/// The streaming path must not re-match rules after the gate: the same rule and
+/// the same trace builder as the buffered executor are used exactly once.
+pub(crate) fn apply_selected_remote_map_rule(
+    rule: &MapRule,
+    request: &mut ParsedProxyRequest,
+) -> Vec<MapTrace> {
+    debug_assert_eq!(rule.mode, "remote");
+    let (response, trace) = apply_map_rule_with_trace(rule, request);
+    debug_assert!(response.is_none());
+    vec![trace]
 }
 
 #[cfg(test)]

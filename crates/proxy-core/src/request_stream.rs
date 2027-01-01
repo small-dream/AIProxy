@@ -90,13 +90,27 @@ impl RequestBodyMode {
     }
 }
 
-/// Decide, before the request body is consumed, whether it may take the
-/// streaming tee path.
-///
-/// Conservative by design, mirroring `streaming::response_mode_for_request`:
-/// if *any* request-stage rule that could observe or mutate the full body
-/// matches, the request stays on the buffered path. This gate can only be
-/// *more* conservative than the request pipeline, never less.
+/// Request-body gate decision plus the unique Map Remote rule that was
+/// previewed against the route. When `mode` is `StreamTee` and the selected
+/// rule is present, the streaming path applies that rule exactly once.
+#[derive(Debug)]
+pub(crate) struct RequestBodyGate {
+    pub(crate) mode: RequestBodyMode,
+    pub(crate) selected_remote_map_rule: Option<MapRule>,
+}
+
+impl RequestBodyGate {
+    fn buffered(reason: &'static str) -> Self {
+        Self {
+            mode: RequestBodyMode::BufferForFullBody(reason),
+            selected_remote_map_rule: None,
+        }
+    }
+}
+
+/// Legacy gate entry point for unit tests that do not supply a throttle
+/// manager. Production calls [`request_body_gate_with_throttle_manager`].
+#[cfg(test)]
 pub(crate) fn request_body_mode_for_request(
     request: &ParsedProxyRequest,
     is_ws_upgrade: bool,
@@ -106,43 +120,128 @@ pub(crate) fn request_body_mode_for_request(
     breakpoint_manager: &Option<Arc<BreakpointManager>>,
     throttle_selection: &Option<ThrottleRuntimeSelection>,
 ) -> RequestBodyMode {
+    request_body_gate_with_throttle_manager(
+        request,
+        is_ws_upgrade,
+        workspace_id,
+        rule_snapshot,
+        script_manager,
+        breakpoint_manager,
+        throttle_selection,
+        &None,
+    )
+    .mode
+}
+
+/// Test-only compatibility variant that supplies the real throttle manager.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_body_mode_for_request_with_throttle_manager(
+    request: &ParsedProxyRequest,
+    is_ws_upgrade: bool,
+    workspace_id: &str,
+    rule_snapshot: &RuntimeRuleSnapshot,
+    script_manager: &Option<Arc<ScriptManager>>,
+    breakpoint_manager: &Option<Arc<BreakpointManager>>,
+    throttle_selection: &Option<ThrottleRuntimeSelection>,
+    throttle_manager: &Option<Arc<ThrottleManager>>,
+) -> RequestBodyMode {
+    request_body_gate_with_throttle_manager(
+        request,
+        is_ws_upgrade,
+        workspace_id,
+        rule_snapshot,
+        script_manager,
+        breakpoint_manager,
+        throttle_selection,
+        throttle_manager,
+    )
+    .mode
+}
+
+/// Decide, before the request body is consumed, whether it may take the
+/// streaming tee path, and carry the unique winning Map Remote rule forward.
+///
+/// Conservative by design, mirroring `streaming::response_mode_for_request`:
+/// if *any* request-stage rule that could observe or mutate the full body
+/// matches, the request stays on the buffered path. A pure Map Remote is
+/// previewed on a candidate request so scripts, breakpoints and request
+/// throttling are evaluated against the mapped target with the real throttle
+/// manager. This gate can only be *more* conservative than the request
+/// pipeline, never less.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_body_gate_with_throttle_manager(
+    request: &ParsedProxyRequest,
+    is_ws_upgrade: bool,
+    workspace_id: &str,
+    rule_snapshot: &RuntimeRuleSnapshot,
+    script_manager: &Option<Arc<ScriptManager>>,
+    breakpoint_manager: &Option<Arc<BreakpointManager>>,
+    throttle_selection: &Option<ThrottleRuntimeSelection>,
+    throttle_manager: &Option<Arc<ThrottleManager>>,
+) -> RequestBodyGate {
     // WebSocket upgrades need OnUpgrade handled by the legacy parser before
     // any body streaming; a WS upgrade request is always small in practice,
     // and the buffered path preserves the existing upgrade/timeout semantics.
     if is_ws_upgrade {
-        return RequestBodyMode::BufferForFullBody("a WebSocket upgrade");
+        return RequestBodyGate::buffered("a WebSocket upgrade");
     }
     if crate::request_rewrite_rules_match(rule_snapshot, workspace_id, request) {
-        return RequestBodyMode::BufferForFullBody("a matching request rewrite rule");
+        return RequestBodyGate::buffered("a matching request rewrite rule");
     }
-    if crate::request_map_rule_matches(rule_snapshot, workspace_id, request) {
-        return RequestBodyMode::BufferForFullBody("a matching Map Local rule");
-    }
-    if crate::request_script_rules_match(script_manager, workspace_id, request) {
-        return RequestBodyMode::BufferForFullBody("a matching request script rule");
+    let (mapped_request, selected_remote_map_rule) =
+        match crate::preview_request_map_rule(rule_snapshot, workspace_id, request) {
+            crate::RequestMapPreview::None => (None, None),
+            crate::RequestMapPreview::Local => {
+                return RequestBodyGate::buffered("a matching Map Local rule");
+            }
+            crate::RequestMapPreview::RemoteFailed => {
+                return RequestBodyGate::buffered("a Map Remote rule could not build its target");
+            }
+            crate::RequestMapPreview::Unsupported => {
+                return RequestBodyGate::buffered("an unsupported Map rule");
+            }
+            crate::RequestMapPreview::Remote { rule, request } => (Some(request), Some(*rule)),
+        };
+    let effective_request = mapped_request.as_deref().unwrap_or(request);
+    if crate::request_script_rules_match(script_manager, workspace_id, effective_request) {
+        return RequestBodyGate::buffered("a matching request script rule");
     }
     // Response-stage scripts observe the captured request body as well (e.g.
     // signature/HMAC verification). Streaming would hand them only the first
     // 20 MiB prefix, so any matching response-stage script rule keeps the
     // full-body buffered path (oversized bodies still 413 with a reason).
-    if crate::response_script_rules_match(script_manager, workspace_id, request) {
-        return RequestBodyMode::BufferForFullBody("a matching response script rule");
+    if crate::response_script_rules_match(script_manager, workspace_id, effective_request) {
+        return RequestBodyGate::buffered("a matching response script rule");
     }
     if let Some(manager) = breakpoint_manager
         && manager.should_break(
             &BreakpointStage::Request,
-            request.method.as_str(),
-            request.url.as_str(),
+            effective_request.method.as_str(),
+            effective_request.url.as_str(),
         )
     {
-        return RequestBodyMode::BufferForFullBody("a matching request breakpoint rule");
+        return RequestBodyGate::buffered("a matching request breakpoint rule");
     }
-    if let Some(selection) = throttle_selection
+    let recomputed_selection = if mapped_request.is_some() && throttle_manager.is_some() {
+        Some(crate::throttle_selection_for_request(
+            throttle_manager,
+            workspace_id,
+            effective_request,
+        ))
+    } else {
+        None
+    };
+    let effective_throttle_selection = recomputed_selection.as_ref().unwrap_or(throttle_selection);
+    if let Some(selection) = effective_throttle_selection
         && throttle_selection_matches_stage(selection, "request")
     {
-        return RequestBodyMode::BufferForFullBody("a matching request throttle rule");
+        return RequestBodyGate::buffered("a matching request throttle rule");
     }
-    RequestBodyMode::StreamTee
+    RequestBodyGate {
+        mode: RequestBodyMode::StreamTee,
+        selected_remote_map_rule,
+    }
 }
 
 /// Why a streaming request body did not complete normally.

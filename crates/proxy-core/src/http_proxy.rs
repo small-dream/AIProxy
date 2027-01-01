@@ -2089,7 +2089,10 @@ pub(crate) async fn handle_http_request(
         &ctx.workspace_id,
         probe_request,
     );
-    let body_mode = crate::request_stream::request_body_mode_for_request(
+    let crate::request_stream::RequestBodyGate {
+        mode: body_mode,
+        selected_remote_map_rule,
+    } = crate::request_stream::request_body_gate_with_throttle_manager(
         probe_request,
         is_ws_upgrade,
         &ctx.workspace_id,
@@ -2097,6 +2100,7 @@ pub(crate) async fn handle_http_request(
         &ctx.script_manager,
         &ctx.breakpoint_manager,
         &probe_throttle_selection,
+        &ctx.throttle_manager,
     );
     if !body_mode.allows_streaming() {
         tracing::debug!(
@@ -2130,10 +2134,11 @@ pub(crate) async fn handle_http_request(
 
     // --- Stage 2 & 3: Apply request rules + request-stage breakpoint ---
     // The streaming gate guarantees that no request-stage rewrite, Map Local,
-    // script, breakpoint or request-throttle rule matches a streaming request,
-    // so those stages are skipped for it. The pre-body snapshot and probe
-    // throttle selection (possibly a response-only selection) are carried into
-    // the response gate/stage instead.
+    // script, breakpoint or request-throttle rule matches a streaming request
+    // (after the previewed Map Remote target). For a streaming request we apply
+    // the already selected Map Remote rule exactly once, then recompute the
+    // throttle selection on the mapped request; scripts and the breakpoint
+    // remain skipped because the gate proved none match the final target.
     let mut throttle_traces: Vec<crate::ThrottleTrace> = Vec::new();
     let RequestRulesResult {
         rule_snapshot,
@@ -2143,13 +2148,21 @@ pub(crate) async fn handle_http_request(
         script_traces,
         throttle_selection,
     } = if is_streaming {
+        let map_traces = selected_remote_map_rule
+            .map(|rule| crate::apply_selected_remote_map_rule(&rule, &mut request))
+            .unwrap_or_default();
+        let throttle_selection = crate::throttle_selection_for_request(
+            &ctx.throttle_manager,
+            &ctx.workspace_id,
+            &request,
+        );
         RequestRulesResult {
             rule_snapshot: rule_snapshot_pre_body,
             local_response: None,
-            map_traces: Vec::new(),
+            map_traces,
             rewrite_traces: Vec::new(),
             script_traces: Vec::new(),
-            throttle_selection: probe_throttle_selection,
+            throttle_selection,
         }
     } else {
         let applied =

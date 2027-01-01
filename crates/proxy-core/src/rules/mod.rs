@@ -37,7 +37,9 @@ pub use preview::{
 };
 pub use rewrite::supports_response_body_rewrite;
 mod preview;
-pub(crate) use map::{apply_map_rules, apply_map_rules_with_snapshot};
+pub(crate) use map::{
+    apply_map_rules, apply_map_rules_with_snapshot, apply_selected_remote_map_rule,
+};
 pub(crate) use patterns::{compile_match_regex, pattern_matches};
 #[cfg(test)]
 pub(crate) use rewrite::apply_response_rewrite_rules;
@@ -197,6 +199,45 @@ fn active_map_rule_for_snapshot(
     rules.into_iter().next()
 }
 
+/// Preview of the winning Map rule for the request-body gate. A successful
+/// remote mapping yields the candidate request so the gate can evaluate
+/// post-map rules without mutating the real request or emitting a trace.
+#[derive(Debug)]
+pub(crate) enum RequestMapPreview {
+    None,
+    Local,
+    Remote {
+        rule: Box<MapRule>,
+        request: Box<ParsedProxyRequest>,
+    },
+    RemoteFailed,
+    Unsupported,
+}
+
+pub(crate) fn preview_request_map_rule(
+    snapshot: &RuntimeRuleSnapshot,
+    workspace_id: &str,
+    request: &ParsedProxyRequest,
+) -> RequestMapPreview {
+    let Some(rule) = active_map_rule_for_snapshot(snapshot, workspace_id, request) else {
+        return RequestMapPreview::None;
+    };
+    match rule.mode.as_str() {
+        "local" => RequestMapPreview::Local,
+        "remote" => {
+            let mut candidate = request.clone();
+            match map::preview_remote_map_rule(&mut candidate, &rule) {
+                Ok(_) => RequestMapPreview::Remote {
+                    rule: Box::new(rule),
+                    request: Box::new(candidate),
+                },
+                Err(_) => RequestMapPreview::RemoteFailed,
+            }
+        }
+        _ => RequestMapPreview::Unsupported,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Request-body passthrough gate helpers (P1-2)
 //
@@ -214,15 +255,6 @@ pub(crate) fn request_rewrite_rules_match(
     request: &ParsedProxyRequest,
 ) -> bool {
     !active_rewrite_rules_for_snapshot(snapshot, workspace_id, "request", request).is_empty()
-}
-
-/// Whether an enabled Map Local rule matches `request`.
-pub(crate) fn request_map_rule_matches(
-    snapshot: &RuntimeRuleSnapshot,
-    workspace_id: &str,
-    request: &ParsedProxyRequest,
-) -> bool {
-    active_map_rule_for_snapshot(snapshot, workspace_id, request).is_some()
 }
 
 /// Whether any enabled request-stage script rule matches `request`.

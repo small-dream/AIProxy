@@ -3063,7 +3063,7 @@ async fn session_timing_distinguishes_a_fresh_dial_from_a_pooled_reuse() {
     upstream_task.await.unwrap();
 }
 
-async fn start_plain_proxy_for_pool_test() -> StartedProxyServer {
+async fn start_plain_proxy_with_managers(managers: ProxyManagers) -> StartedProxyServer {
     start_proxy_server(
         ProxyConfig {
             runtime: ProxyRuntimeConfig {
@@ -3079,18 +3079,23 @@ async fn start_plain_proxy_for_pool_test() -> StartedProxyServer {
             workspace_id: None,
             event_emitter: None,
         },
-        ProxyManagers {
-            tls: None,
-            breakpoint: None,
-            rewrite: None,
-            map: None,
-            script: None,
-            throttle: None,
-            dns: None,
-        },
+        managers,
     )
     .await
     .unwrap()
+}
+
+async fn start_plain_proxy_for_pool_test() -> StartedProxyServer {
+    start_plain_proxy_with_managers(ProxyManagers {
+        tls: None,
+        breakpoint: None,
+        rewrite: None,
+        map: None,
+        script: None,
+        throttle: None,
+        dns: None,
+    })
+    .await
 }
 
 #[tokio::test]
@@ -4586,6 +4591,46 @@ async fn send_legacy_over_limit_upload(
     String::from_utf8_lossy(&response_bytes).to_string()
 }
 
+/// Send a request that declares a 21 MiB body but writes only `send_body`
+/// bytes before reading the response. Used by tests that expect the proxy to
+/// answer before the upload completes (an early 413 or a mapped dial failure):
+/// writing the full body concurrently would let the server's reset discard the
+/// response on Windows.
+async fn send_oversized_upload_prefix(
+    proxy_port: u16,
+    upstream_port: u16,
+    total: usize,
+    send_body: usize,
+) -> String {
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    let head = format!(
+        "POST http://127.0.0.1:{upstream_port}/upload HTTP/1.1\r\n\
+         Host: 127.0.0.1:{upstream_port}\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {total}\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    let mut offset = 0usize;
+    while offset < send_body {
+        let len = (send_body - offset).min(UPLOAD_WRITE_CHUNK_BYTES);
+        client.write_all(&upload_chunk(offset, len)).await.unwrap();
+        offset += len;
+    }
+    client.flush().await.unwrap();
+    let mut response_bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match client.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => response_bytes.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&response_bytes).to_string()
+}
+
 /// Start a TLS + HTTP/2 (ALPN `h2`) mock upstream that accepts one connection,
 /// never reads the request body and never answers. The 65 KiB h2 flow-control
 /// window is never replenished, so hyper's h2 client stops polling the request
@@ -4703,11 +4748,44 @@ fn upload_gate_rewrite_rule(id: &str, stage: &str, url_pattern: &str) -> Rewrite
     }
 }
 
+fn upload_gate_map_rule(
+    id: &str,
+    mode: &str,
+    source_pattern: &str,
+    target_value: &str,
+    priority: u32,
+) -> MapRule {
+    MapRule {
+        id: id.to_string(),
+        enabled: true,
+        mode: mode.to_string(),
+        name: id.to_string(),
+        note: None,
+        preserve_path: true,
+        preserve_query: false,
+        priority,
+        source_pattern: source_pattern.to_string(),
+        target_value: target_value.to_string(),
+        match_type: None,
+        workspace_id: "default".to_string(),
+    }
+}
+
 /// Build a compiled script rule for the upload-gate tests: request-stage,
 /// response-stage, or both entrypoints, matching `POST .../upload`.
 fn upload_gate_script_rule(
     id: &str,
     stage: &str,
+    on_request: bool,
+    on_response: bool,
+) -> crate::CompiledScriptRule {
+    upload_gate_script_rule_for_url(id, stage, "upload", on_request, on_response)
+}
+
+fn upload_gate_script_rule_for_url(
+    id: &str,
+    stage: &str,
+    url_pattern: &str,
     on_request: bool,
     on_response: bool,
 ) -> crate::CompiledScriptRule {
@@ -4730,7 +4808,7 @@ fn upload_gate_script_rule(
         enabled: true,
         priority: 10,
         r#match: crate::ScriptRuleMatch {
-            url_pattern: "upload".to_string(),
+            url_pattern: url_pattern.to_string(),
             methods: vec!["POST".to_string()],
             stage: stage.to_string(),
             match_type: None,
@@ -5008,6 +5086,336 @@ fn request_body_mode_gate_blocks_map_script_breakpoint_and_request_throttle() {
     );
 }
 
+#[test]
+fn request_body_mode_allows_pure_remote_map_but_guards_mapped_target_rules() {
+    let map = Arc::new(MapManager::new());
+    map.save_rule(upload_gate_map_rule(
+        "upload-map-remote",
+        "remote",
+        "example.test/upload",
+        "http://target.test/mapped",
+        10,
+    ));
+    let map_snapshot = super::capture_rule_snapshot(&None, &Some(Arc::clone(&map)));
+    let request = upload_gate_request("POST", "http://example.test/upload");
+    let mode = crate::request_stream::request_body_mode_for_request_with_throttle_manager(
+        &request,
+        false,
+        "default",
+        &map_snapshot,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+    assert!(
+        mode.allows_streaming(),
+        "a valid pure Map Remote must keep streaming: {}",
+        mode.reason()
+    );
+
+    let rewrite = Arc::new(RewriteManager::new());
+    rewrite.save_rule(upload_gate_rewrite_rule(
+        "upload-request-rewrite",
+        "request",
+        "upload",
+    ));
+    let rewrite_snapshot = super::capture_rule_snapshot(&Some(rewrite), &Some(Arc::clone(&map)));
+    let mode = crate::request_stream::request_body_mode_for_request_with_throttle_manager(
+        &request,
+        false,
+        "default",
+        &rewrite_snapshot,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+    assert!(
+        !mode.allows_streaming(),
+        "request-stage rewrite must stay buffered even with Map Remote"
+    );
+    assert!(
+        mode.reason().contains("rewrite"),
+        "reason: {}",
+        mode.reason()
+    );
+
+    let request_script = Arc::new(crate::ScriptManager::new());
+    request_script.save_rule(upload_gate_script_rule_for_url(
+        "mapped-request-script",
+        "request",
+        "target.test/mapped",
+        true,
+        false,
+    ));
+    let mode = crate::request_stream::request_body_mode_for_request_with_throttle_manager(
+        &request,
+        false,
+        "default",
+        &map_snapshot,
+        &Some(request_script),
+        &None,
+        &None,
+        &None,
+    );
+    assert!(
+        !mode.allows_streaming(),
+        "a request script matching the mapped target must keep the buffered path"
+    );
+    assert!(
+        mode.reason().contains("script"),
+        "reason: {}",
+        mode.reason()
+    );
+
+    let response_script = Arc::new(crate::ScriptManager::new());
+    response_script.save_rule(upload_gate_script_rule_for_url(
+        "mapped-response-script",
+        "response",
+        "target.test/mapped",
+        false,
+        true,
+    ));
+    let mode = crate::request_stream::request_body_mode_for_request_with_throttle_manager(
+        &request,
+        false,
+        "default",
+        &map_snapshot,
+        &Some(response_script),
+        &None,
+        &None,
+        &None,
+    );
+    assert!(
+        !mode.allows_streaming(),
+        "a response script matching the mapped target observes the request body and must keep buffering"
+    );
+    assert!(
+        mode.reason().contains("response script"),
+        "reason: {}",
+        mode.reason()
+    );
+
+    let breakpoints = Arc::new(BreakpointManager::new());
+    breakpoints.set_rules(vec![BreakpointRule {
+        id: "mapped-breakpoint".to_string(),
+        enabled: true,
+        url_pattern: "target.test/mapped".to_string(),
+        methods: vec!["POST".to_string()],
+        stage: BreakpointStage::Request,
+        match_type: None,
+    }]);
+    let mode = crate::request_stream::request_body_mode_for_request_with_throttle_manager(
+        &request,
+        false,
+        "default",
+        &map_snapshot,
+        &None,
+        &Some(breakpoints),
+        &None,
+        &None,
+    );
+    assert!(
+        !mode.allows_streaming(),
+        "a request breakpoint matching the mapped target must keep the buffered path"
+    );
+    assert!(
+        mode.reason().contains("breakpoint"),
+        "reason: {}",
+        mode.reason()
+    );
+
+    let invalid_map = Arc::new(MapManager::new());
+    invalid_map.save_rule(upload_gate_map_rule(
+        "upload-map-invalid",
+        "remote",
+        "example.test/upload",
+        "not a valid url",
+        10,
+    ));
+    let invalid_snapshot = super::capture_rule_snapshot(&None, &Some(invalid_map));
+    let mode = crate::request_stream::request_body_mode_for_request_with_throttle_manager(
+        &request,
+        false,
+        "default",
+        &invalid_snapshot,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+    assert!(
+        !mode.allows_streaming(),
+        "a Map Remote whose candidate cannot be built must fall back to the buffered gate"
+    );
+    assert!(
+        mode.reason().contains("Map Remote"),
+        "reason: {}",
+        mode.reason()
+    );
+
+    let mixed = Arc::new(MapManager::new());
+    mixed.save_rule(upload_gate_map_rule(
+        "mixed-remote",
+        "remote",
+        "example.test/upload",
+        "http://target.test/mapped",
+        30,
+    ));
+    mixed.save_rule(upload_gate_map_rule(
+        "mixed-local",
+        "local",
+        "example.test/upload",
+        "/tmp/mixed-local",
+        20,
+    ));
+    let mixed_snapshot = super::capture_rule_snapshot(&None, &Some(Arc::clone(&mixed)));
+    let mode = crate::request_stream::request_body_mode_for_request_with_throttle_manager(
+        &request,
+        false,
+        "default",
+        &mixed_snapshot,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+    assert!(
+        mode.allows_streaming(),
+        "the highest-priority Map Remote winner must be used"
+    );
+
+    mixed.save_rule(upload_gate_map_rule(
+        "mixed-local-wins",
+        "local",
+        "example.test/upload",
+        "/tmp/mixed-local-wins",
+        40,
+    ));
+    let mixed_snapshot = super::capture_rule_snapshot(&None, &Some(mixed));
+    let mode = crate::request_stream::request_body_mode_for_request_with_throttle_manager(
+        &request,
+        false,
+        "default",
+        &mixed_snapshot,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+    assert!(
+        !mode.allows_streaming(),
+        "a higher-priority Map Local winner must keep the buffered path"
+    );
+    assert!(
+        mode.reason().contains("Map Local"),
+        "reason: {}",
+        mode.reason()
+    );
+}
+
+#[test]
+fn request_body_mode_recomputes_throttle_selection_on_mapped_target() {
+    let map = Arc::new(MapManager::new());
+    map.save_rule(upload_gate_map_rule(
+        "upload-map-remote-throttle",
+        "remote",
+        "example.test/upload",
+        "http://target.test/mapped",
+        10,
+    ));
+    let snapshot = super::capture_rule_snapshot(&None, &Some(map));
+    let request = upload_gate_request("POST", "http://example.test/upload");
+
+    let response_only = Arc::new(ThrottleManager::new());
+    response_only.save_profile(ThrottleProfileData {
+        id: "mapped-response-profile".to_string(),
+        download_kbps: 1024,
+        enabled: true,
+        latency_ms: 0,
+        name: "Mapped response profile".to_string(),
+        note: None,
+        packet_loss_ratio: 0.0,
+        preset: false,
+        upload_kbps: 1024,
+        workspace_id: "default".to_string(),
+    });
+    response_only.save_rule(ThrottleRuleData {
+        id: "mapped-response-throttle".to_string(),
+        enabled: true,
+        methods: vec!["POST".to_string()],
+        name: "Mapped response throttle".to_string(),
+        note: None,
+        priority: 10,
+        profile_id: "mapped-response-profile".to_string(),
+        stage: "response".to_string(),
+        url_pattern: "target.test/mapped".to_string(),
+        workspace_id: "default".to_string(),
+        match_type: None,
+    });
+    let mode = crate::request_stream::request_body_mode_for_request_with_throttle_manager(
+        &request,
+        false,
+        "default",
+        &snapshot,
+        &None,
+        &None,
+        &None,
+        &Some(response_only),
+    );
+    assert!(
+        mode.allows_streaming(),
+        "a response-only throttle on the mapped target must not force request buffering"
+    );
+
+    let request_throttle = Arc::new(ThrottleManager::new());
+    request_throttle.save_profile(ThrottleProfileData {
+        id: "mapped-request-profile".to_string(),
+        download_kbps: 1024,
+        enabled: true,
+        latency_ms: 0,
+        name: "Mapped request profile".to_string(),
+        note: None,
+        packet_loss_ratio: 0.0,
+        preset: false,
+        upload_kbps: 1024,
+        workspace_id: "default".to_string(),
+    });
+    request_throttle.save_rule(ThrottleRuleData {
+        id: "mapped-request-throttle".to_string(),
+        enabled: true,
+        methods: vec!["POST".to_string()],
+        name: "Mapped request throttle".to_string(),
+        note: None,
+        priority: 10,
+        profile_id: "mapped-request-profile".to_string(),
+        stage: "request".to_string(),
+        url_pattern: "target.test/mapped".to_string(),
+        workspace_id: "default".to_string(),
+        match_type: None,
+    });
+    let mode = crate::request_stream::request_body_mode_for_request_with_throttle_manager(
+        &request,
+        false,
+        "default",
+        &snapshot,
+        &None,
+        &None,
+        &None,
+        &Some(request_throttle),
+    );
+    assert!(
+        !mode.allows_streaming(),
+        "a request throttle matching the mapped target must keep the buffered path"
+    );
+    assert!(
+        mode.reason().contains("throttle"),
+        "reason: {}",
+        mode.reason()
+    );
+}
+
 #[tokio::test]
 async fn request_body_over_capture_limit_streams_to_upstream_and_truncates_capture() {
     // Serialize with every test that arms process-global timeout overrides
@@ -5146,6 +5554,841 @@ async fn chunked_request_body_over_capture_limit_streams_and_truncates_capture()
     assert_eq!(captured, upload_chunk(0, MAX_CAPTURED_BODY_BYTES));
 
     assert_no_duplicate_completed_sessions(&mut proxy, "oversized chunked upload").await;
+    proxy.server_handle.shutdown().await;
+}
+
+/// Send a 21 MiB upload that the request-body gate must keep on the buffered
+/// path, and prove the 413 plus the absence of any upstream connection.
+async fn assert_oversized_upload_rejected_without_upstream_contact(
+    managers: ProxyManagers,
+    target_port: u16,
+    original_listener: TcpListener,
+    mapped_listener: Option<TcpListener>,
+    expected_reason: &str,
+    context: &str,
+) -> ProxySessionDetail {
+    let original_task = tokio::spawn(async move {
+        timeout(Duration::from_millis(800), original_listener.accept())
+            .await
+            .is_ok()
+    });
+    let mapped_task = mapped_listener.map(|listener| {
+        tokio::spawn(async move {
+            timeout(Duration::from_millis(800), listener.accept())
+                .await
+                .is_ok()
+        })
+    });
+
+    let mut proxy = start_plain_proxy_with_managers(managers).await;
+    let response = timeout(
+        Duration::from_secs(30),
+        send_oversized_upload_prefix(
+            proxy.bound_port,
+            target_port,
+            UPLOAD_TOTAL_OVER_LIMIT,
+            MAX_CAPTURED_BODY_BYTES + 1024,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{context}: timed out"));
+    assert!(
+        response.starts_with("HTTP/1.1 413"),
+        "{context}: expected 413, got: {response:?}"
+    );
+    assert!(
+        response.contains(expected_reason),
+        "{context}: expected the 413 reason to contain {expected_reason:?}, got: {response:?}"
+    );
+
+    let original_touched = timeout(Duration::from_secs(3), original_task)
+        .await
+        .unwrap_or_else(|_| panic!("{context}: original-target watcher timed out"))
+        .unwrap();
+    assert!(
+        !original_touched,
+        "{context}: the original target must not receive the rejected upload"
+    );
+    if let Some(task) = mapped_task {
+        let mapped_touched = timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap_or_else(|_| panic!("{context}: mapped-target watcher timed out"))
+            .unwrap();
+        assert!(
+            !mapped_touched,
+            "{context}: the mapped target must not receive the rejected upload"
+        );
+    }
+
+    let session = wait_for_terminal_session(&mut proxy, context).await;
+    assert_eq!(session.summary.status_code, 413);
+    assert!(
+        session.request_body.is_none(),
+        "{context}: the rejected body must not be recorded as a captured request"
+    );
+    assert!(
+        session.map_traces.is_empty(),
+        "{context}: a rejected upload must not record Map traces"
+    );
+    assert!(
+        session.script_traces.is_empty(),
+        "{context}: a rejected upload must not execute scripts"
+    );
+
+    assert_no_duplicate_completed_sessions(&mut proxy, context).await;
+    proxy.server_handle.shutdown().await;
+    session
+}
+
+async fn run_oversized_upload_with_pure_map_remote(chunked: bool) {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let mapped_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mapped_port = mapped_listener.local_addr().unwrap().port();
+    let original_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let original_port = original_listener.local_addr().unwrap().port();
+    let mapped_task = tokio::spawn(async move {
+        let (mut stream, _) = mapped_listener.accept().await.unwrap();
+        read_and_verify_upload(&mut stream, "mapped-upload-ok").await
+    });
+    let original_task = tokio::spawn(async move {
+        timeout(Duration::from_millis(1200), original_listener.accept())
+            .await
+            .is_ok()
+    });
+
+    let map = Arc::new(MapManager::new());
+    map.save_rule(MapRule {
+        id: "upload-map-remote".to_string(),
+        enabled: true,
+        mode: "remote".to_string(),
+        name: "Map upload to another upstream".to_string(),
+        note: None,
+        preserve_path: true,
+        preserve_query: false,
+        priority: 10,
+        source_pattern: format!("127.0.0.1:{original_port}/upload"),
+        target_value: format!("http://127.0.0.1:{mapped_port}"),
+        match_type: None,
+        workspace_id: "default".to_string(),
+    });
+    let mut proxy = start_plain_proxy_with_managers(ProxyManagers {
+        tls: None,
+        breakpoint: None,
+        rewrite: None,
+        map: Some(map),
+        script: None,
+        throttle: None,
+        dns: None,
+    })
+    .await;
+    let proxy_port = proxy.bound_port;
+    let total = UPLOAD_TOTAL_OVER_LIMIT;
+    let target_url = format!("http://127.0.0.1:{original_port}/upload");
+    let host_header = format!("127.0.0.1:{original_port}");
+
+    let response = timeout(
+        Duration::from_secs(30),
+        send_upload_request_to(proxy_port, &target_url, &host_header, total, chunked, None),
+    )
+    .await
+    .expect("mapped oversized upload through proxy timed out");
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "expected the mapped upstream 200 through the proxy, got: {response:?}"
+    );
+    assert!(
+        response.ends_with("mapped-upload-ok"),
+        "unexpected response: {response:?}"
+    );
+
+    let outcome = timeout(Duration::from_secs(10), mapped_task)
+        .await
+        .expect("mapped upstream did not finish")
+        .unwrap();
+    assert_eq!(
+        outcome.received, total,
+        "the mapped target must receive the complete upload"
+    );
+    assert_eq!(outcome.mismatches, 0, "mapped upload bytes must be intact");
+    assert_eq!(outcome.fnv, expected_upload_hash(total));
+    assert_eq!(
+        outcome.content_length,
+        if chunked { None } else { Some(total) },
+        "framing must be preserved after Map Remote"
+    );
+    assert_eq!(outcome.chunked, chunked);
+
+    let original_touched = timeout(Duration::from_secs(3), original_task)
+        .await
+        .expect("original-target watcher timed out")
+        .unwrap();
+    assert!(
+        !original_touched,
+        "the original target must not receive the mapped upload"
+    );
+
+    let session = wait_for_terminal_session(&mut proxy, "oversized mapped upload").await;
+    assert_eq!(session.summary.status_code, 200);
+    let request_body = session
+        .request_body
+        .as_ref()
+        .expect("terminal session must carry the captured request prefix");
+    assert!(request_body.truncated);
+    assert_eq!(request_body.size_bytes, total);
+    assert_eq!(
+        request_body.read_bytes().unwrap(),
+        upload_chunk(0, MAX_CAPTURED_BODY_BYTES)
+    );
+    assert_eq!(
+        session.map_traces.len(),
+        1,
+        "Map Remote must be executed exactly once on the streaming path"
+    );
+    assert_eq!(session.map_traces[0].outcome, "success");
+    assert_eq!(session.map_traces[0].mode, "remote");
+    let expected_mapped_url = format!("http://127.0.0.1:{mapped_port}/upload");
+    assert_eq!(
+        session.map_traces[0].mapped_url.as_deref(),
+        Some(expected_mapped_url.as_str())
+    );
+
+    assert_no_duplicate_completed_sessions(&mut proxy, "oversized mapped upload").await;
+    proxy.server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_upload_with_pure_map_remote_streams_to_mapped_target_once() {
+    run_oversized_upload_with_pure_map_remote(false).await;
+}
+
+#[tokio::test]
+async fn chunked_oversized_upload_with_pure_map_remote_streams_to_mapped_target_once() {
+    run_oversized_upload_with_pure_map_remote(true).await;
+}
+
+#[tokio::test]
+async fn oversized_request_with_request_header_rewrite_is_still_rejected_with_413() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let rewrite = Arc::new(RewriteManager::new());
+    rewrite.save_rule(upload_gate_rewrite_rule(
+        "upload-header-rewrite",
+        "request",
+        "upload",
+    ));
+    let _ = assert_oversized_upload_rejected_without_upstream_contact(
+        ProxyManagers {
+            tls: None,
+            breakpoint: None,
+            rewrite: Some(rewrite),
+            map: None,
+            script: None,
+            throttle: None,
+            dns: None,
+        },
+        upstream_port,
+        upstream_listener,
+        None,
+        "matching request rewrite rule",
+        "oversized header-rewrite upload",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oversized_map_remote_with_request_header_rewrite_is_still_rejected_with_413() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let original_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let original_port = original_listener.local_addr().unwrap().port();
+    let mapped_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mapped_port = mapped_listener.local_addr().unwrap().port();
+
+    let rewrite = Arc::new(RewriteManager::new());
+    rewrite.save_rule(upload_gate_rewrite_rule(
+        "upload-map-header-rewrite",
+        "request",
+        "upload",
+    ));
+    let map = Arc::new(MapManager::new());
+    map.save_rule(upload_gate_map_rule(
+        "upload-map-with-header-rewrite",
+        "remote",
+        &format!("127.0.0.1:{original_port}/upload"),
+        &format!("http://127.0.0.1:{mapped_port}"),
+        10,
+    ));
+
+    let _ = assert_oversized_upload_rejected_without_upstream_contact(
+        ProxyManagers {
+            tls: None,
+            breakpoint: None,
+            rewrite: Some(rewrite),
+            map: Some(map),
+            script: None,
+            throttle: None,
+            dns: None,
+        },
+        original_port,
+        original_listener,
+        Some(mapped_listener),
+        "matching request rewrite rule",
+        "oversized mapped header-rewrite upload",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oversized_map_remote_with_mapped_request_breakpoint_is_still_rejected_with_413() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let original_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let original_port = original_listener.local_addr().unwrap().port();
+    let mapped_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mapped_port = mapped_listener.local_addr().unwrap().port();
+
+    let map = Arc::new(MapManager::new());
+    map.save_rule(upload_gate_map_rule(
+        "upload-map-with-breakpoint",
+        "remote",
+        &format!("127.0.0.1:{original_port}/upload"),
+        &format!("http://127.0.0.1:{mapped_port}"),
+        10,
+    ));
+    let breakpoints = Arc::new(BreakpointManager::new());
+    breakpoints.set_rules(vec![BreakpointRule {
+        id: "mapped-upload-request-breakpoint".to_string(),
+        enabled: true,
+        url_pattern: format!("127.0.0.1:{mapped_port}"),
+        methods: vec!["POST".to_string()],
+        stage: BreakpointStage::Request,
+        match_type: None,
+    }]);
+
+    let _ = assert_oversized_upload_rejected_without_upstream_contact(
+        ProxyManagers {
+            tls: None,
+            breakpoint: Some(breakpoints),
+            rewrite: None,
+            map: Some(map),
+            script: None,
+            throttle: None,
+            dns: None,
+        },
+        original_port,
+        original_listener,
+        Some(mapped_listener),
+        "breakpoint",
+        "oversized mapped request-breakpoint upload",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oversized_map_remote_with_mapped_request_throttle_is_still_rejected_with_413() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let original_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let original_port = original_listener.local_addr().unwrap().port();
+    let mapped_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mapped_port = mapped_listener.local_addr().unwrap().port();
+
+    let map = Arc::new(MapManager::new());
+    map.save_rule(upload_gate_map_rule(
+        "upload-map-with-request-throttle",
+        "remote",
+        &format!("127.0.0.1:{original_port}/upload"),
+        &format!("http://127.0.0.1:{mapped_port}"),
+        10,
+    ));
+    let throttle = Arc::new(ThrottleManager::new());
+    throttle.save_profile(ThrottleProfileData {
+        id: "mapped-upload-request-profile".to_string(),
+        download_kbps: 1024,
+        enabled: true,
+        latency_ms: 0,
+        name: "Mapped upload request profile".to_string(),
+        note: None,
+        packet_loss_ratio: 0.0,
+        preset: false,
+        upload_kbps: 1024,
+        workspace_id: "default".to_string(),
+    });
+    throttle.save_rule(ThrottleRuleData {
+        id: "mapped-upload-request-throttle".to_string(),
+        enabled: true,
+        methods: vec!["POST".to_string()],
+        name: "Mapped upload request throttle".to_string(),
+        note: None,
+        priority: 10,
+        profile_id: "mapped-upload-request-profile".to_string(),
+        stage: "request".to_string(),
+        url_pattern: format!("127.0.0.1:{mapped_port}"),
+        workspace_id: "default".to_string(),
+        match_type: None,
+    });
+
+    let _ = assert_oversized_upload_rejected_without_upstream_contact(
+        ProxyManagers {
+            tls: None,
+            breakpoint: None,
+            rewrite: None,
+            map: Some(map),
+            script: None,
+            throttle: Some(throttle),
+            dns: None,
+        },
+        original_port,
+        original_listener,
+        Some(mapped_listener),
+        "throttle",
+        "oversized mapped request-throttle upload",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oversized_map_remote_with_mapped_request_script_is_still_rejected_with_413() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let original_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let original_port = original_listener.local_addr().unwrap().port();
+    let mapped_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mapped_port = mapped_listener.local_addr().unwrap().port();
+
+    let map = Arc::new(MapManager::new());
+    map.save_rule(upload_gate_map_rule(
+        "upload-map-with-request-script",
+        "remote",
+        &format!("127.0.0.1:{original_port}/upload"),
+        &format!("http://127.0.0.1:{mapped_port}"),
+        10,
+    ));
+    let script = Arc::new(crate::ScriptManager::new());
+    script.save_rule(upload_gate_script_rule_for_url(
+        "mapped-upload-request-script",
+        "request",
+        &format!("127.0.0.1:{mapped_port}/upload"),
+        true,
+        false,
+    ));
+
+    let _ = assert_oversized_upload_rejected_without_upstream_contact(
+        ProxyManagers {
+            tls: None,
+            breakpoint: None,
+            rewrite: None,
+            map: Some(map),
+            script: Some(script),
+            throttle: None,
+            dns: None,
+        },
+        original_port,
+        original_listener,
+        Some(mapped_listener),
+        "matching request script rule",
+        "oversized mapped request-script upload",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oversized_map_remote_with_mapped_response_script_is_still_rejected_with_413() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let original_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let original_port = original_listener.local_addr().unwrap().port();
+    let mapped_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mapped_port = mapped_listener.local_addr().unwrap().port();
+
+    let map = Arc::new(MapManager::new());
+    map.save_rule(upload_gate_map_rule(
+        "upload-map-with-response-script",
+        "remote",
+        &format!("127.0.0.1:{original_port}/upload"),
+        &format!("http://127.0.0.1:{mapped_port}"),
+        10,
+    ));
+    let script = Arc::new(crate::ScriptManager::new());
+    script.save_rule(upload_gate_script_rule_for_url(
+        "mapped-upload-response-script",
+        "response",
+        &format!("127.0.0.1:{mapped_port}/upload"),
+        false,
+        true,
+    ));
+
+    let _ = assert_oversized_upload_rejected_without_upstream_contact(
+        ProxyManagers {
+            tls: None,
+            breakpoint: None,
+            rewrite: None,
+            map: Some(map),
+            script: Some(script),
+            throttle: None,
+            dns: None,
+        },
+        original_port,
+        original_listener,
+        Some(mapped_listener),
+        "matching response script rule",
+        "oversized mapped response-script upload",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oversized_map_remote_with_invalid_target_is_still_rejected_with_413() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let original_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let original_port = original_listener.local_addr().unwrap().port();
+
+    let map = Arc::new(MapManager::new());
+    map.save_rule(upload_gate_map_rule(
+        "upload-map-invalid-target",
+        "remote",
+        &format!("127.0.0.1:{original_port}/upload"),
+        "not a valid url",
+        10,
+    ));
+
+    let _ = assert_oversized_upload_rejected_without_upstream_contact(
+        ProxyManagers {
+            tls: None,
+            breakpoint: None,
+            rewrite: None,
+            map: Some(map),
+            script: None,
+            throttle: None,
+            dns: None,
+        },
+        original_port,
+        original_listener,
+        None,
+        "Map Remote rule could not build its target",
+        "oversized mapped invalid-target upload",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oversized_map_remote_dial_failure_does_not_fall_back_to_original_target() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let mapped_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mapped_port = mapped_listener.local_addr().unwrap().port();
+    drop(mapped_listener);
+    let original_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let original_port = original_listener.local_addr().unwrap().port();
+    let original_task = tokio::spawn(async move {
+        timeout(Duration::from_millis(1200), original_listener.accept())
+            .await
+            .is_ok()
+    });
+
+    let map = Arc::new(MapManager::new());
+    map.save_rule(upload_gate_map_rule(
+        "upload-map-dead-target",
+        "remote",
+        &format!("127.0.0.1:{original_port}/upload"),
+        &format!("http://127.0.0.1:{mapped_port}"),
+        10,
+    ));
+    let mut proxy = start_plain_proxy_with_managers(ProxyManagers {
+        tls: None,
+        breakpoint: None,
+        rewrite: None,
+        map: Some(map),
+        script: None,
+        throttle: None,
+        dns: None,
+    })
+    .await;
+    let response = timeout(
+        Duration::from_secs(30),
+        send_oversized_upload_prefix(proxy.bound_port, original_port, UPLOAD_TOTAL_OVER_LIMIT, 0),
+    )
+    .await
+    .expect("mapped dead-target upload timed out");
+    assert!(
+        response.starts_with("HTTP/1.1 502"),
+        "a failed mapped dial must keep the upstream-failure response, got: {response:?}"
+    );
+
+    let original_touched = timeout(Duration::from_secs(3), original_task)
+        .await
+        .expect("original-target watcher timed out")
+        .unwrap();
+    assert!(
+        !original_touched,
+        "a failed mapped dial must not re-send the upload to the original target"
+    );
+
+    let session = wait_for_terminal_session(&mut proxy, "mapped dead-target upload").await;
+    assert_eq!(session.summary.status_code, 502);
+    // The existing upstream-error terminal path records the failure without
+    // rule traces; WP-02A preserves that failure semantics. The untouched
+    // original listener above proves the mapped (dead) target was the only
+    // upstream attempt rather than a fallback to the original URL.
+    assert_no_duplicate_completed_sessions(&mut proxy, "mapped dead-target upload").await;
+    proxy.server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_map_remote_with_response_throttle_streams_and_applies_throttle() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let mapped_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mapped_port = mapped_listener.local_addr().unwrap().port();
+    let original_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let original_port = original_listener.local_addr().unwrap().port();
+    let mapped_task = tokio::spawn(async move {
+        let (mut stream, _) = mapped_listener.accept().await.unwrap();
+        read_and_verify_upload(&mut stream, "mapped-throttled-ok").await
+    });
+    let original_task = tokio::spawn(async move {
+        timeout(Duration::from_millis(1200), original_listener.accept())
+            .await
+            .is_ok()
+    });
+
+    let map = Arc::new(MapManager::new());
+    map.save_rule(upload_gate_map_rule(
+        "upload-map-response-throttle",
+        "remote",
+        &format!("127.0.0.1:{original_port}/upload"),
+        &format!("http://127.0.0.1:{mapped_port}"),
+        10,
+    ));
+    let throttle = Arc::new(ThrottleManager::new());
+    throttle.save_profile(ThrottleProfileData {
+        id: "mapped-upload-response-profile".to_string(),
+        download_kbps: 0,
+        enabled: true,
+        latency_ms: 120,
+        name: "Mapped upload response profile".to_string(),
+        note: None,
+        packet_loss_ratio: 0.0,
+        preset: false,
+        upload_kbps: 0,
+        workspace_id: "default".to_string(),
+    });
+    throttle.save_rule(ThrottleRuleData {
+        id: "mapped-upload-response-throttle".to_string(),
+        enabled: true,
+        methods: vec!["POST".to_string()],
+        name: "Mapped upload response throttle".to_string(),
+        note: None,
+        priority: 10,
+        profile_id: "mapped-upload-response-profile".to_string(),
+        stage: "response".to_string(),
+        url_pattern: format!("127.0.0.1:{mapped_port}"),
+        workspace_id: "default".to_string(),
+        match_type: None,
+    });
+
+    let mut proxy = start_plain_proxy_with_managers(ProxyManagers {
+        tls: None,
+        breakpoint: None,
+        rewrite: None,
+        map: Some(map),
+        script: None,
+        throttle: Some(throttle),
+        dns: None,
+    })
+    .await;
+    let total = UPLOAD_TOTAL_OVER_LIMIT;
+    let target_url = format!("http://127.0.0.1:{original_port}/upload");
+    let host_header = format!("127.0.0.1:{original_port}");
+    let started = tokio::time::Instant::now();
+    let response = timeout(
+        Duration::from_secs(30),
+        send_upload_request_to(
+            proxy.bound_port,
+            &target_url,
+            &host_header,
+            total,
+            false,
+            None,
+        ),
+    )
+    .await
+    .expect("mapped response-throttle upload timed out");
+    let elapsed = started.elapsed();
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "a response-only throttle must not force the upload into the 413 path, got: {response:?}"
+    );
+    assert!(
+        response.ends_with("mapped-throttled-ok"),
+        "unexpected response: {response:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "the mapped target's response latency must be applied, took only {elapsed:?}"
+    );
+
+    let outcome = timeout(Duration::from_secs(10), mapped_task)
+        .await
+        .expect("mapped upstream did not finish")
+        .unwrap();
+    assert_eq!(
+        outcome.received, total,
+        "the mapped target must receive the complete upload"
+    );
+    assert_eq!(outcome.mismatches, 0, "mapped upload bytes must be intact");
+
+    let original_touched = timeout(Duration::from_secs(3), original_task)
+        .await
+        .expect("original-target watcher timed out")
+        .unwrap();
+    assert!(
+        !original_touched,
+        "the original target must not receive the mapped upload"
+    );
+
+    let session = wait_for_terminal_session(&mut proxy, "mapped response-throttle upload").await;
+    assert_eq!(session.summary.status_code, 200);
+    let request_body = session
+        .request_body
+        .as_ref()
+        .expect("terminal session must carry the captured request prefix");
+    assert!(request_body.truncated);
+    assert_eq!(request_body.size_bytes, total);
+    assert_eq!(
+        session.map_traces.len(),
+        1,
+        "Map Remote must be executed exactly once on the streaming path"
+    );
+    assert_eq!(session.map_traces[0].outcome, "success");
+    assert_eq!(
+        session.map_traces[0].mapped_url.as_deref(),
+        Some(format!("http://127.0.0.1:{mapped_port}/upload").as_str())
+    );
+    let throttle_trace = session
+        .throttle_traces
+        .iter()
+        .find(|trace| trace.stage == "response" && trace.outcome == "applied")
+        .expect("response throttle trace on the mapped target must be recorded");
+    assert_eq!(throttle_trace.latency_ms, 120);
+
+    assert_no_duplicate_completed_sessions(&mut proxy, "mapped response-throttle upload").await;
+    proxy.server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_map_remote_request_streams_before_client_eof() {
+    let _timeout_lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+    let mapped_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mapped_port = mapped_listener.local_addr().unwrap().port();
+    let original_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let original_port = original_listener.local_addr().unwrap().port();
+    drop(original_listener);
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = mapped_listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !received.windows(5).any(|window| window == b"HELLO") {
+            let read = timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("mapped upstream did not receive the gRPC body before client EOF")
+                .unwrap();
+            assert!(
+                read > 0,
+                "mapped upstream reached EOF before the gRPC body arrived"
+            );
+            received.extend_from_slice(&chunk[..read]);
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/grpc\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        stream
+            .write_all(&[0, 0, 0, 0, 5, b'D', b'O', b'N', b'E', b'!'])
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+    });
+
+    let map = Arc::new(MapManager::new());
+    map.save_rule(MapRule {
+        id: "grpc-map-remote".to_string(),
+        enabled: true,
+        mode: "remote".to_string(),
+        name: "Map gRPC stream".to_string(),
+        note: None,
+        preserve_path: true,
+        preserve_query: false,
+        priority: 10,
+        source_pattern: format!("127.0.0.1:{original_port}/grpc"),
+        target_value: format!("http://127.0.0.1:{mapped_port}"),
+        match_type: None,
+        workspace_id: "default".to_string(),
+    });
+    let mut proxy = start_plain_proxy_with_managers(ProxyManagers {
+        tls: None,
+        breakpoint: None,
+        rewrite: None,
+        map: Some(map),
+        script: None,
+        throttle: None,
+        dns: None,
+    })
+    .await;
+    let mut client = TcpStream::connect(("127.0.0.1", proxy.bound_port))
+        .await
+        .unwrap();
+    let head = format!(
+        "POST http://127.0.0.1:{original_port}/grpc HTTP/1.1\r\n\
+         Host: 127.0.0.1:{original_port}\r\n\
+         Content-Type: application/grpc\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.write_all(b"a\r\n").await.unwrap();
+    client
+        .write_all(&[0, 0, 0, 0, 5, b'H', b'E', b'L', b'L', b'O'])
+        .await
+        .unwrap();
+    client.write_all(b"\r\n").await.unwrap();
+    client.flush().await.unwrap();
+
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !response.windows(5).any(|window| window == b"DONE!") {
+        let read = timeout(Duration::from_secs(5), client.read(&mut chunk))
+            .await
+            .expect("gRPC response timed out; the proxy likely waited for client EOF")
+            .unwrap();
+        assert!(
+            read > 0,
+            "client reached EOF before the gRPC response arrived"
+        );
+        response.extend_from_slice(&chunk[..read]);
+    }
+    let response_text = String::from_utf8_lossy(&response);
+    assert!(
+        response_text.starts_with("HTTP/1.1 200"),
+        "expected the mapped upstream response, got: {response_text:?}"
+    );
+    drop(client);
+
+    timeout(Duration::from_secs(5), upstream_task)
+        .await
+        .expect("gRPC upstream did not finish")
+        .unwrap();
+    let session = wait_for_terminal_session(&mut proxy, "mapped gRPC stream").await;
+    assert_eq!(session.summary.status_code, 200);
+    assert_eq!(
+        session.map_traces.len(),
+        1,
+        "Map Remote must be executed exactly once for a streaming gRPC request"
+    );
+    assert_eq!(session.map_traces[0].outcome, "success");
+    let expected_mapped_url = format!("http://127.0.0.1:{mapped_port}/grpc");
+    assert_eq!(
+        session.map_traces[0].mapped_url.as_deref(),
+        Some(expected_mapped_url.as_str())
+    );
     proxy.server_handle.shutdown().await;
 }
 
