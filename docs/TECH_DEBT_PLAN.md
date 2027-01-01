@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | **治理基线 v1.3（第三轮复审收口；WP-06 文档部分、WP-04B、WP-04A、WP-04D 已完成，其余按条件推进）** |
+| 状态 | **治理基线 v1.3（第三轮复审收口；WP-06 文档部分、WP-04B、WP-04A、WP-02A、WP-04D 已完成，其余按条件推进）** |
 | 修订日期 | 2027-01-01 |
 | 版本历史 | v1.0 初稿 → v1.1 第一轮修订 → v1.2 第二轮收口 → v1.3 第三轮小范围收口 |
 | 代码基线 | v0.21.2，提交 `70f79ee4` |
@@ -107,7 +107,7 @@ v1.1 已按第一轮审查移除 WP-05D“跨启动会话保留策略”、重�
 
 | 项 | 当前判定 | 归属 | 本周期处置 |
 | --- | --- | --- | --- |
-| R09 | 实际缺陷：纯 Map Remote 命中仍使 >20 MiB 上传被 413 | WP-02A | **P0，1 月启动；容量超出顺延到 2 月收尾**（v1.0 误称已有通过用例，已纠正） |
+| R09 | 实际缺陷：纯 Map Remote 命中仍使 >20 MiB 上传被 413 | WP-02A | **P0 已完成（WP-02A，提交 `dce5dccc`）**（v1.0 误称已有通过用例，已纠正） |
 | R10 | 实际缺陷：同一 ID 终态变化可能不更新 Insights；终态写入失败后可见摘要与 SQLite 会分叉；HAR 导入只在前端 | WP-04A | **P0 已完成（WP-04A，提交 `9cb2718f`）** |
 | R11 | 实际缺陷：详情查询无限重试；前端错误码不足以区分临时/确定性错误 | WP-04B（限次）+ WP-04C（分类与手动重试） | 限次 **P0 已完成（WP-04B，提交 `21d93da4`）**；分类与手动重试 P1，按容量延期 |
 | R12 | 实际缺陷：桌面满批事务数与完成记录/规则记录分离；已提交终态再次更新失败时还会出现可见详情与旧证据分叉 | WP-05B | **P0，设计与故障测试为 3 月条件目标；实现按第 4 节容量版** |
@@ -132,7 +132,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 
 | 工作包 | 内容摘要 | 优先级 | 估算（人日） | 负责人 | 目标节点（条件） | 阻塞/依赖 | 当前风险 | 状态 | 下次复核 |
 | --- | --- | --- | ---: | --- | --- | --- | --- | --- | --- |
-| WP-02A | R09：纯 Map Remote 大上传 413 | P0 | 2–4 | 待指定 | 2027-01 启动；容量超出顺延 2027-02 收尾（条件） | 无 | 中：必须保持请求 Header Rewrite 缓冲；映射后目标规则需完整评估 | 未开始 | 2027-01-31 |
+| WP-02A | R09：纯 Map Remote 大上传 413 | P0 | 2–4 | 本轮已实施（AI 代理） | 2027-01 启动（已提前完成） | 无 | 已改为纯 Map Remote 流式；Rewrite/映射后规则保持缓冲，候选失败保守 413 | 已完成（`dce5dccc`） | 2027-01-31 |
 | WP-04A | R10：Insights 同 ID 终态不更新与失败写入/HAR 混合统计一致性 | P0 | 2–4 | 本轮已实施（AI 代理） | 2027-01 必保 | 无 | 已改为可见摘要前端唯一权威；后端聚合不再覆盖页面 | 已完成（`9cb2718f`） | 2027-01-31 |
 | WP-04B | R11：详情查询限次止血 | P0 | 0.5–1 | 本轮已实施（AI 代理） | 2027-01 必保 | 无 | 已限制重试；错误分类仍由 WP-04C 处理 | 已完成（`21d93da4`，R11 限次部分） | 2027-01-31 |
 | WP-06（文档部分） | 已知文档漂移与状态头 | P0 | 0.5–1 | 本轮已实施（AI 代理） | 2027-01 必保小步 | 无 | 已修正三处漂移；契约扩展仍待下一周期 | 已完成（`d27a4b34`） | 2027-01-31 |
@@ -351,6 +351,13 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 
 - 测试同时核对实际目标地址/端口、原目标无请求、trace 次数与内容、捕获正文长度与截断标记；`cargo test -p aiproxy-proxy-core` 通过。既有 [tests.rs:4750](../crates/proxy-core/src/tests.rs#L4750) 的“仅请求 Header Rewrite 仍缓冲”测试与 [tests.rs:2381](../crates/proxy-core/src/tests.rs#L2381) 的失败转发测试必须继续通过。
 - 修复完成后在 R09 对应条目记录实际命令与结果，不预先写成已通过。
+
+**实施记录（2027-01-01，提交 `dce5dccc`）**
+
+- 改动：[rules/mod.rs](../crates/proxy-core/src/rules/mod.rs) 新增 `RequestMapPreview` / `preview_request_map_rule`，用与缓冲执行器相同的 `active_map_rule_for_snapshot` 选出唯一胜出 Map，并在克隆请求上用现有 Map Remote 逻辑生成候选（不写 trace、不修改原请求）；[rules/map.rs](../crates/proxy-core/src/rules/map.rs) 提取 `apply_map_rule_with_trace` 并新增 `apply_selected_remote_map_rule`，供流式路径直接执行门控选出的规则一次；[request_stream.rs](../crates/proxy-core/src/request_stream.rs) 新增 `RequestBodyGate`，按映射后目标评估请求脚本、响应脚本、请求断点与基于真实 throttle manager 重选的请求阶段弱网；Rewrite（含仅 Header）、Map Local、候选失败或不支持的模式保持缓冲；[http_proxy.rs](../crates/proxy-core/src/http_proxy.rs) 的流式分支在拨号前应用选中的 Map Remote 一次，并携带其 trace 与映射后重选的 throttle selection 进入响应门控。
+- 测试：[tests.rs](../crates/proxy-core/src/tests.rs) 新增 21 MiB 固定长度与 chunked 纯 Map Remote、仅请求 Header Rewrite、Map Remote + Header Rewrite、映射目标上的请求断点/请求弱网/请求脚本/响应脚本、映射目标无效、合法目标拨号失败、映射目标仅响应弱网（21 MiB 保持流式并验证实际延迟与 trace）、gRPC 帧封装 chunked 流在客户端 EOF 前到达映射目标，以及门控重选/多 Map 胜出单测。同步更新 [API_SPEC.md](API_SPEC.md)、[ARCHITECTURE.md](ARCHITECTURE.md) 与中英文大上传、gRPC 用户帮助。
+- 实际验证（2027-01-01）：`cargo test -p aiproxy-proxy-core` → **619 passed, 0 failed**；`cargo clippy -p aiproxy-proxy-core --all-targets -- -D warnings` 通过；`cargo fmt -p aiproxy-proxy-core` 已运行；`pnpm --filter @aiproxy/desktop test src/features/docs/docs-navigation.test.ts` → **19 passed**；`git diff --check` 通过。
+- 覆盖边界：Header Rewrite 与映射后目标规则命中的 413 用例使用声明 21 MiB 的客户端，在写入超过 20 MiB 捕获上限后读取提前 413（避免 Windows 下并发写满触发 RST 丢弃响应）；缓冲语义由门控单测与既有完整 413 集成测试共同证明。gRPC 回归覆盖 `application/grpc` 的 HTTP/1.1 chunked 帧流在客户端未 EOF 时收到映射上游响应且只有一次 Map trace，未新增 HTTP/2 多帧双向 RPC 的 Map Remote 集成用例（既有 HTTP/2 gRPC 回归继续通过）。小请求的 Map Remote 单次路径/无重复拼接由既有单测覆盖并通过，未新增小请求端到端 Map Remote 用例。未在真实三端手工验证；实际投入未单独计量。
 
 #### 风险与边界
 
@@ -679,7 +686,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | 指标 | 基线 | 目标/判定 | 采集方式 |
 | --- | --- | --- | --- |
 | 桌面会话清理契约 | 15,000 条/运行上限，淘汰删库与正文，启动/退出清空（API 1321–1326、用户帮助 133） | **保持不变**；有回归测试证明不因本计划退化 | API/用户帮助/现有测试与新增回归 |
-| R09 纯 Map Remote 大上传 | 实际缺陷仍存在；候选映射失败分支未定义 | 按第 4 节容量版完成；场景矩阵全部通过（含请求 Header Rewrite 仍 413、映射后目标脚本/断点/弱网、多 Map 唯一胜出、小请求不重复映射、候选失败大上传 413、gRPC 双向流不等待 EOF） | proxy-core 合成上游测试 |
+| R09 纯 Map Remote 大上传 | 实际缺陷仍存在；候选映射失败分支未定义 | 已完成（WP-02A，提交 `dce5dccc`）：纯 Map Remote 大上传流式并只映射一次；请求 Header Rewrite、映射后目标脚本/断点/请求弱网仍缓冲/413；映射目标仅响应弱网保持流式并按目标执行；多 Map 唯一胜出、候选失败保守 413、合法目标拨号失败不重发原地址、gRPC 不等待 EOF 均有回归 | `cargo test -p aiproxy-proxy-core` 619 通过、clippy 通过、帮助文档 19 测试通过（2027-01-01） |
 | R10 Insights 同 ID 终态 | 实际缺陷；失败写入/HAR 混合与可见摘要可能不一致 | 已完成（WP-04A，提交 `9cb2718f`）：可见摘要前端唯一权威；同一 ID 终态、失败写入过 5 秒、startedAt、纯 HAR/混合/HAR 淘汰、15,000 条上限回归通过 | 52 个相关测试通过（2027-01-01） |
 | R11 无限重试 | 实际缺陷仍存在 | 限次已完成（WP-04B，提交 `21d93da4`）：持续错误最多 3 次请求；分类与整条手动重试为 P1 下一周期/可延期 | 3 个 hook 测试通过、typecheck 通过（2027-01-01）；后续错误码测试待做 |
 | R15 加密隧道批量合并 | 每个事件逐条写 store；隧道更新使会话派生引用失效 | 已完成（WP-04D，提交 `7db2eefa`）：同一 flush 只触发一次 store 更新；重复/终态/迟到更新保持单调；`activeSessionSummaries` 引用稳定 | 3 个测试文件、69 个用例通过（2027-01-01） |
