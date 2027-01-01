@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | **治理基线 v1.3（第三轮复审收口；WP-06 文档部分、WP-04B、WP-04A、WP-02A、WP-05A、WP-01A、WP-04D 已完成；WP-05B 设计与测试基线草案待评审，其余按条件推进）** |
+| 状态 | **治理基线 v1.3（第三轮复审收口；WP-06 文档部分、WP-04B、WP-04A、WP-04C、WP-02A、WP-05A、WP-01A、WP-04D 已完成；WP-05B 设计与测试基线草案待评审，其余按条件推进）** |
 | 修订日期 | 2027-01-01 |
 | 版本历史 | v1.0 初稿 → v1.1 第一轮修订 → v1.2 第二轮收口 → v1.3 第三轮小范围收口 |
 | 代码基线 | v0.21.2，提交 `70f79ee4` |
@@ -109,7 +109,7 @@ v1.1 已按第一轮审查移除 WP-05D“跨启动会话保留策略”、重�
 | --- | --- | --- | --- |
 | R09 | 实际缺陷：纯 Map Remote 命中仍使 >20 MiB 上传被 413 | WP-02A | **P0 已完成（WP-02A，提交 `dce5dccc`）**（v1.0 误称已有通过用例，已纠正） |
 | R10 | 实际缺陷：同一 ID 终态变化可能不更新 Insights；终态写入失败后可见摘要与 SQLite 会分叉；HAR 导入只在前端 | WP-04A | **P0 已完成（WP-04A，提交 `9cb2718f`）** |
-| R11 | 实际缺陷：详情查询无限重试；前端错误码不足以区分临时/确定性错误 | WP-04B（限次）+ WP-04C（分类与手动重试） | 限次 **P0 已完成（WP-04B，提交 `21d93da4`）**；分类与手动重试 P1，按容量延期 |
+| R11 | 实际缺陷：详情查询无限重试；前端错误码不足以区分临时/确定性错误 | WP-04B（限次）+ WP-04C（分类与手动重试） | 限次 **P0 已完成（WP-04B，提交 `21d93da4`）**；分类与手动重试 **已完成（WP-04C，提交 `72424b7a`）** |
 | R12 | 实际缺陷：桌面满批事务数与完成记录/规则记录分离；已提交终态再次更新失败时还会出现可见详情与旧证据分叉 | WP-05B | **P0，设计与故障测试为 3 月条件目标；实现按第 4 节容量版** |
 | R13 | 实际缺陷：压缩正文按传输大小决定落盘 | WP-05C | P1，低容量版下一周期/可延期 |
 | R14 | 仍存在：Map Local 在请求任务里同步读完整文件 | MB-01（持续维护） | 本周期不承诺；触碰 `map.rs` 或大文件性能问题时评估 |
@@ -145,7 +145,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | WP-07 | 发布复用 verify、三端桌面编译、桌面冒烟 | P1 | 4–8 | 待指定 | 下一周期；仅 verify 复用小步可作为 2027-05 条件目标 | verify 可否复用的 workflow 试验 | 中：原生 E2E 工具链未验证 | 未开始 | 2027-04-30 |
 | WP-05C | R13：按实际驻留字节决定落盘 | P1 | 2–4 | 待指定 | 2027-Q2 或下一周期（WP-05B 之后） | WP-05B 的引用与落盘改动 | 中：边界与二进制样本 | 未开始 | 2027-04-30 |
 | WP-01B | Headless 规则规范化、双层校验与 R16（仅 CLI 重复解析） | P1 | 4–6 | 待指定 | 下一周期或容量允许 | 创建/快照两级边界需分别测试 | 中：协议转换有损，不能强行一致 | 未开始 | 2027-04-30 |
-| WP-04C | R11：错误分类与整条详情手动重试 | P1 | 3–5 | 待指定 | 2027-Q2 之后或下一周期 | 后端错误码与前端策略需同改 | 中：新增错误码会影响契约 | 未开始 | 2027-03-31 |
+| WP-04C | R11：错误分类与整条详情手动重试 | P1 | 3–5 | 本轮已实施（AI 代理） | 2027-Q2 之后或下一周期（已提前完成） | 后端错误码与前端策略需同改 | 已落地稳定错误码、仅临时类自动重试与整条详情重新加载 | 已完成（`72424b7a`） | 2027-03-31 |
 | WP-02B | 规则能力声明、响应/请求门控类型化 | P1 | 5–8 | 待指定 | 下一周期/随流式规则变更；依赖 WP-02A | WP-02A 修复完成 | 中：现有三种 ResponseMode 不能丢失 | 未开始 | 2027-04-30 |
 | WP-03 | 自动化资源枚举、注册表与模块拆分 | P2 | 9–15 | 待指定 | 下一周期或触发时 | 新增资源类型、需要改发布/回滚路径 | 中：路线图已暂缓新增写权限 | 未开始 | 2027-05-31 |
 | WP-08 | 大文件拆分、feature 依赖基线、依赖治理 | P2 | 4–15 | 待指定 | 下一周期或触发时 | 不阻塞本周期 | 低–中：范围易膨胀 | 未开始 | 2027-05-31 |
@@ -198,7 +198,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 - 每月第一周核对可投入人日；必保目标超出当月容量时按顺序跨月，不启动条件目标。不得把未完成工作留作“隐性加班”。
 - 条件目标若是后续必保目标的强依赖（例如 2 月“矩阵冻结”→3 月 WP-01A 核心求值、3 月 WP-05B 设计→4 月数据库事务），未完成时自动转为下一月的优先前置任务并占用下一月容量；后续必保目标只使用剩余容量，必要时整体顺延。
 - M4 的案例表迁移不得先于 WP-05A。M4 的断言实现可以在 3.2 节矩阵冻结后开始，使用已冻结的 `StrictTyped` 策略；不要求等 WP-01A 的全部历史入口适配完成，但不得在矩阵冻结前发布 M4 断言语义。WP-01A 的核心求值可与 M4 按冻结矩阵并行。
-- 路线图 P0 优先于本计划的 P1/P2。低容量版不包含 WP-02B、WP-07 全量、WP-05C、WP-01B、WP-04C/D、WP-06 契约扩展、WP-03、WP-08；它们为下一周期或容量有保证时再启动。
+- 路线图 P0 优先于本计划的 P1/P2。低容量版原不包含 WP-02B、WP-07 全量、WP-05C、WP-01B、WP-04C/D、WP-06 契约扩展、WP-03、WP-08（其中 WP-04C/D 已提前完成，见各自实施记录）；其余为下一周期或容量有保证时再启动。
 - WP-05B 的设计/测试基线（3 月条件目标）必须先评审并冻结故障矩阵，之后才进入 4 月实现；若设计未完成，4 月不得以“数据库事务部分”替代完整设计继续推进或宣称完成。
 - WP-05B 的数据库事务与不可变正文文件可拆 PR 开发、独立测试，但**凡会扩大现有事务回滚范围的生产写入路径，必须在不可变正文引用安全方案与上线门槛通过后才允许启用**；若正文部分延期，不得以“数据库事务已完成”为由提前切换生产路径。
 
@@ -455,11 +455,18 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 
 #### WP-04C R11：后端错误分类与整条详情手动重试
 
-**优先级** P1 ｜ **估算** 3–5 人日 ｜ **目标节点** 2027-Q2 之后或下一周期 ｜ **负责人** 待指定 ｜ **依赖** WP-04B
+**优先级** P1 ｜ **估算** 3–5 人日 ｜ **目标节点** 2027-Q2 之后或下一周期（已提前完成） ｜ **负责人** 本轮已实施（AI 代理） ｜ **依赖** WP-04B
 
 - 现状：数据库读取/查询错误与行解码错误都被映射为 `INTERNAL_ERROR`（[repository.rs:644–661](../apps/desktop/src-tauri/src/bootstrap/repository.rs#L644-L661)、[converters.rs:225–234](../apps/desktop/src-tauri/src/bootstrap/converters.rs#L225-L234)），`DB_POISONED` 单独存在；前端无法仅凭错误码区分临时繁忙与确定性损坏。详情加载错误目前只有提示，旁边的“重试”按钮只重试延迟正文加载（[SessionInspectorWorkspace.tsx:442–456](../apps/desktop/src/features/sessions/components/SessionInspectorWorkspace.tsx#L442-L456)）。
 - 设计：后端为详情读取提供稳定错误分类（建议区分：SQLite busy/locked、IO/临时读取失败、数据库毒化、行解码/结构不兼容、片段不存在；具体码在实现前与 API 规范确定并保持旧码兼容）；前端只对明确临时类重试（最多 2 次），确定性错误立即失败并提供“重新加载详情”的整条查询手动重试入口，而不是只重试正文。
 - 同步 [API_SPEC.md](API_SPEC.md)、前端错误解析与测试；旧 `INTERNAL_ERROR`/`DB_POISONED` 的兼容语义明确。测试覆盖忙碌后恢复、持续解码失败无自动重试、POISONED 无重试、按钮触发整条详情重新查询、正文重试按钮仍只作用于正文。
+
+**实施记录（2027-01-01，提交 `72424b7a`）**
+
+- **后端分类**：新增 [bootstrap/session_detail_errors.rs](../apps/desktop/src-tauri/src/bootstrap/session_detail_errors.rs)，将详情读取/延迟内容读取错误映射为稳定错误码：`SESSION_DETAIL_BUSY`（SQLite busy/locked）、`SESSION_DETAIL_IO_ERROR`（临时 I/O）、`SESSION_DETAIL_DECODE_ERROR`（行内 JSON/列类型/结构解码失败）、`SESSION_DETAIL_FRAGMENT_NOT_FOUND`（请求的延迟正文/原始消息文件缺失）；`DB_POISONED`、`SESSION_NOT_FOUND` 保持原语义，未分类错误保留 `INTERNAL_ERROR`。[repository.rs](../apps/desktop/src-tauri/src/bootstrap/repository.rs) 的快照读取与 [converters.rs](../apps/desktop/src-tauri/src/bootstrap/converters.rs) 的行解码改用该分类；[commands/sessions.rs](../apps/desktop/src-tauri/src/commands/sessions.rs) 使延迟内容补丁可返回 I/O/片段缺失错误，并按字节一次读取生成 raw/正文补丁（避免正文文件缺失时静默返回空片段）。
+- **前端策略与入口**：[packages/shared-types/src/sessions.ts](../packages/shared-types/src/sessions.ts) 新增错误码常量与 `isRetryableSessionDetailError`；[use-session-detail.ts](../apps/desktop/src/features/sessions/use-session-detail.ts) 只对 `SESSION_DETAIL_BUSY`/`SESSION_DETAIL_IO_ERROR` 自动重试最多 2 次，解码/结构错误、片段缺失、`DB_POISONED`、`SESSION_NOT_FOUND`、旧 `INTERNAL_ERROR` 及其他未知错误均首次失败即结束。详情错误 Alert 新增 **重新加载详情**（英文 **Reload detail**），由 [pages/sessions/index.tsx](../apps/desktop/src/pages/sessions/index.tsx) 的 `useSessionDetail().refetch` 触发整条详情重新查询；按需内容警告的 **重试** 仍只调用延迟内容加载。同步 [API_SPEC.md](API_SPEC.md)、[PAGE_BLUEPRINTS.md](PAGE_BLUEPRINTS.md)、中英文 [sessions.md](../apps/desktop/user-guides/zh-CN/sessions.md) 指南及 i18n 文案。
+- **测试与验证（2027-01-01）**：`cargo test -p aiproxy-desktop --bin AIProxy` → **496 passed**（新增 4 个错误分类单元测试、缺失片段测试，并更新解码错误期望与 IPC 查询/毒化回归）；`cargo clippy -p aiproxy-desktop --all-targets -- -D warnings` 通过；`cargo fmt`、`git diff --check` 通过。`pnpm --filter @aiproxy/shared-types test` → **281 passed**（新增 2 个分类测试）；`pnpm --filter @aiproxy/desktop test` → **1562 passed**（详情 hook 7 项覆盖忙碌恢复/持续临时错误限次/解码、毒化、旧码与片段缺失不重试；Inspector 21 项覆盖整条详情重载与正文重试隔离；页面测试覆盖 `refetch` 接线）；shared-types 与 desktop `typecheck` 通过；改动文件 Prettier/ESLint 通过；`node scripts/check-api-contract.mjs` 与文档相对链接检查通过。
+- **边界**：分类验证使用构造的 `DbError`/SQLite 错误码与前端命令 mock，未做真实文件锁 `SQLITE_BUSY` 的跨进程集成测试，也未在真实桌面 UI 手工触发各错误态；未修改全局 QueryClient 默认重试或后端其他命令错误码；`SESSION_DETAIL_IO_ERROR` 对非 `NotFound` 的文件 I/O 归类为临时错误，持续失败仍受最多 2 次重试限制。实际投入未单独计量。
 
 #### WP-04D R15：加密隧道批量更新
 
@@ -712,7 +719,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | 桌面会话清理契约 | 15,000 条/运行上限，淘汰删库与正文，启动/退出清空（API 1321–1326、用户帮助 133） | **保持不变**；有回归测试证明不因本计划退化 | API/用户帮助/现有测试与新增回归 |
 | R09 纯 Map Remote 大上传 | 实际缺陷仍存在；候选映射失败分支未定义 | 已完成（WP-02A，提交 `dce5dccc`）：纯 Map Remote 大上传流式并只映射一次；请求 Header Rewrite、映射后目标脚本/断点/请求弱网仍缓冲/413；映射目标仅响应弱网保持流式并按目标执行；多 Map 唯一胜出、候选失败保守 413、合法目标拨号失败不重发原地址、gRPC 不等待 EOF 均有回归 | `cargo test -p aiproxy-proxy-core` 619 通过、clippy 通过、帮助文档 19 测试通过（2027-01-01） |
 | R10 Insights 同 ID 终态 | 实际缺陷；失败写入/HAR 混合与可见摘要可能不一致 | 已完成（WP-04A，提交 `9cb2718f`）：可见摘要前端唯一权威；同一 ID 终态、失败写入过 5 秒、startedAt、纯 HAR/混合/HAR 淘汰、15,000 条上限回归通过 | 52 个相关测试通过（2027-01-01） |
-| R11 无限重试 | 实际缺陷仍存在 | 限次已完成（WP-04B，提交 `21d93da4`）：持续错误最多 3 次请求；分类与整条手动重试为 P1 下一周期/可延期 | 3 个 hook 测试通过、typecheck 通过（2027-01-01）；后续错误码测试待做 |
+| R11 无限重试 | 实际缺陷仍存在 | 已完成：限次（WP-04B，提交 `21d93da4`）持续临时错误最多 3 次请求；分类与整条手动重试（WP-04C，提交 `72424b7a`）仅临时错误自动重试，确定性错误立即失败并提供“重新加载详情” | 桌面 Rust 496、shared-types 281、桌面前端 1562 通过（2027-01-01） |
 | R15 加密隧道批量合并 | 每个事件逐条写 store；隧道更新使会话派生引用失效 | 已完成（WP-04D，提交 `7db2eefa`）：同一 flush 只触发一次 store 更新；重复/终态/迟到更新保持单调；`activeSessionSummaries` 引用稳定 | 3 个测试文件、69 个用例通过（2027-01-01） |
 | 断言兼容性矩阵 | 桌面与 CLI 语义不同，未冻结 | 已完成（WP-01A，提交 `a5675d80`、`0b10b408`、`032a5ebd`）：共享 crate + 表驱动矩阵锁定三策略、数字字符串与超大整数、显式 null、路径基数/`$` 前缀、Header/Query 大小写、duration 边界与空断言；桌面/CLI 旧测试未改期望通过；CLI 脱敏边界保留 | verification 9、capture 26、mcp 238、desktop 491、proxy-core 619 通过（2027-01-01） |
 | R16 / Headless 快照 | 仅 CLI 每 100 ms 重读解析；MCP 创建前清理已存在 | CLI 未变时跳过全文解析但保留到期/ACK 重试；自然过期被忽略不是错误；过期后同 ID 重建回归通过 | WP-01B 测试（若排期） |
@@ -818,7 +825,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | WP-05B 正文版本文件保留与后续 GC | 第一阶段不可变唯一路径、不做运行时 GC；旧版本随会话淘汰/删除/清空及启动/退出清理删除；后续 GC 需跨进程读者保护并另行批准 | 数据安全、磁盘增长与实现复杂度 |
 | WP-05B 证据内容版本与可见状态 | 持久化证据内容版本 + 事件/详情中的已提交/失败可见状态（或经验证的等价机制）；字段名、存储与迁移在设计评审确定，不能只复用 `completionSequence` | 详情与 Protobuf 缓存失效、MCP 水位兼容 |
 | WP-05A 版本存储 | PRAGMA user_version；如审计需表则同版本引入 | 测试与只读能力探测 |
-| R11 后端错误分类与码表 | 与 API 规范一起定；旧码保留兼容映射 | 前端重试与手动重试 |
+| R11 后端错误分类与码表 | 已定（WP-04C，提交 `72424b7a`）：`SESSION_DETAIL_BUSY` / `SESSION_DETAIL_IO_ERROR` / `SESSION_DETAIL_DECODE_ERROR` / `SESSION_DETAIL_FRAGMENT_NOT_FOUND`；旧 `INTERNAL_ERROR`、`DB_POISONED`、`SESSION_NOT_FOUND` 保留兼容语义 | 前端重试与手动重试 |
 | 容量与负责人 | 技术负责人按第 4 节容量版指定团队/投入；未指定不得进必保或条件目标 | 是否能在周期内完成 P0 |
 | M4 提前需要 WP-01A 与 WP-05A 的容量 | 在 1–2 月增加技术债投入，或将这些工作计入 M4 产品交付成本 | 排期是否真正闭合、由谁出资 |
 | E2E 方式 | 先 spike `tauri-driver` + 浏览器 UI 冒烟；macOS 保留人工 | WP-07 时间与覆盖承诺 |
