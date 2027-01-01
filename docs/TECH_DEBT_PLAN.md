@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | **治理基线 v1.3（第三轮复审收口；WP-06 文档部分、WP-04B、WP-04A、WP-02A、WP-05A、WP-04D 已完成，其余按条件推进）** |
+| 状态 | **治理基线 v1.3（第三轮复审收口；WP-06 文档部分、WP-04B、WP-04A、WP-02A、WP-05A、WP-01A、WP-04D 已完成，其余按条件推进）** |
 | 修订日期 | 2027-01-01 |
 | 版本历史 | v1.0 初稿 → v1.1 第一轮修订 → v1.2 第二轮收口 → v1.3 第三轮小范围收口 |
 | 代码基线 | v0.21.2，提交 `70f79ee4` |
@@ -138,7 +138,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | WP-06（文档部分） | 已知文档漂移与状态头 | P0 | 0.5–1 | 本轮已实施（AI 代理） | 2027-01 必保小步 | 无 | 已修正三处漂移；契约扩展仍待下一周期 | 已完成（`d27a4b34`） | 2027-01-31 |
 | WP-05B（设计/测试基线，第 1 阶段） | 数据库与正文引用一致提交、终态重复写入矩阵、不可变版本文件与跨进程读取设计 | P0 | 2–3 | 待指定 | 2027-03 条件目标（设计/测试基线） | 需先核对失败缓存、重复终态、CLI 语义、跨进程读取 | 高：跨进程读取、重复终态、保存点错误分类 | 未开始 | 2027-03-31 |
 | WP-05A | 版本化迁移与数据库打开失败时的代理恢复（复用既有快照路径） | P0 | 4–7 | 本轮已实施（AI 代理） | 2027-02 必保（已提前完成） | 首个新增 schema 前必须完成 | 已实现 user_version 0→1 重入基线/1→N 事务迁移；DB 初始化失败后复用同一 app_data_dir 快照恢复 | 已完成（`0834bc10`） | 2027-02-28 |
-| WP-01A | 共享断言求值机制与兼容性矩阵 | P0 | 6–10 | 待指定 | 2027-03 核心求值（先冻结矩阵；容量允许） | 2027-02 条件目标：冻结 3.2 节矩阵 | 中高：语义差异多，误统一会造成假通过 | 未开始 | 2027-02-28 |
+| WP-01A | 共享断言求值机制与兼容性矩阵 | P0 | 6–10 | 本轮已实施（AI 代理） | 2027-03 核心求值（已提前完成） | 2027-02 条件目标：冻结 3.2 节矩阵 | 已落地共享求值 crate 与表驱动矩阵；LegacyDesktop/CliV1 旧入口语义保持不变 | 已完成（`a5675d80`、`0b10b408`、`032a5ebd`） | 2027-02-28 |
 | WP-05B（实现） | 数据库批量事务 + 不可变版本正文文件（第一阶段不做运行时 GC） | P0 | 6–11 | 待指定 | 2027-04 数据库事务部分；04–05 文件生命周期（条件） | WP-05B 设计评审；WP-05A 完成 | 高：不可变文件保留与磁盘增长、跨进程读者 | 未开始 | 2027-04-30 |
 | WP-04D | R15：批量隧道更新 | P1 | 2–4 | 本轮已实施（AI 代理） | 本周期可延期（已提前完成） | 无 | 已批量更新并保持派生引用 | 已完成（`7db2eefa`） | 2027-01-31 |
 | WP-06（契约部分） | 命令调用、MCP 清单、能力与 DTO 夹具 | P1 | 5–7 | 待指定 | 下一周期（低容量版不承诺） | WP-06 文档部分；Rust/TS 同步 | 中：AST/清单边界、反向文档检查豁免 | 未开始 | 2027-03-31 |
@@ -256,6 +256,14 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 - 删除共享 crate 的夹具会使双侧测试失败；源码检索确认桌面/CLI 不再各自实现值比较核心。
 - `cargo test -p aiproxy-verification`、`cargo test -p aiproxy-capture`、`cargo test -p aiproxy-mcp`、`cargo test -p aiproxy-desktop --bin AIProxy automation` 通过；全量验证按工程规范选择。
 - 验收不是“所有入口结论一致”，而是“每个入口在已声明的策略下结论一致且可解释”。
+
+**实施记录（2027-01-01，提交 `a5675d80`、`0b10b408`、`032a5ebd`）**
+
+- **共享求值 crate**：新增 [crates/verification](../crates/verification/)（包名 `aiproxy-verification`），只依赖 `serde_json`，不依赖 DB/MCP/Tauri。提供 `ComparisonPolicy::{LegacyDesktop, CliV1, StrictTyped}`、显式 `PathCapability`（LegacySingleField / CliJsonPath / StrictSingleField）、保持基数的 `PathResolution::{Missing, Single, Multiple, Unavailable}`、`ExpectedValue::{Absent, Present}`、`EvaluationOutcome`（`Verdict` + 稳定 `ReasonCode` + 结构化 actual/expected）、`aggregate_verdict` 以及 Header/Query 查找辅助；commit `a5675d80` 同时登记工作区与 [ARCHITECTURE.md](ARCHITECTURE.md) §13。
+- **冻结矩阵夹具**：[compatibility_matrix.rs](../crates/verification/tests/compatibility_matrix.rs) 9 组表驱动测试锁定 3.2 节差异：数字字符串（`"100"`/`"0100"`/`"100.0"` 与 `100`）、bool/null、2^53±1 与 `u64::MAX` 的 Legacy 精度风险及 StrictTyped 精确整数/混合精度 indeterminate、显式 null 与缺失/不可用三分、通配符基数（`exists` 只判存在、`equals` 多匹配才 `JSON_PATH_AMBIGUOUS`、通配符单匹配直接比较值）、合法/非法路径与 `$` 前缀、Header 不敏感/Query 敏感、duration 包含边界、策略能力校验、空/混合断言聚合。
+- **入口适配**：CLI [verify.rs](../crates/capture-cli/src/verify.rs) 显式选择 `CliV1` + `CliJsonPath`，保留 `CheckFile` v1、报告 schema/消息/退出码、`safe_report_value` 脱敏边界与全部既有测试期望，新增严格数字类型、显式 null、缺失路径、多匹配与通配符单匹配测试（`0b10b408`）。桌面 [verification_assertions.rs](../apps/desktop/src-tauri/src/automation/verification_assertions.rs) 显式选择 `LegacyDesktop`，移除 `values_equal`/`value_contains`/`numeric_compare`/`field`，保留原消息、request 状态机、证据错误与可带值结果；[automation.rs](../apps/desktop/src-tauri/src/automation.rs) 的路径校验委托共享实现。MCP [body.rs](../crates/mcp-server/src/tools/body.rs) 删除私有 JSONPath 解析/匹配核心，改由共享 `PathCapability::CliJsonPath` 与 `match_path_segments` 提供解析和借用匹配，保留流式预算、canonical path 与全部输出字段（`032a5ebd`）。
+- **实际验证（2027-01-01）**：`cargo test -p aiproxy-verification` → 9 passed；`cargo test -p aiproxy-capture` → 26 passed；`cargo test -p aiproxy-mcp` → 238 passed（lib 155、protobuf 23、session_completion_wait 9、session_field_search 11、tools 40）；`cargo test -p aiproxy-desktop --bin AIProxy` → 491 passed（automation 过滤 65 passed）；`cargo test -p aiproxy-proxy-core` → 619 passed；`cargo clippy -p aiproxy-verification -p aiproxy-capture -p aiproxy-mcp -p aiproxy-desktop --all-targets -- -D warnings` 通过；`cargo fmt` 已运行；源码检索确认桌面/CLI 不再各自实现值比较核心，MCP/CLI 共用共享 JSONPath 解析；`git diff --check` 通过。桌面与 MCP 全量测试在独立 `CARGO_TARGET_DIR` 运行以避开本机旧 `aiproxy-mcp.exe` 进程占用。
+- **覆盖边界**：`StrictTyped` 只提供策略、路径能力与求值，未定义/接入 M4 案例格式（M4 最终格式由案例设计另行冻结）；`StrictTyped` 对 i64/u64 范围内整数精确比较，超出 JSON 整数范围的字面量由 `serde_json` 解析为浮点，需在 M4 输入边界声明/拒绝（本次未实现 M4 解析器）。桌面 DTO 的 `expected: Option<Value>` 仍无法表达显式 null（Legacy 旧契约保留；CLI 与共享模型支持 `Present(null)`）。`proxy-core` 的 Rewrite/session JSON 写路径仍使用其既有单字段语法实现（读取/校验的重叠与写入语义未改动），桌面断言、CLI 与 MCP 读取路径已统一到共享 crate；未修改 MCP 输出预算与字段投影逻辑，未做真实三端 UI 手工验证。
 
 #### 风险与边界
 
@@ -675,7 +683,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | 顺序 | 依赖 | 说明 |
 | --- | --- | --- |
 | WP-05A → 任何新 schema | M4 案例表、设置表、后续迁移 | WP-05A 已完成：后续新 schema 必须递增 `CURRENT_SCHEMA_VERSION` 并加入 1→N 事务迁移，不得继续追加启动探针式变更 |
-| 3.2 矩阵冻结 → M4 断言；WP-01A 可与 M4 并行 | M4 新格式必须显式声明策略 | 先冻结矩阵与 `StrictTyped` 语义；M4 不必等 WP-01A 的历史入口适配全部完成，但矩阵冻结前不得发布新语义；Case 格式严格语义由 M4 定义，不由旧入口倒推 |
+| 3.2 矩阵冻结 → M4 断言；WP-01A 可与 M4 并行 | M4 新格式必须显式声明策略 | 3.2 矩阵已由 WP-01A 冻结并实现共享策略/夹具；M4 新格式仍需显式声明策略与输入边界；Case 格式严格语义由 M4 定义，不由旧入口倒推 |
 | WP-02A → WP-02B | R09 行为修复先通过场景矩阵 | 结构收敛不能先于或掩盖实际缺陷 |
 | WP-05B 设计/测试基线 → WP-05B 生产实现 | 终态矩阵、错误分类、证据内容版本与可见状态、不可变正文先确认 | 设计完成后另行批准实施；任何扩大事务回滚范围的生产写入路径需等正文引用安全方案通过，不得以“数据库部分已完成”提前切换 |
 | WP-05A → WP-05B | 迁移版本与批量写入同库测试 | WP-05A 已完成；05B 实现前须基于已完成的版本化迁移做同库测试 |
@@ -698,7 +706,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | R10 Insights 同 ID 终态 | 实际缺陷；失败写入/HAR 混合与可见摘要可能不一致 | 已完成（WP-04A，提交 `9cb2718f`）：可见摘要前端唯一权威；同一 ID 终态、失败写入过 5 秒、startedAt、纯 HAR/混合/HAR 淘汰、15,000 条上限回归通过 | 52 个相关测试通过（2027-01-01） |
 | R11 无限重试 | 实际缺陷仍存在 | 限次已完成（WP-04B，提交 `21d93da4`）：持续错误最多 3 次请求；分类与整条手动重试为 P1 下一周期/可延期 | 3 个 hook 测试通过、typecheck 通过（2027-01-01）；后续错误码测试待做 |
 | R15 加密隧道批量合并 | 每个事件逐条写 store；隧道更新使会话派生引用失效 | 已完成（WP-04D，提交 `7db2eefa`）：同一 flush 只触发一次 store 更新；重复/终态/迟到更新保持单调；`activeSessionSummaries` 引用稳定 | 3 个测试文件、69 个用例通过（2027-01-01） |
-| 断言兼容性矩阵 | 桌面与 CLI 语义不同，未冻结 | 三个策略、数字字符串顺序、路径基数与 `$` 前缀差异的夹具通过；旧测试期望稳定；CLI 脱敏通过 | `aiproxy-verification` 与两侧测试 |
+| 断言兼容性矩阵 | 桌面与 CLI 语义不同，未冻结 | 已完成（WP-01A，提交 `a5675d80`、`0b10b408`、`032a5ebd`）：共享 crate + 表驱动矩阵锁定三策略、数字字符串与超大整数、显式 null、路径基数/`$` 前缀、Header/Query 大小写、duration 边界与空断言；桌面/CLI 旧测试未改期望通过；CLI 脱敏边界保留 | verification 9、capture 26、mcp 238、desktop 491、proxy-core 619 通过（2027-01-01） |
 | R16 / Headless 快照 | 仅 CLI 每 100 ms 重读解析；MCP 创建前清理已存在 | CLI 未变时跳过全文解析但保留到期/ACK 重试；自然过期被忽略不是错误；过期后同 ID 重建回归通过 | WP-01B 测试（若排期） |
 | M4 严格语义 | 尚未定义 | 规则在 M4 格式中定义后，夹具按 `StrictTyped` 通过 | M4 设计与共享策略测试 |
 | 门控结构 | 手工镜像 2 处 + 字符串分类 | WP-02B 完成后 0 处复制；三态模式保留 | 源码审查 + 矩阵测试 |
