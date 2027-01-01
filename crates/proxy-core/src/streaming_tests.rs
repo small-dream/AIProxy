@@ -624,6 +624,207 @@ fn gate_ignores_request_only_rules_unrelated_urls_and_head_requests() {
     );
 }
 
+fn action_rule_for_test(
+    id: &str,
+    stage: &str,
+    rewrite_type: &str,
+    actions: Option<Vec<serde_json::Value>>,
+    payload: serde_json::Value,
+) -> RewriteRule {
+    RewriteRule {
+        actions,
+        id: id.to_string(),
+        enabled: true,
+        name: id.to_string(),
+        note: None,
+        priority: 10,
+        r#match: RewriteRuleMatch {
+            methods: vec!["GET".to_string()],
+            stage: stage.to_string(),
+            url_pattern: "example.com/events".to_string(),
+            match_type: None,
+        },
+        rewrite_type: rewrite_type.to_string(),
+        workspace_id: "default".to_string(),
+        payload,
+    }
+}
+
+#[test]
+fn response_and_request_gates_classify_every_rewrite_action_type() {
+    let request = test_request("GET", "http://example.com/events");
+    let header_payload = json!({
+        "headerName": "x-order",
+        "operation": "set",
+        "target": "response",
+        "value": "1"
+    });
+    let cases: Vec<(&str, RewriteRule, ResponseMode)> = vec![
+        (
+            "header",
+            action_rule_for_test(
+                "a-header",
+                "response",
+                "header",
+                None,
+                header_payload.clone(),
+            ),
+            ResponseMode::Passthrough,
+        ),
+        (
+            "query",
+            action_rule_for_test(
+                "a-query",
+                "response",
+                "query",
+                None,
+                json!({"operation": "set", "paramName": "x", "value": "1"}),
+            ),
+            ResponseMode::Passthrough,
+        ),
+        (
+            "redirect",
+            action_rule_for_test(
+                "a-redirect",
+                "response",
+                "redirect",
+                None,
+                json!({
+                    "preservePath": true,
+                    "preserveQuery": true,
+                    "targetUrl": "https://example.com/next"
+                }),
+            ),
+            ResponseMode::Passthrough,
+        ),
+        (
+            "body fields",
+            response_body_rule_for_test("a-fields", "example.com/events", "fields"),
+            ResponseMode::StreamingBodyRewrite,
+        ),
+        (
+            "body replace",
+            response_body_rule_for_test("a-replace", "example.com/events", "replace"),
+            ResponseMode::BufferForMutation("response_rewrite_rule"),
+        ),
+        (
+            "unknown action type",
+            action_rule_for_test("a-unknown", "response", "mystery", None, json!({})),
+            ResponseMode::BufferForMutation("response_rewrite_rule"),
+        ),
+        (
+            "unknown action in actions array",
+            action_rule_for_test(
+                "a-unknown-array",
+                "response",
+                "header",
+                Some(vec![json!({"rewriteType": "mystery", "payload": {}})]),
+                json!(null),
+            ),
+            ResponseMode::BufferForMutation("response_rewrite_rule"),
+        ),
+        (
+            "malformed actions array",
+            action_rule_for_test(
+                "a-malformed",
+                "response",
+                "header",
+                Some(vec![json!({"rewriteType": "header"})]),
+                json!(null),
+            ),
+            ResponseMode::BufferForMutation("response_rewrite_rule"),
+        ),
+        (
+            "malformed header payload",
+            action_rule_for_test("a-bad-header", "response", "header", None, json!({})),
+            ResponseMode::BufferForMutation("response_rewrite_rule"),
+        ),
+    ];
+
+    for (label, rule, expected) in cases {
+        let manager = Arc::new(RewriteManager::new());
+        manager.save_rule(rule.clone());
+        let snapshot = capture_rule_snapshot(&Some(manager), &None);
+        assert_eq!(
+            response_mode_for_request(&request, "default", &snapshot, &None, &None, &None),
+            expected,
+            "response gate for {label}"
+        );
+
+        // Any matching request-stage rewrite still buffers the request body,
+        // including unknown and malformed historical actions.
+        let mut request_rule = rule;
+        request_rule.r#match.stage = "request".to_string();
+        request_rule.id = format!("req-{}", request_rule.id);
+        let manager = Arc::new(RewriteManager::new());
+        manager.save_rule(request_rule);
+        let snapshot = capture_rule_snapshot(&Some(manager), &None);
+        assert_eq!(
+            crate::request_stream::request_body_mode_for_request(
+                &request, false, "default", &snapshot, &None, &None, &None
+            ),
+            crate::request_stream::RequestBodyMode::BufferForFullBody(
+                "a matching request rewrite rule"
+            ),
+            "request gate for {label}"
+        );
+    }
+}
+
+#[test]
+fn historical_unknown_rewrite_action_buffers_and_records_error_trace() {
+    let request = test_request("GET", "http://example.com/events");
+    let manager = Arc::new(RewriteManager::new());
+    manager.save_rule(action_rule_for_test(
+        "legacy-unknown",
+        "response",
+        "mystery",
+        None,
+        json!({}),
+    ));
+    let snapshot = capture_rule_snapshot(&Some(manager), &None);
+
+    assert_eq!(
+        crate::streaming_response_rewrite_kind(&snapshot, "default", &request),
+        crate::StreamingRewriteKind::RequiresFullBody
+    );
+    let mut response = UpstreamResponse {
+        body_truncated: false,
+        connect_ms: 0,
+        dns_ms: 0,
+        connection_reused: None,
+        connection_wait_ms: None,
+        request_send_ms: None,
+        response_body: b"original".to_vec(),
+        response_body_size_bytes: 8,
+        response_headers: HeaderMap::new(),
+        response_read_ms: 0,
+        spooled_response_path: None,
+        trailers: None,
+        status_code: http::StatusCode::OK,
+        tls_ms: None,
+        waiting_ms: 0,
+        via_upstream_proxy: None,
+    };
+    let traces = apply_response_rewrite_rules_with_snapshot(
+        &snapshot,
+        "default",
+        &request,
+        &mut response,
+        false,
+    )
+    .unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].outcome, "error");
+    assert!(traces[0].entries.iter().any(|entry| {
+        entry.kind == "error"
+            && entry
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("unsupported rewrite action type"))
+    }));
+}
+
 // ---------------------------------------------------------------------------
 // SSE passthrough (real proxy listener + raw mock upstream)
 // ---------------------------------------------------------------------------

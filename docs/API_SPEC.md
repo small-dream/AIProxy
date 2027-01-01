@@ -1846,6 +1846,8 @@ type SaveRewriteRuleOutput = RewriteRule;
 - 动作以 `actions`（有序数组）为唯一事实源写入 DB 的 payload 列；`rewriteType` 由 `actions[0]` 派生。
 - `payload` 是 D2 之前的**旧版单动作形状**遗留字段，仅用于读取历史数据；新形状的请求可以完全省略该字段（后端按 `null` 处理），不得因缺字段而拒绝保存。
 - 转换规则：`actions` 非空时忽略顶层 `payload`；`actions` 缺省或为空时才回退到 `rewriteType` + `payload` 的单动作语义。
+- 动作类型在保存/发布边界解析为枚举 `header` / `query` / `body` / `redirect`：`actions` 中每一项必须含字符串 `rewriteType` 与可解析的 `payload`，且 payload 的 target/operation/mode 符合对应结构；未知动作类型、畸形数组项或无效 payload 在 `save_rewrite_rule`、`bulk_update_rules` 的 rewrite 路径和自动化计划发布时以 `INVALID_ARGUMENT` 拒绝，不写入 DB 或运行时。
+- 历史数据库行若包含未知/畸形动作，仍可读取，但响应流式门控会保守要求完整缓冲；执行时写入结构化 `error` trace 并记录 `rewrite_action_invalid` 日志，绝不当作 header-only 跳过并标记成功。响应的已知非正文动作（query/redirect 等）不要求完整正文；`body` 的 `fields`/`existingFields` 可按 SSE 事件流式，`replace`、未知或畸形动作必须缓冲。请求侧任意匹配的 rewrite 动作（含仅 Header）继续走完整缓冲。
 
 ### `clear_agent_rules`
 

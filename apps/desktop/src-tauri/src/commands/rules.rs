@@ -364,6 +364,8 @@ pub async fn save_rewrite_rule(
     let shared_state = Arc::clone(state.inner());
     let _guard = shared_state.automation_mutation_lock().lock().await;
     ensure_rule_is_user_editable(state.inner(), &input.id)?;
+    aiproxy_proxy_core::validate_rewrite_rule_actions(&input)
+        .map_err(|error| app_error(ERR_INVALID_INPUT, error))?;
     // Build the DB row up front so `input` stays available for the manager
     // mutation after the closure runs.
     let row = aiproxy_db::rules::RewriteRuleRow {
@@ -1193,6 +1195,12 @@ fn bulk_patch_rewrite(
         return Ok(false);
     };
     apply_rule_patch(rule, update);
+    aiproxy_proxy_core::validate_rewrite_rule_actions(rule).map_err(|error| {
+        app_error(
+            ERR_INVALID_INPUT,
+            format!("Bulk update rewrite rule: {error}"),
+        )
+    })?;
     let row = aiproxy_db::rules::RewriteRuleRow {
         id: rule.id.clone(),
         workspace_id: rule.workspace_id.clone(),

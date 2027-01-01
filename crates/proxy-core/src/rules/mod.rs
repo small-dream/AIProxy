@@ -35,7 +35,9 @@ pub use preview::{
     evaluate_offline, OfflineEvaluationInput, OfflineEvaluationResult, OfflineHeader,
     OfflineRequestInput, OfflineResponseInput,
 };
-pub use rewrite::supports_response_body_rewrite;
+pub use rewrite::{
+    supports_response_body_rewrite, validate_rewrite_rule_actions, RewriteActionType,
+};
 mod preview;
 pub(crate) use map::{
     apply_map_rules, apply_map_rules_with_snapshot, apply_selected_remote_map_rule,

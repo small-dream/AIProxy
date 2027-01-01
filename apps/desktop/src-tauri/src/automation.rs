@@ -4556,7 +4556,7 @@ fn build_rewrite_rule(
             })
         })
         .unwrap_or_else(|| "header".to_string());
-    Ok(RewriteRule {
+    let rule = RewriteRule {
         actions: Some(resource.actions.clone()),
         enabled: resource
             .enabled
@@ -4577,7 +4577,10 @@ fn build_rewrite_rule(
         },
         rewrite_type,
         workspace_id: workspace_id.to_string(),
-    })
+    };
+    aiproxy_proxy_core::validate_rewrite_rule_actions(&rule)
+        .map_err(|error| AutomationError::new("INVALID_ARGUMENT", error))?;
+    Ok(rule)
 }
 
 fn build_map_rule(
@@ -5636,6 +5639,28 @@ pub(crate) mod tests {
             &permissions,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn rewrite_plan_rejects_unknown_action_types_before_publication() {
+        let harness = test_harness();
+        let permissions = automation_permissions();
+        let mut resource = rewrite_resource("Unknown action", "api.example.com", true);
+        resource.rewrite_type = Some("mystery".to_string());
+        resource.actions = vec![json!({
+            "rewriteType": "mystery",
+            "payload": {}
+        })];
+
+        let error = validate(
+            &harness,
+            &rewrite_plan("unknown-rewrite-action-001", "persistent", resource),
+            &permissions,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        assert!(error.message.contains("unsupported action type"));
     }
 
     #[test]

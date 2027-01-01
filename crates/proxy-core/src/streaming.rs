@@ -94,7 +94,7 @@ pub(crate) fn response_mode_for_request(
     if request.method == http::Method::HEAD {
         return ResponseMode::BufferForMutation("head_request");
     }
-    if response_script_matches(script_manager, workspace_id, request) {
+    if crate::response_script_rules_match(script_manager, workspace_id, request) {
         return ResponseMode::BufferForMutation("response_script_rule");
     }
     if let Some(manager) = breakpoint_manager
@@ -118,36 +118,6 @@ pub(crate) fn response_mode_for_request(
             ResponseMode::Passthrough
         }
     }
-}
-
-/// Mirrors `rules::active_script_rules_for_stage(..., "response", ...)`.
-fn response_script_matches(
-    script_manager: &Option<Arc<ScriptManager>>,
-    workspace_id: &str,
-    request: &ParsedProxyRequest,
-) -> bool {
-    let Some(manager) = script_manager else {
-        return false;
-    };
-    let rules = manager.compiled_rules();
-    rules.iter().any(|compiled| {
-        let rule = &compiled.rule;
-        rule.enabled
-            && rule.workspace_id == workspace_id
-            && rule_stage_matches(&rule.r#match.stage, "response")
-            && method_matches(&rule.r#match.methods, &request.method)
-            && match rule.r#match.match_type.as_deref() {
-                Some("regex") => compiled
-                    .compiled_match
-                    .as_ref()
-                    .is_some_and(|regex| regex.is_match(request.url.as_str())),
-                _ => pattern_matches(
-                    &rule.r#match.url_pattern,
-                    request.url.as_str(),
-                    rule.r#match.match_type.as_deref(),
-                ),
-            }
-    })
 }
 
 /// Whether `headers` declare an SSE response (`text/event-stream`, ignoring

@@ -139,11 +139,12 @@ pub use grpc_live::{GrpcLiveStore, LiveGrpcFrameInfo, LiveGrpcMessage, LiveGrpcS
 pub use rules::{
     evaluate_offline, json_field_paths_overlap, paired_rule_managers, read_json_field,
     session_rewrite_url_matches, set_json_path_from_str, supports_response_body_rewrite,
-    validate_json_field_path, AgentThrottleEndpoint, DnsManager, DnsMappingRule, MapManager,
-    MapRule, MapTrace, OfflineEvaluationInput, OfflineEvaluationResult, OfflineHeader,
-    OfflineRequestInput, OfflineResponseInput, RewriteManager, RewriteRule, RewriteRuleMatch,
-    RewriteTrace, RewriteTraceEntry, ThrottleManager, ThrottleProfileData, ThrottleRuleData,
-    ThrottleRuntimeStats, ThrottleTrace, SESSION_REWRITE_MATCH_TYPE,
+    validate_json_field_path, validate_rewrite_rule_actions, AgentThrottleEndpoint, DnsManager,
+    DnsMappingRule, MapManager, MapRule, MapTrace, OfflineEvaluationInput, OfflineEvaluationResult,
+    OfflineHeader, OfflineRequestInput, OfflineResponseInput, RewriteActionType, RewriteManager,
+    RewriteRule, RewriteRuleMatch, RewriteTrace, RewriteTraceEntry, ThrottleManager,
+    ThrottleProfileData, ThrottleRuleData, ThrottleRuntimeStats, ThrottleTrace,
+    SESSION_REWRITE_MATCH_TYPE,
 };
 pub use server::{
     prepare_proxy_server, send_direct_request, send_direct_request_bytes,
@@ -216,12 +217,12 @@ pub(crate) use rules::{
     apply_request_runtime_rules_with_snapshot, apply_request_script_rules, apply_request_throttle,
     apply_response_rewrite_rules_with_snapshot, apply_response_script_rules,
     apply_selected_remote_map_rule, capture_rule_snapshot, chunk_delay_ms,
-    evaluate_response_throttle, method_matches, pattern_matches, preview_request_map_rule,
-    request_rewrite_rules_match, request_script_rules_match, resolve_dns_override,
-    response_script_rules_match, rule_stage_matches, streaming_response_rewrite_kind,
-    strip_streaming_body_rewrite_headers, throttle_response_body, throttle_selection_for_request,
-    throttle_selection_matches_stage, transfer_delay_ms, RequestMapPreview, RequestRuntimeOutcome,
-    RuntimeRuleSnapshot, StreamingResponseRewrite, StreamingRewriteKind, ThrottleRuntimeSelection,
-    MAX_SSE_EVENT_BYTES, MAX_SSE_REWRITE_OUTPUT_BYTES, THROTTLE_CHUNK_BYTES,
+    evaluate_response_throttle, preview_request_map_rule, request_rewrite_rules_match,
+    request_script_rules_match, resolve_dns_override, response_script_rules_match,
+    streaming_response_rewrite_kind, strip_streaming_body_rewrite_headers, throttle_response_body,
+    throttle_selection_for_request, throttle_selection_matches_stage, transfer_delay_ms,
+    RequestMapPreview, RequestRuntimeOutcome, RuntimeRuleSnapshot, StreamingResponseRewrite,
+    StreamingRewriteKind, ThrottleRuntimeSelection, MAX_SSE_EVENT_BYTES,
+    MAX_SSE_REWRITE_OUTPUT_BYTES, THROTTLE_CHUNK_BYTES,
 };
 pub(crate) use types::{ParsedProxyRequest, UpstreamResponse};

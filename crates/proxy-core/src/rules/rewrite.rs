@@ -15,6 +15,55 @@ pub fn supports_response_body_rewrite(_is_http2: bool) -> bool {
     true
 }
 
+/// Known rewrite action types. New action types must be added here and to the
+/// exhaustive classifier/executor matches; unknown historical values stay
+/// fail-closed on the full-buffer path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewriteActionType {
+    Header,
+    Query,
+    Body,
+    Redirect,
+}
+
+impl RewriteActionType {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "header" => Some(Self::Header),
+            "query" => Some(Self::Query),
+            "body" => Some(Self::Body),
+            "redirect" => Some(Self::Redirect),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Query => "query",
+            Self::Body => "body",
+            Self::Redirect => "redirect",
+        }
+    }
+}
+
+/// One expanded rule action. `Unsupported`/`Malformed` are historical or
+/// hand-written rows that must never be treated as header-only: the response
+/// gate keeps them on the full-buffer path and execution records a trace.
+#[derive(Debug, Clone)]
+pub(crate) enum ExpandedRewriteAction {
+    Known {
+        kind: RewriteActionType,
+        payload: Value,
+    },
+    Unsupported {
+        raw_type: String,
+    },
+    Malformed {
+        reason: String,
+    },
+}
+
 pub(crate) fn method_matches(methods: &[String], method: &Method) -> bool {
     methods.is_empty()
         || methods
@@ -597,28 +646,175 @@ fn parse_payload<T: DeserializeOwned>(
     })
 }
 
-/// Expands a rule into its ordered `(rewrite_type, payload)` actions (D2).
-/// New-format rows carry an `actions` array; legacy rows carry the
-/// `rewrite_type` + `payload` pair and expand to a single action. The returned
-/// vec is never empty for a deserialized rule (the legacy shape always has a
-/// rewrite_type; a malformed new-format array falls back to the legacy shape).
-pub(crate) fn rewrite_actions(rule: &RewriteRule) -> Vec<(String, Value)> {
+/// Expands a rule into ordered typed actions (D2). New-format rows carry an
+/// `actions` array; legacy rows carry `rewrite_type` + `payload`. Malformed
+/// array entries are preserved as `Malformed` instead of being silently
+/// dropped or falling back to the legacy shape.
+pub(crate) fn expand_rewrite_actions(rule: &RewriteRule) -> Vec<ExpandedRewriteAction> {
     if let Some(actions) = rule.actions.as_ref()
         && !actions.is_empty()
     {
-        let expanded: Vec<(String, Value)> = actions
+        return actions
             .iter()
-            .filter_map(|action| {
-                let rewrite_type = action.get("rewriteType")?.as_str()?.to_string();
-                let payload = action.get("payload")?.clone();
-                Some((rewrite_type, payload))
+            .map(|action| {
+                let Some(object) = action.as_object() else {
+                    return ExpandedRewriteAction::Malformed {
+                        reason: "rewrite action must be an object".to_string(),
+                    };
+                };
+                let Some(raw_type) = object.get("rewriteType").and_then(Value::as_str) else {
+                    return ExpandedRewriteAction::Malformed {
+                        reason: "rewrite action is missing a string rewriteType".to_string(),
+                    };
+                };
+                let Some(payload) = object.get("payload") else {
+                    return ExpandedRewriteAction::Malformed {
+                        reason: "rewrite action is missing payload".to_string(),
+                    };
+                };
+                match RewriteActionType::parse(raw_type) {
+                    Some(kind) => ExpandedRewriteAction::Known {
+                        kind,
+                        payload: payload.clone(),
+                    },
+                    None => ExpandedRewriteAction::Unsupported {
+                        raw_type: raw_type.to_string(),
+                    },
+                }
             })
             .collect();
-        if !expanded.is_empty() {
-            return expanded;
+    }
+    match RewriteActionType::parse(&rule.rewrite_type) {
+        Some(kind) => vec![ExpandedRewriteAction::Known {
+            kind,
+            payload: rule.payload.clone(),
+        }],
+        None => vec![ExpandedRewriteAction::Unsupported {
+            raw_type: rule.rewrite_type.clone(),
+        }],
+    }
+}
+
+fn validate_rewrite_action_payload(
+    rule_id: &str,
+    kind: RewriteActionType,
+    payload: &Value,
+) -> Result<(), String> {
+    match kind {
+        RewriteActionType::Header => {
+            let parsed = parse_payload::<RewriteHeaderPayload>(rule_id, kind.as_str(), payload)?;
+            if !matches!(parsed.target.as_str(), "request" | "response") {
+                return Err(format!(
+                    "rewrite rule '{rule_id}' header action has invalid target '{}'",
+                    parsed.target
+                ));
+            }
+            if !parsed.operation.eq_ignore_ascii_case("set")
+                && !parsed.operation.eq_ignore_ascii_case("remove")
+            {
+                return Err(format!(
+                    "rewrite rule '{rule_id}' header action has invalid operation '{}'",
+                    parsed.operation
+                ));
+            }
+        }
+        RewriteActionType::Query => {
+            let parsed = parse_payload::<RewriteQueryPayload>(rule_id, kind.as_str(), payload)?;
+            if !parsed.operation.eq_ignore_ascii_case("set")
+                && !parsed.operation.eq_ignore_ascii_case("remove")
+            {
+                return Err(format!(
+                    "rewrite rule '{rule_id}' query action has invalid operation '{}'",
+                    parsed.operation
+                ));
+            }
+        }
+        RewriteActionType::Body => {
+            let parsed = parse_payload::<RewriteBodyPayload>(rule_id, kind.as_str(), payload)?;
+            if !matches!(parsed.target.as_str(), "request" | "response") {
+                return Err(format!(
+                    "rewrite rule '{rule_id}' body action has invalid target '{}'",
+                    parsed.target
+                ));
+            }
+            let mode = parsed.mode.as_deref().unwrap_or("replace");
+            if !mode.eq_ignore_ascii_case("replace")
+                && !mode.eq_ignore_ascii_case("fields")
+                && mode != "existingFields"
+            {
+                return Err(format!(
+                    "rewrite rule '{rule_id}' body action has invalid mode '{mode}'"
+                ));
+            }
+        }
+        RewriteActionType::Redirect => {
+            let parsed = parse_payload::<RewriteRedirectPayload>(rule_id, kind.as_str(), payload)?;
+            if parsed.target_url.trim().is_empty() {
+                return Err(format!(
+                    "rewrite rule '{rule_id}' redirect action requires a non-empty targetUrl"
+                ));
+            }
         }
     }
-    vec![(rule.rewrite_type.clone(), rule.payload.clone())]
+    Ok(())
+}
+
+/// Validate rule actions at save/publish boundaries. Unknown/malformed action
+/// types and payloads are rejected; runtime loading of historical rows stays
+/// permissive but fail-closed via [`streaming_response_rewrite_kind`].
+pub fn validate_rewrite_rule_actions(rule: &RewriteRule) -> Result<(), String> {
+    for action in expand_rewrite_actions(rule) {
+        match action {
+            ExpandedRewriteAction::Known { kind, payload } => {
+                validate_rewrite_action_payload(&rule.id, kind, &payload)?;
+            }
+            ExpandedRewriteAction::Unsupported { raw_type, .. } => {
+                return Err(format!(
+                    "rewrite rule '{}' uses unsupported action type '{}'",
+                    rule.id, raw_type
+                ));
+            }
+            ExpandedRewriteAction::Malformed { reason } => {
+                return Err(format!(
+                    "rewrite rule '{}' has a malformed action: {}",
+                    rule.id, reason
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn invalid_action_trace(
+    rule_id: &str,
+    sequence: u32,
+    action: &ExpandedRewriteAction,
+) -> Option<(Option<String>, String)> {
+    match action {
+        ExpandedRewriteAction::Known { .. } => None,
+        ExpandedRewriteAction::Unsupported { raw_type, .. } => {
+            let message = format!("unsupported rewrite action type '{raw_type}'");
+            tracing::warn!(
+                event = "rewrite_action_invalid",
+                rule_id = %rule_id,
+                sequence,
+                rewrite_type = %raw_type,
+                %message,
+                "rewrite_action_invalid",
+            );
+            Some((Some(raw_type.clone()), message))
+        }
+        ExpandedRewriteAction::Malformed { reason } => {
+            tracing::warn!(
+                event = "rewrite_action_invalid",
+                rule_id = %rule_id,
+                sequence,
+                %reason,
+                "rewrite_action_invalid",
+            );
+            Some((None, reason.clone()))
+        }
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -702,21 +898,32 @@ fn apply_one_request_rule(
     _is_http2: bool,
     entries: &mut Vec<RewriteTraceEntry>,
 ) -> Result<&'static str, String> {
-    let actions = rewrite_actions(rule);
+    let actions = expand_rewrite_actions(rule);
     let mut any_success = false;
     let mut any_skipped = false;
     let mut first_error: Option<String> = None;
 
-    for (index, (rewrite_type, payload)) in actions.iter().enumerate() {
+    for (index, action) in actions.iter().enumerate() {
         let sequence = index as u32;
+        if let Some((key, message)) = invalid_action_trace(&rule.id, sequence, action) {
+            if first_error.is_none() {
+                first_error = Some(message.clone());
+            }
+            entries.push(trace_entry(
+                sequence,
+                "error",
+                key,
+                None,
+                None,
+                Some(message),
+            ));
+            continue;
+        }
+        let ExpandedRewriteAction::Known { kind, payload } = action else {
+            unreachable!("invalid actions were handled above");
+        };
         match apply_request_action(
-            rewrite_type,
-            payload,
-            &rule.id,
-            request,
-            _is_http2,
-            sequence,
-            entries,
+            *kind, payload, &rule.id, request, _is_http2, sequence, entries,
         ) {
             Ok("success") => any_success = true,
             Ok("skipped") => any_skipped = true,
@@ -750,7 +957,7 @@ fn apply_one_request_rule(
 /// Mirrors the old per-rule match body; `sequence` drives the trace entry
 /// ordering so multi-action rules keep deterministic traces.
 fn apply_request_action(
-    rewrite_type: &str,
+    kind: RewriteActionType,
     payload: &Value,
     rule_id: &str,
     request: &mut ParsedProxyRequest,
@@ -758,8 +965,9 @@ fn apply_request_action(
     sequence: u32,
     entries: &mut Vec<RewriteTraceEntry>,
 ) -> Result<&'static str, String> {
-    match rewrite_type {
-        "header" => {
+    let rewrite_type = kind.as_str();
+    match kind {
+        RewriteActionType::Header => {
             let payload: RewriteHeaderPayload = parse_payload(rule_id, rewrite_type, payload)?;
 
             if !payload.target.eq_ignore_ascii_case("request") {
@@ -790,7 +998,7 @@ fn apply_request_action(
                 Some(payload.operation),
             ));
         }
-        "query" => {
+        RewriteActionType::Query => {
             let payload: RewriteQueryPayload = parse_payload(rule_id, rewrite_type, payload)?;
             let param_name = payload.param_name;
             let before = query_param_value(&request.url, &param_name);
@@ -823,7 +1031,7 @@ fn apply_request_action(
                 Some(payload.operation),
             ));
         }
-        "body" => {
+        RewriteActionType::Body => {
             let payload: RewriteBodyPayload = parse_payload(rule_id, rewrite_type, payload)?;
 
             if !payload.target.eq_ignore_ascii_case("request") {
@@ -877,7 +1085,7 @@ fn apply_request_action(
                 .request_headers
                 .retain(|entry| !entry.name.eq_ignore_ascii_case("content-length"));
         }
-        "redirect" => {
+        RewriteActionType::Redirect => {
             let payload: RewriteRedirectPayload = parse_payload(rule_id, rewrite_type, payload)?;
             let before = request.url.to_string();
             let original_path = request.url.path().to_string();
@@ -905,17 +1113,6 @@ fn apply_request_action(
                 Some(request.url.to_string()),
                 None,
             ));
-        }
-        _ => {
-            entries.push(trace_entry(
-                sequence,
-                "skip",
-                Some(rewrite_type.to_string()),
-                None,
-                None,
-                Some("unsupported rewrite type".to_string()),
-            ));
-            return Ok("skipped");
         }
     }
 
@@ -1102,17 +1299,21 @@ fn apply_one_response_rule_tracking(
     state: &mut ResponseRewriteState,
     entries: &mut Vec<RewriteTraceEntry>,
 ) -> Result<&'static str, String> {
-    let actions = rewrite_actions(rule);
+    let actions = expand_rewrite_actions(rule);
     let mut any_success = false;
     let mut any_skipped = false;
     let mut first_error: Option<String> = None;
     // Only a replace body action is guaranteed to emit plain bytes regardless
     // of the input encoding. Fields actions must not pre-empt an earlier header
     // action that fixes Content-Encoding so the body can be decoded at all.
-    let rule_will_produce_plain_body = actions.iter().any(|(rewrite_type, payload)| {
-        if rewrite_type != "body" {
+    let rule_will_produce_plain_body = actions.iter().any(|action| {
+        let ExpandedRewriteAction::Known {
+            kind: RewriteActionType::Body,
+            payload,
+        } = action
+        else {
             return false;
-        }
+        };
         serde_json::from_value::<RewriteBodyPayload>(payload.clone()).is_ok_and(|parsed| {
             let mode = parsed.mode.as_deref().unwrap_or("replace");
             let fields_mode = mode == "existingFields" || mode.eq_ignore_ascii_case("fields");
@@ -1123,17 +1324,26 @@ fn apply_one_response_rule_tracking(
         state.body_plain_output = true;
     }
 
-    for (index, (rewrite_type, payload)) in actions.iter().enumerate() {
+    for (index, action) in actions.iter().enumerate() {
         let sequence = index as u32;
-        match apply_response_action(
-            rewrite_type,
-            payload,
-            &rule.id,
-            response,
-            sequence,
-            state,
-            entries,
-        ) {
+        if let Some((key, message)) = invalid_action_trace(&rule.id, sequence, action) {
+            if first_error.is_none() {
+                first_error = Some(message.clone());
+            }
+            entries.push(trace_entry(
+                sequence,
+                "error",
+                key,
+                None,
+                None,
+                Some(message),
+            ));
+            continue;
+        }
+        let ExpandedRewriteAction::Known { kind, payload } = action else {
+            unreachable!("invalid actions were handled above");
+        };
+        match apply_response_action(*kind, payload, &rule.id, response, sequence, state, entries) {
             Ok("success") => any_success = true,
             Ok("skipped") => any_skipped = true,
             Ok(_) => {}
@@ -1222,7 +1432,7 @@ fn apply_response_header_action(
 }
 
 fn apply_response_action(
-    rewrite_type: &str,
+    kind: RewriteActionType,
     payload: &Value,
     rule_id: &str,
     response: &mut UpstreamResponse,
@@ -1230,8 +1440,9 @@ fn apply_response_action(
     state: &mut ResponseRewriteState,
     entries: &mut Vec<RewriteTraceEntry>,
 ) -> Result<&'static str, String> {
-    match rewrite_type {
-        "header" => {
+    let rewrite_type = kind.as_str();
+    match kind {
+        RewriteActionType::Header => {
             let payload: RewriteHeaderPayload = parse_payload(rule_id, rewrite_type, payload)?;
             let touches_content_encoding = payload.target.eq_ignore_ascii_case("response")
                 && payload.header_name.eq_ignore_ascii_case("content-encoding");
@@ -1282,7 +1493,7 @@ fn apply_response_action(
             }
             return Ok(result);
         }
-        "body" => {
+        RewriteActionType::Body => {
             let payload: RewriteBodyPayload = parse_payload(rule_id, rewrite_type, payload)?;
 
             if !payload.target.eq_ignore_ascii_case("response") {
@@ -1475,7 +1686,7 @@ fn apply_response_action(
                 );
             }
         }
-        _ => {
+        RewriteActionType::Query | RewriteActionType::Redirect => {
             entries.push(trace_entry(
                 sequence,
                 "skip",
@@ -1539,22 +1750,43 @@ pub(crate) fn streaming_response_rewrite_kind(
     }
     let mut kind = StreamingRewriteKind::HeaderOnly;
     for rule in &rules {
-        for (rewrite_type, payload) in rewrite_actions(rule) {
-            if rewrite_type != "body" {
-                continue;
-            }
-            let Ok(payload) = serde_json::from_value::<RewriteBodyPayload>(payload) else {
-                return StreamingRewriteKind::RequiresFullBody;
-            };
-            if !payload.target.eq_ignore_ascii_case("response") {
-                continue;
-            }
-            let mode = payload.mode.as_deref().unwrap_or("replace");
-            let existing_only = mode == "existingFields";
-            if existing_only || mode.eq_ignore_ascii_case("fields") {
-                kind = StreamingRewriteKind::BodyFields;
-            } else {
-                return StreamingRewriteKind::RequiresFullBody;
+        for action in expand_rewrite_actions(rule) {
+            match action {
+                ExpandedRewriteAction::Known {
+                    kind: RewriteActionType::Body,
+                    payload,
+                } => {
+                    let Ok(payload) = serde_json::from_value::<RewriteBodyPayload>(payload) else {
+                        return StreamingRewriteKind::RequiresFullBody;
+                    };
+                    if !payload.target.eq_ignore_ascii_case("response") {
+                        continue;
+                    }
+                    let mode = payload.mode.as_deref().unwrap_or("replace");
+                    let existing_only = mode == "existingFields";
+                    if existing_only || mode.eq_ignore_ascii_case("fields") {
+                        kind = StreamingRewriteKind::BodyFields;
+                    } else {
+                        return StreamingRewriteKind::RequiresFullBody;
+                    }
+                }
+                ExpandedRewriteAction::Known {
+                    kind:
+                        kind @ (RewriteActionType::Header
+                        | RewriteActionType::Query
+                        | RewriteActionType::Redirect),
+                    payload,
+                } => {
+                    // Known non-body actions can stay on the streaming path,
+                    // but malformed historical payloads fail closed.
+                    if validate_rewrite_action_payload(&rule.id, kind, &payload).is_err() {
+                        return StreamingRewriteKind::RequiresFullBody;
+                    }
+                }
+                ExpandedRewriteAction::Unsupported { .. }
+                | ExpandedRewriteAction::Malformed { .. } => {
+                    return StreamingRewriteKind::RequiresFullBody;
+                }
             }
         }
     }
@@ -1962,99 +2194,119 @@ impl StreamingResponseRewrite {
                 unchanged_events: 0,
                 fallback_events: 0,
             };
-            for (index, (rewrite_type, payload)) in rewrite_actions(&rule).iter().enumerate() {
+            let actions = expand_rewrite_actions(&rule);
+            for (index, action) in actions.iter().enumerate() {
                 let sequence = index as u32;
-                match rewrite_type.as_str() {
-                    "header" => {
-                        match parse_payload::<RewriteHeaderPayload>(&rule.id, rewrite_type, payload)
-                        {
-                            Ok(parsed) => {
-                                state.pending_header_actions.push((sequence, parsed));
-                            }
-                            Err(error) => {
-                                state.first_error.get_or_insert(error.clone());
+                match action {
+                    ExpandedRewriteAction::Known {
+                        kind: RewriteActionType::Header,
+                        payload,
+                    } => match parse_payload::<RewriteHeaderPayload>(&rule.id, "header", payload) {
+                        Ok(parsed) => {
+                            state.pending_header_actions.push((sequence, parsed));
+                        }
+                        Err(error) => {
+                            state.first_error.get_or_insert(error.clone());
+                            state.entries.push(trace_entry(
+                                sequence,
+                                "error",
+                                None,
+                                None,
+                                None,
+                                Some(error),
+                            ));
+                        }
+                    },
+                    ExpandedRewriteAction::Known {
+                        kind: RewriteActionType::Body,
+                        payload,
+                    } => match parse_payload::<RewriteBodyPayload>(&rule.id, "body", payload) {
+                        Ok(parsed) => {
+                            if !parsed.target.eq_ignore_ascii_case("response") {
                                 state.entries.push(trace_entry(
                                     sequence,
-                                    "error",
+                                    "skip",
+                                    Some("body".to_string()),
                                     None,
                                     None,
-                                    None,
-                                    Some(error),
+                                    Some(
+                                        "body target does not apply to response stage".to_string(),
+                                    ),
                                 ));
-                            }
-                        }
-                    }
-                    "body" => {
-                        match parse_payload::<RewriteBodyPayload>(&rule.id, rewrite_type, payload) {
-                            Ok(parsed) => {
-                                if !parsed.target.eq_ignore_ascii_case("response") {
+                                state.any_skipped = true;
+                            } else {
+                                let mode = parsed.mode.as_deref().unwrap_or("replace");
+                                let existing_only = mode == "existingFields";
+                                if existing_only || mode.eq_ignore_ascii_case("fields") {
+                                    has_body_actions = true;
+                                    state.body_actions.push(StreamingBodyActionState {
+                                        sequence,
+                                        payload: parsed,
+                                        any_success: false,
+                                        any_skipped: false,
+                                        first_error: None,
+                                        sample_entries: None,
+                                        sample_is_success: false,
+                                        error_entry: None,
+                                        applied_events: 0,
+                                    });
+                                } else {
+                                    let message =
+                                        "streaming SSE body rewrite only supports fields mode"
+                                            .to_string();
+                                    state.first_error.get_or_insert(message.clone());
                                     state.entries.push(trace_entry(
                                         sequence,
-                                        "skip",
+                                        "error",
                                         Some("body".to_string()),
                                         None,
                                         None,
-                                        Some(
-                                            "body target does not apply to response stage"
-                                                .to_string(),
-                                        ),
+                                        Some(message),
                                     ));
-                                    state.any_skipped = true;
-                                } else {
-                                    let mode = parsed.mode.as_deref().unwrap_or("replace");
-                                    let existing_only = mode == "existingFields";
-                                    if existing_only || mode.eq_ignore_ascii_case("fields") {
-                                        has_body_actions = true;
-                                        state.body_actions.push(StreamingBodyActionState {
-                                            sequence,
-                                            payload: parsed,
-                                            any_success: false,
-                                            any_skipped: false,
-                                            first_error: None,
-                                            sample_entries: None,
-                                            sample_is_success: false,
-                                            error_entry: None,
-                                            applied_events: 0,
-                                        });
-                                    } else {
-                                        let message =
-                                            "streaming SSE body rewrite only supports fields mode"
-                                                .to_string();
-                                        state.first_error.get_or_insert(message.clone());
-                                        state.entries.push(trace_entry(
-                                            sequence,
-                                            "error",
-                                            Some("body".to_string()),
-                                            None,
-                                            None,
-                                            Some(message),
-                                        ));
-                                    }
                                 }
                             }
-                            Err(error) => {
-                                state.first_error.get_or_insert(error.clone());
-                                state.entries.push(trace_entry(
-                                    sequence,
-                                    "error",
-                                    None,
-                                    None,
-                                    None,
-                                    Some(error),
-                                ));
-                            }
                         }
-                    }
-                    _ => {
+                        Err(error) => {
+                            state.first_error.get_or_insert(error.clone());
+                            state.entries.push(trace_entry(
+                                sequence,
+                                "error",
+                                None,
+                                None,
+                                None,
+                                Some(error),
+                            ));
+                        }
+                    },
+                    ExpandedRewriteAction::Known {
+                        kind: kind @ (RewriteActionType::Query | RewriteActionType::Redirect),
+                        ..
+                    } => {
                         state.entries.push(trace_entry(
                             sequence,
                             "skip",
-                            Some(rewrite_type.to_string()),
+                            Some(kind.as_str().to_string()),
                             None,
                             None,
                             Some("rewrite type does not apply to response stage".to_string()),
                         ));
                         state.any_skipped = true;
+                    }
+                    ExpandedRewriteAction::Unsupported { .. }
+                    | ExpandedRewriteAction::Malformed { .. } => {
+                        if let Some((key, message)) =
+                            invalid_action_trace(&rule.id, sequence, action)
+                        {
+                            state.first_error.get_or_insert(message.clone());
+                            state.entries.push(trace_entry(
+                                sequence,
+                                "error",
+                                key,
+                                None,
+                                None,
+                                Some(message),
+                            ));
+                        }
                     }
                 }
             }
@@ -2779,6 +3031,51 @@ mod tests {
             rewrite_type: "header".to_string(),
             workspace_id: "default".to_string(),
         }
+    }
+
+    #[test]
+    fn save_validation_rejects_unknown_and_malformed_rewrite_actions() {
+        let valid = response_header_rule(Some("1"));
+        assert!(validate_rewrite_rule_actions(&valid).is_ok());
+
+        let mut unknown = valid.clone();
+        unknown.rewrite_type = "mystery".into();
+        assert!(validate_rewrite_rule_actions(&unknown)
+            .unwrap_err()
+            .contains("unsupported action type"));
+
+        let mut unknown_in_array = valid.clone();
+        unknown_in_array.actions = Some(vec![serde_json::json!({
+            "rewriteType": "mystery",
+            "payload": {}
+        })]);
+        assert!(validate_rewrite_rule_actions(&unknown_in_array)
+            .unwrap_err()
+            .contains("unsupported action type"));
+
+        let mut malformed_array = valid.clone();
+        malformed_array.actions = Some(vec![serde_json::json!({"rewriteType": "header"})]);
+        assert!(validate_rewrite_rule_actions(&malformed_array)
+            .unwrap_err()
+            .contains("malformed action"));
+
+        let mut invalid_payload = valid.clone();
+        invalid_payload.payload = serde_json::json!({});
+        assert!(validate_rewrite_rule_actions(&invalid_payload).is_err());
+
+        let mut redirect = response_header_rule(None);
+        redirect.rewrite_type = "redirect".into();
+        redirect.payload = serde_json::json!({
+            "preservePath": true,
+            "preserveQuery": false,
+            "targetUrl": "https://example.com/next"
+        });
+        assert!(validate_rewrite_rule_actions(&redirect).is_ok());
+        redirect.actions = Some(vec![serde_json::json!({
+            "rewriteType": "query",
+            "payload": {"operation": "set", "paramName": "q", "value": "1"}
+        })]);
+        assert!(validate_rewrite_rule_actions(&redirect).is_ok());
     }
 
     fn response_with_debug_header() -> UpstreamResponse {
