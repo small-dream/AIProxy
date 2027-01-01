@@ -862,6 +862,43 @@ describe("useSessionEvents", () => {
     });
   });
 
+  it("coalesces encrypted tunnel events in one flush into one store update", async () => {
+    const wrapper = createWrapper(new QueryClient());
+    renderHook(() => useSessionEvents(), { wrapper });
+    const handlers = latestHandlers();
+    let storeUpdates = 0;
+    const unsubscribe = useSessionContainerStore.subscribe(() => {
+      storeUpdates += 1;
+    });
+
+    act(() => {
+      handlers.encryptedUpsert(
+        buildTunnel({ id: "batch-1", lastActivityAt: "2026-12-14T05:59:39.000Z" }),
+      );
+      handlers.encryptedUpsert(
+        buildTunnel({
+          id: "batch-1",
+          status: "completed",
+          sentBytes: 42,
+          lastActivityAt: "2026-12-14T05:59:41.000Z",
+        }),
+      );
+      handlers.encryptedUpsert(
+        buildTunnel({ id: "batch-2", lastActivityAt: "2026-12-14T05:59:40.000Z" }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(useSessionContainerStore.getState().encryptedTunnelById["batch-1"]?.status).toBe(
+        "completed",
+      );
+      expect(useSessionContainerStore.getState().encryptedTunnelById["batch-2"]).toBeDefined();
+    });
+    unsubscribe();
+
+    expect(storeUpdates).toBe(1);
+  });
+
   it("mirrors retention removals and ignores later snapshots for removed tunnels", async () => {
     const wrapper = createWrapper(new QueryClient());
     renderHook(() => useSessionEvents(), { wrapper });

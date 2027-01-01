@@ -22,6 +22,7 @@ import {
   setActiveSessionContainer as selectContainerHelper,
   updateActiveSessionContainer as updateActiveHelper,
   upsertEncryptedTunnelSummary as upsertEncryptedTunnelHelper,
+  upsertEncryptedTunnelSummaries as upsertEncryptedTunnelsHelper,
   upsertSessionContainerSummaries as upsertSummariesHelper,
   upsertSessionContainerSummary as upsertSummaryHelper,
 } from "./session-containers.helpers";
@@ -64,31 +65,54 @@ export function deriveActiveData(state: SessionContainerState): DerivedActiveDat
   const nextEncryptedTunnelOwnerById = state.encryptedTunnelOwnerById;
 
   const cached = derivedActiveDataCache;
-  if (
-    cached !== null &&
-    cached.sourceActiveContainerId === state.activeContainerId &&
-    cached.sourceSummariesById === nextSummariesById &&
-    cached.sourceEncryptedTunnelById === nextEncryptedTunnelById &&
-    cached.sourceEncryptedTunnelOwnerById === nextEncryptedTunnelOwnerById &&
-    areIdenticalStringArrays(cached.sourceSessionIds, nextSessionIds)
-  ) {
-    // Same content — reuse the previous references but remember the new
-    // source array so subsequent comparisons hit the cheap reference path.
-    derivedActiveDataCache = { ...cached, sourceSessionIds: nextSessionIds };
-    return {
-      activeEncryptedTunnels: cached.activeEncryptedTunnels,
-      activeSessionIds: cached.activeSessionIds,
-      activeSessionSummaries: cached.activeSessionSummaries,
-    };
+  if (cached !== null && cached.sourceActiveContainerId === state.activeContainerId) {
+    const sessionSourcesUnchanged =
+      cached.sourceSummariesById === nextSummariesById &&
+      areIdenticalStringArrays(cached.sourceSessionIds, nextSessionIds);
+    const tunnelSourcesUnchanged =
+      cached.sourceEncryptedTunnelById === nextEncryptedTunnelById &&
+      cached.sourceEncryptedTunnelOwnerById === nextEncryptedTunnelOwnerById;
+
+    if (sessionSourcesUnchanged && tunnelSourcesUnchanged) {
+      // Same content — reuse the previous references but remember the new
+      // source array so subsequent comparisons hit the cheap reference path.
+      cached.sourceSessionIds = nextSessionIds;
+      return {
+        activeEncryptedTunnels: cached.activeEncryptedTunnels,
+        activeSessionIds: cached.activeSessionIds,
+        activeSessionSummaries: cached.activeSessionSummaries,
+      };
+    }
+
+    if (sessionSourcesUnchanged) {
+      // A tunnel-only update must not invalidate the session projections.
+      cached.sourceSessionIds = nextSessionIds;
+      cached.sourceEncryptedTunnelById = nextEncryptedTunnelById;
+      cached.sourceEncryptedTunnelOwnerById = nextEncryptedTunnelOwnerById;
+      cached.activeEncryptedTunnels = activeTunnelsForState(state);
+      return {
+        activeEncryptedTunnels: cached.activeEncryptedTunnels,
+        activeSessionIds: cached.activeSessionIds,
+        activeSessionSummaries: cached.activeSessionSummaries,
+      };
+    }
+
+    if (tunnelSourcesUnchanged) {
+      // A session-only update must not invalidate the tunnel projection.
+      cached.sourceSummariesById = nextSummariesById;
+      cached.sourceSessionIds = nextSessionIds;
+      cached.activeSessionIds = nextSessionIds;
+      cached.activeSessionSummaries = sessionSummariesForState(state, nextSessionIds);
+      return {
+        activeEncryptedTunnels: cached.activeEncryptedTunnels,
+        activeSessionIds: cached.activeSessionIds,
+        activeSessionSummaries: cached.activeSessionSummaries,
+      };
+    }
   }
 
-  const activeSessionSummaries = nextSessionIds
-    .map((id) => nextSummariesById[id])
-    .filter((s): s is SessionSummary => Boolean(s));
-  const activeEncryptedTunnels = Object.entries(nextEncryptedTunnelOwnerById)
-    .filter(([, ownerId]) => ownerId === state.activeContainerId)
-    .map(([id]) => nextEncryptedTunnelById[id])
-    .filter((tunnel): tunnel is EncryptedTunnelSummary => Boolean(tunnel));
+  const activeSessionSummaries = sessionSummariesForState(state, nextSessionIds);
+  const activeEncryptedTunnels = activeTunnelsForState(state);
   derivedActiveDataCache = {
     activeEncryptedTunnels,
     sourceActiveContainerId: state.activeContainerId,
@@ -101,6 +125,22 @@ export function deriveActiveData(state: SessionContainerState): DerivedActiveDat
   };
 
   return { activeEncryptedTunnels, activeSessionIds: nextSessionIds, activeSessionSummaries };
+}
+
+function sessionSummariesForState(
+  state: SessionContainerState,
+  sessionIds: string[],
+): SessionSummary[] {
+  return sessionIds
+    .map((id) => state.sessionSummaryById[id])
+    .filter((summary): summary is SessionSummary => Boolean(summary));
+}
+
+function activeTunnelsForState(state: SessionContainerState): EncryptedTunnelSummary[] {
+  return Object.entries(state.encryptedTunnelOwnerById)
+    .filter(([, ownerId]) => ownerId === state.activeContainerId)
+    .map(([id]) => state.encryptedTunnelById[id])
+    .filter((tunnel): tunnel is EncryptedTunnelSummary => Boolean(tunnel));
 }
 
 /** Length + element-wise string comparison (arrays are short; O(n) is fine). */
@@ -165,6 +205,8 @@ export type SessionContainerStoreState = SessionContainerState & {
   clearActiveContainerSessions: () => void;
   seedEncryptedTunnels: (tunnels: EncryptedTunnelSummary[]) => void;
   upsertEncryptedTunnel: (tunnel: EncryptedTunnelSummary) => void;
+  /** One store update for a whole event flush. */
+  upsertEncryptedTunnels: (tunnels: EncryptedTunnelSummary[]) => void;
   removeEncryptedTunnels: (tunnelIds: Iterable<string>) => void;
   selectEncryptedTunnel: (groupKey: string) => void;
   rememberRemovedEncryptedTunnels: (tunnelIds: Iterable<string>) => void;
@@ -302,6 +344,18 @@ export const useSessionContainerStore = create<SessionContainerStoreState>((set,
         new Set(get().removedEncryptedTunnelIds),
         get().encryptedTunnelCutoff,
       );
+      set({ ...next, ...deriveActiveData(next) });
+    },
+
+    upsertEncryptedTunnels(tunnels: EncryptedTunnelSummary[]) {
+      const current = get();
+      const next = upsertEncryptedTunnelsHelper(
+        current,
+        tunnels,
+        new Set(current.removedEncryptedTunnelIds),
+        current.encryptedTunnelCutoff,
+      );
+      if (next === current) return;
       set({ ...next, ...deriveActiveData(next) });
     },
 

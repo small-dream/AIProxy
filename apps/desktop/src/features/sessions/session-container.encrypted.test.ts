@@ -79,6 +79,58 @@ describe("session container encrypted tunnels", () => {
     );
   });
 
+  it("applies a batch with duplicate updates in one store update and keeps session references", () => {
+    const store = useSessionContainerStore;
+    store.getState().seedSessions([buildSummary("session-1")]);
+    const before = store.getState().activeSessionSummaries;
+    let storeUpdates = 0;
+    const unsubscribe = store.subscribe(() => {
+      storeUpdates += 1;
+    });
+
+    store.getState().upsertEncryptedTunnels([
+      buildTunnel({
+        id: "batch-1",
+        status: "active",
+        sentBytes: 10,
+        receivedBytes: 2,
+        lastActivityAt: "2026-12-14T05:59:39.000Z",
+      }),
+      buildTunnel({
+        id: "batch-1",
+        status: "completed",
+        sentBytes: 42,
+        receivedBytes: 5,
+        lastActivityAt: "2026-12-14T05:59:41.000Z",
+        finishedAt: "2026-12-14T05:59:42.000Z",
+      }),
+      buildTunnel({
+        id: "batch-1",
+        status: "active",
+        sentBytes: 20,
+        receivedBytes: 1,
+        lastActivityAt: "2026-12-14T05:59:40.000Z",
+      }),
+      buildTunnel({ id: "batch-2", lastActivityAt: "2026-12-14T05:59:40.000Z" }),
+    ]);
+    unsubscribe();
+
+    const state = store.getState();
+    expect(storeUpdates).toBe(1);
+    expect(state.activeSessionSummaries).toBe(before);
+    expect(state.encryptedTunnelById["batch-1"]).toMatchObject({
+      status: "completed",
+      sentBytes: 42,
+      receivedBytes: 5,
+      lastActivityAt: "2026-12-14T05:59:41.000Z",
+    });
+    expect(state.encryptedTunnelById["batch-2"]).toBeDefined();
+    expect(state.activeEncryptedTunnels.map((tunnel) => tunnel.id).sort()).toEqual([
+      "batch-1",
+      "batch-2",
+    ]);
+  });
+
   it("selecting a tunnel clears the session selection", () => {
     const store = useSessionContainerStore.getState();
     store.seedSessions([buildSummary("session-1")]);

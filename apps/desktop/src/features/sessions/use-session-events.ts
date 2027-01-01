@@ -211,10 +211,9 @@ export function useSessionEvents() {
       const batch = encryptedBuffer;
       encryptedBuffer = [];
 
-      for (const tunnel of batch) {
-        if (removedEncryptedTunnelIds.has(tunnel.id)) continue;
-        useSessionContainerStore.getState().upsertEncryptedTunnel(tunnel);
-      }
+      const retained = batch.filter((tunnel) => !removedEncryptedTunnelIds.has(tunnel.id));
+      if (retained.length === 0) return;
+      useSessionContainerStore.getState().upsertEncryptedTunnels(retained);
     }
 
     onSessionUpsert((summary) => {

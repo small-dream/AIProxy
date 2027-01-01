@@ -454,6 +454,68 @@ export function upsertEncryptedTunnelSummary(
   };
 }
 
+/**
+ * Apply one flushed batch of live tunnel snapshots with a single copy of each
+ * affected map. Repeated ids in the batch merge in arrival order through
+ * {@link mergeEncryptedTunnel}, preserving terminal state and monotonic byte
+ * counters. The owner map copy is skipped when every tunnel keeps its owner.
+ */
+export function upsertEncryptedTunnelSummaries(
+  state: SessionContainerState,
+  tunnels: EncryptedTunnelSummary[],
+  removedIds: ReadonlySet<string> = new Set(),
+  cutoff = "",
+): SessionContainerState {
+  if (tunnels.length === 0) {
+    return state;
+  }
+
+  let nextTunnelById = state.encryptedTunnelById;
+  let nextOwnerById = state.encryptedTunnelOwnerById;
+  let tunnelsChanged = false;
+  let ownersChanged = false;
+
+  for (const tunnel of tunnels) {
+    if (removedIds.has(tunnel.id) || isEncryptedTunnelBeforeCutoff(tunnel, cutoff)) {
+      continue;
+    }
+
+    const currentTunnel = nextTunnelById[tunnel.id];
+    const merged = mergeEncryptedTunnel(currentTunnel, tunnel);
+    if (merged !== currentTunnel) {
+      if (!tunnelsChanged) {
+        nextTunnelById = { ...nextTunnelById };
+        tunnelsChanged = true;
+      }
+      nextTunnelById[tunnel.id] = merged;
+    }
+
+    const existingOwner = nextOwnerById[tunnel.id];
+    const ownerContainerId =
+      existingOwner !== undefined &&
+      state.containers.some((container) => container.id === existingOwner)
+        ? existingOwner
+        : state.activeContainerId;
+    if (existingOwner !== ownerContainerId) {
+      if (!ownersChanged) {
+        nextOwnerById = { ...nextOwnerById };
+        ownersChanged = true;
+      }
+      nextOwnerById[tunnel.id] = ownerContainerId;
+    }
+  }
+
+  if (!tunnelsChanged && !ownersChanged) {
+    return state;
+  }
+
+  return {
+    ...state,
+    ...(tunnelsChanged ? { encryptedTunnelById: nextTunnelById } : {}),
+    ...(ownersChanged ? { encryptedTunnelOwnerById: nextOwnerById } : {}),
+  };
+}
+
 export function removeEncryptedTunnelSummaries(
   state: SessionContainerState,
   tunnelIds: Iterable<string>,
