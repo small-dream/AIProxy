@@ -21,12 +21,14 @@
 ## 2. 已核实的现状与约束
 
 1. **桌面批量写入不是外层事务**：`bootstrap/repository.rs::persist_session_batch_full` 在一个 DB 锁内逐条调用 `persist_session_rows`，后者调用 `sessions::upsert_session`（自建事务）并按 trace 类型分别写入；任何一条失败只回退该条可见结果，不会回滚整批。
-2. **已有 `_in_tx` 原语可作为起点**：`sessions::upsert_session_in_tx`、`rules::replace_{rewrite,map,script,throttle}_runs_in_tx` 已存在或在同一模块内；`capture_runs::upsert_run_session` 已在一个事务内写入运行归属与证据，并保持失败向上传播、影响运行状态的语义，不能套用桌面的“单条失败、其余继续”。
+2. **已有 `_in_tx` 原语可作为起点，但目前不足以直接保存点编排**：`sessions::upsert_session_in_tx`、`rules::replace_{rewrite,map}_runs_in_tx` 已存在；`replace_script_runs_for_session`/`replace_throttle_runs_for_session` 还没有 `_in_tx` 版本。现有 `_in_tx` 只接受 `&rusqlite::Transaction`，而 `Savepoint` 只解引用为 `Connection`，不能直接当作 `Transaction` 传入；公开写入函数又会自行 `BEGIN`，不能在外层事务内调用。`capture_runs::upsert_run_session` 已在一个事务内写入运行归属与证据，并保持失败向上传播、影响运行状态的语义，不能套用桌面的“单条失败、其余继续”。
 3. **正文文件先于数据库写入且路径固定**：桌面写库前调用 `spill_session_bodies_to_disk`，`BodyStore` 默认使用 `<session_id>/<kind>.body` 并原子替换；SQLite 回滚无法恢复已替换的文件。旧 `<kind>.body` 必须保持只读兼容，不重写旧数据。
 4. **失败可见性是有意设计**：`update_session_cache_and_emit` 只在 `committed` 时刷新缓存，否则 `remember_failed_write` 保留有界的内存回退详情；`get_session_detail` 在失败缓存存在时优先返回最新详情。必须保留“失败也可看最新详情”的意图，同时让前端知道它不是正式已提交证据。
 5. **`completionSequence` 不能充当内容版本**：`session_completions` 的重复终态写入保留首次序号；现有 `session-completed` 只携带 `sessionId` 与 `sequence`，前端完成状态只接受更大序号，Protobuf 查询键也以完成序号作为内容版本。重复终态成功或失败都可能让正文/详情与旧解码结果错配。
 6. **存在两套读者边界**：桌面 `AppState` 的缓存/失败回退详情与 MCP/CLI 的只读数据库查询是不同路径；MCP/CLI 先取数据库引用、再打开正文文件，因此内存 pinned 集合不能保护跨进程读者。
 7. **既有测试基线**：`bootstrap/mod.rs` 的失败终态详情冷/热读取测试、pending+terminal 同批只通知一次测试，以及 `session_completion.rs` 的重复终态保留序号测试必须保持意图；独立 catch 的 trace 写入失败影响运行状态的测试必须保留。
+8. **脚本 trace 外键风险**：`script_runs.rule_id` 仍带 `REFERENCES script_rules(id) ON DELETE CASCADE`（Rewrite/Map 的规则外键已在 WP-05A 基线移除）。脚本执行后、终态落库前删除脚本规则可能触发外键失败；改为保存点后可能升级为“整条终态会话回滚”。必须在实现前决定是迁除该外键/调整竞态策略，还是先加用例并在失败时拆分修复。
+9. **下游详情/内容补丁与摘要事件**：`get_session_detail_content` 与桌面失败回退详情共用 `read_session_detail`，因此证据状态/版本不能只加到首个详情响应而漏掉延迟内容补丁；另外现有失败写入仍会更新摘要并发出 `session-upsert`，但它不携带“未提交”状态，无法单独驱动已打开 Inspector 更新可见状态。
 
 ## 3. 推荐设计
 
@@ -38,18 +40,20 @@
 - 一个会话单元包含：摘要/详情 upsert、正文引用（不可变版本路径）、四类规则 trace（Rewrite/Map/Script/Throttle）、完成记录插入或证据内容版本递增。trace 不拆成独立事务，也不在会话单元之外提交。
 - 会话单元成功：`RELEASE SAVEPOINT`。可隔离的单条会话错误：`ROLLBACK TO SAVEPOINT` 并 `RELEASE`，记录该条失败结果，继续其余会话。只有全部会话处理完、外层事务 `COMMIT` 成功，才把成功结果标记为 `committed`；外层提交失败则整批按失败处理。
 - `SAVEPOINT` 的作用域是**单条会话记录**，不是单条 trace。若某条 trace 写入失败可隔离，整条会话证据回滚，避免出现“会话提交了但 trace 部分缺失且无法解释”的半证据；是否允许 session 内更细粒度隔离留作评审决定（见 §6）。
+- **编排归属与句柄**：当前 `capture-store` 没有批量编排器，且 `Savepoint`/`Transaction` 的类型差异使它不适合自行同时适配两种句柄。推荐由 `aiproxy-db` 提供批量事务写入器（外层事务、保存点、错误分类、完成序号/版本读取和全部 trace 写入均在 db 层），`capture-store` 只负责领域对象到行的转换与结果映射；或由 db 提供公开、可接收 `&Connection`/事务句柄的写入原语。该归属调整需评审确认（§6）。
 
 **错误分类（fail-closed）**
 
 | 类别 | 示例 | 处理 |
 | --- | --- | --- |
 | 可隔离单条错误 | 明确约束/校验错误、可恢复的行编码错误、可控的触发器 `RAISE(ABORT)` | 回滚该会话 `SAVEPOINT`；其余条目继续；返回结构化失败原因 |
-| 连接/事务级错误 | `SQLITE_FULL`、`SQLITE_IOERR*`、`SQLITE_BUSY`/`LOCKED`（提交或保存点阶段）、`SQLITE_CORRUPT`/`NOTADB`、`SQLITE_READONLY`、连接失效、外层事务失效 | 终止整批，回滚外层事务；不得提交其余条目 |
+| 连接/事务级错误 | `SQLITE_FULL`、`SQLITE_IOERR*`、`SQLITE_BUSY`/`LOCKED`（提交或保存点阶段）、`SQLITE_CORRUPT`/`NOTADB`、`SQLITE_READONLY`、`SQLITE_NOMEM`、连接失效、外层事务失效 | 终止整批，回滚外层事务；不得提交其余条目 |
 | 保存点本身失败 | `ROLLBACK TO`/`RELEASE` 失败 | 放弃整批并回滚外层事务 |
 | 外层提交失败 | `COMMIT` 失败 | 整批失败；不得出现半提交完成记录或完成事件 |
 | 未知错误 | 未分类 SQLite/领域错误 | 默认按连接/事务级错误处理（不能乐观继续） |
 
 - 分类应基于结构化 `DbError`（建议扩展携带 SQLite 错误码/约束类别），不要把错误文本当分类依据。桌面与 `capture-store` 共享同一分类器，测试按类别注入。
+- `RAISE(ROLLBACK)` 可能以约束类错误码暴露，但不能仅按错误码判为可隔离：回滚后必须检查外层事务状态（例如 `Connection::is_autocommit`）并确认保存点/外层事务仍有效；外层事务已消失时整批失败。
 - 独立抓包继续使用现有 `capture_runs::upsert_run_session` 的单事务快速失败语义：新增 trace 类型必须纳入同一事务；失败向上传播并影响运行状态，不引入桌面式继续策略。
 
 **写入结果与可见性**
@@ -82,14 +86,15 @@
 **磁盘增长**
 
 - 同一会话的每次成功重写最多增加 `request`/`response` 两个版本文件；失败写入也可能留下同一会话目录内的未引用文件，直到会话被清理。
-- 实现前必须用合成运行测量/估算最坏样本（单次、10 次、100 次重复更新，含失败注入），记录版本文件数量与字节增量、单会话目录大小；测量结果写入实现 PR。若产品不可接受，另立“跨进程读者保护/重试协议或运行时 GC”设计评审，不在本包引入运行时 GC。
+- 只有正文达到既有落盘门槛（当前为 `size_bytes >= 256 KiB` 且引用尚无 `file_path`）才会产生文件；文件写入先于数据库事务，重试/失败写入产生的未引用文件也要计入增长。桌面 15,000 条上限限制会话数而非单会话更新次数；Headless 目录没有桌面式启动/退出自动清理，必须单独说明其生命周期。
+- 实现前必须用合成运行测量/估算最坏样本（单会话 256 KiB 边界、1 MiB、8 MiB × 2/10/50 次重复更新，含失败注入），记录版本文件数量与字节增量、单会话目录大小；测量结果写入实现 PR。若产品不可接受，另立“跨进程读者保护/重试协议或运行时 GC”设计评审，不在本包引入运行时 GC。
 
 ### 3.3 证据内容版本与最新可见详情状态
 
 **保留的字段语义**
 
 - `completionSequence`：首次完成顺序与 MCP 水位语义保持不变；重复终态不递增。
-- **证据内容版本**：推荐在 `session_completions` 增加 `content_version INTEGER NOT NULL DEFAULT 1`（或等价持久化机制），每次**已提交终态写入**成功替代该会话证据时递增。首个终态写入由默认值得到 1；重复已提交终态更新在同一事务中递增。为简单并保证同序号重复通知可刷新缓存，推荐每次已提交终态写入都递增（即使内容碰巧相同）；是否做无变化检测作为优化项，不作为正确性前提。
+- **证据内容版本**：推荐在 `session_completions` 增加 `content_version INTEGER NOT NULL DEFAULT 1`（或等价持久化机制），每次**已提交终态写入**成功替代该会话证据时递增。首个终态写入由默认值得到 1；重复已提交终态更新在同一事务中递增。写入器需在 upsert 前判断是否已有完成记录：已有则对本次成功终态写入递增，首次则由触发器插入默认版本；若评审选择默认 0 并在写入器内统一 +1，则必须保证旧写入路径不会留下不可解释的 0 版本。为简单并保证同序号重复通知可刷新缓存，推荐每次已提交终态写入都递增（即使内容碰巧相同）；是否做无变化检测作为优化项，不作为正确性前提。
 - 该字段通过 schema 版本 2 的 1→N 迁移加入（WP-05A 运行器首个真实迁移）；旧完成记录默认 1，无需回填历史内容比较。`completionSequence` 与 `contentVersion` 分开断言，不能互相替代。
 
 **契约建议（字段名待评审冻结）**
@@ -100,7 +105,8 @@
    - `evidenceContentVersion?: number`：该详情对应的已提交证据版本（未提交且从未完成时可省略/为 0）。
    - 未提交详情仍可带最新摘要与正文引用供用户查看，但 UI 必须明确标记“未提交/不可验证”，不得把它当作正式证据。
 3. `session-completed` 事件载荷在 `sessionId`、`sequence` 基础上增加 `contentVersion`。事件仍只在**本次提交成功**后发布；失败不发布、不改序号、不改内容版本。
-4. **MCP 水位只使用 `sequence`**。即使重复终态更新携带同序号、递增的内容版本，MCP 的 `w1/w2` 完成水位不前进；MCP 可读取 `contentVersion` 作为证据展示/缓存信息，但不得用它替代完成顺序。
+4. 推荐新增独立的明细更新信号（暂名 `session-detail-updated`，字段名待评审），每次持久化结果（成功或失败）携带 `sessionId`、`committed`、`sequence?`、`contentVersion?` 与 `evidenceState`。它用于驱动已打开 Inspector 的详情刷新与未提交标记；不扩展 `SessionSummary`/`session-upsert` 的领域形状，避免影响会话容器、MCP 列表与 proxy-core 对象。成功终态的正式完成语义仍由 `session-completed` 承载；失败只通过明细更新信号表达未提交可见状态。
+5. **MCP 水位只使用 `sequence`**。即使重复终态更新携带同序号、递增的内容版本，MCP 的 `w1/w2` 完成水位不前进；MCP 可读取 `contentVersion` 作为证据展示/缓存信息，但不得用它替代完成顺序。
 
 **桌面缓存与前端失效**
 
@@ -109,6 +115,7 @@
 - Protobuf 查询键：保留 `completionSequence` 作为权威完成门槛，同时把 `contentVersion` 纳入解码查询键/失效版本；收到同序号更高内容版本的完成事件时使详情与 Protobuf 解码缓存失效并刷新。`completionSequence` 不再单独作为内容版本。
 - `use-session-events.ts`：当前只在 `pending→terminal` 时失效详情。设计需扩展为：通过 `session-completed` 事件或已提交更新结果触发重复终态的详情失效；仍保持批处理防抖，不能用每次 `session-upsert` 无界刷新。失败更新不触发正式完成事件，但失败回退详情使可见详情状态变为未提交。
 - 自动化读取与 MCP 读取的是数据库已提交证据，不是桌面失败回退缓存；失败更新后自动化/MCP 仍读旧证据。桌面 Inspector 若同时展示失败详情与旧 Protobuf 解码，必须通过 `evidenceState` 明示两者不是同一正式版本（推荐在未提交详情上展示提示并保留/标注“上次已提交证据”的 Protobuf 视图，或暂时禁止把未提交正文用于解码）。
+- `get_session_detail_content`/延迟内容补丁与 `SessionDetailContentPatchPayload` 也必须携带或保持同一份 `evidenceState`/`evidenceContentVersion`（或通过同一详情读取路径补齐），避免回退正文经延迟加载通道绕过未提交标记。
 
 ## 4. 冻结测试基线
 
@@ -126,6 +133,8 @@
 | WP05B-DB-06 | 提交前独立连接读取 | 只能读到批前已提交版本；提交后同时读到完成记录与本次 trace |
 | WP05B-DB-07 | 独立抓包失败路径 | `capture_runs::upsert_run_session` 失败向上传播并影响运行状态，不采用单条继续策略 |
 | WP05B-DB-08 | 未知错误分类 | 按 fail-closed 终止整批并记录结构化原因 |
+| WP05B-DB-09 | 保存点/事务句柄与提交计数 | 通过测试 seam 验证外层仅 1 次 `COMMIT`、每条一个 `SAVEPOINT`；`RAISE(ROLLBACK)`/事务失效不被误判为可隔离错误 |
+| WP05B-DB-10 | 脚本 trace 与规则删除竞态 | 规则删除后终态写入按评审决定的策略成功（移除/调整 FK）或明确失败并回滚整条会话、无半套证据；不静默丢 trace |
 
 ### 4.2 终态矩阵（与计划表对应，不依赖实现细节）
 
@@ -166,6 +175,7 @@
 | WP05B-VER-03 | 相同完成序号的重复通知 | 前端接受同序号更高内容版本并失效详情/解码缓存；MCP 完成水位不前进 |
 | WP05B-VER-04 | 旧完成记录迁移 | schema v2 迁移后旧记录 `contentVersion=1`；旧客户端/旧数据读取策略明确 |
 | WP05B-VER-05 | 捕获预算降级后的已提交会话 | 仍可提交并标记覆盖度；不得把预算降级误报为“完整证据原子性” |
+| WP05B-VER-06 | 延迟内容补丁与未提交回退 | `get_session_detail_content` 返回的正文/元数据与详情 `evidenceState` 一致；未提交回退不绕过标记 |
 
 ## 5. 迁移与生产启用门槛
 
@@ -180,11 +190,16 @@
 | 决定 | 推荐默认 | 影响 |
 | --- | --- | --- |
 | 证据版本字段名与位置 | `session_completions.content_version`；事件/详情字段 `contentVersion` | 共享类型/parser/查询键/迁移 |
-| 旧完成记录的内容版本默认值 | 1（迁移即视为已提交证据） | 旧库刷新语义与缓存失效 |
+| 旧完成记录的内容版本默认值 | 1（迁移即视为已提交证据）；首次触发器默认 1，写入器只在已有完成记录时递增 | 旧库刷新语义与缓存失效；若采用默认 0 统一 +1，需覆盖过渡期旧写入路径 |
 | 重复已提交终态的内容版本递增策略 | 每次提交成功都递增（简单、保证同序号通知可刷新） | 可能产生无内容变化的刷新；后续可加无变化检测 |
 | 未提交详情状态字段 | `SessionDetailPayload.evidenceState: "committed" \| "uncommitted"` + `evidenceContentVersion?` | Inspector、Protobuf 遮罩/标注与失败回退缓存 |
 | 未提交详情与 Protobuf 展示 | 保留旧已提交 Protobuf 视图并明确标记不同版本，或暂时不在未提交详情上展示解码；禁混为一致证据 | UI 交互与用户帮助 |
+| 批编排归属 | 推荐由 `aiproxy-db` 提供批量事务写入器（含保存点、错误分类、trace/版本）；`capture-store` 仅转换/映射，或由 db 提供可接收 Connection/保存点的事务原语 | 偏离计划中“capture-store 统一编排”的文字，需评审确认 |
+| 明细更新信号 | 新增独立 `session-detail-updated`（成功与失败都携带 committed/证据状态）；不扩展 `session-upsert` 的摘要形状 | 事件契约、前端缓存与未提交标记 |
+| 内容版本写入顺序 | 推荐 `session_completions.content_version` 默认 1 + 写入器在已有完成记录时递增；或统一默认 0 由写入器 +1 | 触发器/首次与重复终态语义、旧写入路径过渡 |
 | 保存点粒度 | 单条会话记录（含其全部 trace 与完成记录）；trace 失败回滚整条会话 | 事务实现与失败隔离语义 |
+| 脚本 trace FK 竞态 | 作为前置修复迁除 `script_runs.rule_id` 外键/调整级联，或先加 WP05B-DB-10 用例并在失败时拆分修复 | 终态写入可靠性、是否需要额外范围 |
+| 故障注入 seam | 允许测试构建启用 rusqlite hooks/trace 或写入器 `#[cfg(test)]` 注入点，用于确定性地注入 COMMIT/保存点/IO 错误 | 磁盘满/COMMIT 失败等测试可重复性 |
 | 错误分类器归属 | 共用 `DbError`/SQLite 错误码分类，未知默认 fatal；桌面和 capture CLI 共用分类但采用不同继续策略 | 错误映射与测试注入 |
 | 批大小/提交节流 | 先保持 50 上限，按锁等待/P95 测量后决定生产批大小或节流 | 写吞吐与查询延迟 |
 | 生产启用方式 | 在正文安全方案与测试通过前默认关闭；启用方式由评审确定并做回退演练 | 发布风险与回滚 |
