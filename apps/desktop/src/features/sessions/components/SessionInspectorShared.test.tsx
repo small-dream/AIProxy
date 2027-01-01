@@ -1,9 +1,11 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { ThemeProvider } from "@mui/material/styles";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useAppPreferencesStore } from "@/app/store/app-preferences.store";
 import { I18nProvider } from "@/i18n";
 import { useNotificationStore } from "@/services/notification.store";
+import { createAppTheme } from "@/themes/app-theme";
 import {
   EllipsizedCell,
   InspectorKeyValueTable,
@@ -23,6 +25,16 @@ function createLargeCodeBlock() {
 
 function renderWithProviders(ui: React.ReactElement) {
   return render(<I18nProvider>{ui}</I18nProvider>);
+}
+
+function renderWithDefaultTheme(ui: React.ReactElement) {
+  const theme = createAppTheme("light", "en", "system", "system-mono", "", "", 13);
+
+  return render(
+    <ThemeProvider theme={theme}>
+      <I18nProvider>{ui}</I18nProvider>
+    </ThemeProvider>,
+  );
 }
 
 function mockWindowSelection(text: string) {
@@ -209,6 +221,23 @@ describe("clipboard failure feedback", () => {
 });
 
 describe("SearchableCodeBlock", () => {
+  it("uses the JSON text size for JSON while keeping plain code unchanged", () => {
+    const jsonView = renderWithDefaultTheme(
+      <SearchableCodeBlock code='{"a":1}' language="json" searchQuery="" />,
+    );
+    const jsonBlock = jsonView.container.querySelector("pre");
+
+    expect(jsonBlock).not.toBeNull();
+    expect(getComputedStyle(jsonBlock as HTMLElement).fontSize).toBe("13.5px");
+    jsonView.unmount();
+
+    const plainView = renderWithDefaultTheme(<SearchableCodeBlock code="hello" searchQuery="" />);
+    const plainBlock = plainView.container.querySelector("pre");
+
+    expect(plainBlock).not.toBeNull();
+    expect(getComputedStyle(plainBlock as HTMLElement).fontSize).toBe("12.5px");
+  });
+
   it("virtualizes large content when search is inactive", () => {
     const { container } = renderWithProviders(
       <SearchableCodeBlock code={createLargeCodeBlock()} searchQuery="" />,

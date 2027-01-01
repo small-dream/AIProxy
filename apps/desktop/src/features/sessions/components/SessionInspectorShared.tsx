@@ -66,6 +66,7 @@ export const INSPECTOR_KEY_VALUE_GRID_TEMPLATE = "minmax(156px, 0.7fr) minmax(0,
 export const INSPECTOR_UI_FONT_SIZE = 13;
 export const INSPECTOR_AUX_FONT_SIZE = 12;
 export const INSPECTOR_CODE_FONT_SIZE = 12.5;
+export const INSPECTOR_JSON_TEXT_FONT_SIZE = 13.5;
 export function getWorkbenchFontSize(theme: Theme, basePx: number): string {
   return `${(theme.typography.fontSize / defaultAppFontSize) * basePx}px`;
 }
@@ -1439,7 +1440,7 @@ export function SearchableCodeBlock({
         fontSize: (theme: Theme) =>
           getWorkbenchFontSize(
             theme,
-            effectiveLanguage === "json" ? INSPECTOR_UI_FONT_SIZE : INSPECTOR_CODE_FONT_SIZE,
+            effectiveLanguage === "json" ? INSPECTOR_JSON_TEXT_FONT_SIZE : INSPECTOR_CODE_FONT_SIZE,
           ),
         lineHeight: effectiveLanguage === "json" ? 1.55 : 1.5,
         m: 0,
@@ -1807,7 +1808,7 @@ function VirtualizedSearchableCodeBlock({
         fontSize: (theme: Theme) =>
           getWorkbenchFontSize(
             theme,
-            language === "json" ? INSPECTOR_UI_FONT_SIZE : INSPECTOR_CODE_FONT_SIZE,
+            language === "json" ? INSPECTOR_JSON_TEXT_FONT_SIZE : INSPECTOR_CODE_FONT_SIZE,
           ),
         lineHeight: language === "json" ? 1.55 : 1.5,
         minHeight: 0,
