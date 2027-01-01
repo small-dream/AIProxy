@@ -529,7 +529,117 @@ CREATE INDEX IF NOT EXISTS idx_capture_run_sessions_run
     ON capture_run_sessions(run_id);
 ";
 
+/// Version written by the historical, unversioned schema initialization.
+///
+/// Version 0 is the only schema without an explicit version: every unversioned
+/// database (including pre-versioning releases and brand-new files) starts at
+/// 0 and becomes 1 after the re-entrant baseline steps below succeed.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+const BASELINE_SCHEMA_VERSION: u32 = 1;
+
+type SchemaMigrationFn = fn(&rusqlite::Transaction<'_>) -> Result<(), DbError>;
+
+struct SchemaMigration {
+    version: u32,
+    apply: SchemaMigrationFn,
+}
+
+/// Strictly transactional 1 -> N migrations. Each entry runs in its own
+/// transaction together with the `user_version` update; add future schema
+/// changes here with the next version number.
+const VERSION_MIGRATIONS: &[SchemaMigration] = &[];
+
+/// Run the baseline initialization and every pending versioned migration.
+///
+/// Version 0 -> 1 is a re-entrant baseline of independently committed steps; a
+/// failure leaves the version at 0 so the next open can continue. Version
+/// 1 -> N migrations each own a single transaction that also updates
+/// `user_version`.
 pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
+    run_migrations_to(conn, CURRENT_SCHEMA_VERSION, VERSION_MIGRATIONS)
+}
+
+fn run_migrations_to(
+    conn: &Connection,
+    target_version: u32,
+    migrations: &[SchemaMigration],
+) -> Result<(), DbError> {
+    debug_assert!(target_version >= BASELINE_SCHEMA_VERSION);
+    let mut version = ensure_supported_schema_version(conn, target_version)?;
+
+    if version == 0 {
+        run_baseline_migrations(conn)?;
+        set_user_version(conn, BASELINE_SCHEMA_VERSION)?;
+        version = BASELINE_SCHEMA_VERSION;
+    }
+
+    while version < target_version {
+        let next = version + 1;
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.version == next)
+            .ok_or_else(|| {
+                DbError::MigrationFailed(format!("missing schema migration for version {next}"))
+            })?;
+        apply_version_migration(conn, migration)?;
+        version = next;
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_supported_schema_version(
+    conn: &Connection,
+    supported_version: u32,
+) -> Result<u32, DbError> {
+    let version = read_user_version(conn)?;
+    if version > supported_version {
+        return Err(DbError::SchemaTooNew {
+            found: version,
+            supported: supported_version,
+        });
+    }
+    Ok(version)
+}
+
+fn apply_version_migration(conn: &Connection, migration: &SchemaMigration) -> Result<(), DbError> {
+    let tx = conn.unchecked_transaction().map_err(|error| {
+        DbError::MigrationFailed(format!(
+            "begin schema migration {}: {error}",
+            migration.version
+        ))
+    })?;
+    (migration.apply)(&tx).map_err(|error| {
+        DbError::MigrationFailed(format!("schema migration {}: {error}", migration.version))
+    })?;
+    tx.pragma_update(None, "user_version", i64::from(migration.version))
+        .map_err(|error| {
+            DbError::MigrationFailed(format!("set schema version {}: {error}", migration.version))
+        })?;
+    tx.commit().map_err(|error| {
+        DbError::MigrationFailed(format!(
+            "commit schema migration {}: {error}",
+            migration.version
+        ))
+    })
+}
+
+pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, DbError> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| DbError::query("read schema version", error))?;
+    u32::try_from(version).map_err(|_| {
+        DbError::MigrationFailed(format!(
+            "database reports an invalid schema version {version}"
+        ))
+    })
+}
+
+fn set_user_version(conn: &Connection, version: u32) -> Result<(), DbError> {
+    conn.pragma_update(None, "user_version", i64::from(version))
+        .map_err(|error| DbError::MigrationFailed(format!("set schema version {version}: {error}")))
+}
+
+fn run_baseline_migrations(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(CREATE_TABLES)
         .map_err(|e| DbError::query("create tables", e))?;
 
@@ -1082,6 +1192,7 @@ mod tests {
         assert!(read_completion_watermark(&conn).unwrap().is_none());
 
         run_migrations(&conn).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
         let watermark = read_completion_watermark(&conn).unwrap().unwrap();
         let page =
             search_completed_sessions(&conn, &SessionSearchFilter::default(), 10, 0).unwrap();
@@ -1092,7 +1203,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["first", "last"],
         );
+        // Replay the version-0 baseline explicitly to prove its backfill stays
+        // idempotent after the completion migration already committed.
+        conn.pragma_update(None, "user_version", 0).unwrap();
         run_migrations(&conn).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(
             read_completion_watermark(&conn).unwrap().unwrap(),
             watermark
@@ -1125,6 +1240,7 @@ mod tests {
     fn all_tables_exist_after_init() {
         let conn = Connection::open_in_memory().unwrap();
         run_migrations(&conn).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
 
         let tables: Result<Vec<String>, DbError> = conn
             .prepare(
@@ -1462,9 +1578,11 @@ mod tests {
             "the unique index must exist after migration"
         );
 
-        // Idempotent: the gated collapse must be skipped (index present) and a
-        // second migration pass must neither fail nor change the survivors.
-        run_migrations(&conn).expect("migration must be idempotent");
+        // Idempotent: replaying the version-0 baseline must skip the gated
+        // collapse (index present) and must neither fail nor change survivors.
+        conn.pragma_update(None, "user_version", 0).unwrap();
+        run_migrations(&conn).expect("baseline replay must be idempotent");
+        assert_eq!(read_user_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
         let survivors_again: i64 = conn
             .query_row("SELECT COUNT(*) FROM session_details", [], |row| row.get(0))
             .unwrap();
@@ -1579,6 +1697,9 @@ CREATE INDEX idx_map_runs_rule ON map_runs(rule_id);
             .unwrap();
         conn.execute_batch(LEGACY_MAP_RUNS_WITH_RULE_FK).unwrap();
         assert!(foreign_key_references(&conn, "rewrite_runs", "rewrite_rules").unwrap());
+        // Model a pre-versioning database whose legacy tables still need the
+        // baseline rebuild. Version 0 is the only state that replays baseline.
+        conn.pragma_update(None, "user_version", 0).unwrap();
 
         seed_session_summary(&conn, "sess-1");
         crate::workspaces::upsert_workspace(
@@ -1611,6 +1732,7 @@ CREATE INDEX idx_map_runs_rule ON map_runs(rule_id);
         .unwrap();
 
         run_migrations(&conn).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
 
         assert!(!foreign_key_references(&conn, "rewrite_runs", "rewrite_rules").unwrap());
         assert!(!foreign_key_references(&conn, "map_runs", "map_rules").unwrap());
@@ -1670,5 +1792,328 @@ CREATE INDEX idx_map_runs_rule ON map_runs(rule_id);
             .query_row("SELECT COUNT(*) FROM rewrite_runs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(total_runs, 2, "a second migration pass must be a no-op");
+        assert_eq!(read_user_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+    }
+
+    fn migration_v2(tx: &rusqlite::Transaction<'_>) -> Result<(), DbError> {
+        tx.execute_batch(
+            "CREATE TABLE v2_probe (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO v2_probe (id, value) VALUES (1, 'two');",
+        )
+        .map_err(|error| DbError::MigrationFailed(format!("v2 test migration: {error}")))
+    }
+
+    fn table_exists(conn: &Connection, table: &str) -> Result<bool, DbError> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .map_err(|error| DbError::query("inspect test table", error))
+    }
+
+    fn migration_v3(tx: &rusqlite::Transaction<'_>) -> Result<(), DbError> {
+        tx.execute_batch(
+            "ALTER TABLE v2_probe ADD COLUMN extra TEXT;
+             CREATE TABLE v3_probe (id INTEGER PRIMARY KEY);
+             INSERT INTO v3_probe (id) VALUES (7);",
+        )
+        .map_err(|error| DbError::MigrationFailed(format!("v3 test migration: {error}")))
+    }
+
+    fn migration_v2_blocked(tx: &rusqlite::Transaction<'_>) -> Result<(), DbError> {
+        tx.execute_batch(
+            "CREATE TABLE v2_created (id INTEGER NOT NULL);
+             INSERT INTO v2_created (id) VALUES (1);
+             CREATE TABLE v2_blocker (id INTEGER NOT NULL);",
+        )
+        .map_err(|error| DbError::MigrationFailed(format!("blocked v2 migration: {error}")))
+    }
+
+    fn migration_v3_blocked(tx: &rusqlite::Transaction<'_>) -> Result<(), DbError> {
+        tx.execute_batch(
+            "CREATE TABLE v3_created (id INTEGER NOT NULL);
+             INSERT INTO v3_created (id) VALUES (1);
+             CREATE TABLE v3_blocker (id INTEGER NOT NULL);",
+        )
+        .map_err(|error| DbError::MigrationFailed(format!("blocked v3 migration: {error}")))
+    }
+
+    #[test]
+    fn fresh_database_applies_baseline_and_all_pending_migrations_in_one_open() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), 0);
+        let migrations = [
+            SchemaMigration {
+                version: 2,
+                apply: migration_v2,
+            },
+            SchemaMigration {
+                version: 3,
+                apply: migration_v3,
+            },
+        ];
+
+        run_migrations_to(&conn, 3, &migrations).unwrap();
+
+        assert_eq!(read_user_version(&conn).unwrap(), 3);
+        assert!(table_exists(&conn, "session_summaries").unwrap());
+        let value: String = conn
+            .query_row("SELECT value FROM v2_probe WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(value, "two");
+        let v3_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM v3_probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(v3_count, 1);
+    }
+
+    #[test]
+    fn versioned_migration_failure_rolls_back_data_and_keeps_previous_version() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), 1);
+        conn.execute_batch("CREATE TABLE v2_blocker (legacy TEXT);")
+            .unwrap();
+        let migrations = [SchemaMigration {
+            version: 2,
+            apply: migration_v2_blocked,
+        }];
+
+        let error = run_migrations_to(&conn, 2, &migrations).unwrap_err();
+        assert!(
+            matches!(&error, DbError::MigrationFailed(message) if message.contains("schema migration 2")),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            read_user_version(&conn).unwrap(),
+            1,
+            "a failed version migration must not advance user_version"
+        );
+        assert!(
+            !table_exists(&conn, "v2_created").unwrap(),
+            "DDL executed inside the failed version migration must roll back"
+        );
+
+        conn.execute_batch("DROP TABLE v2_blocker;").unwrap();
+        run_migrations_to(&conn, 2, &migrations).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), 2);
+        let created: i64 = conn
+            .query_row("SELECT COUNT(*) FROM v2_created", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(created, 1);
+    }
+
+    #[test]
+    fn versioned_migrations_stop_at_a_failing_version_and_keep_earlier_version() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        conn.execute_batch("CREATE TABLE v3_blocker (legacy TEXT);")
+            .unwrap();
+        let migrations = [
+            SchemaMigration {
+                version: 2,
+                apply: migration_v2,
+            },
+            SchemaMigration {
+                version: 3,
+                apply: migration_v3_blocked,
+            },
+        ];
+
+        let error = run_migrations_to(&conn, 3, &migrations).unwrap_err();
+        assert!(
+            matches!(&error, DbError::MigrationFailed(message) if message.contains("schema migration 3")),
+            "unexpected error: {error}"
+        );
+        assert_eq!(read_user_version(&conn).unwrap(), 2);
+        assert!(table_exists(&conn, "v2_probe").unwrap());
+        assert!(!table_exists(&conn, "v3_created").unwrap());
+
+        conn.execute_batch("DROP TABLE v3_blocker;").unwrap();
+        run_migrations_to(&conn, 3, &migrations).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), 3);
+        assert!(table_exists(&conn, "v3_created").unwrap());
+    }
+
+    #[test]
+    fn versioned_migrations_require_every_version_in_order() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        let migrations = [SchemaMigration {
+            version: 2,
+            apply: migration_v2,
+        }];
+
+        let error = run_migrations_to(&conn, 3, &migrations).unwrap_err();
+        assert!(
+            matches!(&error, DbError::MigrationFailed(message) if message.contains("version 3")),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            read_user_version(&conn).unwrap(),
+            2,
+            "versions before the missing step stay committed"
+        );
+    }
+
+    #[test]
+    fn versioned_migrations_cover_every_version_after_the_baseline() {
+        let provided: Vec<u32> = VERSION_MIGRATIONS
+            .iter()
+            .map(|migration| migration.version)
+            .collect();
+        let mut expected = Vec::new();
+        let mut version = BASELINE_SCHEMA_VERSION + 1;
+        while version <= CURRENT_SCHEMA_VERSION {
+            expected.push(version);
+            version += 1;
+        }
+        assert_eq!(
+            provided, expected,
+            "VERSION_MIGRATIONS must list each version after the baseline exactly once, in order"
+        );
+    }
+
+    #[test]
+    fn baseline_failure_keeps_version_zero_and_retry_resumes_without_losing_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Force the baseline to fail midway through the independently committed
+        // steps: the earlier creates/alters have already succeeded here.
+        conn.execute_batch("CREATE TABLE idx_session_summaries_failure_kind (blocker TEXT);")
+            .unwrap();
+
+        let error = run_migrations(&conn).unwrap_err();
+        assert!(
+            matches!(error, DbError::MigrationFailed(_)),
+            "expected MigrationFailed, got: {error}"
+        );
+        assert_eq!(read_user_version(&conn).unwrap(), 0);
+        conn.execute(
+            "INSERT INTO workspaces (id, name, created_at, updated_at)
+             VALUES ('survivor', 'Survivor', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute_batch("DROP TABLE idx_session_summaries_failure_kind;")
+            .unwrap();
+        run_migrations(&conn).unwrap();
+
+        assert_eq!(read_user_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM workspaces WHERE id = 'survivor'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            name, "Survivor",
+            "data created after the partial baseline must survive retry"
+        );
+        assert!(column_exists(&conn, "workspaces", "ssl_proxying").unwrap());
+    }
+
+    #[test]
+    fn baseline_failure_survives_a_connection_reopen_and_the_next_open_completes() {
+        let directory = std::env::temp_dir().join(format!(
+            "aiproxy_schema_reopen_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let db_path = directory.join("aiproxy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE idx_session_summaries_failure_kind (blocker TEXT);")
+                .unwrap();
+        }
+
+        let error = crate::connection::open_database_in(&directory).unwrap_err();
+        assert!(
+            matches!(error, DbError::MigrationFailed(_)),
+            "expected MigrationFailed from the first open, got: {error}"
+        );
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            assert_eq!(read_user_version(&conn).unwrap(), 0);
+            conn.execute(
+                "INSERT INTO workspaces (id, name, created_at, updated_at)
+                 VALUES ('reopened', 'Reopened', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("DROP TABLE idx_session_summaries_failure_kind;")
+                .unwrap();
+        }
+
+        let conn = crate::connection::open_database_in(&directory).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM workspaces WHERE id = 'reopened'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "Reopened");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn legacy_unversioned_database_upgrades_to_current_and_preserves_body_references() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(CREATE_TABLES).unwrap();
+        seed_session_summary(&conn, "legacy");
+        conn.execute(
+            "INSERT INTO session_details
+                (id, session_summary_id, request_body_ref, response_body_ref)
+             VALUES ('detail-legacy', 'legacy', 'bodies/legacy/request.body', 'bodies/legacy/response.body')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), 0);
+
+        run_migrations(&conn).unwrap();
+
+        assert_eq!(read_user_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        let refs: (String, String) = conn
+            .query_row(
+                "SELECT request_body_ref, response_body_ref FROM session_details
+                 WHERE session_summary_id = 'legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            refs,
+            (
+                "bodies/legacy/request.body".to_string(),
+                "bodies/legacy/response.body".to_string()
+            )
+        );
+        assert!(crate::session_completion::is_session_completed(&conn, "legacy").unwrap());
+    }
+
+    #[test]
+    fn versioned_database_skips_baseline_replay() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+            .unwrap();
+
+        run_migrations(&conn).unwrap();
+
+        assert!(
+            !table_exists(&conn, "session_summaries").unwrap(),
+            "a database already stamped with the current version must not replay the baseline"
+        );
     }
 }

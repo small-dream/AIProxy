@@ -298,6 +298,7 @@ crates/mcp-server/
 | `PERMISSION_DENIED` | 当前工具或 Body 模式未授权 | 否 |
 | `AI_PROXY_NOT_INITIALIZED` | 数据库或数据目录不存在 | 否 |
 | `SCHEMA_INCOMPATIBLE` | 缺少 MCP 需要的表或列 | 否 |
+| `SCHEMA_TOO_NEW` | 数据库由更新版 AIProxy 写入（只读探测报告 `schemaNewer`；可写打开拒绝并携带版本 details） | 否 |
 | `SESSION_NOT_FOUND` | 会话不存在或已删除 | 否 |
 | `SESSION_ID_AMBIGUOUS` | sessionId 前缀命中多条会话，`details.candidates` 给出候选 | 否 |
 | `BODY_NOT_FOUND` | Body 文件缺失或引用损坏 | 否 |
@@ -329,7 +330,7 @@ crates/mcp-server/
 - 使用 `Connection::open_with_flags` + `SQLITE_OPEN_READ_ONLY`。
 - 设置 `PRAGMA busy_timeout=5000`；读取失败返回 `DB_BUSY`，由 Agent 决定是否重试。
 - 数据库不存在时返回 `AI_PROXY_NOT_INITIALIZED`，不创建空库。
-- 不执行 `PRAGMA user_version` 写入、不执行 migration、不创建索引。
+- 只读读取 `PRAGMA user_version` 并报告 `databaseSchemaVersion` / `supportedDatabaseSchemaVersion` / `schemaNewer`；不执行版本写入、不执行 migration、不创建索引。较新版本数据库仍可只读探测，版本标记不替代逐项能力探测。
 
 ### 7.2 查询归属
 

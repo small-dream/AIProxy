@@ -700,7 +700,14 @@ mod tests {
                 .protobuf_descriptors
         );
 
+        // The legacy schema is unversioned, so reset the marker to make the
+        // writable migration path replay the baseline steps.
+        conn.pragma_update(None, "user_version", 0).unwrap();
         crate::schema::run_migrations(&conn).unwrap();
+        assert_eq!(
+            crate::schema::read_user_version(&conn).unwrap(),
+            crate::schema::CURRENT_SCHEMA_VERSION
+        );
         assert!(
             crate::connection::inspect_schema(&conn)
                 .unwrap()

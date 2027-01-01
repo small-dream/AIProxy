@@ -116,6 +116,31 @@ pub struct SchemaCapabilities {
     pub protobuf_descriptors: bool,
 }
 
+/// Version information reported by read-only schema inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaVersionInfo {
+    /// `PRAGMA user_version`; 0 means an unversioned legacy database.
+    pub database_version: u32,
+    /// Highest schema version understood by this build.
+    pub supported_version: u32,
+    /// True when a newer AIProxy build wrote the database.
+    pub is_newer: bool,
+}
+
+/// Read the database schema version without mutating the database.
+///
+/// Read-only adapters keep working against a newer database and report the
+/// marker; only writable opens reject a future version.
+pub fn inspect_schema_version(conn: &Connection) -> Result<SchemaVersionInfo, DbError> {
+    let database_version = crate::schema::read_user_version(conn)?;
+    let supported_version = crate::schema::CURRENT_SCHEMA_VERSION;
+    Ok(SchemaVersionInfo {
+        database_version,
+        supported_version,
+        is_newer: database_version > supported_version,
+    })
+}
+
 /// Inspect the database schema without mutating it.
 pub fn inspect_schema(conn: &Connection) -> Result<SchemaCapabilities, DbError> {
     let core_sessions = table_has_columns(
@@ -345,16 +370,21 @@ pub fn open_database_in(db_dir: &Path) -> Result<Connection, DbError> {
         ))
     })?;
 
-    conn.execute_batch("PRAGMA journal_mode=WAL;")
-        .map_err(|e| DbError::query("failed to enable WAL mode", e))?;
-    conn.execute_batch("PRAGMA foreign_keys=ON;")
-        .map_err(|e| DbError::query("failed to enable foreign keys", e))?;
     // Wait up to 5s for a write lock instead of failing immediately with
     // SQLITE_BUSY. Single-process today (one Mutex-guarded connection), but this
     // defends against multi-process access (two app instances) and any future
     // connection pool (L22).
     conn.execute_batch("PRAGMA busy_timeout=5000;")
         .map_err(|e| DbError::query("failed to set busy_timeout", e))?;
+
+    // Refuse a database written by a newer build before setting WAL or running
+    // any DDL, so an older build never mutates a future schema.
+    crate::schema::ensure_supported_schema_version(&conn, crate::schema::CURRENT_SCHEMA_VERSION)?;
+
+    conn.execute_batch("PRAGMA journal_mode=WAL;")
+        .map_err(|e| DbError::query("failed to enable WAL mode", e))?;
+    conn.execute_batch("PRAGMA foreign_keys=ON;")
+        .map_err(|e| DbError::query("failed to enable foreign keys", e))?;
 
     crate::schema::run_migrations(&conn)?;
 
@@ -400,7 +430,17 @@ mod tests {
 
         let readonly = open_read_only_database(&path).unwrap();
         let capabilities = inspect_schema(&readonly).unwrap();
+        let version = inspect_schema_version(&readonly).unwrap();
         assert!(capabilities.core_sessions);
+        assert_eq!(
+            version.database_version,
+            crate::schema::CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            version.supported_version,
+            crate::schema::CURRENT_SCHEMA_VERSION
+        );
+        assert!(!version.is_newer);
         assert!(capabilities.session_details);
         assert!(capabilities.websocket_messages);
         assert!(capabilities.workspaces);
@@ -408,6 +448,90 @@ mod tests {
         assert!(readonly
             .execute("DELETE FROM session_summaries", [])
             .is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn future_schema_is_rejected_for_writes_but_reported_by_read_only_inspection() {
+        let directory = std::env::temp_dir().join(format!(
+            "aiproxy_connection_future_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let db_path = directory.join(DB_FILE_NAME);
+        let future = crate::schema::CURRENT_SCHEMA_VERSION + 1;
+        {
+            let connection = Connection::open(&db_path).unwrap();
+            crate::schema::run_migrations(&connection).unwrap();
+            connection
+                .pragma_update(None, "user_version", i64::from(future))
+                .unwrap();
+        }
+
+        let error = open_database_in(&directory).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DbError::SchemaTooNew { found, supported }
+                    if found == future && supported == crate::schema::CURRENT_SCHEMA_VERSION
+            ),
+            "expected SchemaTooNew, got: {error}"
+        );
+        let raw = Connection::open(&db_path).unwrap();
+        let journal_mode: String = raw
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            journal_mode.to_ascii_lowercase(),
+            "delete",
+            "a rejected writable open must not switch the future database to WAL"
+        );
+        drop(raw);
+
+        let readonly = open_read_only_database(&db_path).unwrap();
+        let capabilities = inspect_schema(&readonly).unwrap();
+        let version = inspect_schema_version(&readonly).unwrap();
+        assert_eq!(version.database_version, future);
+        assert_eq!(
+            version.supported_version,
+            crate::schema::CURRENT_SCHEMA_VERSION
+        );
+        assert!(version.is_newer);
+        assert!(capabilities.core_sessions);
+        assert_eq!(
+            crate::schema::read_user_version(&readonly).unwrap(),
+            future,
+            "rejecting a writable open must not lower or rewrite user_version"
+        );
+        drop(readonly);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn read_only_inspection_reports_an_unversioned_legacy_schema() {
+        let path = temp_path("legacy_readonly");
+        {
+            let connection = Connection::open(&path).unwrap();
+            crate::schema::run_migrations(&connection).unwrap();
+            connection.pragma_update(None, "user_version", 0).unwrap();
+        }
+
+        let readonly = open_read_only_database(&path).unwrap();
+        let version = inspect_schema_version(&readonly).unwrap();
+        assert_eq!(version.database_version, 0);
+        assert_eq!(
+            version.supported_version,
+            crate::schema::CURRENT_SCHEMA_VERSION
+        );
+        assert!(!version.is_newer);
+        assert!(
+            inspect_schema(&readonly).unwrap().core_sessions,
+            "read-only capability probing must keep working on a version-0 database"
+        );
+        drop(readonly);
         let _ = std::fs::remove_file(path);
     }
 }

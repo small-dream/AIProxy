@@ -282,35 +282,56 @@ pub fn clear_pending_snapshot(app: &AppHandle) -> Result<(), String> {
     clear_pending_snapshot_at(&path)
 }
 
-/// Startup recovery core. Split from the Tauri entry point so tests can use a
-/// temp file, a fixed clock and a fake restore callback without an `AppHandle`
-/// or real OS proxy writes.
-fn restore_pending_snapshot_from_path<F>(
+/// Outcome of the shared recovery core plus the state effects the normal
+/// startup path still needs to apply. The database-unavailable path ignores
+/// the state fields because no `AppState` exists.
+#[derive(Debug)]
+struct PendingRecoveryReport {
+    outcome: PendingRecoveryOutcome,
+    warning: Option<String>,
+    retained_snapshot: Option<SystemProxySnapshot>,
+}
+
+fn pending_recovery_report(
+    outcome: PendingRecoveryOutcome,
+    warning: Option<String>,
+    retained_snapshot: Option<SystemProxySnapshot>,
+) -> PendingRecoveryReport {
+    PendingRecoveryReport {
+        outcome,
+        warning,
+        retained_snapshot,
+    }
+}
+
+/// Shared recovery core, independent of `AppState`. Both the normal startup
+/// path and the database-open-failure fallback use this exact parsing,
+/// metadata validation and platform restore sequence; only the state adapter
+/// differs. Logs are emitted here for both callers.
+fn run_pending_snapshot_recovery<F>(
     path: &Path,
     platform: &str,
     schema_version: u32,
     now: DateTime<Utc>,
-    state: &Arc<AppState>,
     restore: F,
-) -> PendingRecoveryOutcome
+) -> PendingRecoveryReport
 where
     F: FnOnce(&SystemProxySnapshot) -> Result<(), String>,
 {
     let json = match fs::read_to_string(path) {
         Ok(json) => json,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return PendingRecoveryOutcome::NoSnapshot;
+            return pending_recovery_report(PendingRecoveryOutcome::NoSnapshot, None, None);
         }
         Err(error) => {
             let message = format!("failed to read pending system proxy snapshot: {error}");
-            state.set_system_proxy_recovery_warning(Some(message.clone()));
             tracing::error!(
                 component = "desktop.system_proxy_recovery",
                 event = "pending_snapshot_read_failed",
                 error = %message,
                 "pending_snapshot_read_failed"
             );
-            return PendingRecoveryOutcome::Rejected;
+            return pending_recovery_report(PendingRecoveryOutcome::Rejected, Some(message), None);
         }
     };
 
@@ -318,14 +339,13 @@ where
         Ok(envelope) => envelope,
         Err(error) => {
             let message = format!("failed to parse pending system proxy snapshot: {error}");
-            state.set_system_proxy_recovery_warning(Some(message.clone()));
             tracing::error!(
                 component = "desktop.system_proxy_recovery",
                 event = "pending_snapshot_parse_failed",
                 error = %message,
                 "pending_snapshot_parse_failed"
             );
-            return PendingRecoveryOutcome::Rejected;
+            return pending_recovery_report(PendingRecoveryOutcome::Rejected, Some(message), None);
         }
     };
 
@@ -343,11 +363,10 @@ where
                 event = "pending_snapshot_invalidated_skipped",
                 "pending_snapshot_invalidated_skipped"
             );
-            return PendingRecoveryOutcome::Rejected;
+            return pending_recovery_report(PendingRecoveryOutcome::Rejected, None, None);
         }
 
         let message = rejection.message();
-        state.set_system_proxy_recovery_warning(Some(message.clone()));
         tracing::warn!(
             component = "desktop.system_proxy_recovery",
             event = "pending_snapshot_incompatible",
@@ -358,50 +377,115 @@ where
             error = %message,
             "pending_snapshot_incompatible"
         );
-        return PendingRecoveryOutcome::Rejected;
+        return pending_recovery_report(PendingRecoveryOutcome::Rejected, Some(message), None);
     }
 
     let snapshot: SystemProxySnapshot = match serde_json::from_value(envelope.snapshot) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             let message = format!("failed to parse pending system proxy snapshot: {error}");
-            state.set_system_proxy_recovery_warning(Some(message.clone()));
             tracing::error!(
                 component = "desktop.system_proxy_recovery",
                 event = "pending_snapshot_parse_failed",
                 error = %message,
                 "pending_snapshot_parse_failed"
             );
-            return PendingRecoveryOutcome::Rejected;
+            return pending_recovery_report(PendingRecoveryOutcome::Rejected, Some(message), None);
         }
     };
 
     match restore(&snapshot) {
         Ok(()) => {
-            state.set_system_proxy_enabled(false);
-            state.set_system_proxy_recovery_warning(None);
             tracing::info!(
                 component = "desktop.system_proxy_recovery",
                 event = "pending_snapshot_restored",
                 captured_at = %envelope.captured_at,
                 "pending_snapshot_restored"
             );
-            PendingRecoveryOutcome::Restored {
-                captured_at: envelope.captured_at,
-            }
+            pending_recovery_report(
+                PendingRecoveryOutcome::Restored {
+                    captured_at: envelope.captured_at,
+                },
+                None,
+                None,
+            )
         }
         Err(error) => {
-            state.store_system_proxy_snapshot(snapshot);
-            state.set_system_proxy_enabled(true);
-            state.set_system_proxy_recovery_warning(Some(error.clone()));
             tracing::error!(
                 component = "desktop.system_proxy_recovery",
                 event = "pending_snapshot_restore_failed",
                 error = %error,
                 "pending_snapshot_restore_failed"
             );
-            PendingRecoveryOutcome::RestoreFailed
+            pending_recovery_report(
+                PendingRecoveryOutcome::RestoreFailed,
+                Some(error),
+                Some(snapshot),
+            )
         }
+    }
+}
+
+fn apply_pending_recovery_report(
+    state: &Arc<AppState>,
+    report: PendingRecoveryReport,
+) -> PendingRecoveryOutcome {
+    let PendingRecoveryReport {
+        outcome,
+        warning,
+        retained_snapshot,
+    } = report;
+    match &outcome {
+        PendingRecoveryOutcome::Restored { .. } => {
+            state.set_system_proxy_enabled(false);
+            state.set_system_proxy_recovery_warning(None);
+        }
+        PendingRecoveryOutcome::RestoreFailed => {
+            if let Some(snapshot) = retained_snapshot {
+                state.store_system_proxy_snapshot(snapshot);
+            }
+            state.set_system_proxy_enabled(true);
+            state.set_system_proxy_recovery_warning(warning);
+        }
+        _ => {
+            if let Some(warning) = warning {
+                state.set_system_proxy_recovery_warning(Some(warning));
+            }
+        }
+    }
+    outcome
+}
+
+/// Startup recovery core used by tests: split from the Tauri entry point so
+/// tests can use a temp file, a fixed clock and a fake restore callback
+/// without an `AppHandle` or real OS proxy writes.
+#[cfg(test)]
+fn restore_pending_snapshot_from_path<F>(
+    path: &Path,
+    platform: &str,
+    schema_version: u32,
+    now: DateTime<Utc>,
+    state: &Arc<AppState>,
+    restore: F,
+) -> PendingRecoveryOutcome
+where
+    F: FnOnce(&SystemProxySnapshot) -> Result<(), String>,
+{
+    let report = run_pending_snapshot_recovery(path, platform, schema_version, now, restore);
+    apply_pending_recovery_report(state, report)
+}
+
+/// Clear the pending snapshot after a successful restore, using the existing
+/// delete-or-invalidate semantics and logging failures without changing a
+/// successful restore outcome.
+fn clear_restored_snapshot_at(path: &Path) {
+    if let Err(error) = clear_pending_snapshot_at(path) {
+        tracing::warn!(
+            component = "desktop.system_proxy_recovery",
+            event = "pending_snapshot_clear_failed",
+            error = %error,
+            "pending_snapshot_clear_failed"
+        );
     }
 }
 
@@ -419,31 +503,107 @@ pub fn restore_pending_snapshot_on_startup(app: &AppHandle, state: &Arc<AppState
         }
     };
 
-    let outcome = restore_pending_snapshot_from_path(
+    let report = run_pending_snapshot_recovery(
         &path,
         current_platform(),
         RECOVERY_SCHEMA_VERSION,
         Utc::now(),
-        state,
         restore_system_proxy,
     );
+    let outcome = apply_pending_recovery_report(state, report);
 
-    if matches!(outcome, PendingRecoveryOutcome::Restored { .. })
-        && let Err(error) = clear_pending_snapshot(app)
-    {
-        tracing::warn!(
-            component = "desktop.system_proxy_recovery",
-            event = "pending_snapshot_clear_failed",
-            error = %error,
-            "pending_snapshot_clear_failed"
-        );
+    if matches!(outcome, PendingRecoveryOutcome::Restored { .. }) {
+        clear_restored_snapshot_at(&path);
     }
+}
+
+/// Recover the pending system proxy snapshot when the database could not be
+/// opened and no `AppState` exists. The caller must already hold the desktop
+/// data-directory ownership; this path never opens or migrates the database and
+/// uses the same `app_data_dir` snapshot location as normal startup.
+pub(crate) fn recover_pending_snapshot_without_state(app: &AppHandle) {
+    let app_data_dir = match app.path().app_data_dir() {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(
+                component = "desktop.system_proxy_recovery",
+                event = "recovery_path_unavailable",
+                error = %format!("failed to resolve app data directory: {error}"),
+                "recovery_path_unavailable"
+            );
+            return;
+        }
+    };
+    recover_pending_snapshot_without_state_at(
+        &app_data_dir,
+        current_platform(),
+        RECOVERY_SCHEMA_VERSION,
+        Utc::now(),
+        restore_system_proxy,
+    );
+}
+
+/// Path-explicit independent recovery entry used by tests with a fake platform
+/// backend and a real temporary app-data directory.
+pub(crate) fn recover_pending_snapshot_without_state_at<F>(
+    app_data_dir: &Path,
+    platform: &str,
+    schema_version: u32,
+    now: DateTime<Utc>,
+    restore: F,
+) -> PendingRecoveryOutcome
+where
+    F: FnOnce(&SystemProxySnapshot) -> Result<(), String>,
+{
+    let path = recovery_file_path_in(app_data_dir);
+    let report = run_pending_snapshot_recovery(&path, platform, schema_version, now, restore);
+    let outcome = report.outcome;
+    match &outcome {
+        PendingRecoveryOutcome::NoSnapshot => {
+            tracing::info!(
+                component = "desktop.system_proxy_recovery",
+                event = "database_failure_recovery_no_snapshot",
+                path = %path.display(),
+                "database_failure_recovery_no_snapshot"
+            );
+        }
+        PendingRecoveryOutcome::Rejected => {
+            tracing::warn!(
+                component = "desktop.system_proxy_recovery",
+                event = "database_failure_recovery_rejected",
+                path = %path.display(),
+                "database_failure_recovery_rejected"
+            );
+        }
+        PendingRecoveryOutcome::Restored { captured_at } => {
+            tracing::info!(
+                component = "desktop.system_proxy_recovery",
+                event = "database_failure_recovery_restored",
+                captured_at = %captured_at,
+                "database_failure_recovery_restored"
+            );
+            clear_restored_snapshot_at(&path);
+        }
+        PendingRecoveryOutcome::RestoreFailed => {
+            tracing::error!(
+                component = "desktop.system_proxy_recovery",
+                event = "database_failure_recovery_failed",
+                path = %path.display(),
+                "database_failure_recovery_failed"
+            );
+        }
+    }
+    outcome
+}
+
+fn recovery_file_path_in(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join(RECOVERY_FILE_NAME)
 }
 
 fn recovery_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
-        .map(|path| path.join(RECOVERY_FILE_NAME))
+        .map(|path| recovery_file_path_in(&path))
         .map_err(|error| format!("failed to resolve app data directory: {error}"))
 }
 
@@ -862,5 +1022,115 @@ mod tests {
         assert!(state.read_status().system_proxy_recovery_warning.is_none());
 
         let _ = fs::remove_dir_all(body_dir);
+    }
+
+    #[test]
+    fn recovery_file_path_in_is_the_single_snapshot_path_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            recovery_file_path_in(dir.path()),
+            dir.path().join(RECOVERY_FILE_NAME)
+        );
+    }
+
+    #[test]
+    fn database_failure_recovery_uses_app_data_dir_and_clears_only_the_restored_snapshot() {
+        let app_data_dir = tempfile::tempdir().unwrap();
+        let database_dir = tempfile::tempdir().unwrap();
+        let app_snapshot_path = recovery_file_path_in(app_data_dir.path());
+        let database_snapshot_path = recovery_file_path_in(database_dir.path());
+        let now = Utc::now();
+        fs::write(&app_snapshot_path, valid_record_json(&now.to_rfc3339())).unwrap();
+        // A decoy in the SQLite directory must not be read or removed.
+        fs::write(
+            &database_snapshot_path,
+            valid_record_json(&now.to_rfc3339()),
+        )
+        .unwrap();
+
+        let restore_called = AtomicBool::new(false);
+        let outcome = recover_pending_snapshot_without_state_at(
+            app_data_dir.path(),
+            current_platform(),
+            RECOVERY_SCHEMA_VERSION,
+            now,
+            |_| {
+                restore_called.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+
+        assert!(matches!(outcome, PendingRecoveryOutcome::Restored { .. }));
+        assert!(restore_called.load(Ordering::SeqCst));
+        assert!(
+            !app_snapshot_path.exists(),
+            "the restored app_data_dir snapshot must be cleared"
+        );
+        assert!(
+            database_snapshot_path.exists(),
+            "the SQLite directory is not the snapshot location and must be untouched"
+        );
+    }
+
+    #[test]
+    fn database_failure_recovery_without_a_snapshot_or_with_corrupt_json_never_calls_restore() {
+        let app_data_dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let restore_called = AtomicBool::new(false);
+        let outcome = recover_pending_snapshot_without_state_at(
+            app_data_dir.path(),
+            current_platform(),
+            RECOVERY_SCHEMA_VERSION,
+            now,
+            |_| {
+                restore_called.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, PendingRecoveryOutcome::NoSnapshot);
+        assert!(!restore_called.load(Ordering::SeqCst));
+
+        let path = recovery_file_path_in(app_data_dir.path());
+        fs::write(&path, "{not valid json").unwrap();
+        let outcome = recover_pending_snapshot_without_state_at(
+            app_data_dir.path(),
+            current_platform(),
+            RECOVERY_SCHEMA_VERSION,
+            now,
+            |_| {
+                restore_called.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, PendingRecoveryOutcome::Rejected);
+        assert!(!restore_called.load(Ordering::SeqCst));
+        assert!(path.exists(), "rejected snapshots stay for inspection");
+    }
+
+    #[test]
+    fn database_failure_recovery_keeps_the_snapshot_when_the_platform_restore_fails() {
+        let app_data_dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let path = recovery_file_path_in(app_data_dir.path());
+        fs::write(&path, valid_record_json(&now.to_rfc3339())).unwrap();
+        let restore_called = AtomicBool::new(false);
+
+        let outcome = recover_pending_snapshot_without_state_at(
+            app_data_dir.path(),
+            current_platform(),
+            RECOVERY_SCHEMA_VERSION,
+            now,
+            |_| {
+                restore_called.store(true, Ordering::SeqCst);
+                Err("platform restore failed".to_string())
+            },
+        );
+
+        assert_eq!(outcome, PendingRecoveryOutcome::RestoreFailed);
+        assert!(restore_called.load(Ordering::SeqCst));
+        assert!(
+            path.exists(),
+            "a failed platform restore must keep the snapshot for the next launch"
+        );
     }
 }

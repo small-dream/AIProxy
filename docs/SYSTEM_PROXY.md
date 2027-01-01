@@ -103,6 +103,8 @@ type EnableSystemProxyOutput = ProxyStatus;
 
 `system_proxy_recovery.rs` 在启动时读取 `pending-system-proxy-snapshot.json`：先校验外层元数据（`schema_version`、`platform`、可解析的 `captured_at`，最多容忍比当前时间超前 24 小时的时钟偏差），再解码平台快照，最后才调用平台 restore。畸形、不兼容、明显未来、`invalidated` 标记或解码失败的记录一律不调用 restore，只设置 `systemProxyRecoveryWarning`/结构化日志。只有成功恢复才清除 pending 文件并标记系统代理已关闭；恢复失败会保留快照与内存状态、设置 warning 以便重试。
 
+数据库打不开（无法打开、迁移失败或 schema 版本过新被拒绝）时，桌面启动会在取得数据目录所有权后、向上返回原数据库错误之前执行独立恢复：它使用与正常启动相同的 `app_data_dir` 下 pending 快照路径和同一套读取/校验/平台 restore/清理逻辑，不创建 `AppState`、不打开或迁移数据库，恢复结果只写结构化日志；恢复成功仍删除快照（删除失败写 `invalidated` 标记），恢复失败保留快照以便下次启动重试。未取得所有权或第二实例不会执行该恢复；正常启动成功时仍只在原有启动恢复入口执行一次。
+
 ### `disable_system_proxy`
 
 用途：

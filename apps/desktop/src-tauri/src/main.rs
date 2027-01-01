@@ -194,6 +194,25 @@ fn initialize_app_state() -> Result<AppState, String> {
     Ok(app_state)
 }
 
+/// Initialize persistent state, running the independent system-proxy recovery
+/// only when startup initialization fails and directory ownership is held.
+fn initialize_app_state_or_recover<T>(
+    ownership: Option<&agent_control_listener::DesktopOwner>,
+    initialize: impl FnOnce() -> Result<T, String>,
+    recover: impl FnOnce(),
+) -> Result<T, String> {
+    if ownership.is_none() {
+        return Err("desktop data directory ownership was not acquired".to_string());
+    }
+    match initialize() {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            recover();
+            Err(error)
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if let Err(error) = dev_logger::initialize() {
@@ -372,7 +391,12 @@ pub fn run() {
                 .into());
             }
             app.manage(owner);
-            let app_state = initialize_app_state().map_err(std::io::Error::other)?;
+            let app_state_result = initialize_app_state_or_recover(
+                Some(app.state::<agent_control_listener::DesktopOwner>().inner()),
+                initialize_app_state,
+                || system_proxy_recovery::recover_pending_snapshot_without_state(app.handle()),
+            );
+            let app_state = app_state_result.map_err(std::io::Error::other)?;
             if let Err(error) = aiproxy_db::connection::resolve_db_dir()
                 .map_err(|error| error.to_string())
                 .and_then(|data_dir| agent_grants::initialize(&data_dir))
@@ -548,4 +572,87 @@ fn run_heavy_shutdown_cleanup(app_handle: &tauri::AppHandle) {
 
     // Clear session data on exit (safety net for cases where startup cleanup misses stale data)
     app_state.clear_session_storage();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn startup_without_data_directory_ownership_does_not_initialize_or_recover() {
+        let initialize_calls = Cell::new(0);
+        let recovery_calls = Cell::new(0);
+        let result = initialize_app_state_or_recover::<()>(
+            None,
+            || {
+                initialize_calls.set(initialize_calls.get() + 1);
+                Ok(())
+            },
+            || recovery_calls.set(recovery_calls.get() + 1),
+        );
+
+        assert!(result.unwrap_err().contains("ownership"));
+        assert_eq!(initialize_calls.get(), 0);
+        assert_eq!(recovery_calls.get(), 0);
+    }
+
+    #[test]
+    fn database_open_failures_run_independent_recovery_once_and_keep_the_error() {
+        let owner_dir = tempfile::tempdir().unwrap();
+        let owner = agent_control_listener::DesktopOwner::claim(owner_dir.path())
+            .unwrap()
+            .expect("first owner claim succeeds");
+
+        for error in [
+            format!(
+                "open AIProxy database: {}",
+                aiproxy_db::DbError::Connection("unable to open database file".to_string())
+            ),
+            format!(
+                "open AIProxy database: {}",
+                aiproxy_db::DbError::MigrationFailed("simulated migration failure".to_string())
+            ),
+            format!(
+                "open AIProxy database: {}",
+                aiproxy_db::DbError::SchemaTooNew {
+                    found: 2,
+                    supported: 1
+                }
+            ),
+        ] {
+            let initialize_calls = Cell::new(0);
+            let recovery_calls = Cell::new(0);
+            let result = initialize_app_state_or_recover::<()>(
+                Some(&owner),
+                || {
+                    initialize_calls.set(initialize_calls.get() + 1);
+                    Err(error.clone())
+                },
+                || recovery_calls.set(recovery_calls.get() + 1),
+            );
+
+            assert_eq!(result.unwrap_err(), error);
+            assert_eq!(initialize_calls.get(), 1);
+            assert_eq!(recovery_calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn successful_startup_does_not_run_the_database_failure_recovery() {
+        let owner_dir = tempfile::tempdir().unwrap();
+        let owner = agent_control_listener::DesktopOwner::claim(owner_dir.path())
+            .unwrap()
+            .expect("first owner claim succeeds");
+        let recovery_calls = Cell::new(0);
+
+        let result = initialize_app_state_or_recover::<()>(
+            Some(&owner),
+            || Ok(()),
+            || recovery_calls.set(recovery_calls.get() + 1),
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(recovery_calls.get(), 0);
+    }
 }

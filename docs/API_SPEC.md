@@ -86,6 +86,7 @@ type AppError = {
 - `RULE_CONFLICT`
 - `EXPORT_FAILED`
 - `INTERNAL_ERROR`
+- 数据库版本：`SCHEMA_TOO_NEW`（MCP 错误码，对应 `DbError::SchemaTooNew`；可写打开发现 `PRAGMA user_version` 大于当前构建支持的 `CURRENT_SCHEMA_VERSION` 时拒绝，`details.databaseSchemaVersion` / `supportedDatabaseSchemaVersion` 给出两端版本；不会修改该数据库。只读 MCP 不因版本较新拒绝打开，而是在 `--doctor` 的 `schemaNewer` 与 issues 中报告；旧库缺少当前工具所需表/列时仍返回 `SCHEMA_INCOMPATIBLE`）
 - Protobuf / gRPC：`PROTOBUF_DESCRIPTOR_INVALID`、`PROTOBUF_DESCRIPTOR_TOO_LARGE`、`PROTOBUF_DESCRIPTOR_NOT_FOUND`、`PROTOBUF_MISSING_DESCRIPTOR`、`PROTOBUF_MISSING_TYPE`、`PROTOBUF_TYPE_AMBIGUOUS`、`PROTOBUF_TYPE_UNCONFIRMED`、`PROTOBUF_METHOD_INVALID`、`PROTOBUF_NOT_APPLICABLE`、`PROTOBUF_DECODE_LIMIT`、`PROTOBUF_UNSUPPORTED_ENCODING`、`PROTOBUF_DECOMPRESS_LIMIT`、`PROTOBUF_DECODE_FAILED`、`PROTOBUF_INVALID_FRAME`、`PROTOBUF_TRUNCATED_FRAME`、`BODY_TOO_LARGE`、`HTTP_LAYER_UNRESOLVED`、`SESSION_NOT_COMPLETED`、`SESSION_NOT_FOUND`、`INVALID_COMBINATION`、`CURSOR_STALE`（完整含义见 6.15 与 MCP 契约）
 
 ## 4.3 时间与 ID 规范
@@ -3090,7 +3091,7 @@ type AgentAccessTestResult = {
 
 说明：
 
-- 先运行 `aiproxy-mcp --doctor`，检查 sidecar、配置是否启用、数据库可读性与列级 schema。`data.capabilities` 由 `SchemaCapabilities` 序列化而来，新增 `protobufDescriptors`（会话完成表与 Protobuf 描述符 / 绑定表能力分别探测，缺失只报告 `false`，不导致探针崩溃）。
+- 先运行 `aiproxy-mcp --doctor`，检查 sidecar、配置是否启用、数据库可读性与列级 schema。`data.capabilities` 由 `SchemaCapabilities` 序列化而来，新增 `protobufDescriptors`（会话完成表与 Protobuf 描述符 / 绑定表能力分别探测，缺失只报告 `false`，不导致探针崩溃）。只读探测同时读取 `PRAGMA user_version` 并报告 `databaseSchemaVersion`、`supportedDatabaseSchemaVersion` 与 `schemaNewer`；较新数据库仍可只读探测并报告实际列能力，另产生非阻断的 `SCHEMA_TOO_NEW` issue 提示升级；版本号不替代逐项能力探测。
 - `agentAccessEnabled=true` 时再由桌面端执行一次真实 MCP stdio 会话：`initialize` → `tools/list` → `search_sessions(limit=1)`，确认 Agent 使用的同一条链路可用。
 - `bodyAccess` 为 warning 表示 Body 读取关闭，Agent 无法分析响应体。
 - `controlChannel` 先检查描述文件与协议版本，再通过真实 `getStatus` 控制请求探活并确认 `controlAvailable=true`；描述文件存在但端点失效或版本不匹配时分别返回 warning/error。`controlPermissions` 汇总当前启用的控制权限分组，全关时为 warning，不代表错误。
@@ -3109,6 +3110,9 @@ type DoctorResult = {
     configReadable: boolean;
     agentAccessEnabled: boolean;
     schemaCompatible: boolean;
+    databaseSchemaVersion: number | null; // PRAGMA user_version；库不可读时为 null
+    supportedDatabaseSchemaVersion: number; // 当前构建的 CURRENT_SCHEMA_VERSION
+    schemaNewer: boolean; // databaseSchemaVersion > supportedDatabaseSchemaVersion
     capabilities: {
       coreSessions: boolean;
       sessionDetails: boolean;
@@ -3118,6 +3122,7 @@ type DoctorResult = {
       workspaces: boolean;
       sessionCompletions: boolean;
       testTimelines: boolean;
+      captureRuns: boolean;
       // Rust SchemaCapabilities.protobuf_descriptors；旧库（未迁移出描述符/绑定表）为 false。
       // 为 false 时不崩溃；依赖 Protobuf 的工具返回 SCHEMA_INCOMPATIBLE。
       protobufDescriptors: boolean;
@@ -3328,11 +3333,11 @@ type AgentAuditLog = {
 
 | 子命令 | 行为 |
 | --- | --- |
-| `init` | 初始化空目录，创建 `.aiproxy-headless`、数据库和 Body 目录，输出 `dataDir`。重复执行保留历史及权限。 |
+| `init` | 初始化空目录，创建 `.aiproxy-headless`、数据库和 Body 目录，输出 `dataDir`。重复执行保留历史及权限；可写打开按 `user_version` 运行版本化迁移，数据库版本高于当前构建时拒绝且不修改数据库。 |
 | `agent-access enable [--control] [--rules]` / `agent-access disable` | 开关访问并返回 `enabled`；`--control` 额外开放 `controlCapture`，`--rules` 额外开放 `manageRules`。默认只读并关闭，允许在抓包期间执行，下一次调用重新读配置。 |
 | `ca init` | 生成或复用专用根证书，输出 `certPath`，不修改系统信任。 |
-| `run [--port 8888] [--run-id RUN_ID] [--intercept-host HOST]... [--usb [--serial SERIAL] [--device-port PORT]]` | 仅绑定 `127.0.0.1`，端口 0 由 OS 分配。默认 CONNECT 透传；仅解密明确列出的主机，内置排除优先，校验上游证书。每次启动创建独立运行；`--run-id` 可省略，由 CLI 生成 UUID。就绪输出 `{"event":"ready","proxyUrl":"http://127.0.0.1:8888","dataDir":"/absolute/path","runId":"..."}`；带 `--usb` 时额外包含 `usb: {"serial","devicePort","proxyAddress"}`。Ctrl+C、Unix SIGTERM 或 Windows Ctrl+Break 停止监听并限时排空写入。 |
-| `verify --run-id RUN_ID --check FILE --report-dir DIR` | 只读检查一个已正常结束的运行。不启动代理、不发请求、不执行规则。写入 `DIR/report.json` 与 `DIR/report.junit.xml`，stdout 输出单行判定摘要；退出 0 仅表示至少一项已确认断言且全部必需断言通过。 |
+| `run [--port 8888] [--run-id RUN_ID] [--intercept-host HOST]... [--usb [--serial SERIAL] [--device-port PORT]]` | 仅绑定 `127.0.0.1`，端口 0 由 OS 分配。默认 CONNECT 透传；仅解密明确列出的主机，内置排除优先，校验上游证书。每次启动创建独立运行；`--run-id` 可省略，由 CLI 生成 UUID。可写打开数据库前校验版本，版本较新时报错退出且不修改数据库。就绪输出 `{"event":"ready","proxyUrl":"http://127.0.0.1:8888","dataDir":"/absolute/path","runId":"..."}`；带 `--usb` 时额外包含 `usb: {"serial","devicePort","proxyAddress"}`。Ctrl+C、Unix SIGTERM 或 Windows Ctrl+Break 停止监听并限时排空写入。 |
+| `verify --run-id RUN_ID --check FILE --report-dir DIR` | 只读检查一个已正常结束的运行。不启动代理、不发请求、不执行规则；不写入、不迁移数据库，较新版本数据库也不会因版本被拒绝打开，能力缺口按查询/证据失败报告。写入 `DIR/report.json` 与 `DIR/report.junit.xml`，stdout 输出单行判定摘要；退出 0 仅表示至少一项已确认断言且全部必需断言通过。 |
 | `adb devices` | 输出 `{"devices":[...]}`，含 `serial`、`state` 及可用的 `model`、`product`、`device`、`transportId`；保留 `unauthorized`、`offline` 等状态。 |
 | `adb install-cert [--serial SERIAL]` | 使用该目录已生成的 CA，推送为 `/sdcard/Download/aiproxy-ca.crt`，尽力触发媒体扫描并打开 Android 安全设置，输出 `success`、`deviceSerial`、`remotePath`。成功仅表示推送并打开界面，仍需在设备上确认安装和信任。 |
 | `adb set-proxy [--serial SERIAL] --host HOST --port PORT` | 校验 HOST 后写入设备全局 `http_proxy`，输出 `success`、`deviceSerial`、`proxyAddress`。`--port` 必须非零。设备拒绝 `WRITE_SECURE_SETTINGS` 时返回权限拒绝错误。 |
@@ -3419,7 +3424,7 @@ type AgentAuditLog = {
 - `wait_for_sessions` 按持久化完成顺序轮询匹配会话，最长 30 秒，每 300 毫秒轮询一次。`minCount` 默认为 1，`limit` 默认为 `minCount`。两者范围均为 1–100，受 `maxSessions` 约束，有效 `limit` 须大于等于 `minCount`。
 - 省略 `afterWatermark` 时从调用开始时的完成水位等待。成功和超时都返回 `items`、`satisfied`、`timedOut`、`watermark`、`notes`。超时可返回部分结果。水位只推进到最后一条交付结果，空结果保留起始水位。`data.watermark` 与 `meta.watermark` 一致。同一范围内续查时原样使用返回的水位。
 - `search_sessions` 在同一读快照返回历史页和完成水位，历史分页仍使用原有 `nextCursor`。完成水位使用不透明的 `w2:<databaseId>:<completionSeq>`。传入旧 `w1:<rowid>` 时补查当前数据库保留的匹配记录，返回 `cursorCompatibility=legacyReplay` 及 `w2`。过渡时按 `sessionId` 去重。来自其他数据库或超前于本库完成序号的 `w2` 返回 `CURSOR_INVALID`。
-- 桌面端升级数据库时为已完成旧会话补录完成序号，未完成会话在完成后分配。MCP 检测到未迁移的数据库时，历史搜索继续可用，完成水位为空。等待工具返回 `SCHEMA_INCOMPATIBLE` 并提示打开新版桌面应用完成迁移。
+- 桌面端升级数据库时为已完成旧会话补录完成序号，未完成会话在完成后分配；数据库迁移由 `PRAGMA user_version` 版本化，0→1 历史基线可重入，1→N 每个版本在单个事务内同时提交数据变更与版本号。MCP 检测到未迁移的数据库时，历史搜索继续可用，完成水位为空。等待工具返回 `SCHEMA_INCOMPATIBLE` 并提示打开新版桌面应用完成迁移。
 - `export_session_as_curl`：只生成命令，不发送请求。支持 `posix` / `powershell` 转义；敏感 Header、Query 与 JSON 字段在脱敏模式下替换为环境变量占位符，二进制或超过 64 KiB 的文本 Body 直接省略并说明原因；raw 模式需要 `readRawBodies`。每次导出使用独立标记，只有本次导出生成的占位符才会渲染为环境变量；抓包文本中的相似前缀按字面量转义，环境变量名仅允许 `[A-Z0-9_]`。
 
 失败原因：
@@ -3593,6 +3598,7 @@ Body 与字段提取：
 - 首次查询在同一读事务固定数据库、最高完成序号和绝对时间范围。游标记录最后处理的候选位置，由带密钥的校验绑定规范化查询，且不包含字段值或 Query 参数。首次查询后才完成的会话通过开启新查询获取。跨查询、跨数据库或篡改游标返回 `CURSOR_INVALID`。此游标独立于历史列表分页和 `wait_for_sessions` 的 `w1` / `w2` 水位。
 
 - 数据库 schema 滞后（更新 AIProxy 后尚未启动应用）时，`get_session`、`get_session_fields`、`search_session_fields`、`get_session_body`、`compare_sessions`、`get_websocket_messages`、`list_workspaces` 返回 `SCHEMA_INCOMPATIBLE`，`message` 明确要求先打开一次 AIProxy 完成迁移；`search_sessions`、`get_insights`、`get_session(summary)` 仍可用。Protobuf 能力另行要求 `capabilities.protobufDescriptors=true`：缺失描述符 / 绑定表时 `list_protobuf_descriptors`、`decode_session_protobuf` 与使用 `decode: "protobuf"` 的旧工具返回 `SCHEMA_INCOMPATIBLE`（见 `--doctor` 的 `capabilities.protobufDescriptors`）。
+- 数据库版本较新（由更新版 AIProxy 写入）时，只读 MCP 不因版本拒绝打开：`--doctor` 报告 `databaseSchemaVersion`、`supportedDatabaseSchemaVersion`、`schemaNewer=true` 与非阻断 `SCHEMA_TOO_NEW` issue，工具继续按实际列能力工作；缺失所需列时仍返回 `SCHEMA_INCOMPATIBLE`。可写 CLI/桌面打开则会因版本过新拒绝并报告两端版本，不修改该数据库（MCP 错误映射为 `SCHEMA_TOO_NEW`）。
 
 #### Protobuf / gRPC 解码 — `已实现（工具契约 4.2）`
 

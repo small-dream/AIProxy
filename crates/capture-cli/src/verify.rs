@@ -1601,7 +1601,28 @@ mod tests {
             .unwrap();
         assert_indeterminate(&paths, "RULE_EVIDENCE_UNAVAILABLE");
 
+        // Simulate an unversioned legacy database so the writable migration
+        // path restores the dropped baseline column.
+        conn.pragma_update(None, "user_version", 0).unwrap();
         aiproxy_db::schema::run_migrations(&conn).unwrap();
+        let restored: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('capture_run_sessions') \
+                 WHERE name = 'rule_intervention'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            restored, 1,
+            "baseline migration must restore rule_intervention"
+        );
+        assert_eq!(
+            aiproxy_db::connection::inspect_schema_version(&conn)
+                .unwrap()
+                .database_version,
+            aiproxy_db::schema::CURRENT_SCHEMA_VERSION
+        );
 
         assert_indeterminate(&paths, "RULE_EVIDENCE_UNAVAILABLE");
     }

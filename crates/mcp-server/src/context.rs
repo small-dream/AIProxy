@@ -3,7 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aiproxy_db::body_store::BodyStore;
-use aiproxy_db::connection::{inspect_schema, open_read_only_database, SchemaCapabilities};
+use aiproxy_db::connection::{
+    inspect_schema, inspect_schema_version, open_read_only_database, SchemaCapabilities,
+    SchemaVersionInfo,
+};
 use aiproxy_db::DbError;
 use serde_json::{json, Value};
 
@@ -30,6 +33,7 @@ const SCHEMA_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 struct SchemaProbe {
     capabilities: Option<SchemaCapabilities>,
+    schema_version: Option<SchemaVersionInfo>,
     startup_error: Option<ToolError>,
     last_checked: Option<Instant>,
 }
@@ -67,27 +71,43 @@ pub struct Freshness {
 }
 
 fn probe_schema(db_path: &Path) -> SchemaProbe {
-    let (capabilities, startup_error) = match open_read_only_database(db_path) {
-        Ok(connection) => match inspect_schema(&connection) {
-            Ok(capabilities) if capabilities.core_sessions => (Some(capabilities), None),
-            Ok(_) => (
+    let (capabilities, schema_version, startup_error) = match open_read_only_database(db_path) {
+        Ok(connection) => match inspect_schema_version(&connection) {
+            Ok(schema_version) => {
+                let (capabilities, startup_error) = match inspect_schema(&connection) {
+                    Ok(capabilities) if capabilities.core_sessions => (Some(capabilities), None),
+                    Ok(_) => (
+                        None,
+                        Some(ToolError::new(
+                            "SCHEMA_INCOMPATIBLE",
+                            "The AIProxy database is missing required session tables or columns. Open AIProxy once so it can run migrations, then retry.",
+                        )),
+                    ),
+                    Err(error) => (None, Some(crate::protocol::map_db_error(error, false))),
+                };
+                (capabilities, Some(schema_version), startup_error)
+            }
+            Err(error) => (
                 None,
-                Some(ToolError::new(
-                    "SCHEMA_INCOMPATIBLE",
-                    "The AIProxy database is missing required session tables or columns. Open AIProxy once so it can run migrations, then retry.",
-                )),
+                None,
+                Some(crate::protocol::map_db_error(error, false)),
             ),
-            Err(error) => (None, Some(crate::protocol::map_db_error(error, false))),
         },
         Err(DbError::Connection(message)) if message.contains("does not exist") => (
             None,
+            None,
             Some(ToolError::new("AI_PROXY_NOT_INITIALIZED", message)),
         ),
-        Err(error) => (None, Some(crate::protocol::map_db_error(error, false))),
+        Err(error) => (
+            None,
+            None,
+            Some(crate::protocol::map_db_error(error, false)),
+        ),
     };
 
     SchemaProbe {
         capabilities,
+        schema_version,
         startup_error,
         last_checked: Some(Instant::now()),
     }
@@ -325,6 +345,8 @@ impl AppContext {
         let database_readable = probe.startup_error.is_none();
         let config_readable = config.is_ok();
         let capabilities = probe.capabilities;
+        let schema_version = probe.schema_version;
+        let schema_newer = schema_version.is_some_and(|value| value.is_newer);
         let schema_compatible = capabilities.is_some_and(|value| {
             value.core_sessions && value.session_details && value.body_references
         });
@@ -369,6 +391,19 @@ impl AppContext {
                 "code": "SCHEMA_INCOMPATIBLE",
                 "message": "The AIProxy database schema is out of date. Open AIProxy once so it can run migrations.",
             }));
+        } else if schema_newer {
+            let found = schema_version
+                .map(|value| value.database_version)
+                .unwrap_or(0);
+            let supported = schema_version
+                .map(|value| value.supported_version)
+                .unwrap_or(aiproxy_db::schema::CURRENT_SCHEMA_VERSION);
+            issues.push(json!({
+                "code": "SCHEMA_TOO_NEW",
+                "message": format!(
+                    "The AIProxy database schema version {found} was created by a newer app build (this build supports {supported}); read-only access is reported, but writable access requires updating AIProxy."
+                ),
+            }));
         }
         if capabilities.is_some_and(|value| !value.websocket_messages) {
             issues.push(json!({
@@ -409,6 +444,11 @@ impl AppContext {
                 "configReadable": config_readable,
                 "agentAccessEnabled": enabled,
                 "schemaCompatible": schema_compatible,
+                "databaseSchemaVersion": schema_version.map(|value| value.database_version),
+                "supportedDatabaseSchemaVersion": schema_version
+                    .map(|value| value.supported_version)
+                    .unwrap_or(aiproxy_db::schema::CURRENT_SCHEMA_VERSION),
+                "schemaNewer": schema_newer,
                 "capabilities": capabilities.map(capabilities_json),
                 "permissions": permissions,
                 "availableTools": if self.is_headless() {
@@ -610,6 +650,40 @@ mod tests {
             .await
             .expect("tools must work after the schema becomes usable");
         assert_eq!(value, 1);
+
+        let _ = std::fs::remove_dir_all(context.paths.data_dir.clone());
+    }
+
+    #[test]
+    fn doctor_reports_a_newer_database_without_blocking_read_only_access() {
+        let paths = temp_paths("newer");
+        let future = aiproxy_db::schema::CURRENT_SCHEMA_VERSION + 1;
+        {
+            let connection = aiproxy_db::rusqlite::Connection::open(&paths.db_path).unwrap();
+            aiproxy_db::schema::run_migrations(&connection).unwrap();
+            connection
+                .pragma_update(None, "user_version", i64::from(future))
+                .unwrap();
+        }
+
+        let context = AppContext::new(paths);
+        assert!(
+            context.startup_error().is_none(),
+            "a newer schema must remain readable in read-only mode"
+        );
+        let doctor = context.doctor_result();
+        assert_eq!(doctor["data"]["databaseSchemaVersion"], future);
+        assert_eq!(
+            doctor["data"]["supportedDatabaseSchemaVersion"],
+            aiproxy_db::schema::CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(doctor["data"]["schemaNewer"], true);
+        assert_eq!(doctor["data"]["capabilities"]["coreSessions"], true);
+        let issues = doctor["issues"].as_array().expect("doctor issues");
+        assert!(
+            issues.iter().any(|issue| issue["code"] == "SCHEMA_TOO_NEW"),
+            "expected a SCHEMA_TOO_NEW issue, got: {issues:?}"
+        );
 
         let _ = std::fs::remove_dir_all(context.paths.data_dir.clone());
     }

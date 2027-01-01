@@ -25,6 +25,11 @@ pub enum DbError {
     #[error("migration failed: {0}")]
     MigrationFailed(String),
 
+    #[error(
+        "database schema version {found} is newer than this build supports ({supported}); update AIProxy"
+    )]
+    SchemaTooNew { found: u32, supported: u32 },
+
     #[error("validation error: {0}")]
     Validation(String),
 

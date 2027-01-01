@@ -226,6 +226,16 @@ pub fn map_db_error(error: DbError, body_context: bool) -> ToolError {
             },
             error.to_string(),
         ),
+        DbError::SchemaTooNew { found, supported } => ToolError::new(
+            "SCHEMA_TOO_NEW",
+            format!(
+                "The AIProxy database schema version {found} is newer than this build supports ({supported}). Update AIProxy before retrying."
+            ),
+        )
+        .with_details(json!({
+            "databaseSchemaVersion": found,
+            "supportedDatabaseSchemaVersion": supported,
+        })),
         DbError::QueryFailed { context, source } => match source.sqlite_error_code() {
             Some(aiproxy_db::rusqlite::ErrorCode::DatabaseBusy)
             | Some(aiproxy_db::rusqlite::ErrorCode::DatabaseLocked) => ToolError::new(
@@ -249,5 +259,28 @@ pub fn map_db_error(error: DbError, body_context: bool) -> ToolError {
             .with_details(json!({ "context": context })),
         },
         other => ToolError::new("INTERNAL_ERROR", other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_too_new_maps_to_a_structured_tool_error() {
+        let error = map_db_error(
+            DbError::SchemaTooNew {
+                found: 7,
+                supported: 3,
+            },
+            false,
+        );
+        assert_eq!(error.code, "SCHEMA_TOO_NEW");
+        assert!(!error.retryable);
+        assert!(error.message.contains("version 7"));
+        assert!(error.message.contains("(3)"));
+        let details = error.details.expect("version details");
+        assert_eq!(details["databaseSchemaVersion"], 7);
+        assert_eq!(details["supportedDatabaseSchemaVersion"], 3);
     }
 }
