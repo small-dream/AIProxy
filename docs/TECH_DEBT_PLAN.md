@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | **治理基线 v1.3（第三轮复审收口；WP-06 文档部分、WP-04B、WP-04A、WP-04C、WP-02A、WP-05A、WP-01A、WP-01B、WP-04D、MB-04、MB-05 已完成；WP-05B 设计与测试基线草案待评审，其余按条件推进）** |
+| 状态 | **治理基线 v1.3（第三轮复审收口；WP-06 文档部分、WP-04B、WP-04A、WP-04C、WP-02A、WP-02B、WP-05A、WP-01A、WP-01B、WP-04D、MB-04、MB-05 已完成；WP-05B 设计与测试基线草案待评审，其余按条件推进）** |
 | 修订日期 | 2027-01-01 |
 | 版本历史 | v1.0 初稿 → v1.1 第一轮修订 → v1.2 第二轮收口 → v1.3 第三轮小范围收口 |
 | 代码基线 | v0.21.2，提交 `70f79ee4` |
@@ -146,7 +146,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | WP-05C | R13：按实际驻留字节决定落盘 | P1 | 2–4 | 待指定 | 2027-Q2 或下一周期（WP-05B 之后） | WP-05B 的引用与落盘改动 | 中：边界与二进制样本 | 未开始 | 2027-04-30 |
 | WP-01B | Headless 规则规范化、双层校验与 R16（仅 CLI 重复解析） | P1 | 4–6 | 本轮已实施（AI 代理） | 下一周期或容量允许（已提前完成） | 创建/快照两级边界需分别测试 | 已共享规则模型/约束；创建与快照分别校验；未变化快照跳过解析 | 已完成（`38f7a16e`） | 2027-04-30 |
 | WP-04C | R11：错误分类与整条详情手动重试 | P1 | 3–5 | 本轮已实施（AI 代理） | 2027-Q2 之后或下一周期（已提前完成） | 后端错误码与前端策略需同改 | 已落地稳定错误码、仅临时类自动重试与整条详情重新加载 | 已完成（`72424b7a`） | 2027-03-31 |
-| WP-02B | 规则能力声明、响应/请求门控类型化 | P1 | 5–8 | 待指定 | 下一周期/随流式规则变更；依赖 WP-02A | WP-02A 修复完成 | 中：现有三种 ResponseMode 不能丢失 | 未开始 | 2027-04-30 |
+| WP-02B | 规则能力声明、响应/请求门控类型化 | P1 | 5–8 | 本轮已实施（AI 代理） | 下一周期/随流式规则变更（已提前完成） | WP-02A 修复完成 | 已类型化 Rewrite 动作；门控复用共享脚本匹配；未知动作 fail-closed 并留 trace | 已完成（`7948a9ef`） | 2027-04-30 |
 | WP-03 | 自动化资源枚举、注册表与模块拆分 | P2 | 9–15 | 待指定 | 下一周期或触发时 | 新增资源类型、需要改发布/回滚路径 | 中：路线图已暂缓新增写权限 | 未开始 | 2027-05-31 |
 | WP-08 | 大文件拆分、feature 依赖基线、依赖治理 | P2 | 4–15 | 待指定 | 下一周期或触发时 | 不阻塞本周期 | 低–中：范围易膨胀 | 未开始 | 2027-05-31 |
 | MB-01 | R14：Map Local 同步整文件读取/扫描 | P2 | 未估 | 待指定 | 下一周期/触发时 | 触碰 `map.rs` 或大文件性能 | 中：需测内存与并发 | 未开始 | 2027-05-31 |
@@ -202,7 +202,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 - 每月第一周核对可投入人日；必保目标超出当月容量时按顺序跨月，不启动条件目标。不得把未完成工作留作“隐性加班”。
 - 条件目标若是后续必保目标的强依赖（例如 2 月“矩阵冻结”→3 月 WP-01A 核心求值、3 月 WP-05B 设计→4 月数据库事务），未完成时自动转为下一月的优先前置任务并占用下一月容量；后续必保目标只使用剩余容量，必要时整体顺延。
 - M4 的案例表迁移不得先于 WP-05A。M4 的断言实现可以在 3.2 节矩阵冻结后开始，使用已冻结的 `StrictTyped` 策略；不要求等 WP-01A 的全部历史入口适配完成，但不得在矩阵冻结前发布 M4 断言语义。WP-01A 的核心求值可与 M4 按冻结矩阵并行。
-- 路线图 P0 优先于本计划的 P1/P2。低容量版原不包含 WP-02B、WP-07 全量、WP-05C、WP-01B、WP-04C/D、WP-06 契约扩展、WP-03、WP-08（其中 WP-01B、WP-04C/D 已提前完成，见各自实施记录）；其余为下一周期或容量有保证时再启动。
+- 路线图 P0 优先于本计划的 P1/P2。低容量版原不包含 WP-02B、WP-07 全量、WP-05C、WP-01B、WP-04C/D、WP-06 契约扩展、WP-03、WP-08（其中 WP-01B、WP-02B、WP-04C/D 已提前完成，见各自实施记录）；其余为下一周期或容量有保证时再启动。
 - WP-05B 的设计/测试基线（3 月条件目标）必须先评审并冻结故障矩阵，之后才进入 4 月实现；若设计未完成，4 月不得以“数据库事务部分”替代完整设计继续推进或宣称完成。
 - WP-05B 的数据库事务与不可变正文文件可拆 PR 开发、独立测试，但**凡会扩大现有事务回滚范围的生产写入路径，必须在不可变正文引用安全方案与上线门槛通过后才允许启用**；若正文部分延期，不得以“数据库事务已完成”为由提前切换生产路径。
 
@@ -405,6 +405,13 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 - 三态 `ResponseMode` 的既有测试逐一保留：Header-only SSE 仍逐事件、JSON 字段改写仍流式、整段替换/脚本/断点仍缓冲、trailers 不变。
 - `cargo test -p aiproxy-proxy-core` 通过；无新协议、无新动作。
 - 验收时用原文/路径核对 `streaming.rs` 不再包含复制的各 manager 匹配条件。
+
+**实施记录（2027-01-02，提交 `7948a9ef`）**
+
+- **Rewrite 动作类型化**：[rules/rewrite.rs](../crates/proxy-core/src/rules/rewrite.rs) 新增 `RewriteActionType`（`Header`/`Query`/`Body`/`Redirect`，解析与 `as_str` 集中）与 `ExpandedRewriteAction`（`Known` / `Unsupported` / `Malformed`）。`expand_rewrite_actions` 不再静默丢弃畸形数组项或回退 legacy；请求/响应执行器与流式 SSE 构建器对 `Known` 做穷举匹配，未知/畸形历史动作记录 `error` trace 并输出 `rewrite_action_invalid` 告警日志，不再当作 header-only 跳过。公开 `validate_rewrite_rule_actions` 校验动作类型、payload 形态、header/query operation、body target/mode 与 redirect targetUrl；桌面 `save_rewrite_rule`、rewrite 批量更新与自动化 `build_rewrite_rule` 在写入/发布前调用，未知/畸形动作返回 `INVALID_ARGUMENT`。
+- **门控单一来源**：[streaming.rs](../crates/proxy-core/src/streaming.rs) 删除本地复制的 response script 匹配，改用规则管线共用的 `response_script_rules_match`；断点继续由 `BreakpointManager::should_break` 提供，rewrite 能力由类型化分类器 `streaming_response_rewrite_kind` 提供（已知非正文动作不要求完整正文、body fields 可流式、body replace/未知/畸形历史动作强制完整缓冲），`ResponseMode` 的 `Passthrough` / `StreamingBodyRewrite` / `BufferForMutation` 三态与 reason 保持不变；请求侧保持任一请求 rewrite（含仅 Header）缓冲。同步 [API_SPEC.md](API_SPEC.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md)。
+- **测试与验证（2027-01-02）**：新增 `save_validation_rejects_unknown_and_malformed_rewrite_actions`、响应/请求门控动作表测试（header/query/redirect/body fields/body replace/未知 legacy/未知数组成员/畸形数组/畸形 payload）与历史未知动作 full-buffer+error trace 测试；自动化新增未知动作发布前拒绝测试。`cargo test -p aiproxy-proxy-core` → **623 passed**；`cargo test -p aiproxy-desktop --bin AIProxy` → **498 passed**；`cargo clippy -p aiproxy-proxy-core -p aiproxy-desktop --all-targets -- -D warnings` 通过；`cargo fmt`、`git diff --check` 与修改文档相对链接检查通过。既有 R09 矩阵、三态 ResponseMode、SSE/压缩回退与各规则族测试继续通过。
+- **边界**：不新增动作或流式能力；保存侧现在会拒绝 payload 结构不合法的已知动作（前端契约原本已限制）；历史未知/畸形动作保持可读取但仅按完整缓冲处理并记录 error trace，不保证能执行；MCP/CLI 不经过桌面 rewrite 保存路径；未做真实 UI/MCP 端到端手工验证，未逐一复测所有规则族的真实 wire 场景（既有测试基线保持通过）。实际投入未单独计量。
 
 #### 风险与边界
 
@@ -737,7 +744,7 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | 断言兼容性矩阵 | 桌面与 CLI 语义不同，未冻结 | 已完成（WP-01A，提交 `a5675d80`、`0b10b408`、`032a5ebd`）：共享 crate + 表驱动矩阵锁定三策略、数字字符串与超大整数、显式 null、路径基数/`$` 前缀、Header/Query 大小写、duration 边界与空断言；桌面/CLI 旧测试未改期望通过；CLI 脱敏边界保留 | verification 9、capture 26、mcp 238、desktop 491、proxy-core 619 通过（2027-01-01） |
 | R16 / Headless 快照 | CLI 每 100 ms 重读解析；MCP 创建前清理已存在 | 已完成（WP-01B，提交 `38f7a16e`）：内容指纹未变时跳过全文解析但保留到期/ACK 重试；自然过期被忽略且整体校验；过期后同 ID 重建、双层约束与大小上限回归通过 | agent-control 16、mcp 247、capture 33、desktop 497 通过（2027-01-02） |
 | M4 严格语义 | 尚未定义 | 规则在 M4 格式中定义后，夹具按 `StrictTyped` 通过 | M4 设计与共享策略测试 |
-| 门控结构 | 手工镜像 2 处 + 字符串分类 | WP-02B 完成后 0 处复制；三态模式保留 | 源码审查 + 矩阵测试 |
+| 门控结构 | 手工镜像 2 处 + 字符串分类 | 已完成（WP-02B，提交 `7948a9ef`）：streaming 门控复用共享脚本匹配，Rewrite 动作枚举化并在保存/发布拒绝未知动作；历史未知动作 fail-closed 缓冲并留 error trace；三态模式保留 | proxy-core 623、desktop 498 通过（2027-01-02） |
 | schema 版本 | 无版本号，启动重放历史 | 已完成（WP-05A，提交 `0834bc10`）：`user_version` 0→1 可重入基线、1→N 单事务；未来版本可写拒绝且不改写；只读报告版本/较新标记；0→1 失败重开、1→N 回滚与重复打开回归通过 | db 198 通过/1 ignored + doctest、capture-store 4、clippy 通过（2027-01-01） |
 | 数据库打开失败时代理恢复 | 恢复依赖成功创建 AppState | 已完成（WP-05A，提交 `0834bc10`）：初始化失败且持有所有权时，用同一 `app_data_dir` 快照与共享校验/恢复/清理核心执行独立恢复；原 DB 错误保留；第二实例/无所有权不恢复 | 桌面 491 通过；模拟 backend、路径隔离、所有权与 DB 错误注入测试（2027-01-01） |
 | 数据库与正文引用的一致提交 | R12 原问题；正文固定路径被覆盖；跨进程读者 | 数据库事务：1 次外层提交、按错误类别隔离、完成与 trace 同事务；重复终态失败保留旧记录；不可变版本文件保留到既有生命周期清理；跨进程读者一致 | 事务/错误注入/两进程/文件内容测试 |
