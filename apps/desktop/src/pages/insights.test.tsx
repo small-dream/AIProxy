@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppProviders } from "@/app/providers/AppProviders";
 import { useInsightsFilterStore } from "@/features/insights/insights-filter.store";
 import { useSessionContainerFilterStore } from "@/features/sessions/session-container.store";
-import { invokeGetInsights } from "@/services/commands/sessions";
 
 import { InsightsPage } from "./insights";
 
@@ -19,24 +18,6 @@ vi.mock("react-router-dom", async () => {
     useNavigate: () => mockNavigate,
   };
 });
-
-vi.mock("@/services/commands/sessions", () => ({
-  invokeGetInsights: vi.fn(async () => ({
-    totalRequests: 0,
-    totalErrors: 0,
-    errorRate: 0,
-    avgDurationMs: 0,
-    p50DurationMs: 0,
-    p95DurationMs: 0,
-    p99DurationMs: 0,
-    totalBytes: 0,
-    byHost: [],
-    byStatusCode: [],
-    byMethod: [],
-    slowRequests: [],
-    largestRequests: [],
-  })),
-}));
 
 function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
   return {
@@ -172,49 +153,19 @@ describe("InsightsPage host filters", () => {
     });
   });
 
-  it("shows the empty state immediately after the active sessions are cleared", async () => {
-    vi.mocked(invokeGetInsights).mockResolvedValueOnce({
-      totalRequests: 2,
-      totalErrors: 0,
-      errorRate: 0,
-      avgDurationMs: 100,
-      p50DurationMs: 100,
-      p95DurationMs: 150,
-      p99DurationMs: 150,
-      totalBytes: 256,
-      byHost: [
-        {
-          host: "stale-backend.example.com",
-          requestCount: 1,
-          errorCount: 0,
-          avgDurationMs: 100,
-          p95DurationMs: 100,
-          totalBytes: 128,
-        },
-        {
-          host: "other-backend.example.com",
-          requestCount: 1,
-          errorCount: 0,
-          avgDurationMs: 100,
-          p95DurationMs: 100,
-          totalBytes: 128,
-        },
-      ],
-      byStatusCode: [{ statusCode: 200, count: 2 }],
-      byMethod: [{ method: "GET", count: 2 }],
-      slowRequests: [],
-      largestRequests: [],
-    });
+  it("shows visible statistics and the empty state immediately after the active sessions are cleared", async () => {
     renderInsights();
 
-    expect(await screen.findByText("stale-backend.example.com")).toBeInTheDocument();
+    expect(await findHostTableCell("api.example.com")).toBeInTheDocument();
+    expect(await findHostTableCell("cdn.example.com")).toBeInTheDocument();
 
     act(() => {
       useSessionContainerFilterStore.getState().clearSessions();
     });
 
     expect(await screen.findByText("No session data available")).toBeInTheDocument();
-    expect(screen.queryByText("stale-backend.example.com")).not.toBeInTheDocument();
+    expect(screen.queryByText("api.example.com")).not.toBeInTheDocument();
+    expect(screen.queryByText("cdn.example.com")).not.toBeInTheDocument();
     expect(screen.queryByText("Total Requests")).not.toBeInTheDocument();
   });
 });

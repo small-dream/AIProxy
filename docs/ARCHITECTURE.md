@@ -345,7 +345,7 @@ TLS 证书缓存机制：
 - `apps/desktop/src-tauri/src/bootstrap/cache.rs` 负责最近会话 summary/detail 的内存缓存，供 `Inspector` 快速读取
 - `apps/desktop/src-tauri/src/bootstrap/encrypted_tunnels.rs` 负责 Encrypted 隧道的运行时快照缓存：按连接 ID 去重、按 `startedAt` 稳定排序、上限 5000 条；到达上限时优先回收最早结束的连接，只有全部仍活跃时才回收最早开始的连接，并通过 `encrypted-tunnels-removed` 通知前端同步移除。清空会话时同时清空隧道并记录 RFC 3339 cutoff，早于 cutoff 的延迟事件被丢弃；清空失败会随 `sessions-restored` 一起恢复。代理停止后仍处于 `active` 的记录标记为 `interrupted`，保留已转发字节
 - 大体积请求/响应内容通过 body store 按策略落盘，Session detail payload 保持轻量，body/raw 内容按需补丁加载
-- `compute_insights()` 基于 SQLite 对会话数据按 host / status code / method 分组统计，支持平均/P95 耗时、错误率、慢请求排名等指标
+- `compute_insights()` 基于 SQLite 对会话数据按 host / status code / method 分组统计，支持平均/P95 耗时、错误率、慢请求排名等指标，是 `get_insights` 命令的聚合实现。桌面 Insights 页面当前直接对当前可见的会话摘要做前端聚合（约 150ms 节流），以保证与列表一致并覆盖仅存在于前端的 HAR 导入、未提交/失败写入的摘要，不再调用 `get_insights`
 - 会话失败原因以 `session_summaries.failure_origin`、`session_summaries.failure_kind` 与 `session_details.failure_message` 三个可空列持久化；迁移采用幂等加列，历史会话保持 `NULL`，由 `aiproxy-db` 读取时降级为不返回 `failure`。`failure.kind` 在 proxy-core 的 `ProxyError` / `UpstreamFailureKind` 中于格式化错误文本前分类，避免只剩不可检索的字符串
 - 客户端 TLS 握手失败与盲转发 CONNECT 失败生成状态码 `0` 的连接失败会话，同一 host 10 秒内最多一条；499 区分客户端主动断开（`client_closed`）与内部兜底（`proxy_internal`）
 - **权威完成记录**：`session_completions` 以会话 ID 记录单调完成序号（`sequence`）。只有某会话的终态详情 `session_details` 与完成记录在同一 SQLite 事务提交成功后，桌面层才会为该会话发出 `session-completed` 事件；普通 `session-upsert`、摘要缓存更新或单条落库失败不产生该信号。Agent 侧水位搜索、等待与 Protobuf 解码共用这一判定，不把 `finished_at` 非空当作完成。
@@ -600,7 +600,7 @@ sequenceDiagram
 - `list_api_environments` / `upsert_api_environment` / `delete_api_environment`
 - `list_api_environment_variables` / `set_api_environment_variables`
 - `list_api_global_variables` / `set_api_global_variables`
-- `get_insights` — `已实现`，基于 SQLite 聚合查询返回流量统计分析结果
+- `get_insights` — `已实现`，基于 SQLite 聚合查询返回流量统计分析结果；当前桌面 Insights 页面不调用它（页面以可见会话摘要的前端聚合为准），命令保留供其他调用方使用
 - `list_protobuf_descriptor_sets` / `import_protobuf_descriptor_set` / `import_protobuf_proto_file` / `delete_protobuf_descriptor_set` — `已实现`，描述符集摘要、后端文件选择器导入二进制 set 或有界本地编译根 `.proto`（输出 ≤ 4 MiB、校验 FileDescriptorSet、SHA-256 去重）与删除（级联使绑定失效）
 - `list_protobuf_message_types` / `list_protobuf_session_bindings` / `confirm_protobuf_session_binding` / `delete_protobuf_session_binding` — `已实现`，消息类型列表与会话级 `(sessionId, part)` 确认的读取、保存与移除；确认时重校验完成记录、描述符、消息类型、方法存在与方向匹配
 - `decode_session_protobuf` — `已实现`，已完成会话的离线 Protobuf 解码；只对匹配的已确认绑定返回 `confirmed`，`allowUnconfirmedPreview=true` 仅用于桌面候选预览；有界读取正文并经共享 `aiproxy-protobuf` 返回固定 `frames[]`、状态、可用性 / 覆盖 / 终止信息
@@ -663,17 +663,12 @@ sequenceDiagram
 sequenceDiagram
     participant U as User
     participant UI as React UI (InsightsPage)
-    participant T as Tauri Layer
     participant S as Session Store
-    participant DB as SQLite
 
     U->>UI: 打开 Insights 页面
-    UI->>T: get_insights({ sessionIds, excludedHosts?, hostExact?, hostKeyword? })
-    T->>S: compute_insights()
-    S->>DB: 聚合查询（host / status / method / duration）
-    DB-->>S: 查询结果
-    S-->>T: InsightsResult
-    T-->>UI: 返回聚合数据
+    UI->>S: 读取 activeSessionSummaries（含 HAR 导入、进行中与失败写入的可见摘要）
+    S-->>UI: SessionSummary[]
+    UI->>UI: computeInsightsFromSummaries() 前端聚合（约 150ms 节流）
     UI->>UI: 渲染概览卡片、Host 表格、分布图、慢请求列表
 ```
 
@@ -1046,7 +1041,7 @@ erDiagram
 - `collections` — `已实现`：CollectionsPage + collection-editor.store + use-collections hooks + use-collection-items hooks + CollectionTreePane + CollectionItemListPane + SaveToCollectionDialog
 - `environments` — `已实现`：EnvironmentManagerDialog + VariableEditorTable + use-environments hooks（含全局变量支持）+ 变量替换引擎 `substituteVariables`
 - `workspace-manager` — 代理预设管理模块，当前保留 workspace 命名以兼容共享类型与 Tauri/Rust 命令层
-- `insights` — `已实现首版`：InsightsPage + use-insights hooks + SQLite 聚合查询；支持 host breakdown、status code/method 分布、慢请求排名
+- `insights` — `已实现首版`：InsightsPage + `use-insights-data`；对当前可见会话摘要做前端聚合（含 HAR 导入与未提交摘要），支持 host breakdown、status code/method 分布、慢请求排名；`get_insights` 的 SQLite 聚合命令仍保留
 
 ## 11.3 组件分层
 

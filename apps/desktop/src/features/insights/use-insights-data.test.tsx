@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import type { InsightsResult, SessionSummary } from "@aiproxy/shared-types";
+import type { SessionSummary } from "@aiproxy/shared-types";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,13 +13,11 @@ import { useSessionContainerStore } from "@/features/sessions/session-container.
 import { useInsightsFilterStore } from "./insights-filter.store";
 import { useInsightsData } from "./use-insights-data";
 
-const mockInvokeGetInsights = vi.hoisted(() => vi.fn());
-
-vi.mock("@/services/commands/sessions", () => ({
-  invokeGetInsights: mockInvokeGetInsights,
-}));
-
-function makeSummary(id: string, statusCode = 200): SessionSummary {
+function makeSummary(
+  id: string,
+  statusCode = 200,
+  overrides: Partial<SessionSummary> = {},
+): SessionSummary {
   return {
     id,
     method: "GET",
@@ -36,34 +34,20 @@ function makeSummary(id: string, statusCode = 200): SessionSummary {
     sizeBytes: 1024,
     statusCode,
     url: `https://api.example.com/${id}`,
+    ...overrides,
   };
 }
 
-function makeResult(totalRequests: number): InsightsResult {
-  return {
-    totalRequests,
-    totalErrors: 1,
-    errorRate: 0.25,
-    avgDurationMs: 120,
-    p50DurationMs: 100,
-    p95DurationMs: 200,
-    p99DurationMs: 250,
-    totalBytes: 2048,
-    byHost: [
-      {
-        host: "api.example.com",
-        requestCount: totalRequests,
-        errorCount: 1,
-        avgDurationMs: 120,
-        p95DurationMs: 200,
-        totalBytes: 2048,
-      },
-    ],
-    byStatusCode: [{ statusCode: 200, count: totalRequests }],
-    byMethod: [{ method: "GET", count: totalRequests }],
-    slowRequests: [],
-    largestRequests: [],
-  };
+function setVisibleSessions(summaries: SessionSummary[]) {
+  useSessionContainerStore.getState().setActiveSessionIds(summaries.map((summary) => summary.id));
+  useSessionContainerStore.getState().setActiveSessionSummaries(summaries);
+}
+
+function makeHarSummary(id: string, statusCode: number): SessionSummary {
+  return makeSummary(`imported-har-${id}`, statusCode, {
+    host: "har.example.com",
+    url: `https://har.example.com/${id}`,
+  });
 }
 
 function createClient() {
@@ -83,30 +67,25 @@ function createWrapper(queryClient: QueryClient) {
 }
 
 beforeEach(() => {
-  mockInvokeGetInsights.mockReset();
   useSessionContainerStore.getState().clearSessions();
   useInsightsFilterStore.getState().resetFilters();
-  const summaries = [makeSummary("s1"), makeSummary("s2", 500)];
-  useSessionContainerStore.setState({
-    activeSessionIds: summaries.map((summary) => summary.id),
-    activeSessionSummaries: summaries,
-  });
+  setVisibleSessions([makeSummary("s1"), makeSummary("s2", 500)]);
 });
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("useInsightsData cleared session set", () => {
+describe("useInsightsData visible sessions", () => {
   it("forces an empty result as soon as the active session set is cleared", async () => {
-    mockInvokeGetInsights.mockResolvedValue(makeResult(3));
     const { result } = renderHook(() => useInsightsData(), {
       wrapper: createWrapper(createClient()),
     });
 
     await waitFor(() => {
-      expect(result.current.data.totalRequests).toBe(3);
+      expect(result.current.data.totalRequests).toBe(2);
     });
+    expect(result.current.data.totalErrors).toBe(1);
 
     act(() => {
       useSessionContainerStore.getState().clearSessions();
@@ -119,17 +98,13 @@ describe("useInsightsData cleared session set", () => {
     expect(result.current.data.slowRequests).toEqual([]);
   });
 
-  it("keeps the empty result after debounce while the disabled query retains previous data", async () => {
+  it("keeps the empty result after clearing, even after the old backend window elapses", async () => {
     vi.useFakeTimers();
-    mockInvokeGetInsights.mockResolvedValue(makeResult(4));
     const { result } = renderHook(() => useInsightsData(), {
       wrapper: createWrapper(createClient()),
     });
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
-    });
-    expect(result.current.data.totalRequests).toBe(4);
+    expect(result.current.data.totalRequests).toBe(2);
 
     act(() => {
       useSessionContainerStore.getState().clearSessions();
@@ -138,11 +113,152 @@ describe("useInsightsData cleared session set", () => {
       await vi.advanceTimersByTimeAsync(5200);
     });
 
-    // The debounced ids have now settled to [], so the query is disabled and
-    // keepPreviousData still holds the old backend result; it must be ignored.
     expect(result.current.data.totalRequests).toBe(0);
     expect(result.current.data.byHost).toEqual([]);
-    expect(mockInvokeGetInsights).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates statistics when the same session id moves from pending to terminal", async () => {
+    setVisibleSessions([makeSummary("s1", 0)]);
+    const { result } = renderHook(() => useInsightsData(), {
+      wrapper: createWrapper(createClient()),
+    });
+
+    await waitFor(() => {
+      expect(result.current.data.totalRequests).toBe(1);
+    });
+    expect(result.current.data.totalErrors).toBe(0);
+
+    act(() => {
+      useSessionContainerStore.getState().setActiveSessionSummaries([makeSummary("s1", 500)]);
+    });
+
+    await waitFor(() => {
+      expect(result.current.data.totalErrors).toBe(1);
+    });
+    expect(result.current.data.totalRequests).toBe(1);
+    expect(result.current.data.byStatusCode).toEqual([{ statusCode: 500, count: 1 }]);
+  });
+
+  it("keeps a failed terminal-write summary in stats after the old five-second backend window", async () => {
+    vi.useFakeTimers();
+    setVisibleSessions([makeSummary("s1", 0), makeSummary("s2", 500)]);
+    const { result } = renderHook(() => useInsightsData(), {
+      wrapper: createWrapper(createClient()),
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(result.current.data.totalErrors).toBe(1);
+
+    act(() => {
+      setVisibleSessions([makeSummary("s1", 500), makeSummary("s2", 500)]);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5200);
+    });
+
+    expect(result.current.data.totalRequests).toBe(2);
+    expect(result.current.data.totalErrors).toBe(2);
+  });
+
+  it("recomputes slow-request order when startedAt changes for the same id", async () => {
+    setVisibleSessions([
+      makeSummary("a", 200, { durationMs: 100, startedAt: "2026-06-08T00:00:01.000Z" }),
+      makeSummary("b", 200, { durationMs: 100, startedAt: "2026-06-08T00:00:03.000Z" }),
+    ]);
+    const { result } = renderHook(() => useInsightsData(), {
+      wrapper: createWrapper(createClient()),
+    });
+
+    await waitFor(() => {
+      expect(result.current.data.slowRequests.map((request) => request.sessionId)).toEqual([
+        "b",
+        "a",
+      ]);
+    });
+
+    act(() => {
+      setVisibleSessions([
+        makeSummary("a", 200, { durationMs: 100, startedAt: "2026-06-08T00:00:05.000Z" }),
+        makeSummary("b", 200, { durationMs: 100, startedAt: "2026-06-08T00:00:03.000Z" }),
+      ]);
+    });
+
+    await waitFor(() => {
+      expect(result.current.data.slowRequests.map((request) => request.sessionId)).toEqual([
+        "a",
+        "b",
+      ]);
+    });
+  });
+
+  it("counts frontend-only HAR imports and removes them when evicted from the visible set", async () => {
+    const captured = Array.from({ length: 10 }, (_, index) =>
+      makeSummary(`cap-${index}`, index === 0 ? 500 : 200),
+    );
+    const har = [
+      makeHarSummary("1", 200),
+      makeHarSummary("2", 500),
+      makeHarSummary("3", 500),
+      makeHarSummary("4", 200),
+      makeHarSummary("5", 200),
+    ];
+    setVisibleSessions([...captured, ...har]);
+
+    const { result } = renderHook(() => useInsightsData(), {
+      wrapper: createWrapper(createClient()),
+    });
+
+    await waitFor(() => {
+      expect(result.current.data.totalRequests).toBe(15);
+    });
+    expect(result.current.data.totalErrors).toBe(3);
+
+    act(() => {
+      setVisibleSessions([...captured, ...har.slice(0, 4)]);
+    });
+
+    await waitFor(() => {
+      expect(result.current.data.totalRequests).toBe(14);
+    });
+    expect(result.current.data.totalErrors).toBe(3);
+  });
+
+  it("computes stats for HAR-only session sets that never reach the backend", async () => {
+    const har = [
+      makeHarSummary("1", 200),
+      makeHarSummary("2", 500),
+      makeHarSummary("3", 500),
+      makeHarSummary("4", 200),
+      makeHarSummary("5", 200),
+    ];
+    setVisibleSessions(har);
+
+    const { result } = renderHook(() => useInsightsData(), {
+      wrapper: createWrapper(createClient()),
+    });
+
+    await waitFor(() => {
+      expect(result.current.data.totalRequests).toBe(5);
+    });
+    expect(result.current.data.totalErrors).toBe(2);
+  });
+
+  it("aggregates the full 15,000-session visible cap", async () => {
+    setVisibleSessions(
+      Array.from({ length: 15000 }, (_, index) =>
+        makeSummary(`cap-${index}`, index % 100 === 0 ? 500 : 200),
+      ),
+    );
+    const { result } = renderHook(() => useInsightsData(), {
+      wrapper: createWrapper(createClient()),
+    });
+
+    await waitFor(() => {
+      expect(result.current.data.totalRequests).toBe(15000);
+    });
+    expect(result.current.data.totalErrors).toBe(150);
   });
 });
 
@@ -170,7 +286,6 @@ describe("useInsightsData host copy", () => {
   });
 
   it("copies the host and reports success only after the write resolves", async () => {
-    mockInvokeGetInsights.mockResolvedValue(makeResult(2));
     const writeText = vi.fn().mockResolvedValue(undefined);
     stubClipboard({ writeText });
     const { result } = renderHook(() => useInsightsData(), {
@@ -186,7 +301,6 @@ describe("useInsightsData host copy", () => {
   });
 
   it("reports a copy failure instead of success when the Clipboard API is missing", async () => {
-    mockInvokeGetInsights.mockResolvedValue(makeResult(2));
     const { result } = renderHook(() => useInsightsData(), {
       wrapper: createWrapper(createClient()),
     });
@@ -199,7 +313,6 @@ describe("useInsightsData host copy", () => {
   });
 
   it("reports a copy failure when the clipboard write rejects", async () => {
-    mockInvokeGetInsights.mockResolvedValue(makeResult(2));
     stubClipboard({ writeText: vi.fn().mockRejectedValue(new Error("document not focused")) });
     const { result } = renderHook(() => useInsightsData(), {
       wrapper: createWrapper(createClient()),

@@ -1901,17 +1901,14 @@ InsightsPage
 | 文件 | 职责 |
 |------|------|
 | `pages/insights/index.tsx` | InsightsPage 主页面，组合概览卡片、Host 表格、分布和慢请求 |
-| `features/insights/use-insights.ts` | React Query hook，调用 `getInsights` |
-| `services/commands/insights.ts` | `getInsights` 命令包装 |
-| `crates/db/src/insights.rs` | `compute_insights()` SQLite 聚合查询实现 |
+| `features/insights/use-insights-data.tsx` | Insights 状态与操作 hook；读取当前可见会话摘要并聚合 |
+| `features/insights/compute-insights.helpers.ts` | 前端聚合、过滤、排序与空结果 |
+| `crates/db/src/insights.rs` | `compute_insights()` SQLite 聚合；供 `get_insights` 命令使用，当前页面不调用 |
 
 ### 11.5 页面状态模型
 
 ```ts
 type InsightsPageState = {
-  query: {
-    insightsLoading: boolean;
-  };
   ui: {
     hostSortField: "requestCount" | "avgDurationMs" | "p95DurationMs" | "totalSizeBytes" | "errorCount";
     hostSortOrder: "asc" | "desc";
@@ -1924,9 +1921,9 @@ type InsightsPageState = {
 ```text
 User navigates to /insights
 -> InsightsPage mounts
--> useInsights({ workspaceId }) triggers get_insights
--> Rust compute_insights() queries SQLite
--> InsightsResult returns to frontend
+-> useInsightsData() reads activeSessionSummaries from Session Store (visible
+   HAR imports, in-flight sessions and summaries from failed terminal writes)
+-> computeInsightsFromSummaries() computes stats in the frontend (~150ms throttle)
 -> OverviewCardsSection renders summary metrics
 -> HostBreakdownTable renders per-host breakdown
 -> DistributionSection renders status code and method distributions

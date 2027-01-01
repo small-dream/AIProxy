@@ -4,10 +4,10 @@ Insights aggregates your captured sessions into statistics, so you can quickly s
 
 ## Data source
 
-Insights data comes from the **captured Sessions** in the current workspace — no extra config:
+Insights data comes from the **sessions currently visible in the desktop**, including visible [HAR-imported sessions](./sessions.md) — no extra config:
 
-- **While capturing**: the front end aggregates from the latest sessions in real time (~150 ms throttled refresh), so the numbers move with traffic
-- **After capture stabilizes**: it switches to a backend-persisted aggregate (~5 s debounced), avoiding repeated computation
+- The front end aggregates the visible sessions (~150 ms throttled refresh), so the numbers follow both traffic and session-state changes
+- It does not switch to a backend-persisted aggregate or let older SQLite state replace what is on screen after a delay; a failed terminal write is still counted from the summary currently visible in the UI
 
 So Insights reflects exactly the requests you see in [Sessions](./sessions.md).
 

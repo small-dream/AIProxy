@@ -447,11 +447,11 @@ AIProxy 是跨平台桌面工具（Windows / macOS / Linux），所有代码必�
 - 新增 HTTP 客户端能力时，应优先评估是否需要完整 timing 采集；如果需要，应复用 `TimingConnector` 模式而非重新实现
 - 客户端 TLS 配置统一由 `tls-manager::client` 提供（`build_dangerous_client_config` / `build_dangerous_tls_connector_with_alpn`），`proxy-core` 不再自行构建 `ClientConfig`；详见 `docs/DECISIONS/ADR-003-proxy-http-client-strategy.md`
 
-### 14.2 Insights SQL 查询性能
+### 14.2 Insights 聚合与 SQL 查询性能
 
-Insights 页面通过 SQLite 聚合查询提供统计分析。以下是性能约束：
+桌面 Insights 页面以当前可见会话摘要为唯一数据来源，由前端聚合（含 HAR 导入与未提交/失败写入的摘要，约 150ms 节流）；不得用 SQLite 持久化结果在延迟后覆盖页面统计，除非有与可见摘要一致的证明。`get_insights` 命令仍通过 `compute_insights()` 提供 SQLite 聚合，其性能约束如下：
 
-- `compute_insights()` 应优先使用 SQLite 聚合查询，避免把完整会话列表加载到前端或 Rust 内存中再统计
+- `compute_insights()` 应优先使用 SQLite 聚合查询，避免把完整会话列表加载到 Rust 内存中再统计
 - Host 分组统计、状态码分布、方法分布使用 `GROUP BY` 聚合，不加载完整会话列表到内存
 - 慢请求排名使用 `ORDER BY duration_ms DESC LIMIT N`，避免无限制排序
 - P50/P95/P99 使用有界查询结果计算；host 级 P95 子查询必须传播 prepare/query/row decode 错误，禁止失败时静默返回 `0.0`
