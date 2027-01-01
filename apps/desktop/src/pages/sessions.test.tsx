@@ -29,6 +29,13 @@ const testState = vi.hoisted(() => ({
   deleteSessions: vi.fn<(ids: string[]) => Promise<void>>().mockResolvedValue(undefined),
   deleteSessionsExcept: vi.fn<(keep: string) => Promise<void>>().mockResolvedValue(undefined),
   showSnackbar: vi.fn(),
+  sessionDetail: {
+    data: undefined as unknown,
+    error: null as unknown,
+    isFetching: false,
+    isLoading: false,
+    refetch: vi.fn(),
+  },
   // P2-7: overridable query state so tests can reproduce a failed first load or
   // a cache that was warmed by events instead of a backend fetch.
   sessionsQuery: {
@@ -137,7 +144,7 @@ vi.mock("@/features/sessions/use-session-context-actions", () => ({
 
 vi.mock("@/features/sessions/use-session-detail", () => ({
   SESSION_DETAIL_QUERY_KEY: "session-detail",
-  useSessionDetail: () => ({ data: undefined, error: null, isLoading: false }),
+  useSessionDetail: () => testState.sessionDetail,
 }));
 
 vi.mock("@/features/sessions/use-session-events", () => ({
@@ -170,22 +177,26 @@ vi.mock("@/components/shared/SetupChecklistCard", () => ({
 
 vi.mock("@/features/sessions/components/SessionsWorkspacePanel", () => ({
   SessionsWorkspacePanel: ({
+    detailErrorMessage,
     expandedHosts,
     groups,
     inspectorSplitRatio,
     onInspectorResizeStart,
     onContextMenuEncryptedTunnel,
     onSelectSession,
+    onRetryDetail,
     onToggleHost,
     searchValue,
     selectedSessionId,
   }: {
+    detailErrorMessage: string | undefined;
     expandedHosts: string[];
     groups: unknown[];
     inspectorSplitRatio: number;
     onInspectorResizeStart: (event: ReactPointerEvent<HTMLDivElement>) => void;
     onContextMenuEncryptedTunnel: (group: EncryptedTunnelGroup, event: ReactMouseEvent) => void;
     onSelectSession: (sessionId: string) => void;
+    onRetryDetail?: () => void;
     onToggleHost: (host: string) => void;
     searchValue: string;
     selectedSessionId: string | undefined;
@@ -200,6 +211,12 @@ vi.mock("@/features/sessions/components/SessionsWorkspacePanel", () => ({
         <div data-testid="group-count">{String(groups.length)}</div>
         <div data-testid="inspector-ratio">{String(inspectorSplitRatio)}</div>
         <div data-testid="selected-session-id">{selectedSessionId ?? "none"}</div>
+        {detailErrorMessage ? <div data-testid="detail-error">{detailErrorMessage}</div> : null}
+        {onRetryDetail ? (
+          <button data-testid="retry-session-detail" onClick={onRetryDetail} type="button">
+            reload detail
+          </button>
+        ) : null}
         <div data-testid="inspector-grid" ref={gridRef}>
           <div
             data-testid="session-inspector-splitter"
@@ -336,6 +353,13 @@ describe("SessionsPage inspector split ratio", () => {
     testState.deleteSessions.mockClear();
     testState.deleteSessionsExcept.mockClear();
     testState.showSnackbar.mockClear();
+    testState.sessionDetail = {
+      data: undefined,
+      error: null,
+      isFetching: false,
+      isLoading: false,
+      refetch: vi.fn(),
+    };
     // @ts-expect-error -- jsdom has no clipboard; start each test without a stub.
     delete navigator.clipboard;
     mockLocation.key = "default";
@@ -731,6 +755,36 @@ describe("SessionsPage inspector split ratio", () => {
       </AppProviders>,
     );
     await waitFor(() => expect(refetch).toHaveBeenCalledTimes(2));
+  });
+
+  it("refetches the entire detail query when reload detail is requested", async () => {
+    testState.runtimeSessions = [createSessionSummary({})];
+    const refetch = vi.fn();
+    testState.sessionDetail = {
+      data: undefined,
+      error: {
+        code: "SESSION_DETAIL_DECODE_ERROR",
+        message: "decode session detail field 'timing': invalid type",
+      },
+      isFetching: false,
+      isLoading: false,
+      refetch,
+    };
+    render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+
+    fireEvent.click(screen.getByTestId("select-session"));
+    await waitFor(() =>
+      expect(screen.getByTestId("detail-error")).toHaveTextContent(
+        "decode session detail field 'timing': invalid type",
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("retry-session-detail"));
+    expect(refetch).toHaveBeenCalledTimes(1);
   });
 
   it("copies an encrypted tunnel host and reports success only after the write resolves", async () => {

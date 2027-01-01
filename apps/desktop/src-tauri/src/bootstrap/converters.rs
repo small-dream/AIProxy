@@ -222,13 +222,10 @@ pub(crate) fn summary_row_to_proxy(row: SessionSummaryRow) -> ProxySessionSummar
 
 /// Structured IPC error for a DB row whose inline JSON cannot be decoded.
 /// Corrupt rows must fail the read instead of quietly degrading to empty
-/// headers/timing/trailers or a missing body reference.
+/// headers/timing/trailers or a missing body reference. The dedicated code
+/// tells the frontend that retrying the same request is not useful.
 fn detail_decode_error(field: &str, detail: impl std::fmt::Display) -> String {
-    serde_json::json!({
-        "code": "INTERNAL_ERROR",
-        "message": format!("decode session detail field '{field}': {detail}"),
-    })
-    .to_string()
+    super::session_detail_errors::decode_error(field, detail)
 }
 
 fn decode_json_field<T: serde::de::DeserializeOwned>(field: &str, json: &str) -> Result<T, String> {
@@ -336,9 +333,10 @@ fn parse_body_capture_state(
 
 /// Convert a stored detail row into the domain model.
 ///
-/// Returns a structured `INTERNAL_ERROR` when a JSON column cannot be decoded,
-/// so a corrupt row is surfaced as a failed read (`get_session_detail` returns
-/// `INTERNAL_ERROR`, never `SESSION_NOT_FOUND` or a silently empty detail).
+/// Returns a structured `SESSION_DETAIL_DECODE_ERROR` when a JSON column
+/// cannot be decoded, so a corrupt row is surfaced as a failed read
+/// (`get_session_detail` never returns `SESSION_NOT_FOUND` or a silently
+/// empty detail).
 pub(crate) fn detail_row_to_proxy(
     row: &SessionDetailRow,
     summary: ProxySessionSummary,

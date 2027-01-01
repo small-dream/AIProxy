@@ -13,6 +13,7 @@ mod encrypted_tunnels;
 mod events;
 pub(crate) mod lock_recovery;
 mod repository;
+pub(crate) mod session_detail_errors;
 
 use cache::SessionCache;
 use converters::{

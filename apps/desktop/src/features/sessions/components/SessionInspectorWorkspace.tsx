@@ -89,10 +89,12 @@ type SessionInspectorWorkspaceProps = {
   detailErrorMessage: string | undefined;
   inspectorSplitRatio: number;
   isDetailLoading: boolean;
+  isDetailRetrying?: boolean;
   onCopyCurl?: (() => void) | undefined;
   onCopyUrl?: (() => void) | undefined;
   onInspectorResizeStart: (event: ReactPointerEvent<HTMLDivElement>) => void;
   onRepeat?: (() => void) | undefined;
+  onRetryDetail?: (() => void) | undefined;
   onRequestCollapsedChange: (collapsed: boolean) => void;
   onRequestTabChange: (tab: RequestInspectorTab) => void;
   onResponseTabChange: (tab: ResponseInspectorTab) => void;
@@ -112,10 +114,12 @@ export const SessionInspectorWorkspace = forwardRef<
     detailErrorMessage,
     inspectorSplitRatio,
     isDetailLoading,
+    isDetailRetrying = false,
     onCopyCurl,
     onCopyUrl,
     onInspectorResizeStart,
     onRepeat,
+    onRetryDetail,
     onRequestCollapsedChange,
     onRequestTabChange,
     onResponseTabChange,
@@ -440,7 +444,22 @@ export const SessionInspectorWorkspace = forwardRef<
       />
       <Divider />
       {detailErrorMessage ? (
-        <Alert severity="error" sx={{ borderRadius: 0 }}>
+        <Alert
+          action={
+            onRetryDetail ? (
+              <Button
+                color="inherit"
+                disabled={isDetailRetrying}
+                onClick={onRetryDetail}
+                size="small"
+              >
+                {t("inspector.workspace.reloadDetail")}
+              </Button>
+            ) : undefined
+          }
+          severity="error"
+          sx={{ borderRadius: 0 }}
+        >
           {detailErrorMessage}
         </Alert>
       ) : null}

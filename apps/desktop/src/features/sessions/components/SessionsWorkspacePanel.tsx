@@ -35,6 +35,7 @@ type SessionsWorkspacePanelProps = {
   ignoredHosts: ReadonlySet<string>;
   inspectorSplitRatio: number;
   isDetailLoading: boolean;
+  isDetailRetrying?: boolean;
   isLoading: boolean;
   multiSelectedSessionIds: ReadonlySet<string>;
   onAddContainer: () => void;
@@ -51,6 +52,7 @@ type SessionsWorkspacePanelProps = {
   onExportSelected: () => void;
   onInspectorResizeStart: (event: ReactPointerEvent<HTMLDivElement>) => void;
   onRepeat: (() => void) | undefined;
+  onRetryDetail?: (() => void) | undefined;
   onRequestCollapsedChange: (collapsed: boolean) => void;
   onRequestTabChange: (tab: RequestInspectorTab) => void;
   onResizeStart: (event: ReactPointerEvent<HTMLDivElement>) => void;
@@ -94,6 +96,7 @@ export function SessionsWorkspacePanel({
   ignoredHosts,
   inspectorSplitRatio,
   isDetailLoading,
+  isDetailRetrying = false,
   isLoading,
   multiSelectedSessionIds,
   onAddContainer,
@@ -110,6 +113,7 @@ export function SessionsWorkspacePanel({
   onExportSelected,
   onInspectorResizeStart,
   onRepeat,
+  onRetryDetail,
   onRequestCollapsedChange,
   onRequestTabChange,
   onResizeStart,
@@ -260,10 +264,12 @@ export function SessionsWorkspacePanel({
               detailErrorMessage={detailErrorMessage}
               inspectorSplitRatio={inspectorSplitRatio}
               isDetailLoading={isDetailLoading}
+              isDetailRetrying={isDetailRetrying}
               onCopyCurl={onCopyCurl}
               onCopyUrl={onCopyUrl}
               onInspectorResizeStart={onInspectorResizeStart}
               onRepeat={onRepeat}
+              onRetryDetail={onRetryDetail}
               onRequestCollapsedChange={onRequestCollapsedChange}
               onRequestTabChange={onRequestTabChange}
               onResponseTabChange={onResponseTabChange}

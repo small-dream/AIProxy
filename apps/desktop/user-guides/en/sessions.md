@@ -128,7 +128,7 @@ A single captured body (request or response) keeps the first **20 MB** and is ma
 
 Large bodies and raw messages load on demand when you switch to their tab. If that load fails, the inspector shows a notice with a **Retry** action instead of retrying in the background forever; the state resets when you switch sessions.
 
-Loading session details also retries automatically, up to 2 times (at most 3 requests including the first); a missing session is not retried. If it still fails, the inspector shows the error instead of retrying forever.
+Loading session details retries automatically only for transient storage errors (busy/locked or temporary I/O), up to 2 times (at most 3 requests including the first). A missing session, a decode/structure failure, a missing body fragment or a poisoned database fails immediately instead of retrying. After any detail load failure, the inspector shows the error with a **Reload detail** button that reruns the whole detail query; **Retry** in the deferred-content notice reloads only the missing raw/body content.
 
 ### Session retention limit
 

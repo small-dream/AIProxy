@@ -412,6 +412,7 @@ User double clicks a token in the JSON Text view
 - `Breakpoints...` 与 `Map Rules...` 当前都跳转到 `/rules`，尚未做规则页 tab 深链。
 - 复制请求、复制响应、保存响应、Compose、Repeat 会在需要时按需调用 `get_session_detail`。
 - `Cmd+F / Ctrl+F` 会把搜索焦点交给当前激活的 Inspector 面板。
+- 详情读取错误按稳定错误码分类：仅 `SESSION_DETAIL_BUSY` / `SESSION_DETAIL_IO_ERROR` 自动重试（最多 2 次）；`SESSION_DETAIL_DECODE_ERROR`、`SESSION_DETAIL_FRAGMENT_NOT_FOUND`、`DB_POISONED`、`SESSION_NOT_FOUND` 与未分类的 `INTERNAL_ERROR` 首次失败即进入错误态。错误 Alert 提供 **重新加载详情**，触发整条详情查询的 `refetch`；按需内容提示的 **重试** 仍只重新加载缺失的 raw/正文片段。
 - Protobuf / gRPC 会话的请求区与响应区各增加 **Protobuf** 标签页（仅 `isProtobufSession` 为真时显示），原有 Raw / Trailers 等标签保持；面板与描述符管理对话框详见 §4.11。
 - 离线 Protobuf 解码查询只在会话存在权威完成记录时发起；已打开的 Inspector 在收到 `session-completed`（包括 HTTP 状态码 `0` 的已落库终态失败、重试提交成功）后刷新。普通 `session-upsert` 仅更新摘要/详情，不启用离线 Protobuf 查询；没有完成记录时不发起离线解码请求。进行中的 gRPC / gRPC-Web 另有独立的只读实时快照轮询与单帧显式预览（§4.11），不写入类型绑定，也不构成离线字段证据。
 

@@ -764,6 +764,7 @@ describe("SessionInspectorWorkspace", () => {
     const ensureMock = vi.mocked(ensureSessionDetailContent);
     ensureMock.mockReset();
     ensureMock.mockRejectedValue(new Error("ipc unavailable"));
+    const onRetryDetail = vi.fn();
 
     render(
       <AppProviders>
@@ -775,6 +776,7 @@ describe("SessionInspectorWorkspace", () => {
           onCopyUrl={undefined}
           onInspectorResizeStart={() => {}}
           onRepeat={undefined}
+          onRetryDetail={onRetryDetail}
           onRequestCollapsedChange={() => {}}
           onRequestTabChange={() => {}}
           onResponseTabChange={() => {}}
@@ -803,6 +805,7 @@ describe("SessionInspectorWorkspace", () => {
     // Explicit retry is offered instead of a silent loop.
     fireEvent.click(screen.getByRole("button", { name: /retry/i }));
     await waitFor(() => expect(ensureMock).toHaveBeenCalledTimes(2));
+    expect(onRetryDetail).not.toHaveBeenCalled();
   });
 
   // P2-6 follow-up: the IPC call can resolve while the requested field is still
@@ -850,5 +853,38 @@ describe("SessionInspectorWorkspace", () => {
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(ensureMock).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
+  });
+
+  it("offers a whole-detail reload action when the detail read fails", () => {
+    const onRetryDetail = vi.fn();
+
+    render(
+      <AppProviders>
+        <SessionInspectorWorkspace
+          detailErrorMessage="decode session detail field 'timing': invalid type"
+          inspectorSplitRatio={0.4}
+          isDetailLoading={false}
+          onCopyCurl={undefined}
+          onCopyUrl={undefined}
+          onInspectorResizeStart={() => {}}
+          onRepeat={undefined}
+          onRetryDetail={onRetryDetail}
+          onRequestCollapsedChange={() => {}}
+          onRequestTabChange={() => {}}
+          onResponseTabChange={() => {}}
+          requestCollapsed={false}
+          requestTab="query"
+          responseTab="overview"
+          selectedSession={createSessionSummary()}
+          selectedSessionDetail={undefined}
+          sessionSelectionNonce={0}
+        />
+      </AppProviders>,
+    );
+
+    expect(screen.getByText(/decode session detail field/)).toBeInTheDocument();
+    const reloadButton = screen.getByRole("button", { name: "Reload detail" });
+    fireEvent.click(reloadButton);
+    expect(onRetryDetail).toHaveBeenCalledTimes(1);
   });
 });

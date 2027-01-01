@@ -1,5 +1,6 @@
 import {
   AppError,
+  coerceAppError,
   isNullableBoolean,
   isNullableNumber,
   isNullableString,
@@ -977,4 +978,23 @@ export function isGetInsightsInput(value: unknown): value is GetInsightsInput {
       (Array.isArray(candidate.excludedHosts) &&
         candidate.excludedHosts.every((host) => typeof host === "string")))
   );
+}
+
+/**
+ * Error codes produced by the desktop session-detail read path. Only the
+ * transient storage-contention/IO codes may be retried automatically; decode
+ * errors, missing fragments, a poisoned DB and legacy/unknown errors are
+ * deterministic and must go straight to a user-visible failure with an
+ * explicit reload action.
+ */
+export const SESSION_DETAIL_ERROR_CODES = {
+  busy: "SESSION_DETAIL_BUSY",
+  io: "SESSION_DETAIL_IO_ERROR",
+  decode: "SESSION_DETAIL_DECODE_ERROR",
+  fragmentNotFound: "SESSION_DETAIL_FRAGMENT_NOT_FOUND",
+} as const;
+
+export function isRetryableSessionDetailError(error: unknown): boolean {
+  const { code } = coerceAppError(error);
+  return code === SESSION_DETAIL_ERROR_CODES.busy || code === SESSION_DETAIL_ERROR_CODES.io;
 }

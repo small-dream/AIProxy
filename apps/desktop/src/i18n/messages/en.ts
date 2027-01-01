@@ -2690,6 +2690,7 @@ export const enMessages = {
         "Select a captured request to inspect headers, body, timing, and raw HTTP messages.",
       emptyTitle: "Inspector Workspace",
       loading: "Loading selected session detail...",
+      reloadDetail: "Reload detail",
     },
     jsonParse: {
       requestFallback: "Unable to parse this body as JSON. Showing the original text instead.",

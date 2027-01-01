@@ -86,6 +86,7 @@ type AppError = {
 - `RULE_CONFLICT`
 - `EXPORT_FAILED`
 - `INTERNAL_ERROR`
+- 会话详情读取（`get_session_detail` / `get_session_detail_content`）：`SESSION_DETAIL_BUSY`（SQLite busy/locked，可自动重试）、`SESSION_DETAIL_IO_ERROR`（临时 I/O 读取失败，可自动重试）、`SESSION_DETAIL_DECODE_ERROR`（行内 JSON/列类型解码或结构不兼容，确定性失败）、`SESSION_DETAIL_FRAGMENT_NOT_FOUND`（延迟加载的正文片段/文件缺失，确定性失败）；`DB_POISONED` 与 `SESSION_NOT_FOUND` 仍分别表示连接毒化与记录缺失。仅 `SESSION_DETAIL_BUSY`、`SESSION_DETAIL_IO_ERROR` 允许自动重试；旧 `INTERNAL_ERROR` 作为未分类错误的兼容码保留，默认不自动重试。
 - 数据库版本：`SCHEMA_TOO_NEW`（MCP 错误码，对应 `DbError::SchemaTooNew`；可写打开发现 `PRAGMA user_version` 大于当前构建支持的 `CURRENT_SCHEMA_VERSION` 时拒绝，`details.databaseSchemaVersion` / `supportedDatabaseSchemaVersion` 给出两端版本；不会修改该数据库。只读 MCP 不因版本较新拒绝打开，而是在 `--doctor` 的 `schemaNewer` 与 issues 中报告；旧库缺少当前工具所需表/列时仍返回 `SCHEMA_INCOMPATIBLE`）
 - Protobuf / gRPC：`PROTOBUF_DESCRIPTOR_INVALID`、`PROTOBUF_DESCRIPTOR_TOO_LARGE`、`PROTOBUF_DESCRIPTOR_NOT_FOUND`、`PROTOBUF_MISSING_DESCRIPTOR`、`PROTOBUF_MISSING_TYPE`、`PROTOBUF_TYPE_AMBIGUOUS`、`PROTOBUF_TYPE_UNCONFIRMED`、`PROTOBUF_METHOD_INVALID`、`PROTOBUF_NOT_APPLICABLE`、`PROTOBUF_DECODE_LIMIT`、`PROTOBUF_UNSUPPORTED_ENCODING`、`PROTOBUF_DECOMPRESS_LIMIT`、`PROTOBUF_DECODE_FAILED`、`PROTOBUF_INVALID_FRAME`、`PROTOBUF_TRUNCATED_FRAME`、`BODY_TOO_LARGE`、`HTTP_LAYER_UNRESOLVED`、`SESSION_NOT_COMPLETED`、`SESSION_NOT_FOUND`、`INVALID_COMBINATION`、`CURSOR_STALE`（完整含义见 6.15 与 MCP 契约）
 
@@ -1397,7 +1398,8 @@ type GetSessionDetailOutput = SessionDetail;
 
 当前阶段约束：
 
-- 仅当会话确实不存在（缓存未命中且数据库无对应行）时返回 `SESSION_NOT_FOUND`；DB 查询/IO 错误、锁 poison 或行内 JSON 字段解码失败必须返回结构化错误（`INTERNAL_ERROR` 或 `DB_POISONED`），不得伪装为 `SESSION_NOT_FOUND`。IPC loader 只在真正无行时返回 `Ok(None)`。
+- 仅当会话确实不存在（缓存未命中且数据库无对应行）时返回 `SESSION_NOT_FOUND`；DB 查询、IO、锁 poison 或行内 JSON 字段解码失败必须返回结构化错误，不得伪装为 `SESSION_NOT_FOUND`。IPC loader 只在真正无行时返回 `Ok(None)`。
+- **错误分类与重试（WP-04C）**：SQLite busy/locked 返回 `SESSION_DETAIL_BUSY`，临时 I/O 失败返回 `SESSION_DETAIL_IO_ERROR`；行内 JSON/列类型解码或结构不兼容返回 `SESSION_DETAIL_DECODE_ERROR`；`DB_POISONED` 与延迟加载片段缺失（`SESSION_DETAIL_FRAGMENT_NOT_FOUND`）为确定性失败。未分类错误保留 `INTERNAL_ERROR`。前端只对 `SESSION_DETAIL_BUSY` / `SESSION_DETAIL_IO_ERROR` 自动重试最多 2 次；其余错误（包括 `SESSION_NOT_FOUND`、`SESSION_DETAIL_DECODE_ERROR`、`SESSION_DETAIL_FRAGMENT_NOT_FOUND`、`DB_POISONED`、`INTERNAL_ERROR`）首次失败即进入错误态，提供“重新加载详情”整条查询手动重试入口，不自动重试。
 - `requestHeaders` 与 `responseHeaders` 返回真实抓包头信息
 - `requestBody` 与 `responseBody` 对小体积内容优先返回 `inlineText`，非 UTF-8 内容回退到 `base64Text`
 - **大上传截断（P1-2）**：请求体超过 20 MiB 时不再一律返回 413。无需完整请求体的请求走流式透传，上游收到完整字节；`requestBody` 只保存前 20 MiB 前缀，`truncated=true`。完整发送时 `sizeBytes` 为客户端请求体总大小；流式上传未完成（客户端超时/断开、上游提前响应）时 `sizeBytes` 保留实际已读字节（仅当 `body` 完全未被 poll 且上游提前响应时回退为声明的 `Content-Length`），并以 `truncated=true` 表达不完整；零字节前缀但 `truncated=true && sizeBytes>0` 仍返回 `requestBody`（内容为空）以便 UI/Repeat 识别不完整正文。请求阶段 rewrite/Map Local/请求脚本/请求断点/请求阶段 throttle **或任意匹配的 response 阶段 script**（`onResponse` 可观察请求体）命中时保持完整缓冲，超限返回 413 且错误文本带原因；WS upgrade 同样缓冲。仅命中 Map Remote 时，先按候选映射目标评估请求脚本、response 阶段 script、请求断点与按真实弱网配置重选后的请求阶段 throttle，均不命中才流式并只执行一次映射（单条 success trace；候选目标构造失败仍缓冲/413，小请求保持 failed trace 与原地址转发）；映射目标上的仅响应阶段弱网不阻止流式，并必须按映射后的目标执行。合法映射目标拨号失败沿用上游失败语义，不向原地址重发。流式请求体阶段停滞超过 `ClientBodyRead` 返回 408；body 完成后等待响应头使用独立的完整 `UpstreamRequest` 预算。超过 20 MiB 的 *响应* `truncated` 语义保持不变
@@ -1427,7 +1429,7 @@ type GetSessionDetailContentOutput = SessionDetailContentPatch;
 说明：
 
 - 用于按需加载详情中被延迟的 raw request / raw response / request body / response body 内容
-- 错误语义与 `get_session_detail` 一致：只有会话真正缺失才返回 `SESSION_NOT_FOUND`；DB 查询/解码失败返回 `INTERNAL_ERROR`（锁 poison 为 `DB_POISONED`）
+- 错误语义与 `get_session_detail` 一致：只有会话真正缺失才返回 `SESSION_NOT_FOUND`；DB 查询/解码失败使用同一套 `SESSION_DETAIL_*` 分类（锁 poison 为 `DB_POISONED`，未分类错误为 `INTERNAL_ERROR`）。请求的延迟正文/原始消息对应的文件片段不存在时返回 `SESSION_DETAIL_FRAGMENT_NOT_FOUND`（确定性失败，不自动重试）
 - 前端通过 `mergeSessionDetailContent()` 合并 patch，避免列表轮询或详情首屏携带大体积 payload
 - `includeResponseBodyBase64` 用于媒体预览场景：当响应 MIME 类型为 `image/*`、`audio/*`、`video/*` 时，前端切换到 Preview Tab 后按需请求 base64 数据，构造 data URI 进行行内渲染
 

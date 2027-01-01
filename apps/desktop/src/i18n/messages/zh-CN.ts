@@ -2562,6 +2562,7 @@ export const zhCNMessages: Messages = {
       emptyDescription: "选择一条已捕获的请求，查看它的消息头、消息体、时序和原始 HTTP 消息。",
       emptyTitle: "检查器工作区",
       loading: "正在加载当前选中会话的详情...",
+      reloadDetail: "重新加载详情",
     },
     jsonParse: {
       requestFallback: "无法将该消息体解析为 JSON，将显示原始文本。",

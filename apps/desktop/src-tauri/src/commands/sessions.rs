@@ -1,4 +1,8 @@
 use super::common::*;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+
+use crate::bootstrap::session_detail_errors;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -279,7 +283,7 @@ fn get_session_detail_content_impl(
 ) -> Result<SessionDetailContentPatchPayload, String> {
     let detail =
         read_session_detail_or_not_found(state, "get_session_detail_content", &input.session_id)?;
-    let payload = build_session_detail_content_patch(&detail, input);
+    let payload = build_session_detail_content_patch(&detail, input)?;
     log_session_detail_content_stats(&detail, &payload, input);
     Ok(payload)
 }
@@ -288,7 +292,7 @@ fn get_session_detail_content_impl(
 ///
 /// `AppState::read_session_detail` propagates database errors unchanged, so only
 /// a genuine `Ok(None)` (the row does not exist) becomes SESSION_NOT_FOUND here;
-/// DB/decode/IO failures keep their structured INTERNAL_ERROR/DB_POISONED code.
+/// DB/decode/IO failures keep their structured, classified error code.
 fn read_session_detail_or_not_found(
     state: &AppState,
     command_name: &'static str,
@@ -673,8 +677,8 @@ mod tests {
         assert_eq!(content.session_id, "session-1");
     }
 
-    // O-4: detail decode/query errors must keep their real error code and must
-    // never be downgraded to SESSION_NOT_FOUND.
+    // O-4 / WP-04C: deterministic detail decode errors are distinguished from
+    // uncategorised query failures, and neither is downgraded to SESSION_NOT_FOUND.
     #[test]
     fn get_session_detail_surfaces_db_errors_instead_of_session_not_found() {
         let (state, _dir) = make_test_state();
@@ -689,7 +693,7 @@ mod tests {
         )
         .expect_err("a detail decode failure must surface an error");
         let payload = error_payload(&decode_error);
-        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_eq!(payload["code"], "SESSION_DETAIL_DECODE_ERROR");
         assert_ne!(payload["code"], "SESSION_NOT_FOUND");
 
         // Query failure: the table disappears between capture and read.
@@ -727,8 +731,8 @@ mod tests {
         assert_ne!(payload["code"], "SESSION_NOT_FOUND");
     }
 
-    // The detail row loads, but the fallback summary lookup fails to decode the
-    // stored row. That is still an internal failure, never "not found".
+    // The detail row loads, but the summary lookup fails to decode the stored
+    // row. That is a deterministic decode failure, never "not found".
     #[test]
     fn get_session_detail_content_surfaces_summary_decode_errors() {
         let (state, _dir) = make_test_state();
@@ -737,7 +741,7 @@ mod tests {
         let error = get_session_detail_content_impl(&state, &content_input("summary-decode-error"))
             .expect_err("a summary decode failure must surface an error");
         let payload = error_payload(&error);
-        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_eq!(payload["code"], "SESSION_DETAIL_DECODE_ERROR");
         assert_ne!(payload["code"], "SESSION_NOT_FOUND");
         let message = payload["message"].as_str().expect("error message string");
         assert!(
@@ -939,11 +943,11 @@ mod tests {
         assert_eq!(content_response.base64_deferred, Some(false));
     }
 
-    // O-4 low residual: a row whose inline JSON columns are corrupt must fail
-    // with INTERNAL_ERROR (never degrade to empty headers/default timing or
-    // SESSION_NOT_FOUND).
+    // O-4 low residual / WP-04C: a row whose inline JSON columns are corrupt
+    // must fail with the deterministic decode code (never degrade to empty
+    // headers/default timing or SESSION_NOT_FOUND).
     #[test]
-    fn session_detail_row_json_decode_failures_return_internal_error() {
+    fn session_detail_row_json_decode_failures_return_decode_error() {
         let (state, _dir) = make_test_state();
         insert_summary_and_detail_rows(&state, "json-decode-error", "200", None);
 
@@ -984,7 +988,10 @@ mod tests {
             )
             .expect_err("a corrupt JSON column must fail the detail read");
             let payload = error_payload(&error);
-            assert_eq!(payload["code"], "INTERNAL_ERROR", "column {column}");
+            assert_eq!(
+                payload["code"], "SESSION_DETAIL_DECODE_ERROR",
+                "column {column}"
+            );
             assert_ne!(payload["code"], "SESSION_NOT_FOUND", "column {column}");
             let message = payload["message"].as_str().expect("error message string");
             assert!(
@@ -999,7 +1006,51 @@ mod tests {
         set_detail_column(&state, "json-decode-error", "trailers", "not json");
         let error = get_session_detail_content_impl(&state, &content_input("json-decode-error"))
             .expect_err("a corrupt JSON column must fail the content read");
-        assert_eq!(error_payload(&error)["code"], "INTERNAL_ERROR");
+        assert_eq!(error_payload(&error)["code"], "SESSION_DETAIL_DECODE_ERROR");
+    }
+
+    // WP-04C: deferred body content that points at a missing file is a
+    // deterministic missing-fragment failure, not a generic retryable error.
+    #[test]
+    fn get_session_detail_content_reports_missing_body_fragment() {
+        let (state, _dir) = make_test_state();
+        insert_summary_and_detail_rows(&state, "missing-fragment", "200", None);
+        {
+            let conn = state.lock_db_for_ipc().unwrap();
+            conn.execute(
+                "UPDATE session_details
+                    SET response_body_ref = ?1
+                  WHERE session_summary_id = 'missing-fragment'",
+                [serde_json::json!({
+                    "encoding": "utf-8",
+                    "file_path": "missing-fragment/response.body",
+                    "mime_type": "text/plain",
+                    "size_bytes": 5,
+                    "truncated": false
+                })
+                .to_string()],
+            )
+            .unwrap();
+        }
+
+        let input = GetSessionDetailContentInput {
+            session_id: "missing-fragment".to_string(),
+            include_raw_request: Some(false),
+            include_raw_response: Some(false),
+            include_request_body_text: Some(false),
+            include_response_body_text: Some(true),
+            include_request_body_base64: Some(false),
+            include_response_body_base64: Some(false),
+        };
+        let error = get_session_detail_content_impl(&state, &input)
+            .expect_err("a missing body fragment must fail the content read");
+        let payload = error_payload(&error);
+        assert_eq!(payload["code"], "SESSION_DETAIL_FRAGMENT_NOT_FOUND");
+        let message = payload["message"].as_str().expect("error message string");
+        assert!(
+            message.contains("read session body fragment"),
+            "unexpected message: {message}"
+        );
     }
 
     // P1-3: the migrated async command bodies keep the exact same outputs and
@@ -1358,53 +1409,120 @@ fn build_lightweight_body_payload(
 fn build_session_detail_content_patch(
     detail: &ProxySessionDetail,
     input: &GetSessionDetailContentInput,
-) -> SessionDetailContentPatchPayload {
-    SessionDetailContentPatchPayload {
+) -> Result<SessionDetailContentPatchPayload, String> {
+    let include_raw_request = input.include_raw_request.unwrap_or(false);
+    let include_raw_response = input.include_raw_response.unwrap_or(false);
+    let request_body = build_body_content_patch(
+        detail.request_body.as_ref(),
+        input.include_request_body_text.unwrap_or(false),
+        input.include_request_body_base64.unwrap_or(false),
+    )?;
+    let response_body = build_body_content_patch(
+        detail.response_body.as_ref(),
+        input.include_response_body_text.unwrap_or(false),
+        input.include_response_body_base64.unwrap_or(false),
+    )?;
+
+    Ok(SessionDetailContentPatchPayload {
         session_id: detail.id.clone(),
-        raw_request: input
-            .include_raw_request
-            .unwrap_or(false)
-            .then(|| detail.raw_request_text())
+        raw_request: include_raw_request
+            .then(|| {
+                raw_http_message_text(
+                    detail.raw_request_head.as_deref(),
+                    detail.request_body.as_ref(),
+                    "read request body fragment",
+                )
+            })
+            .transpose()?
             .flatten(),
-        raw_request_deferred: input.include_raw_request.unwrap_or(false).then_some(false),
-        raw_response: input
-            .include_raw_response
-            .unwrap_or(false)
-            .then(|| detail.raw_response_text())
+        raw_request_deferred: include_raw_request.then_some(false),
+        raw_response: include_raw_response
+            .then(|| {
+                raw_http_message_text(
+                    detail.raw_response_head.as_deref(),
+                    detail.response_body.as_ref(),
+                    "read response body fragment",
+                )
+            })
+            .transpose()?
             .flatten(),
-        raw_response_deferred: input.include_raw_response.unwrap_or(false).then_some(false),
-        request_body: build_body_content_patch(
-            detail.request_body.as_ref(),
-            input.include_request_body_text.unwrap_or(false),
-            input.include_request_body_base64.unwrap_or(false),
-        ),
-        response_body: build_body_content_patch(
-            detail.response_body.as_ref(),
-            input.include_response_body_text.unwrap_or(false),
-            input.include_response_body_base64.unwrap_or(false),
-        ),
-    }
+        raw_response_deferred: include_raw_response.then_some(false),
+        request_body,
+        response_body,
+    })
 }
 
 fn build_body_content_patch(
     body: Option<&aiproxy_proxy_core::ProxyBodyReference>,
     include_text: bool,
     include_base64: bool,
-) -> Option<SessionBodyContentPatchPayload> {
-    let body = body?;
+) -> Result<Option<SessionBodyContentPatchPayload>, String> {
+    let Some(body) = body else {
+        return Ok(None);
+    };
 
     if !include_text && !include_base64 {
-        return None;
+        return Ok(None);
     }
 
-    Some(SessionBodyContentPatchPayload {
+    let needs_bytes = include_base64 || (include_text && body.can_render_as_text());
+    let bytes = if needs_bytes {
+        Some(read_body_bytes(body, "read session body fragment")?)
+    } else {
+        None
+    };
+
+    Ok(Some(SessionBodyContentPatchPayload {
         base64_deferred: include_base64.then_some(false),
-        base64_text: include_base64.then(|| body.base64_text()).flatten(),
-        inline_text: (include_text && body.can_render_as_text())
-            .then(|| body.inline_text())
-            .flatten(),
+        base64_text: if include_base64 {
+            bytes.as_ref().map(|bytes| STANDARD.encode(bytes))
+        } else {
+            None
+        },
+        inline_text: if include_text && body.can_render_as_text() {
+            bytes
+                .as_ref()
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        } else {
+            None
+        },
         text_deferred: include_text.then_some(false),
-    })
+    }))
+}
+
+fn raw_http_message_text(
+    head: Option<&str>,
+    body: Option<&aiproxy_proxy_core::ProxyBodyReference>,
+    context: &str,
+) -> Result<Option<String>, String> {
+    let Some(head) = head else {
+        return Ok(None);
+    };
+    let mut message = head.to_string();
+    if let Some(body) = body {
+        let bytes = read_body_bytes(body, context)?;
+        message.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    Ok(Some(message))
+}
+
+fn read_body_bytes(
+    body: &aiproxy_proxy_core::ProxyBodyReference,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    match body.file_path() {
+        Some(path) => std::fs::read(path)
+            .map_err(|error| session_detail_errors::body_io_error(context, &error)),
+        None => body
+            .in_memory_bytes()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                session_detail_errors::structured_error(
+                    session_detail_errors::INTERNAL_ERROR,
+                    "session body reference has no readable storage",
+                )
+            }),
+    }
 }
 
 fn should_inline_raw_by_default(body: Option<&aiproxy_proxy_core::ProxyBodyReference>) -> bool {

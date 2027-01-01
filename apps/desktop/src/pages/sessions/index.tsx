@@ -333,7 +333,9 @@ export function SessionsPage() {
   const {
     data: selectedSessionDetail,
     error: sessionDetailError,
+    isFetching: isSessionDetailFetching,
     isLoading: isSessionDetailLoading,
+    refetch: refetchSessionDetail,
   } = useSessionDetail(selectedSessionIdValue);
   const isStaleSessionDetailError = isCapturedSessionNotFoundError(sessionDetailError);
 
@@ -1437,6 +1439,7 @@ export function SessionsPage() {
         ignoredHosts={ignoredHosts}
         inspectorSplitRatio={activeContainer?.inspectorSplitRatio ?? defaultInspectorSplitRatio}
         isDetailLoading={isSessionDetailLoading}
+        isDetailRetrying={Boolean(sessionDetailError) && isSessionDetailFetching}
         isLoading={isLoading || areSessionsLoading}
         multiSelectedSessionIds={multiSelectedSessionIds}
         onAddContainer={handleAddContainer}
@@ -1465,6 +1468,13 @@ export function SessionsPage() {
         onExportSelected={handleExportSelected}
         onInspectorResizeStart={startInspectorResize}
         onRepeat={selectedSession ? handleRepeat : undefined}
+        onRetryDetail={
+          selectedSession
+            ? () => {
+                void refetchSessionDetail();
+              }
+            : undefined
+        }
         onRequestCollapsedChange={handleRequestCollapsedChange}
         onRequestTabChange={handleRequestTabChange}
         onResizeStart={startExplorerResize}

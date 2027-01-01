@@ -649,9 +649,9 @@ impl Repository {
                     %error,
                     "load_session_snapshot_failed"
                 );
-                Err(persistence_error(
-                    "INTERNAL_ERROR",
-                    format!("load session snapshot for session '{session_id}': {error}"),
+                Err(super::session_detail_errors::db_error(
+                    &format!("load session snapshot for session '{session_id}'"),
+                    &error,
                 ))
             }
         }
@@ -1733,10 +1733,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(body_store_dir);
     }
 
-    // O-4: a row that exists but cannot be decoded is a query/decode failure,
-    // not a missing session. The loader must surface INTERNAL_ERROR.
+    // O-4 / WP-04C: a row that exists but cannot be decoded is a deterministic
+    // decode failure, not a missing session and not a transient error.
     #[test]
-    fn ipc_detail_loader_returns_internal_error_on_decode_failure() {
+    fn ipc_detail_loader_returns_decode_error_on_column_mismatch() {
         let (repository, body_store_dir) = migrated_repository();
         {
             let conn = repository.lock_or_recover("test_insert");
@@ -1755,7 +1755,7 @@ mod tests {
             "a detail decode failure must not be reported as a missing row",
         );
         let payload = error_payload(&error);
-        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_eq!(payload["code"], "SESSION_DETAIL_DECODE_ERROR");
         assert_ne!(payload["code"], "SESSION_NOT_FOUND");
         let message = payload["message"].as_str().expect("error message string");
         assert!(
@@ -1767,7 +1767,7 @@ mod tests {
     }
 
     #[test]
-    fn ipc_summary_loader_returns_internal_error_on_decode_failure() {
+    fn ipc_summary_loader_returns_decode_error_on_column_mismatch() {
         let (repository, body_store_dir) = migrated_repository();
         {
             let conn = repository.lock_or_recover("test_insert");
@@ -1784,7 +1784,7 @@ mod tests {
             .load_session_summary_for_ipc("session-1")
             .expect_err("a summary decode failure must not be reported as a missing row");
         let payload = error_payload(&error);
-        assert_eq!(payload["code"], "INTERNAL_ERROR");
+        assert_eq!(payload["code"], "SESSION_DETAIL_DECODE_ERROR");
         assert_ne!(payload["code"], "SESSION_NOT_FOUND");
         let message = payload["message"].as_str().expect("error message string");
         assert!(

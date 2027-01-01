@@ -1,6 +1,7 @@
 import { useIsFetching, useQuery } from "@tanstack/react-query";
+import { isRetryableSessionDetailError } from "@aiproxy/shared-types";
 
-import { getSessionDetail, isCapturedSessionNotFoundError } from "@/services/commands";
+import { getSessionDetail } from "@/services/commands";
 
 const SESSION_DETAIL_QUERY_KEY = "session-detail";
 const SESSION_DETAIL_MAX_RETRIES = 2;
@@ -13,7 +14,7 @@ export function useSessionDetail(sessionId: string | undefined) {
     queryFn: () => getSessionDetail(sessionId as string),
     queryKey: [SESSION_DETAIL_QUERY_KEY, sessionId],
     retry: (failureCount, error) =>
-      !isCapturedSessionNotFoundError(error) && failureCount < SESSION_DETAIL_MAX_RETRIES,
+      isRetryableSessionDetailError(error) && failureCount < SESSION_DETAIL_MAX_RETRIES,
   });
 }
 
