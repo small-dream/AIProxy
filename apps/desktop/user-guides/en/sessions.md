@@ -118,6 +118,8 @@ Tabs appear dynamically based on the response type:
 | Trailers | HTTP response trailers such as `grpc-status` (when present). HTTP/2 forwards them directly; HTTP/1.1 forwards them only when the client sent `TE: trailers` and upstream declared `Trailer`, otherwise they remain capture-only. Illegal fields and stale integrity/signature fields after a body rewrite are removed |
 | Protobuf | Shown only for Protobuf / gRPC responses: an in-flight gRPC / gRPC-Web response shows a live frame timeline with pause, direction filters, and explicit single-frame previews (always marked as unconfirmed candidates). Offline field decoding applies only after the session is stored as completed and its message type is confirmed at session level; unconfirmed candidates are clearly marked. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md) |
 
+Automation traces stay in execution order even when a session has more than ten rule runs, and each run's entries remain attached to that run.
+
 Timing expands into phases such as connection-pool wait, DNS, connection setup, TLS, send, wait, and download. When an established connection is reused, DNS / connect / TLS may show **Connection reused**. If another request is still dialing the same host, a separate **Connection wait** row accounts for the queue time instead of folding it into DNS or TCP.
 
 For a failed request, the General group in Overview adds two rows: **Failure** shows `origin · kind` (for example `upstream · connect_timeout`), and **Failure Message** shows a length-limited, redacted explanation. The proxy records the origin and kind when the failure occurs; historical sessions do not receive invented reasons. If both rows are absent, the session was not marked as failed.

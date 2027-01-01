@@ -1043,23 +1043,45 @@ fn load_rule_traces(
     let map_runs = rules::load_map_runs_for_session(connection, session_id)?;
     let throttle_runs = rules::load_throttle_runs_for_session(connection, session_id)?;
 
+    // Group entries once by run id instead of rescanning every entry for each
+    // run; this becomes quadratic when a session records many rule runs.
+    let mut rewrite_entries_by_run: BTreeMap<&str, Vec<&rules::RewriteRunEntryRow>> =
+        BTreeMap::new();
+    for entry in &rewrite_entries {
+        rewrite_entries_by_run
+            .entry(entry.run_id.as_str())
+            .or_default()
+            .push(entry);
+    }
+    let mut script_entries_by_run: BTreeMap<&str, Vec<&rules::ScriptRunEntryRow>> = BTreeMap::new();
+    for entry in &script_entries {
+        script_entries_by_run
+            .entry(entry.run_id.as_str())
+            .or_default()
+            .push(entry);
+    }
+
     let mut rule_redactor = RuleTraceRedactor::new(raw, redactor);
     let rewrite = rewrite_runs
         .iter()
         .map(|run| {
-            let entries = rewrite_entries
-                .iter()
-                .filter(|entry| entry.run_id == run.id)
-                .map(|entry| {
-                    json!({
-                        "kind": entry.kind,
-                        "key": entry.key,
-                        "before": rule_redactor.optional_text(entry.key.as_deref(), &entry.before_value),
-                        "after": rule_redactor.optional_text(entry.key.as_deref(), &entry.after_value),
-                        "message": rule_redactor.optional_text(entry.key.as_deref(), &entry.message),
-                    })
+            let entries = rewrite_entries_by_run
+                .get(run.id.as_str())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|entry| {
+                            json!({
+                                "kind": entry.kind,
+                                "key": entry.key,
+                                "before": rule_redactor.optional_text(entry.key.as_deref(), &entry.before_value),
+                                "after": rule_redactor.optional_text(entry.key.as_deref(), &entry.after_value),
+                                "message": rule_redactor.optional_text(entry.key.as_deref(), &entry.message),
+                            })
+                        })
+                        .collect::<Vec<_>>()
                 })
-                .collect::<Vec<_>>();
+                .unwrap_or_default();
             json!({
                 "id": run.id,
                 "ruleName": run.rule_name,
@@ -1074,18 +1096,22 @@ fn load_rule_traces(
     let script = script_runs
         .iter()
         .map(|run| {
-            let entries = script_entries
-                .iter()
-                .filter(|entry| entry.run_id == run.id)
-                .map(|entry| {
-                    json!({
-                        "kind": entry.kind,
-                        "level": entry.level,
-                        "key": entry.key,
-                        "message": rule_redactor.optional_text(entry.key.as_deref(), &entry.message),
-                    })
+            let entries = script_entries_by_run
+                .get(run.id.as_str())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|entry| {
+                            json!({
+                                "kind": entry.kind,
+                                "level": entry.level,
+                                "key": entry.key,
+                                "message": rule_redactor.optional_text(entry.key.as_deref(), &entry.message),
+                            })
+                        })
+                        .collect::<Vec<_>>()
                 })
-                .collect::<Vec<_>>();
+                .unwrap_or_default();
             json!({
                 "id": run.id,
                 "ruleId": run.rule_id,
@@ -1347,5 +1373,106 @@ mod tests {
                 "prefix-aaaa-1111".to_string()
             ])
         );
+    }
+
+    // R19: rule trace output must follow numeric run order past index 10, and
+    // each run must keep its own entries after grouping by run id.
+    #[test]
+    fn rule_traces_keep_numeric_run_order_and_entries_aligned() {
+        use aiproxy_db::rusqlite::params;
+
+        let connection = test_connection();
+        let session_id = "prefix-aaaa-1111";
+        connection
+            .execute_batch(
+                "INSERT INTO workspaces (id, name, created_at, updated_at)
+                 VALUES ('default', 'Default', '2026-10-17T10:00:00Z', '2026-10-17T10:00:00Z');
+                 INSERT INTO script_rules
+                    (id, workspace_id, name, language, source_type, source_code,
+                     compiled_code, updated_at)
+                 VALUES ('script-rule-order', 'default', 'Script order', 'javascript',
+                         'inline', '', '', '2026-10-17T10:00:00Z');",
+            )
+            .unwrap();
+        for index in 0..12 {
+            let rewrite_run_id = format!("{session_id}-rewrite-run-{index}");
+            connection
+                .execute(
+                    "INSERT INTO rewrite_runs
+                        (id, session_id, rule_id, rule_name, workspace_id, rewrite_type,
+                         stage, outcome, duration_ms, created_at)
+                     VALUES (?1, ?2, 'rewrite-rule-order', 'Rewrite', 'default', 'header',
+                             'response', 'applied', ?3, '2026-10-17T10:06:00Z')",
+                    params![rewrite_run_id, session_id, index as i64],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO rewrite_run_entries
+                        (id, run_id, kind, key, before_value, after_value, message, seq)
+                     VALUES (?1, ?2, ?3, 'X-Order', NULL, NULL, 'ordered', 0)",
+                    params![
+                        format!("{session_id}-rewrite-run-{index}-entry-0"),
+                        rewrite_run_id,
+                        format!("kind-{index}")
+                    ],
+                )
+                .unwrap();
+
+            let script_run_id = format!("{session_id}-script-run-{index}");
+            connection
+                .execute(
+                    "INSERT INTO script_runs
+                        (id, session_id, rule_id, workspace_id, stage, outcome, duration_ms,
+                         created_at)
+                     VALUES (?1, ?2, 'script-rule-order', 'default', 'response', 'success', ?3,
+                             '2026-10-17T10:06:00Z')",
+                    params![script_run_id, session_id, index as i64],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO script_run_entries
+                        (id, run_id, kind, level, key, message, payload_json, seq)
+                     VALUES (?1, ?2, ?3, 'info', 'X-Order', 'ordered', NULL, 0)",
+                    params![
+                        format!("{session_id}-script-run-{index}-entry-0"),
+                        script_run_id,
+                        format!("kind-{index}")
+                    ],
+                )
+                .unwrap();
+        }
+
+        let redactor = Redactor::from_config(
+            &crate::config::AgentAccessConfig::default(),
+            std::path::Path::new("/tmp/aiproxy-rule-order-test"),
+        )
+        .unwrap();
+        let (traces, _) = load_rule_traces(&connection, session_id, false, &redactor).unwrap();
+        let expected_ids = |kind: &str| {
+            (0..12)
+                .map(|index| format!("{session_id}-{kind}-run-{index}"))
+                .collect::<Vec<_>>()
+        };
+
+        for kind in ["rewrite", "script"] {
+            let runs = traces[kind].as_array().unwrap();
+            assert_eq!(
+                runs.iter()
+                    .map(|run| run["id"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>(),
+                expected_ids(kind)
+            );
+            for (index, run) in runs.iter().enumerate() {
+                let entries = run["entries"].as_array().unwrap();
+                assert_eq!(entries.len(), 1, "{kind} run {index}");
+                assert_eq!(
+                    entries[0]["kind"],
+                    format!("kind-{index}"),
+                    "{kind} run {index} entry should stay aligned"
+                );
+            }
+        }
     }
 }

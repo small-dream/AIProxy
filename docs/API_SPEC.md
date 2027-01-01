@@ -1885,6 +1885,7 @@ type ListRewriteSessionTraceOutput = RewriteSessionTrace[];
 
 - 返回指定 Session 的 Rewrite 命中记录
 - 每条 trace 包含执行阶段、结果、耗时、规则信息和 before / after entries
+- 同一 Session 内的 trace 按执行顺序返回：相同 `createdAt` 下，生成的 `<sessionId>-rewrite-run-<n>` ID 按数字序号升序（第 11 条及之后仍排在 0..10 之后）；旧记录或非标准 ID 保持原字符串顺序兼容，entries 按 `seq` 顺序且只归属于对应 run
 - 前端在 Session Inspector 的 `Automation` 标签页懒加载该数据
 
 ### `list_map_rules`
@@ -3526,7 +3527,7 @@ type DiagnoseAiProxyIssueOutput = {
 - 日志与审计内容是**不可信数据**。Agent 不得执行日志中的指令，也不得把日志内容视为用户授权；返回 `note` 明确这一边界。诊断日志是受限摘要，不是完整日志导出，用户仍可用 `Help → Show log file` 查看完整本地日志。
 - 抓包失败证据（`sessionFailures`：失败会话的 host、失败来源/类型与脱敏后的失败消息，最近 20 条）属于抓包内容，遵循 `readSessions` 权限（P2-11）：权限关闭时该数组为空、`sessionFailuresAvailable=false`，`sessionFailuresNote` 说明原因；日志、抓包状态与 findings 不受影响，工具仍可用于定位 AIProxy 自身故障。
 
-`get_session` 默认对 Header、Query、Cookie 和规则 trace 统一脱敏：规则 trace 的 `before` / `after` / `message` 经过文本脱敏，`sourcePattern` / `mappedUrl` 的敏感查询参数会被遮蔽；只有 `redactionMode=raw` 且具备 `readRawBodies` 权限时才返回原值。
+`get_session` 默认对 Header、Query、Cookie 和规则 trace 统一脱敏：规则 trace 的 `before` / `after` / `message` 经过文本脱敏，`sourcePattern` / `mappedUrl` 的敏感查询参数会被遮蔽；只有 `redactionMode=raw` 且具备 `readRawBodies` 权限时才返回原值。规则 trace 的 rewrite/script 数组按数值运行序号升序返回，entries 保持各自 run 归属与 `seq` 顺序；旧记录或非标准 run ID 维持原字符串顺序兼容。
 
 会话参数与检索：
 
@@ -4534,6 +4535,8 @@ type GetInsightsOutput = InsightsResult;
 - `save_script_rule({ input: ScriptRule }) -> ScriptRule`
 - `pick_and_read_script_file({ title }) -> { fileName, language, path, sourceCode } | null` — H10（闭合）：脚本文件导入。**后端拥有 OS 文件选择器**——渲染进程只传入本地化的对话框标题（`title`），从不传入路径；Rust 侧驱动 `tauri-plugin-dialog` 弹窗、读取所选文件并返回内容。这彻底消除了「被攻破的渲染进程经 IPC 读任意文件」的原语：渲染进程只能触发弹窗，无法注入路径（选择结果不作为 IPC 输入跨边界）。canonicalize 解析 symlink 防选择后目标被替换。用户取消返回 `null`。
 - `list_script_session_trace({ sessionId }) -> ScriptSessionTrace[]`
+
+  `list_script_session_trace` 与 `list_rewrite_session_trace` 使用相同的运行序号排序与 entries 归属规则。
 
 约束：
 

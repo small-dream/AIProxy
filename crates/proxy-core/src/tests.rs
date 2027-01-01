@@ -534,6 +534,85 @@ fn applies_request_rewrite_rules_to_the_runtime_request() {
     assert!(traces.iter().any(|trace| trace.rewrite_type == "redirect"));
 }
 
+// R19: the runtime applies same-priority rewrite rules in sequence; 12 rules
+// must run in order 0..11 and the last write wins, without the trace list
+// being reordered by unpadded string IDs.
+#[test]
+fn twelve_same_priority_response_rewrites_apply_in_sequence() {
+    let manager = RewriteManager::new();
+    for index in 0..12 {
+        manager.save_rule(RewriteRule {
+            id: format!("rewrite-order-{index}"),
+            enabled: true,
+            name: format!("Rewrite order {index}"),
+            note: None,
+            priority: 10,
+            r#match: RewriteRuleMatch {
+                methods: vec!["GET".to_string()],
+                stage: "response".to_string(),
+                url_pattern: "example.com".to_string(),
+                match_type: None,
+            },
+            rewrite_type: "header".to_string(),
+            actions: None,
+            workspace_id: "default".to_string(),
+            payload: json!({
+                "headerName": "x-order",
+                "operation": "set",
+                "target": "response",
+                "value": index.to_string()
+            }),
+        });
+    }
+
+    let request = build_test_request("http://example.com/api/users");
+    let mut response = UpstreamResponse {
+        body_truncated: false,
+        connect_ms: 0,
+        dns_ms: 0,
+        connection_reused: None,
+        connection_wait_ms: None,
+        request_send_ms: None,
+        response_body: b"original".to_vec(),
+        response_body_size_bytes: 8,
+        response_headers: HeaderMap::new(),
+        response_read_ms: 0,
+        spooled_response_path: None,
+        trailers: None,
+        status_code: StatusCode::OK,
+        tls_ms: None,
+        waiting_ms: 0,
+        via_upstream_proxy: None,
+    };
+
+    let traces = apply_response_rewrite_rules(
+        &Some(Arc::new(manager)),
+        "default",
+        &request,
+        &mut response,
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(
+        response
+            .response_headers
+            .get("x-order")
+            .and_then(|value| value.to_str().ok()),
+        Some("11")
+    );
+    assert_eq!(traces.len(), 12);
+    assert_eq!(
+        traces
+            .iter()
+            .map(|trace| trace.rule_id.clone())
+            .collect::<Vec<_>>(),
+        (0..12)
+            .map(|index| format!("rewrite-order-{index}"))
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn host_locked_agent_rules_cannot_match_another_host() {
     let rewrite_manager = Arc::new(RewriteManager::new());

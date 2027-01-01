@@ -66,35 +66,7 @@ pub async fn list_script_session_trace(
     let state = Arc::clone(state.inner());
     run_blocking_command("list_script_session_trace", move || {
         let conn_guard = state.lock_db_for_ipc()?;
-        let runs = aiproxy_db::rules::load_script_runs_for_session(&conn_guard, &input.session_id)
-            .map_err(|error| app_error(ERR_INTERNAL, format!("Load script runs: {error}")))?;
-        let run_ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
-        let entries =
-            aiproxy_db::rules::load_script_run_entries(&conn_guard, &run_ids).map_err(|error| {
-                app_error(ERR_INTERNAL, format!("Load script run entries: {error}"))
-            })?;
-
-        Ok(runs
-            .into_iter()
-            .map(|run| ScriptSessionTraceOutput {
-                duration_ms: run.duration_ms,
-                entries: entries
-                    .iter()
-                    .filter(|entry| entry.run_id == run.id)
-                    .map(|entry| ScriptRunEntryOutput {
-                        kind: entry.kind.clone(),
-                        level: entry.level.clone(),
-                        key: entry.key.clone(),
-                        message: entry.message.clone(),
-                        payload_json: entry.payload_json.clone(),
-                        sequence: entry.seq,
-                    })
-                    .collect(),
-                outcome: run.outcome,
-                rule_id: run.rule_id,
-                stage: run.stage,
-            })
-            .collect())
+        load_script_session_trace_rows(&conn_guard, &input.session_id)
     })
     .await
 }
@@ -107,38 +79,85 @@ pub async fn list_rewrite_session_trace(
     let state = Arc::clone(state.inner());
     run_blocking_command("list_rewrite_session_trace", move || {
         let conn_guard = state.lock_db_for_ipc()?;
-        let runs = aiproxy_db::rules::load_rewrite_runs_for_session(&conn_guard, &input.session_id)
-            .map_err(|error| app_error(ERR_INTERNAL, format!("Load rewrite runs: {error}")))?;
-        let run_ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
-        let entries = aiproxy_db::rules::load_rewrite_run_entries(&conn_guard, &run_ids).map_err(
-            |error| app_error(ERR_INTERNAL, format!("Load rewrite run entries: {error}")),
-        )?;
-
-        Ok(runs
-            .into_iter()
-            .map(|run| RewriteSessionTraceOutput {
-                duration_ms: run.duration_ms,
-                entries: entries
-                    .iter()
-                    .filter(|entry| entry.run_id == run.id)
-                    .map(|entry| RewriteRunEntryOutput {
-                        after: entry.after_value.clone(),
-                        before: entry.before_value.clone(),
-                        kind: entry.kind.clone(),
-                        key: entry.key.clone(),
-                        message: entry.message.clone(),
-                        sequence: entry.seq,
-                    })
-                    .collect(),
-                outcome: run.outcome,
-                rule_id: run.rule_id,
-                rule_name: run.rule_name,
-                rewrite_type: run.rewrite_type,
-                stage: run.stage,
-            })
-            .collect())
+        load_rewrite_session_trace_rows(&conn_guard, &input.session_id)
     })
     .await
+}
+
+fn load_script_session_trace_rows(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<ScriptSessionTraceOutput>, String> {
+    let runs = aiproxy_db::rules::load_script_runs_for_session(conn, session_id)
+        .map_err(|error| app_error(ERR_INTERNAL, format!("Load script runs: {error}")))?;
+    let run_ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
+    let entries = aiproxy_db::rules::load_script_run_entries(conn, &run_ids)
+        .map_err(|error| app_error(ERR_INTERNAL, format!("Load script run entries: {error}")))?;
+
+    let mut entries_by_run: HashMap<String, Vec<ScriptRunEntryOutput>> = HashMap::new();
+    for entry in entries {
+        entries_by_run
+            .entry(entry.run_id)
+            .or_default()
+            .push(ScriptRunEntryOutput {
+                kind: entry.kind,
+                level: entry.level,
+                key: entry.key,
+                message: entry.message,
+                payload_json: entry.payload_json,
+                sequence: entry.seq,
+            });
+    }
+
+    Ok(runs
+        .into_iter()
+        .map(|run| ScriptSessionTraceOutput {
+            duration_ms: run.duration_ms,
+            entries: entries_by_run.remove(&run.id).unwrap_or_default(),
+            outcome: run.outcome,
+            rule_id: run.rule_id,
+            stage: run.stage,
+        })
+        .collect())
+}
+
+fn load_rewrite_session_trace_rows(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<RewriteSessionTraceOutput>, String> {
+    let runs = aiproxy_db::rules::load_rewrite_runs_for_session(conn, session_id)
+        .map_err(|error| app_error(ERR_INTERNAL, format!("Load rewrite runs: {error}")))?;
+    let run_ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
+    let entries = aiproxy_db::rules::load_rewrite_run_entries(conn, &run_ids)
+        .map_err(|error| app_error(ERR_INTERNAL, format!("Load rewrite run entries: {error}")))?;
+
+    let mut entries_by_run: HashMap<String, Vec<RewriteRunEntryOutput>> = HashMap::new();
+    for entry in entries {
+        entries_by_run
+            .entry(entry.run_id)
+            .or_default()
+            .push(RewriteRunEntryOutput {
+                after: entry.after_value,
+                before: entry.before_value,
+                kind: entry.kind,
+                key: entry.key,
+                message: entry.message,
+                sequence: entry.seq,
+            });
+    }
+
+    Ok(runs
+        .into_iter()
+        .map(|run| RewriteSessionTraceOutput {
+            duration_ms: run.duration_ms,
+            entries: entries_by_run.remove(&run.id).unwrap_or_default(),
+            outcome: run.outcome,
+            rule_id: run.rule_id,
+            rule_name: run.rule_name,
+            rewrite_type: run.rewrite_type,
+            stage: run.stage,
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -1778,5 +1797,109 @@ mod tests {
         assert!(query_result
             .expect("rule list completes once the lock is released")
             .is_empty());
+    }
+
+    // R19: the desktop trace endpoints consume the shared DB loaders and must
+    // return runs in numeric order with each run's entries attached to it.
+    #[test]
+    fn session_trace_loaders_keep_numeric_order_and_entries_aligned() {
+        use aiproxy_db::rusqlite::params;
+
+        let conn = Connection::open_in_memory().unwrap();
+        aiproxy_db::schema::run_migrations(&conn).unwrap();
+        let session_id = "session-order";
+        conn.execute(
+            "INSERT INTO session_summaries
+                (id, method, host, path, protocol, started_at, finished_at,
+                 duration_ms, size_bytes, status_code, url, response_mime_type)
+             VALUES (?1, 'GET', 'example.com', '/api', 'https',
+                     '2026-04-20T00:00:00Z', '2026-04-20T00:00:01Z',
+                     12, 0, 200, 'https://example.com/api', 'application/json')",
+            [session_id],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces (id, name, created_at, updated_at)
+             VALUES ('default', 'Default', '2026-04-20T00:00:00Z', '2026-04-20T00:00:00Z');
+             INSERT INTO script_rules
+                (id, workspace_id, name, language, source_type, source_code,
+                 compiled_code, updated_at)
+             VALUES ('script-rule-order', 'default', 'Script order', 'javascript',
+                     'inline', '', '', '2026-04-20T00:00:00Z');",
+        )
+        .unwrap();
+        for index in 0..12 {
+            let rewrite_run_id = format!("{session_id}-rewrite-run-{index}");
+            conn.execute(
+                "INSERT INTO rewrite_runs
+                    (id, session_id, rule_id, rule_name, workspace_id, rewrite_type,
+                     stage, outcome, duration_ms, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'default', 'header', 'response', 'applied', ?5,
+                         '2026-04-20T00:00:01Z')",
+                params![
+                    rewrite_run_id,
+                    session_id,
+                    format!("rewrite-rule-{index}"),
+                    format!("Rewrite {index}"),
+                    index as i64
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rewrite_run_entries
+                    (id, run_id, kind, key, before_value, after_value, message, seq)
+                 VALUES (?1, ?2, ?3, 'X-Order', NULL, NULL, 'ordered', 0)",
+                params![
+                    format!("{session_id}-rewrite-run-{index}-entry-0"),
+                    rewrite_run_id,
+                    format!("kind-{index}")
+                ],
+            )
+            .unwrap();
+
+            let script_run_id = format!("{session_id}-script-run-{index}");
+            conn.execute(
+                "INSERT INTO script_runs
+                        (id, session_id, rule_id, workspace_id, stage, outcome, duration_ms,
+                         created_at)
+                     VALUES (?1, ?2, 'script-rule-order', 'default', 'response', 'success', ?3,
+                         '2026-04-20T00:00:01Z')",
+                params![script_run_id, session_id, index as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO script_run_entries
+                    (id, run_id, kind, level, key, message, payload_json, seq)
+                 VALUES (?1, ?2, ?3, 'info', 'X-Order', 'ordered', NULL, 0)",
+                params![
+                    format!("{session_id}-script-run-{index}-entry-0"),
+                    script_run_id,
+                    format!("kind-{index}")
+                ],
+            )
+            .unwrap();
+        }
+
+        let rewrites = load_rewrite_session_trace_rows(&conn, session_id).unwrap();
+        assert_eq!(
+            rewrites
+                .iter()
+                .map(|run| run.rule_id.as_str())
+                .collect::<Vec<_>>(),
+            (0..12)
+                .map(|index| format!("rewrite-rule-{index}"))
+                .collect::<Vec<_>>()
+        );
+        for (index, run) in rewrites.iter().enumerate() {
+            assert_eq!(run.entries.len(), 1);
+            assert_eq!(run.entries[0].kind, format!("kind-{index}"));
+        }
+
+        let scripts = load_script_session_trace_rows(&conn, session_id).unwrap();
+        assert_eq!(scripts.len(), 12);
+        for (index, run) in scripts.iter().enumerate() {
+            assert_eq!(run.entries.len(), 1);
+            assert_eq!(run.entries[0].kind, format!("kind-{index}"));
+        }
     }
 }

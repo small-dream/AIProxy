@@ -10,6 +10,31 @@ use crate::DbError;
 /// 500 stays well under both ceilings. Mirrors `delete_sessions_by_ids` batching.
 const LOAD_RUN_ENTRIES_BATCH_SIZE: usize = 500;
 
+/// Generated trace run IDs end with an unpadded decimal sequence
+/// (`<session>-script-run-<n>` / `<session>-rewrite-run-<n>`). Sorting those
+/// IDs as plain strings puts run 10 before run 2. Read the numeric suffix when
+/// it is present and fall back to the historical string ordering for legacy
+/// or non-standard record IDs.
+fn trace_run_sequence(id: &str, marker: &str) -> Option<u32> {
+    let (_, suffix) = id.rsplit_once(marker)?;
+    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse().ok()
+}
+
+fn compare_trace_run_ids(left: &str, right: &str, marker: &str) -> std::cmp::Ordering {
+    match (
+        trace_run_sequence(left, marker),
+        trace_run_sequence(right, marker),
+    ) {
+        (Some(left_sequence), Some(right_sequence)) => left_sequence
+            .cmp(&right_sequence)
+            .then_with(|| left.cmp(right)),
+        _ => left.cmp(right),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rewrite rules
 // ---------------------------------------------------------------------------
@@ -1267,7 +1292,14 @@ pub fn load_script_runs_for_session(
         .map(|row| row.map_err(|e| DbError::query("decode rule run row", e)))
         .collect();
 
-    rows
+    rows.map(|mut rows| {
+        rows.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| compare_trace_run_ids(&left.id, &right.id, "-script-run-"))
+        });
+        rows
+    })
 }
 
 pub fn load_script_run_entries(
@@ -1452,7 +1484,14 @@ pub fn load_rewrite_runs_for_session(
         .map(|row| row.map_err(|e| DbError::query("decode rewrite rule row", e)))
         .collect();
 
-    rows
+    rows.map(|mut rows| {
+        rows.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| compare_trace_run_ids(&left.id, &right.id, "-rewrite-run-"))
+        });
+        rows
+    })
 }
 
 pub fn load_rewrite_run_entries(
@@ -2211,6 +2250,119 @@ mod tests {
         assert_eq!(loaded_runs[0].outcome, "success");
         assert_eq!(loaded_entries.len(), 1);
         assert_eq!(loaded_entries[0].message.as_deref(), Some("hello"));
+    }
+
+    // R19: generated run IDs contain an unpadded decimal sequence, so SQL's
+    // string ordering puts run 10 before run 2 once a session has 11+ runs.
+    // The loaders must return numeric sequence order for both script and
+    // rewrite traces while keeping legacy/non-standard IDs on string order.
+    #[test]
+    fn loaders_order_numeric_run_sequences_past_ten() {
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO session_summaries
+                (id, method, host, path, protocol, started_at, finished_at,
+                 duration_ms, size_bytes, status_code, url, response_mime_type)
+             VALUES ('session-order', 'GET', 'example.com', '/api', 'https',
+                     '2026-04-20T00:00:00Z', '2026-04-20T00:00:01Z',
+                     12, 0, 200, 'https://example.com/api', 'application/json')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO script_rules
+                (id, workspace_id, name, language, source_type, source_code, compiled_code,
+                 updated_at)
+             VALUES ('script-rule-order', 'default', 'Trace', 'javascript', 'inline', '', '',
+                     '2026-04-20T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        let created_at = "2026-04-20T00:00:01Z".to_string();
+        let script_runs: Vec<ScriptRunRow> = (0..12)
+            .map(|index| ScriptRunRow {
+                id: format!("session-order-script-run-{index}"),
+                session_id: "session-order".into(),
+                rule_id: "script-rule-order".into(),
+                workspace_id: "default".into(),
+                stage: "response".into(),
+                outcome: "applied".into(),
+                duration_ms: index,
+                created_at: created_at.clone(),
+            })
+            .collect();
+        replace_script_runs_for_session(&conn, "session-order", &script_runs, &[]).unwrap();
+        let loaded_script = load_script_runs_for_session(&conn, "session-order").unwrap();
+        assert_eq!(
+            loaded_script
+                .iter()
+                .map(|run| run.id.clone())
+                .collect::<Vec<_>>(),
+            (0..12)
+                .map(|index| format!("session-order-script-run-{index}"))
+                .collect::<Vec<_>>()
+        );
+
+        let rewrite_runs: Vec<RewriteRunRow> = (0..12)
+            .map(|index| RewriteRunRow {
+                id: format!("session-order-rewrite-run-{index}"),
+                session_id: "session-order".into(),
+                rule_id: format!("rewrite-rule-{index}"),
+                rule_name: format!("Rewrite {index}"),
+                workspace_id: "default".into(),
+                rewrite_type: "header".into(),
+                stage: "response".into(),
+                outcome: "applied".into(),
+                duration_ms: index,
+                created_at: created_at.clone(),
+            })
+            .collect();
+        replace_rewrite_runs_for_session(&conn, "session-order", &rewrite_runs, &[]).unwrap();
+        let loaded_rewrite = load_rewrite_runs_for_session(&conn, "session-order").unwrap();
+        assert_eq!(
+            loaded_rewrite
+                .iter()
+                .map(|run| run.id.clone())
+                .collect::<Vec<_>>(),
+            (0..12)
+                .map(|index| format!("session-order-rewrite-run-{index}"))
+                .collect::<Vec<_>>()
+        );
+
+        // Legacy/non-standard IDs keep the previous lexicographic ordering.
+        let legacy_runs = vec![
+            ScriptRunRow {
+                id: "z-legacy-run".into(),
+                session_id: "session-order".into(),
+                rule_id: "script-rule-order".into(),
+                workspace_id: "default".into(),
+                stage: "response".into(),
+                outcome: "applied".into(),
+                duration_ms: 0,
+                created_at: created_at.clone(),
+            },
+            ScriptRunRow {
+                id: "a-legacy-run".into(),
+                session_id: "session-order".into(),
+                rule_id: "script-rule-order".into(),
+                workspace_id: "default".into(),
+                stage: "response".into(),
+                outcome: "applied".into(),
+                duration_ms: 0,
+                created_at,
+            },
+        ];
+        replace_script_runs_for_session(&conn, "session-order", &legacy_runs, &[]).unwrap();
+        let loaded_legacy = load_script_runs_for_session(&conn, "session-order").unwrap();
+        assert_eq!(
+            loaded_legacy
+                .iter()
+                .map(|run| run.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a-legacy-run", "z-legacy-run"]
+        );
     }
 
     // Regression for H6: `load_script_run_entries` must chunk the `IN (...)`
