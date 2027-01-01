@@ -3,6 +3,7 @@ import { useIsFetching, useQuery } from "@tanstack/react-query";
 import { getSessionDetail, isCapturedSessionNotFoundError } from "@/services/commands";
 
 const SESSION_DETAIL_QUERY_KEY = "session-detail";
+const SESSION_DETAIL_MAX_RETRIES = 2;
 
 export { SESSION_DETAIL_QUERY_KEY };
 
@@ -11,7 +12,8 @@ export function useSessionDetail(sessionId: string | undefined) {
     enabled: Boolean(sessionId),
     queryFn: () => getSessionDetail(sessionId as string),
     queryKey: [SESSION_DETAIL_QUERY_KEY, sessionId],
-    retry: (_failureCount, error) => !isCapturedSessionNotFoundError(error),
+    retry: (failureCount, error) =>
+      !isCapturedSessionNotFoundError(error) && failureCount < SESSION_DETAIL_MAX_RETRIES,
   });
 }
 

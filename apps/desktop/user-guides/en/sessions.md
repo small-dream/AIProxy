@@ -128,6 +128,8 @@ A single captured body (request or response) keeps the first **20 MB** and is ma
 
 Large bodies and raw messages load on demand when you switch to their tab. If that load fails, the inspector shows a notice with a **Retry** action instead of retrying in the background forever; the state resets when you switch sessions.
 
+Loading session details also retries automatically, up to 2 times (at most 3 requests including the first); a missing session is not retried. If it still fails, the inspector shows the error instead of retrying forever.
+
 ### Session retention limit
 
 A single run keeps at most **15,000** sessions. Past that, the oldest sessions on unfocused hosts are reclaimed automatically: they leave the list and their database rows and body files are deleted with them, so Insights, search, and disk usage always match the list. Sessions themselves are not kept across launches — reopening AIProxy clears the previous run's captures. Export to HAR or save a response when you need to keep a request for longer.
