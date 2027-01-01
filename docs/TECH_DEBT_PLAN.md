@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | **治理基线 v1.3（第三轮复审收口；WP-06 文档部分、WP-04B、WP-04A、WP-04C、WP-02A、WP-05A、WP-01A、WP-04D、MB-05 已完成；WP-05B 设计与测试基线草案待评审，其余按条件推进）** |
+| 状态 | **治理基线 v1.3（第三轮复审收口；WP-06 文档部分、WP-04B、WP-04A、WP-04C、WP-02A、WP-05A、WP-01A、WP-04D、MB-04、MB-05 已完成；WP-05B 设计与测试基线草案待评审，其余按条件推进）** |
 | 修订日期 | 2027-01-01 |
 | 版本历史 | v1.0 初稿 → v1.1 第一轮修订 → v1.2 第二轮收口 → v1.3 第三轮小范围收口 |
 | 代码基线 | v0.21.2，提交 `70f79ee4` |
@@ -117,7 +117,7 @@ v1.1 已按第一轮审查移除 WP-05D“跨启动会话保留策略”、重�
 | R16 | **仅剩**：CLI 每 100 ms 重读并解析完整规则文件；MCP 创建前已清理过期 ID（当前源码 328/378/423 行链路），不再列为缺陷；需补“过期后同 ID 完整重建”回归 | WP-01B | P1，随 Headless 规则治理（下一周期或容量允许） |
 | R17 | 仍存在：规则列表在共享数据库锁内逐条查询 | MB-02（持续维护） | 本周期不承诺；规则页性能或下次触碰时评估 |
 | R18 | 仍存在：Map 正则在请求路径重复编译 | MB-03（持续维护） | 本周期不承诺；随流式/规则管线变更评估 |
-| R19 | 仍存在：第 11 条同会话规则记录排序错误 | MB-04（持续维护） | 本周期不承诺；修复需兼容旧记录 |
+| R19 | 第 11 条同会话规则记录排序错误 | MB-04（持续维护） | **已完成（MB-04，提交 `66153994`）**；兼容旧/非标准 ID |
 | 前端 TODO | [ErrorBoundary.tsx](../apps/desktop/src/components/shared/ErrorBoundary.tsx) 结构化日志 TODO | MB-05 | **已完成（MB-05，提交 `5de85a81`）**；禁止新增无归属 TODO |
 
 以上“仍存在”均基于当前源码静态核对与 v0.21.1 审查记录，不表示已在真实设备复现。
@@ -152,12 +152,14 @@ R03/R04 已在 R01–R08 的修复范围内；它们是必须保持的回归基�
 | MB-01 | R14：Map Local 同步整文件读取/扫描 | P2 | 未估 | 待指定 | 下一周期/触发时 | 触碰 `map.rs` 或大文件性能 | 中：需测内存与并发 | 未开始 | 2027-05-31 |
 | MB-02 | R17：规则列表锁内逐条查询 | P2 | 未估 | 待指定 | 下一周期/触发时 | 触碰规则列表查询 | 中：需 SQL 计数与锁持有时间 | 未开始 | 2027-05-31 |
 | MB-03 | R18：Map 正则每请求重复编译 | P2 | 未估 | 待指定 | 下一周期/触发时 | 触碰 Map 匹配/规则快照 | 中：需验证同优先级与顺序 | 未开始 | 2027-05-31 |
-| MB-04 | R19：同会话规则 trace 排序 | P2 | 0.5–1 | 待指定 | 下一周期/触碰证据顺序时 | 需兼容旧记录 | 低：展示/读取顺序问题 | 未开始 | 2027-05-31 |
+| MB-04 | R19：同会话规则 trace 排序 | P2 | 0.5–1 | 本轮已实施（AI 代理） | 下一周期/触碰证据顺序时（已完成） | 需兼容旧记录 | 已按生成 ID 的数值序号归一化读取顺序，旧 ID 回落字符串顺序；明细按 runId 预分组 | 已完成（`66153994`） | 2027-05-31 |
 | MB-05 | 前端 ErrorBoundary 结构化日志 TODO | P2 | 0.2–0.5 | 本轮已实施（AI 代理） | 下次触碰 ErrorBoundary 时（已完成） | 无 | 已用有界结构化日志替换 TODO 并补测试 | 已完成（`5de85a81`） | 2027-01-31 |
 
 > “待指定”是当前真实状态。进入某个月的必保或条件目标前，必须由技术负责人填上负责人；未填负责人的项不得进入目标。实际投入、验收证据与延期原因在附录 B 的更新记录中登记，并同步本表状态；不预填、不虚报。
 
 **维护项记录（MB-05，2027-01-01，提交 `5de85a81`）**：`ErrorBoundary.componentDidCatch` 不再使用 `console.error` 与 TODO，改为 `logDevError("ui.error_boundary", "render_error", ...)`，记录错误名、最多 2000 字符的消息与最多 4000 字符的组件栈；新增 [ErrorBoundary.test.tsx](../apps/desktop/src/components/shared/ErrorBoundary.test.tsx) 验证回退 UI 与结构化日志。`pnpm --filter @aiproxy/desktop test src/components/shared/ErrorBoundary.test.tsx` → 1 passed；desktop `typecheck` 通过；改动文件 Prettier/ESLint 通过；`git diff --check` 通过；源码检索确认 Rust/前端目标路径无 TODO/FIXME。未单独运行完整 desktop 测试（本项仅影响错误边界与新增测试）。
+
+**维护项记录（MB-04，2027-01-01，提交 `66153994`）**：[crates/db/src/rules.rs](../crates/db/src/rules.rs) 的 `load_script_runs_for_session` / `load_rewrite_runs_for_session` 在按 `created_at` 排序后，对当前写入器生成的 `<sessionId>-{script,rewrite}-run-<n>` ID 解析末段数字序号，避免 11 条以上时按字符串把 `10` 排到 `2` 前；旧记录或非标准 ID 保持原字符串顺序兼容。没有新增 schema 列或迁移，避免在 WP-05B 设计评审前占用版本号。桌面 `list_{script,rewrite}_session_trace` 与 MCP `load_rule_traces` 改为一次按 `run_id` 预分组 entries（替代每条 run 扫描全部明细），输出与 `seq` 顺序保持一致；同步 [API_SPEC.md](API_SPEC.md) 与中英文 [sessions.md](../apps/desktop/user-guides/zh-CN/sessions.md) 的顺序说明。测试新增：`cargo test -p aiproxy-db` 的 12 条 script/rewrite run 顺序及旧 ID 兼容、`cargo test -p aiproxy-mcp --lib` 的 `ruleTraces` 顺序/明细归属、`cargo test -p aiproxy-desktop --bin AIProxy` 的桌面 trace 行顺序/明细归属、`cargo test -p aiproxy-proxy-core` 的 12 条同优先级响应改写运行时顺序（末条生效且 trace 顺序 0..11）。验证（2027-01-01）：db **199 passed, 1 existing ignored**、mcp **239 passed**（lib 156、protobuf 23、session_completion_wait 9、session_field_search 11、tools 40）、capture **26 passed**、proxy-core **620 passed**、desktop **497 passed**；`cargo clippy -p aiproxy-db -p aiproxy-mcp -p aiproxy-capture -p aiproxy-proxy-core -p aiproxy-desktop --all-targets -- -D warnings` 通过；`cargo fmt`、`git diff --check`、文档相对链接与 `docs-navigation` 19 测试通过。边界：排序规则针对当前写入器 ID 格式，其他调用方若自行生成非标准 run ID 或使用不同 `createdAt` 仍按时间/字符串兼容顺序；未做真实跨进程数据库文件与手工界面验证；实际投入未单独计量。
 
 ### 3.2 断言兼容性矩阵（冻结前提，详见 WP-01A）
 
