@@ -1,0 +1,8 @@
+[package]
+name = "aiproxy-verification"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }

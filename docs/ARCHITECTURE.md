@@ -1119,6 +1119,7 @@ erDiagram
 | [mcp-server](../crates/mcp-server/) | `aiproxy-mcp` | stdio 工具、查询、脱敏、审计与桌面控制客户端 |
 | [protobuf](../crates/protobuf/) | `aiproxy-protobuf` | 共享 Protobuf / gRPC 解码、descriptor 解析、分帧与解压、类型感知投影、终止状态与覆盖计算 |
 | [agent-control](../crates/agent-control/) | `aiproxy-agent-control` | 本地 IPC 协议、授权与控制操作的数据结构 |
+| [verification](../crates/verification/) | `aiproxy-verification` | 共享断言求值核心：比较策略、路径基数解析、结构化 verdict/原因码与兼容性夹具；不依赖 DB、MCP 或 Tauri |
 
 已删除的 `session-store`、`throttle-engine`、`exporter` 不再属于当前架构。后续不得仅为“预留”重新加入空壳 crate。
 

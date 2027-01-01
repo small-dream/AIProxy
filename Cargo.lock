@@ -280,6 +280,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aiproxy-verification"
+version = "0.21.2"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

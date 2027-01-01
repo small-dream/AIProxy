@@ -12,6 +12,7 @@ members = [
   "crates/rule-engine",
   "crates/sys-util",
   "crates/tls-manager",
+  "crates/verification",
 ]
 resolver = "2"
 
