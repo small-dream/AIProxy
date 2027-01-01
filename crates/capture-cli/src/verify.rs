@@ -7,8 +7,13 @@ use aiproxy_db::body_store::BodyStore;
 use aiproxy_db::capture_runs::{self, CaptureRunRow, RUN_STATUS_COMPLETED};
 use aiproxy_db::connection::open_read_only_database;
 use aiproxy_db::rusqlite::{Connection, OptionalExtension};
-use aiproxy_mcp::tools::body::json_path_matches;
 use aiproxy_mcp::AppPaths;
+use aiproxy_verification::{
+    evaluate_assertion as evaluate_shared_assertion, resolve_json_path,
+    validate_assertion as validate_shared_assertion, Assertion as SharedAssertion,
+    ComparisonPolicy, ExpectedValue, Operator, PathCapability, PathResolution, ReasonCode, Subject,
+    Verdict,
+};
 use base64::Engine;
 use chrono::Utc;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -235,42 +240,65 @@ fn validate_check(check: &CheckFile) -> Result<(), String> {
 }
 
 fn validate_assertion(assertion: &Assertion) -> Result<(), String> {
+    if let Assertion::JsonPath { equals, exists, .. } = assertion
+        && equals.is_none() == exists.is_none()
+    {
+        return Err("specify exactly one of equals or exists".into());
+    }
+    let shared =
+        shared_assertion(assertion).ok_or_else(|| "invalid jsonPath assertion".to_string())?;
+    validate_shared_assertion(
+        &shared,
+        ComparisonPolicy::CliV1,
+        PathCapability::CliJsonPath,
+    )
+    .map_err(|error| error.0)
+}
+
+fn shared_assertion(assertion: &Assertion) -> Option<SharedAssertion> {
     match assertion {
-        Assertion::Status { equals, .. } => {
-            if !(100..=599).contains(equals) {
-                return Err("status equals must be between 100 and 599".into());
-            }
-        }
+        Assertion::Status { id, equals } => Some(SharedAssertion {
+            id: id.clone(),
+            subject: Subject::Status,
+            path: None,
+            operator: Operator::Equals,
+            expected: ExpectedValue::present(Value::from(*equals)),
+        }),
+        Assertion::DurationMs {
+            id,
+            at_least,
+            at_most,
+        } => Some(SharedAssertion {
+            id: id.clone(),
+            subject: Subject::DurationMs,
+            path: None,
+            operator: Operator::DurationRange {
+                at_least: *at_least,
+                at_most: *at_most,
+            },
+            expected: ExpectedValue::Absent,
+        }),
         Assertion::JsonPath {
+            id,
             path,
             equals,
             exists,
-            ..
         } => {
-            if path.len() > 1024 {
-                return Err("JSON path exceeds 1024 characters".into());
-            }
-            json_path_matches(&Value::Null, path)
-                .map_err(|error| format!("invalid JSON path: {error}"))?;
-            if equals.is_none() == exists.is_none() {
-                return Err("specify exactly one of equals or exists".into());
-            }
-        }
-        Assertion::DurationMs {
-            at_least, at_most, ..
-        } => {
-            if at_least.is_none() && at_most.is_none() {
-                return Err("specify atLeast and/or atMost".into());
-            }
-            if at_least
-                .zip(*at_most)
-                .is_some_and(|(minimum, maximum)| minimum > maximum)
-            {
-                return Err("atLeast must not exceed atMost".into());
-            }
+            let (operator, expected) = match (equals, exists) {
+                (Some(value), None) => (Operator::Equals, ExpectedValue::present(value.clone())),
+                (None, Some(true)) => (Operator::Exists, ExpectedValue::Absent),
+                (None, Some(false)) => (Operator::NotExists, ExpectedValue::Absent),
+                _ => return None,
+            };
+            Some(SharedAssertion {
+                id: id.clone(),
+                subject: Subject::ResponseBody,
+                path: Some(path.clone()),
+                operator,
+                expected,
+            })
         }
     }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -564,60 +592,13 @@ fn evaluate_step(
     for assertion in &step.assertions {
         assertions.push(match assertion {
             Assertion::Status { id, equals } => {
-                let actual = candidate.status_code;
-                let passed = actual == *equals;
-                AssertionReport {
-                    id: id.clone(),
-                    kind: assertion.kind(),
-                    outcome: if passed {
-                        Outcome::Passed
-                    } else {
-                        Outcome::Failed
-                    },
-                    reason_code: (!passed).then_some("VALUE_MISMATCH"),
-                    message: if passed {
-                        "HTTP status matched.".into()
-                    } else {
-                        format!("Expected HTTP status {equals}, obtained {actual}.")
-                    },
-                    actual: Some(Value::from(actual)),
-                    expected: Some(Value::from(*equals)),
-                }
+                status_assertion_report(id, *equals, candidate.status_code)
             }
             Assertion::DurationMs {
                 id,
                 at_least,
                 at_most,
-            } => {
-                let actual = candidate.duration_ms;
-                let passed = at_least.is_none_or(|minimum| actual >= minimum)
-                    && at_most.is_none_or(|maximum| actual <= maximum);
-                let expected = match (at_least, at_most) {
-                    (Some(minimum), Some(maximum)) => {
-                        format!("{minimum}..={maximum} ms")
-                    }
-                    (Some(minimum), None) => format!("at least {minimum} ms"),
-                    (None, Some(maximum)) => format!("at most {maximum} ms"),
-                    (None, None) => unreachable!("validated duration bounds"),
-                };
-                AssertionReport {
-                    id: id.clone(),
-                    kind: assertion.kind(),
-                    outcome: if passed {
-                        Outcome::Passed
-                    } else {
-                        Outcome::Failed
-                    },
-                    reason_code: (!passed).then_some("DURATION_OUT_OF_RANGE"),
-                    message: if passed {
-                        "Request duration was in range.".into()
-                    } else {
-                        format!("Duration {actual} ms was outside {expected}.")
-                    },
-                    actual: Some(Value::from(actual)),
-                    expected: None,
-                }
-            }
+            } => duration_assertion_report(id, *at_least, *at_most, candidate.duration_ms),
             Assertion::JsonPath {
                 id,
                 path,
@@ -636,20 +617,26 @@ fn evaluate_step(
                         actual: None,
                         expected: None,
                     },
-                    Ok(value) => match json_path_matches(value, path) {
-                        Err(error) => AssertionReport {
-                            id: id.clone(),
-                            kind: assertion.kind(),
-                            outcome: Outcome::Indeterminate,
-                            reason_code: Some("JSON_PATH_INVALID"),
-                            message: format!("The JSON path was rejected: {error}"),
-                            actual: None,
-                            expected: None,
-                        },
-                        Ok(matches) => {
-                            json_assertion_report(id, path, equals.as_ref(), *exists, &matches)
+                    Ok(value) => {
+                        match resolve_json_path(value, path, PathCapability::CliJsonPath) {
+                            Err(error) => AssertionReport {
+                                id: id.clone(),
+                                kind: assertion.kind(),
+                                outcome: Outcome::Indeterminate,
+                                reason_code: Some("JSON_PATH_INVALID"),
+                                message: format!("The JSON path was rejected: {error}"),
+                                actual: None,
+                                expected: None,
+                            },
+                            Ok(resolution) => json_assertion_report(
+                                id,
+                                path,
+                                equals.as_ref(),
+                                *exists,
+                                resolution,
+                            ),
                         }
-                    },
+                    }
                 }
             }
         });
@@ -710,29 +697,144 @@ fn step_without_evidence(
     }
 }
 
+fn outcome_from_verdict(verdict: Verdict) -> Outcome {
+    match verdict {
+        Verdict::Passed => Outcome::Passed,
+        Verdict::Failed => Outcome::Failed,
+        Verdict::Indeterminate => Outcome::Indeterminate,
+    }
+}
+
+fn reason_code_str(reason: &ReasonCode) -> &'static str {
+    match reason {
+        ReasonCode::ValueMismatch => "VALUE_MISMATCH",
+        ReasonCode::JsonPathMissing => "JSON_PATH_MISSING",
+        ReasonCode::JsonPathPresent => "JSON_PATH_PRESENT",
+        ReasonCode::JsonPathAmbiguous => "JSON_PATH_AMBIGUOUS",
+        ReasonCode::DurationOutOfRange => "DURATION_OUT_OF_RANGE",
+        ReasonCode::StrictNumberPrecision => "STRICT_NUMBER_PRECISION",
+        ReasonCode::EvidenceUnavailable(_) => "EVIDENCE_INCOMPLETE",
+    }
+}
+
+fn status_assertion_report(id: &str, equals: u16, actual: u16) -> AssertionReport {
+    let assertion = SharedAssertion {
+        id: id.to_owned(),
+        subject: Subject::Status,
+        path: None,
+        operator: Operator::Equals,
+        expected: ExpectedValue::present(Value::from(equals)),
+    };
+    let outcome = evaluate_shared_assertion(
+        &assertion,
+        PathResolution::Single(Value::from(actual)),
+        ComparisonPolicy::CliV1,
+    )
+    .expect("validated status assertion");
+    let passed = outcome.verdict == Verdict::Passed;
+    AssertionReport {
+        id: id.to_owned(),
+        kind: "status",
+        outcome: outcome_from_verdict(outcome.verdict),
+        reason_code: outcome.reason_code.as_ref().map(reason_code_str),
+        message: if passed {
+            "HTTP status matched.".into()
+        } else {
+            format!("Expected HTTP status {equals}, obtained {actual}.")
+        },
+        actual: outcome.actual,
+        expected: outcome.expected,
+    }
+}
+
+fn duration_assertion_report(
+    id: &str,
+    at_least: Option<u64>,
+    at_most: Option<u64>,
+    actual: u64,
+) -> AssertionReport {
+    let assertion = SharedAssertion {
+        id: id.to_owned(),
+        subject: Subject::DurationMs,
+        path: None,
+        operator: Operator::DurationRange { at_least, at_most },
+        expected: ExpectedValue::Absent,
+    };
+    let outcome = evaluate_shared_assertion(
+        &assertion,
+        PathResolution::Single(Value::from(actual)),
+        ComparisonPolicy::CliV1,
+    )
+    .expect("validated duration assertion");
+    let passed = outcome.verdict == Verdict::Passed;
+    let expected = match (at_least, at_most) {
+        (Some(minimum), Some(maximum)) => format!("{minimum}..={maximum} ms"),
+        (Some(minimum), None) => format!("at least {minimum} ms"),
+        (None, Some(maximum)) => format!("at most {maximum} ms"),
+        (None, None) => unreachable!("validated duration bounds"),
+    };
+    AssertionReport {
+        id: id.to_owned(),
+        kind: "durationMs",
+        outcome: outcome_from_verdict(outcome.verdict),
+        reason_code: outcome.reason_code.as_ref().map(reason_code_str),
+        message: if passed {
+            "Request duration was in range.".into()
+        } else {
+            format!("Duration {actual} ms was outside {expected}.")
+        },
+        actual: outcome.actual,
+        expected: None,
+    }
+}
+
+fn shared_json_assertion(
+    id: &str,
+    path: &str,
+    equals: Option<&Value>,
+    exists: Option<bool>,
+) -> SharedAssertion {
+    let (operator, expected) = match (equals, exists) {
+        (Some(value), None) => (Operator::Equals, ExpectedValue::present(value.clone())),
+        (None, Some(true)) => (Operator::Exists, ExpectedValue::Absent),
+        (None, Some(false)) => (Operator::NotExists, ExpectedValue::Absent),
+        _ => unreachable!("validated equals or exists"),
+    };
+    SharedAssertion {
+        id: id.to_owned(),
+        subject: Subject::ResponseBody,
+        path: Some(path.to_owned()),
+        operator,
+        expected,
+    }
+}
+
 fn json_assertion_report(
     id: &str,
     path: &str,
     equals: Option<&Value>,
     exists: Option<bool>,
-    matches: &[&Value],
+    resolution: PathResolution,
 ) -> AssertionReport {
+    let present = !matches!(resolution, PathResolution::Missing);
+    let matches_len = match &resolution {
+        PathResolution::Single(_) => 1,
+        PathResolution::Multiple { count, .. } => *count,
+        PathResolution::Missing | PathResolution::Unavailable(_) => 0,
+    };
+    let assertion = shared_json_assertion(id, path, equals, exists);
+    let outcome = evaluate_shared_assertion(&assertion, resolution, ComparisonPolicy::CliV1)
+        .expect("validated jsonPath assertion");
+    let reason_code = outcome.reason_code.as_ref().map(reason_code_str);
+    let verdict = outcome_from_verdict(outcome.verdict);
+
     if let Some(exists) = exists {
-        let present = !matches.is_empty();
-        let passed = present == exists;
+        let passed = verdict == Outcome::Passed;
         return AssertionReport {
             id: id.to_owned(),
             kind: "jsonPath",
-            outcome: if passed {
-                Outcome::Passed
-            } else {
-                Outcome::Failed
-            },
-            reason_code: (!passed).then_some(if exists {
-                "JSON_PATH_MISSING"
-            } else {
-                "JSON_PATH_PRESENT"
-            }),
+            outcome: verdict,
+            reason_code,
             message: if passed {
                 if exists {
                     format!("JSON path {path} was present.")
@@ -748,57 +850,64 @@ fn json_assertion_report(
             expected: None,
         };
     }
-    let expected = equals.expect("validated equals or exists");
-    if matches.is_empty() {
-        return AssertionReport {
+
+    match outcome.reason_code {
+        None => AssertionReport {
             id: id.to_owned(),
             kind: "jsonPath",
-            outcome: Outcome::Failed,
+            outcome: verdict,
+            reason_code: None,
+            message: format!("JSON path {path} matched."),
+            actual: outcome.actual.as_ref().and_then(safe_report_value),
+            expected: outcome.expected.as_ref().and_then(safe_report_value),
+        },
+        Some(ReasonCode::JsonPathMissing) => AssertionReport {
+            id: id.to_owned(),
+            kind: "jsonPath",
+            outcome: verdict,
             reason_code: Some("JSON_PATH_MISSING"),
             message: format!("JSON path {path} was not found."),
             actual: None,
             expected: None,
-        };
-    }
-    if matches.len() != 1 {
-        return AssertionReport {
+        },
+        Some(ReasonCode::JsonPathAmbiguous) => AssertionReport {
             id: id.to_owned(),
             kind: "jsonPath",
-            outcome: Outcome::Indeterminate,
+            outcome: verdict,
             reason_code: Some("JSON_PATH_AMBIGUOUS"),
+            message: format!("JSON path {path} matched {matches_len} values; use an exact path."),
+            actual: None,
+            expected: None,
+        },
+        Some(ReasonCode::ValueMismatch) => {
+            let actual = outcome.actual.as_ref().expect("value mismatch actual");
+            let expected = outcome.expected.as_ref().expect("value mismatch expected");
+            AssertionReport {
+                id: id.to_owned(),
+                kind: "jsonPath",
+                outcome: verdict,
+                reason_code: Some("VALUE_MISMATCH"),
+                message: format!(
+                    "JSON path {path} held a different value (actual type {}, expected type {}).",
+                    json_type(actual),
+                    json_type(expected)
+                ),
+                actual: safe_report_value(actual),
+                expected: safe_report_value(expected),
+            }
+        }
+        Some(other) => AssertionReport {
+            id: id.to_owned(),
+            kind: "jsonPath",
+            outcome: verdict,
+            reason_code,
             message: format!(
-                "JSON path {path} matched {} values; use an exact path.",
-                matches.len()
+                "JSON path {path} could not be evaluated: {}.",
+                other.as_str()
             ),
             actual: None,
             expected: None,
-        };
-    }
-    let actual = matches[0];
-    if actual == expected {
-        AssertionReport {
-            id: id.to_owned(),
-            kind: "jsonPath",
-            outcome: Outcome::Passed,
-            reason_code: None,
-            message: format!("JSON path {path} matched."),
-            actual: safe_report_value(actual),
-            expected: safe_report_value(expected),
-        }
-    } else {
-        AssertionReport {
-            id: id.to_owned(),
-            kind: "jsonPath",
-            outcome: Outcome::Failed,
-            reason_code: Some("VALUE_MISMATCH"),
-            message: format!(
-                "JSON path {path} held a different value (actual type {}, expected type {}).",
-                json_type(actual),
-                json_type(expected)
-            ),
-            actual: safe_report_value(actual),
-            expected: safe_report_value(expected),
-        }
+        },
     }
 }
 
@@ -1216,6 +1325,7 @@ mod tests {
         BodyLayerSource, CaptureSessionMetadata, MapTrace, ProxyBodyReference, ProxySessionDetail,
         ProxySessionSummary, RewriteTrace, RewriteTraceEntry,
     };
+    use serde_json::json;
 
     fn assertion(id: &str, kind: &str) -> Assertion {
         serde_json::from_value(serde_json::json!({
@@ -1245,13 +1355,159 @@ mod tests {
         .unwrap();
         assert!(validate_assertion(&ambiguous).is_err());
         let null_expected: Assertion = serde_json::from_value(serde_json::json!({
-            "id": "offer",
-            "type": "jsonPath",
-            "path": "$.offer",
-            "equals": null
+        "id": "offer",
+        "type": "jsonPath",
+        "path": "$.offer",
+        "equals": null
         }))
         .unwrap();
         assert!(validate_assertion(&null_expected).is_ok());
+
+        let wildcard: Assertion = serde_json::from_value(serde_json::json!({
+            "id": "items",
+            "type": "jsonPath",
+            "path": "$.items[*].id",
+            "exists": true
+        }))
+        .unwrap();
+        assert!(validate_assertion(&wildcard).is_ok());
+        let missing_dollar: Assertion = serde_json::from_value(serde_json::json!({
+            "id": "items",
+            "type": "jsonPath",
+            "path": "items[0]",
+            "exists": true
+        }))
+        .unwrap();
+        assert!(validate_assertion(&missing_dollar).is_err());
+    }
+
+    #[test]
+    fn json_assertions_keep_cli_v1_strict_types_nulls_and_wildcard_cardinality() {
+        let seven = json!(7);
+        let seven_string = json!("7");
+        let report = json_assertion_report(
+            "count",
+            "$.count",
+            Some(&seven_string),
+            None,
+            PathResolution::Single(seven.clone()),
+        );
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert_eq!(report.reason_code, Some("VALUE_MISMATCH"));
+        assert_eq!(report.actual, Some(seven.clone()));
+        assert_eq!(
+            report.expected, None,
+            "string expectations are not reported"
+        );
+
+        let hundred = json!(100);
+        let hundred_string = json!("100");
+        let report = json_assertion_report(
+            "count",
+            "$.count",
+            Some(&hundred),
+            None,
+            PathResolution::Single(hundred_string.clone()),
+        );
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert_eq!(report.reason_code, Some("VALUE_MISMATCH"));
+        assert_eq!(report.actual, None, "string actual values are not reported");
+        assert_eq!(report.expected, Some(hundred.clone()));
+
+        let report = json_assertion_report(
+            "count",
+            "$.count",
+            Some(&hundred),
+            None,
+            PathResolution::Single(json!("0100")),
+        );
+        assert_eq!(report.outcome, Outcome::Failed);
+
+        let report = json_assertion_report(
+            "count",
+            "$.count",
+            Some(&json!("100")),
+            None,
+            PathResolution::Single(json!("100")),
+        );
+        assert_eq!(report.outcome, Outcome::Passed);
+        assert_eq!(report.actual, None);
+        assert_eq!(report.expected, None);
+
+        let report = json_assertion_report(
+            "count",
+            "$.count",
+            Some(&json!(100.0)),
+            None,
+            PathResolution::Single(hundred),
+        );
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert_eq!(report.reason_code, Some("VALUE_MISMATCH"));
+
+        let null = Value::Null;
+        let report = json_assertion_report(
+            "offer",
+            "$.offer",
+            Some(&null),
+            None,
+            PathResolution::Single(null.clone()),
+        );
+        assert_eq!(report.outcome, Outcome::Passed);
+        assert_eq!(report.actual, Some(Value::Null));
+        assert_eq!(report.expected, Some(Value::Null));
+
+        let report = json_assertion_report(
+            "offer",
+            "$.offer",
+            Some(&null),
+            None,
+            PathResolution::Missing,
+        );
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert_eq!(report.reason_code, Some("JSON_PATH_MISSING"));
+        assert_eq!(report.actual, None);
+        assert_eq!(report.expected, None);
+    }
+
+    #[test]
+    fn json_assertions_use_shared_wildcard_cardinality_and_report_safe_values() {
+        let root = json!({"items": [{"id": 1}, {"id": 2}], "single": [{"id": 7}]});
+        let multiple =
+            resolve_json_path(&root, "$.items[*].id", PathCapability::CliJsonPath).unwrap();
+        let one = json!(1);
+        let report =
+            json_assertion_report("items", "$.items[*].id", Some(&one), None, multiple.clone());
+        assert_eq!(report.outcome, Outcome::Indeterminate);
+        assert_eq!(report.reason_code, Some("JSON_PATH_AMBIGUOUS"));
+        assert!(report.message.contains("matched 2 values"));
+        assert_eq!(report.actual, None);
+        assert_eq!(report.expected, None);
+
+        let report =
+            json_assertion_report("items", "$.items[*].id", None, Some(true), multiple.clone());
+        assert_eq!(report.outcome, Outcome::Passed);
+        assert_eq!(report.reason_code, None);
+        assert_eq!(report.actual, Some(Value::Bool(true)));
+        assert_eq!(report.expected, None);
+
+    let report = json_assertion_report("items", "$.items[*].id", None, Some(false), multiple);
+    assert_eq!(report.outcome, Outcome::Failed);
+    assert_eq!(report.reason_code, Some("JSON_PATH_PRESENT"));
+    assert_eq!(report.actual, Some(Value::Bool(true)));
+
+        let single =
+            resolve_json_path(&root, "$.single[*].id", PathCapability::CliJsonPath).unwrap();
+        let seven = json!(7);
+        let report = json_assertion_report("single", "$.single[*].id", Some(&seven), None, single);
+        assert_eq!(report.outcome, Outcome::Passed);
+        assert_eq!(report.actual, Some(seven.clone()));
+        assert_eq!(report.expected, Some(seven));
+
+        let missing =
+            resolve_json_path(&root, "$.missing[*].id", PathCapability::CliJsonPath).unwrap();
+        let report = json_assertion_report("missing", "$.missing[*].id", None, Some(true), missing);
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert_eq!(report.reason_code, Some("JSON_PATH_MISSING"));
     }
 
     #[test]

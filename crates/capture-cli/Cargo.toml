@@ -11,6 +11,7 @@ aiproxy-db = { path = "../db" }
 aiproxy-mcp = { path = "../mcp-server" }
 aiproxy-proxy-core = { path = "../proxy-core" }
 aiproxy-tls-manager = { path = "../tls-manager" }
+aiproxy-verification = { path = "../verification" }
 clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 base64 = "0.22"

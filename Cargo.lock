@@ -62,6 +62,7 @@ dependencies = [
  "aiproxy-mcp",
  "aiproxy-proxy-core",
  "aiproxy-tls-manager",
+ "aiproxy-verification",
  "base64 0.22.1",
  "chrono",
  "clap",
