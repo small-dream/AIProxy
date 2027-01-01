@@ -1,8 +1,13 @@
 use std::collections::HashMap;
 
 use aiproxy_proxy_core::{
-    read_json_field, BodyCaptureState, BodyLayerSource, MapTrace, OfflineEvaluationResult,
-    OfflineHeader, ProxyHeaderEntry, ProxySessionDetail, RewriteTrace,
+    BodyCaptureState, BodyLayerSource, MapTrace, OfflineEvaluationResult, OfflineHeader,
+    ProxyHeaderEntry, ProxySessionDetail, RewriteTrace,
+};
+use aiproxy_verification::{
+    evaluate_assertion as evaluate_shared_assertion, resolve_json_path,
+    Assertion as SharedAssertion, ComparisonPolicy, EvaluationOutcome, ExpectedValue, Operator,
+    PathCapability, PathResolution, Subject, Verdict,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
@@ -168,142 +173,193 @@ impl<'a> VerificationObservations<'a> {
         } else {
             Err("No JSON document requested.")
         };
-        assertions
-            .iter()
-            .map(|a| {
-                let path = a.path.as_deref().unwrap_or_default();
-                let observation = match a.subject.as_str() {
-                    "requestHeader" => self
-                        .request
-                        .as_ref()
-                        .map(|h| h.get(&path.to_ascii_lowercase()))
-                        .ok_or("Request headers unavailable."),
-                    "responseHeader" => self
-                        .response
-                        .as_ref()
-                        .map(|h| h.get(&path.to_ascii_lowercase()))
-                        .ok_or("Response headers unavailable."),
-                    "queryParam" => query
-                        .as_ref()
-                        .map(|pairs| pairs.get(path))
-                        .map_err(|_| "Request URL is invalid."),
-                    "responseBody" if a.path.is_some() => {
-                        document.as_ref().map(|v| field(v, path)).map_err(|e| *e)
-                    }
-                    "responseBody" => body.as_ref().map(Option::as_ref).map_err(|e| *e),
-                    "ruleTrace" if self.request.is_none() => {
-                        Err("Captured rule trace unavailable.")
-                    }
-                    "ruleTrace" => Ok(trace.as_ref().and_then(|v| field(v, path))),
-                    "status" => self
-                        .status
-                        .as_ref()
-                        .map(Some)
-                        .ok_or("Response status unavailable."),
-                    "durationMs" => Ok(Some(&self.duration)),
-                    _ => Err("Unknown assertion subject."),
-                };
-                let result = evaluate_assertion(a, observation);
-                if observation.is_err() && matches!(status.as_str(), "passed" | "assertion_failed")
-                {
-                    *status = "insufficient_evidence".into();
-                } else if !result.passed && status == "passed" {
-                    *status = "assertion_failed".into();
+        let mut results = Vec::with_capacity(assertions.len());
+        for assertion in assertions {
+            let path = assertion.path.as_deref().unwrap_or_default();
+            let observation: Result<PathResolution, &'static str> = match assertion.subject.as_str()
+            {
+                "requestHeader" => self
+                    .request
+                    .as_ref()
+                    .map(|headers| {
+                        headers
+                            .get(&path.to_ascii_lowercase())
+                            .cloned()
+                            .map_or(PathResolution::Missing, PathResolution::Single)
+                    })
+                    .ok_or("Request headers unavailable."),
+                "responseHeader" => self
+                    .response
+                    .as_ref()
+                    .map(|headers| {
+                        headers
+                            .get(&path.to_ascii_lowercase())
+                            .cloned()
+                            .map_or(PathResolution::Missing, PathResolution::Single)
+                    })
+                    .ok_or("Response headers unavailable."),
+                "queryParam" => query
+                    .as_ref()
+                    .map(|pairs| {
+                        pairs
+                            .get(path)
+                            .cloned()
+                            .map_or(PathResolution::Missing, PathResolution::Single)
+                    })
+                    .map_err(|_| "Request URL is invalid."),
+                "responseBody" if assertion.path.is_some() => {
+                    document.as_ref().map_err(|error| *error).and_then(|root| {
+                        resolve_json_path(
+                            root,
+                            assertion.path.as_deref().unwrap_or_default(),
+                            PathCapability::LegacySingleField,
+                        )
+                        .map_err(|_| "Response body path is invalid.")
+                    })
                 }
-                result
-            })
-            .collect()
-    }
-}
-
-// Field paths were validated against the Rewrite grammar at the API boundary.
-fn field<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
-    match path.trim() {
-        "" | "$" => Some(root),
-        path => read_json_field(root, path),
-    }
-}
-
-// Only Ok(None) proves absence. A JSON null is still a present value.
-fn evaluate_assertion(
-    assertion: &AutomationAssertion,
-    observation: Result<Option<&Value>, &'static str>,
-) -> AutomationAssertionResult {
-    let expected = assertion.expected.as_ref().unwrap_or(&Value::Null);
-    let (passed, message) = match (observation, assertion.operator.as_str()) {
-        (Err(error), _) => (false, error.to_string()),
-        (Ok(None), "notExists") => (true, "value does not exist".into()),
-        (Ok(None), _) => (false, "value does not exist".into()),
-        (Ok(Some(_)), "notExists") => (false, "value exists but was expected to be absent".into()),
-        (Ok(Some(_)), "exists") => (true, "value exists".into()),
-        (Ok(Some(actual)), operator) => {
-            let passed = match operator {
-                "equals" => values_equal(actual, expected),
-                "contains" => value_contains(actual, expected),
-                "gte" => numeric_compare(actual, expected).is_some_and(|value| value >= 0),
-                "lte" => numeric_compare(actual, expected).is_some_and(|value| value <= 0),
-                _ => false,
+                "responseBody" => body
+                    .as_ref()
+                    .map(|value| {
+                        value.as_ref().map_or(PathResolution::Missing, |value| {
+                            PathResolution::Single(value.clone())
+                        })
+                    })
+                    .map_err(|error| *error),
+                "ruleTrace" if self.request.is_none() => Err("Captured rule trace unavailable."),
+                "ruleTrace" => Ok(match (trace.as_ref(), assertion.path.as_deref()) {
+                    (Some(root), Some(path)) => {
+                        resolve_json_path(root, path, PathCapability::LegacySingleField)
+                            .unwrap_or(PathResolution::Missing)
+                    }
+                    (Some(root), None) => PathResolution::Single(root.clone()),
+                    (None, _) => PathResolution::Missing,
+                }),
+                "status" => self
+                    .status
+                    .as_ref()
+                    .map(|value| PathResolution::Single(value.clone()))
+                    .ok_or("Response status unavailable."),
+                "durationMs" => Ok(PathResolution::Single(self.duration.clone())),
+                _ => Err("Unknown assertion subject."),
             };
-            let message = if passed {
-                "assertion passed".to_string()
-            } else {
-                format!("expected {operator} {expected}, actual {actual}")
+
+            let (passed, message, actual, evidence_error) = match observation {
+                Err(error) => (false, error.to_string(), None, true),
+                Ok(resolution) => match shared_assertion(assertion) {
+                    None => (
+                        false,
+                        "Unknown assertion subject or operator.".into(),
+                        None,
+                        true,
+                    ),
+                    Some(shared) => match evaluate_shared_assertion(
+                        &shared,
+                        resolution.clone(),
+                        ComparisonPolicy::LegacyDesktop,
+                    ) {
+                        Err(error) => (false, error.to_string(), None, true),
+                        Ok(outcome) => {
+                            let resolution_error = matches!(
+                                resolution,
+                                PathResolution::Multiple { .. } | PathResolution::Unavailable(_)
+                            );
+                            let (passed, message, actual) =
+                                desktop_result(assertion, &outcome, &resolution);
+                            (
+                                passed,
+                                message,
+                                actual,
+                                resolution_error || outcome.verdict == Verdict::Indeterminate,
+                            )
+                        }
+                    },
+                },
             };
-            (passed, message)
+            if evidence_error {
+                if matches!(status.as_str(), "passed" | "assertion_failed") {
+                    *status = "insufficient_evidence".into();
+                }
+            } else if !passed && status == "passed" {
+                *status = "assertion_failed".into();
+            }
+            results.push(AutomationAssertionResult {
+                id: assertion.id.clone(),
+                subject: assertion.subject.clone(),
+                path: assertion.path.clone(),
+                passed,
+                message,
+                actual,
+            });
         }
+        results
+    }
+}
+
+fn shared_assertion(assertion: &AutomationAssertion) -> Option<SharedAssertion> {
+    let subject = Subject::parse(&assertion.subject)?;
+    let operator = match assertion.operator.as_str() {
+        "equals" => Operator::Equals,
+        "contains" => Operator::Contains,
+        "exists" => Operator::Exists,
+        "notExists" => Operator::NotExists,
+        "gte" => Operator::Gte,
+        "lte" => Operator::Lte,
+        _ => return None,
     };
-    AutomationAssertionResult {
+    let expected = assertion
+        .expected
+        .as_ref()
+        .map_or(ExpectedValue::Absent, |value| {
+            ExpectedValue::Present(value.clone())
+        });
+    Some(SharedAssertion {
         id: assertion.id.clone(),
-        subject: assertion.subject.clone(),
+        subject,
         path: assertion.path.clone(),
-        passed,
-        message,
-        actual: observation.ok().flatten().cloned(),
-    }
-}
-
-fn values_equal(actual: &Value, expected: &Value) -> bool {
-    if actual == expected {
-        return true;
-    }
-    if let (Some(actual), Some(expected)) = (actual.as_str(), expected.as_str()) {
-        return actual == expected;
-    }
-    let actual_number = actual
-        .as_f64()
-        .or_else(|| actual.as_str().and_then(|value| value.parse::<f64>().ok()));
-    let expected_number = expected.as_f64().or_else(|| {
-        expected
-            .as_str()
-            .and_then(|value| value.parse::<f64>().ok())
-    });
-    matches!((actual_number, expected_number), (Some(actual), Some(expected)) if actual == expected)
-}
-
-fn value_contains(actual: &Value, expected: &Value) -> bool {
-    match (actual, expected) {
-        (Value::String(actual), Value::String(expected)) => actual.contains(expected),
-        (Value::Array(actual), expected) => {
-            actual.iter().any(|value| values_equal(value, expected))
-        }
-        (actual, expected) => actual.to_string().contains(&expected.to_string()),
-    }
-}
-
-fn numeric_compare(actual: &Value, expected: &Value) -> Option<i32> {
-    let actual = actual
-        .as_f64()
-        .or_else(|| actual.as_str().and_then(|value| value.parse::<f64>().ok()))?;
-    let expected = expected.as_f64().or_else(|| {
-        expected
-            .as_str()
-            .and_then(|value| value.parse::<f64>().ok())
-    })?;
-    Some(if actual > expected {
-        1
-    } else if actual < expected {
-        -1
-    } else {
-        0
+        operator,
+        expected,
     })
+}
+
+fn desktop_result(
+    assertion: &AutomationAssertion,
+    outcome: &EvaluationOutcome,
+    resolution: &PathResolution,
+) -> (bool, String, Option<Value>) {
+    match resolution {
+        PathResolution::Missing => (
+            outcome.verdict == Verdict::Passed,
+            "value does not exist".to_string(),
+            None,
+        ),
+        PathResolution::Single(actual) => match assertion.operator.as_str() {
+            "exists" => (
+                outcome.verdict == Verdict::Passed,
+                "value exists".to_string(),
+                Some(actual.clone()),
+            ),
+            "notExists" => (
+                false,
+                "value exists but was expected to be absent".to_string(),
+                Some(actual.clone()),
+            ),
+            operator => {
+                let passed = outcome.verdict == Verdict::Passed;
+                if passed {
+                    (true, "assertion passed".to_string(), Some(actual.clone()))
+                } else {
+                    let expected = assertion.expected.as_ref().unwrap_or(&Value::Null);
+                    (
+                        false,
+                        format!("expected {operator} {expected}, actual {actual}"),
+                        Some(actual.clone()),
+                    )
+                }
+            }
+        },
+        PathResolution::Multiple { .. } => {
+            (false, "value matched multiple results.".to_string(), None)
+        }
+        PathResolution::Unavailable(reason) => (false, reason.clone(), None),
+    }
 }

@@ -12,6 +12,7 @@ path = "src/bin/aiproxy-mcp.rs"
 aiproxy-agent-control = { version = "0.21.2", path = "../agent-control" }
 aiproxy-db = { path = "../db" }
 aiproxy-protobuf = { path = "../protobuf" }
+aiproxy-verification = { path = "../verification" }
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4", features = ["derive"] }

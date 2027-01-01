@@ -18,5 +18,7 @@ pub use model::{
     AggregateVerdict, Assertion, AssertionError, EvaluationOutcome, Evidence, ExpectedValue,
     Operator, PathResolution, ReasonCode, Subject, Verdict,
 };
-pub use path::{resolve_json_path, validate_path, PathCapability, PathError, PathSegment};
+pub use path::{
+    match_path_segments, resolve_json_path, validate_path, PathCapability, PathError, PathSegment,
+};
 pub use policy::ComparisonPolicy;

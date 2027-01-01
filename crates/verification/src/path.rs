@@ -71,6 +71,15 @@ pub fn resolve_json_path(
     })
 }
 
+/// Match an already-parsed path against a JSON value, returning borrowed
+/// matches in traversal order. This lets size-bounded callers reuse the same
+/// parser/cardinality semantics without cloning values.
+pub fn match_path_segments<'a>(root: &'a Value, segments: &[PathSegment]) -> Vec<&'a Value> {
+    let mut matches = Vec::new();
+    collect_matches(root, segments, &mut matches);
+    matches
+}
+
 fn collect_matches<'a>(value: &'a Value, segments: &[PathSegment], out: &mut Vec<&'a Value>) {
     let Some((segment, rest)) = segments.split_first() else {
         out.push(value);

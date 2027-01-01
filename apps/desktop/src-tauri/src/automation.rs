@@ -4204,8 +4204,11 @@ fn validate_assertion(assertion: &AutomationAssertion) -> Result<(), AutomationE
         && let Some(path) = assertion.path.as_deref()
         && path.trim() != "$"
     {
-        aiproxy_proxy_core::validate_json_field_path(path)
-            .map_err(|error| AutomationError::new("INVALID_ARGUMENT", error))?;
+        aiproxy_verification::validate_path(
+            path,
+            aiproxy_verification::PathCapability::LegacySingleField,
+        )
+        .map_err(|error| AutomationError::new("INVALID_ARGUMENT", error.to_string()))?;
     }
     Ok(())
 }

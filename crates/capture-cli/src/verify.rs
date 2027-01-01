@@ -1490,10 +1490,10 @@ mod tests {
         assert_eq!(report.actual, Some(Value::Bool(true)));
         assert_eq!(report.expected, None);
 
-    let report = json_assertion_report("items", "$.items[*].id", None, Some(false), multiple);
-    assert_eq!(report.outcome, Outcome::Failed);
-    assert_eq!(report.reason_code, Some("JSON_PATH_PRESENT"));
-    assert_eq!(report.actual, Some(Value::Bool(true)));
+        let report = json_assertion_report("items", "$.items[*].id", None, Some(false), multiple);
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert_eq!(report.reason_code, Some("JSON_PATH_PRESENT"));
+        assert_eq!(report.actual, Some(Value::Bool(true)));
 
         let single =
             resolve_json_path(&root, "$.single[*].id", PathCapability::CliJsonPath).unwrap();

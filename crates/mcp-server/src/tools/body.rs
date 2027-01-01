@@ -2,6 +2,7 @@ use std::io::Cursor;
 
 use aiproxy_db::body_store::BodyStore;
 use aiproxy_db::rusqlite::OptionalExtension;
+use aiproxy_verification::{match_path_segments, PathCapability};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use schemars::JsonSchema;
@@ -193,12 +194,7 @@ pub(crate) struct BodyBytes {
     pub capture_truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum JsonPathSegment {
-    Key(String),
-    Index(usize),
-    Wildcard,
-}
+pub(crate) use aiproxy_verification::PathSegment as JsonPathSegment;
 
 #[derive(Debug, Clone, Copy)]
 struct BodySizes {
@@ -2424,44 +2420,9 @@ pub(crate) fn parse_json_paths(paths: &[String]) -> Result<Vec<Vec<JsonPathSegme
 }
 
 fn parse_json_path(path: &str) -> Result<Vec<JsonPathSegment>, String> {
-    let path = path.trim();
-    if !path.starts_with('$') {
-        return Err("JSON path must start with $.".to_string());
-    }
-    let mut segments = Vec::new();
-    let bytes = path.as_bytes();
-    let mut position = 1;
-    while position < path.len() {
-        match bytes[position] {
-            b'.' => {
-                position += 1;
-                let key_start = position;
-                while position < path.len() && bytes[position] != b'.' && bytes[position] != b'[' {
-                    position += 1;
-                }
-                if key_start == position {
-                    return Err("JSON path contains an empty property segment.".to_string());
-                }
-                let key = &path[key_start..position];
-                if key.chars().any(char::is_control) {
-                    return Err("JSON path property contains a control character.".to_string());
-                }
-                segments.push(JsonPathSegment::Key(key.to_string()));
-            }
-            b'[' => {
-                let (segment, next_position) = parse_bracket_segment(path, position)?;
-                segments.push(segment);
-                position = next_position;
-            }
-            _ => {
-                return Err(
-                    "JSON path must use dot or bracket notation, for example $.key or $['key']."
-                        .to_string(),
-                );
-            }
-        }
-    }
-    Ok(segments)
+    PathCapability::CliJsonPath
+        .parse(path)
+        .map_err(|error| error.0)
 }
 
 /// Evaluate the same JSONPath syntax used by session field extraction without
@@ -2469,66 +2430,11 @@ fn parse_json_path(path: &str) -> Result<Vec<JsonPathSegment>, String> {
 /// must still use the normal extraction path.
 pub fn json_path_matches<'a>(value: &'a Value, path: &str) -> Result<Vec<&'a Value>, String> {
     let segments = parse_json_path(path)?;
-    Ok(extract_matches(value, &segments))
-}
-
-fn parse_bracket_segment(path: &str, open: usize) -> Result<(JsonPathSegment, usize), String> {
-    let inner_start = open + 1;
-    if inner_start >= path.len() {
-        return Err("JSON path is missing a closing ].".to_string());
-    }
-    if path[inner_start..].starts_with('*') {
-        let close = inner_start + 1;
-        if path.as_bytes().get(close) != Some(&b']') {
-            return Err("Invalid wildcard JSON path segment.".to_string());
-        }
-        return Ok((JsonPathSegment::Wildcard, close + 1));
-    }
-    if let Some(quote) = path[inner_start..]
-        .chars()
-        .next()
-        .filter(|value| matches!(value, '\'' | '"'))
-    {
-        let mut output = String::new();
-        let mut escaped = false;
-        let content_start = inner_start + quote.len_utf8();
-        for (offset, character) in path[content_start..].char_indices() {
-            if escaped {
-                output.push(character);
-                escaped = false;
-                continue;
-            }
-            if character == '\\' {
-                escaped = true;
-                continue;
-            }
-            if character == quote {
-                let close = content_start + offset + character.len_utf8();
-                if path.as_bytes().get(close) != Some(&b']') {
-                    return Err("Quoted JSON path property must be followed by ].".to_string());
-                }
-                return Ok((JsonPathSegment::Key(output), close + 1));
-            }
-            output.push(character);
-        }
-        return Err("JSON path contains an unterminated quoted property.".to_string());
-    }
-    let closing = path[inner_start..]
-        .find(']')
-        .ok_or_else(|| "JSON path is missing a closing ].".to_string())?;
-    let closing = inner_start + closing;
-    let item = &path[inner_start..closing];
-    if item.is_empty() || !item.chars().all(|character| character.is_ascii_digit()) {
-        return Err("Bracket JSON path segment must be an array index or *.".to_string());
-    }
-    let index = item
-        .parse::<usize>()
-        .map_err(|_| "JSON path array index is too large.".to_string())?;
-    Ok((JsonPathSegment::Index(index), closing + 1))
+    Ok(match_path_segments(value, &segments))
 }
 
 pub(crate) fn extract_json_path(value: &Value, path: &str, segments: &[JsonPathSegment]) -> Value {
-    let matches = extract_matches(value, segments);
+    let matches = match_path_segments(value, segments);
     if matches.is_empty() {
         return json!({
             "path": path,
@@ -2575,31 +2481,6 @@ pub(crate) fn extract_json_path(value: &Value, path: &str, segments: &[JsonPathS
 
 fn matches_len(value: &Value) -> usize {
     value.as_array().map_or(1, Vec::len)
-}
-
-fn extract_matches<'a>(value: &'a Value, segments: &[JsonPathSegment]) -> Vec<&'a Value> {
-    let Some((segment, rest)) = segments.split_first() else {
-        return vec![value];
-    };
-    match (segment, value) {
-        (JsonPathSegment::Key(key), Value::Object(object)) => object
-            .get(key)
-            .map(|value| extract_matches(value, rest))
-            .unwrap_or_default(),
-        (JsonPathSegment::Index(index), Value::Array(items)) => items
-            .get(*index)
-            .map(|value| extract_matches(value, rest))
-            .unwrap_or_default(),
-        (JsonPathSegment::Wildcard, Value::Array(items)) => items
-            .iter()
-            .flat_map(|value| extract_matches(value, rest))
-            .collect(),
-        (JsonPathSegment::Wildcard, Value::Object(object)) => object
-            .values()
-            .flat_map(|value| extract_matches(value, rest))
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 fn bounded_json_value(value: &Value) -> (Value, bool) {

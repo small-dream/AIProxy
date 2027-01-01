@@ -24,6 +24,7 @@ aiproxy-proxy-core = { path = "../../../crates/proxy-core" }
 aiproxy-rule-engine = { path = "../../../crates/rule-engine" }
 aiproxy-sys-util = { path = "../../../crates/sys-util" }
 aiproxy-tls-manager = { path = "../../../crates/tls-manager" }
+aiproxy-verification = { path = "../../../crates/verification" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml_ng = "0.10"
