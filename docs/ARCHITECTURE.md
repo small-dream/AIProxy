@@ -355,7 +355,7 @@ TLS 证书缓存机制：
 
 批量持久化机制：
 
-- 会话持久化支持批量处理：collector task 每次最多收集 50 条会话。当前桌面实现复用一次数据库锁，但逐条写入会话摘要/详情与规则 trace 并各自提交，不等同于单一 SQLite 事务（批量事务与证据一致性的收敛见 [技术债计划 WP-05B](TECH_DEBT_PLAN.md)）。独立抓包的运行归属、会话与规则证据在同一事务写入，见 `capture_runs`
+- 当前桌面 collector task 每批最多收集 50 个会话快照。桌面复用一次数据库锁，逐条提交会话摘要和详情，各类规则 trace 分别提交。独立抓包已在同一事务写入运行归属、会话与规则证据，见 `capture_runs`。[WP-05B 已冻结的设计](WP-05B_CONSISTENT_COMMIT_DESIGN.md#3-已冻结的设计)由 `aiproxy-db` 编排单个外层事务和逐槽位保存点，`capture-store` 负责转换与结果映射。[生产实现](TECH_DEBT_PLAN.md)尚未批准。
 - Tauri async 路径通过 `spawn_blocking` 执行 SQLite 写入，避免阻塞 async runtime
 - 新增持久化能力必须落在 `Repository`，`AppState` 只做编排与 API 委托
 - 列表查询必须传播 prepare/query/row decode 错误，真实空数据才返回 `Ok(vec![])`

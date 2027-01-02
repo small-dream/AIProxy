@@ -208,6 +208,8 @@ Insights 使用会话 ID 列表和筛选条件作为查询键。后端概览包�
 
 **源码与依据**　[bootstrap/mod.rs:56](../apps/desktop/src-tauri/src/bootstrap/mod.rs#L56) · [bootstrap/repository.rs:1031–1057](../apps/desktop/src-tauri/src/bootstrap/repository.rs#L1031-L1057) · [bootstrap/repository.rs:1091–1126](../apps/desktop/src-tauri/src/bootstrap/repository.rs#L1091-L1126) · [bootstrap/repository.rs:1434–1463](../apps/desktop/src-tauri/src/bootstrap/repository.rs#L1434-L1463) · [db/sessions.rs:96–98](../crates/db/src/sessions.rs#L96-L98) · [db/sessions.rs:177–181](../crates/db/src/sessions.rs#L177-L181) · [db/sessions.rs:289–290](../crates/db/src/sessions.rs#L289-L290) · [db/rules.rs:295–309](../crates/db/src/rules.rs#L295-L309) · [db/rules.rs:699–713](../crates/db/src/rules.rs#L699-L713) · [db/rules.rs:1169–1189](../crates/db/src/rules.rs#L1169-L1189) · [db/rules.rs:1343–1363](../crates/db/src/rules.rs#L1343-L1363) · [db/session_completion.rs:172–187](../crates/db/src/session_completion.rs#L172-L187) · [docs/ARCHITECTURE.md:355–359](ARCHITECTURE.md#L355-L359) · [commands/proxy.rs:511–517](../apps/desktop/src-tauri/src/commands/proxy.rs#L511-L517)
 
+**R12 跟踪（2027-01-02）**　[WP-05B 设计与 69 项测试矩阵](WP-05B_CONSISTENT_COMMIT_DESIGN.md)已冻结。由 `aiproxy-db` 编排批量事务，完成通知只对应已提交且最终保留的终态，桌面仍可展示未提交的失败回退。生产实现尚未批准，R12 仍未修复、未验收。
+
 ### R13　中 · 压缩正文按传输大小决定是否落盘，解压后可能远超内联门槛
 
 `ProxyBodyReference` 保存解码后的数据和传输大小。外置文件的 256 KiB 门槛、桌面首次详情 64 KiB 门槛都检查传输大小。假设 4 MiB 可渲染 ASCII 经 gzip 后小于 64 KiB，SQLite 会内联约 4 MiB 文本和 5.33 MiB Base64，合计约 9.33 MiB，尚未计 JSON 转义与元数据。桌面轻量详情还可能直接返回大段文本和 Raw。CLI 与桌面共用该落盘判断。
